@@ -44,6 +44,7 @@
 #include "uform/encoder/multimodal_batch.cuh" // `multimodal_batch_shape_t`, `multimodal_batch_on_gpu_t`, `modality_t`
 #include "uform/train/multimodal_masking.hpp" // `masking_recipe_t`, the masked heads
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, replay graphs
+#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;

@@ -9,11 +9,9 @@
 
 #include <numkong/capabilities.h> // `nk_capability_t`
 
-#include "uform/utilities/vram_nvidia_schedule.cuh" // `gpu_numerics_t`
+#include "uform/train/numerics.cuh" // `gpu_numerics_t`
 
 namespace unum::uform::train {
-
-using util::gpu_numerics_t;
 
 /** The NumKong kernels a run over GPUs of @p capabilities calls: those of the newest GPU class
  *  the mask holds. */

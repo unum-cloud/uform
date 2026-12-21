@@ -472,7 +472,7 @@ util::expected_t ut::save_weights(util::checkpoint_to_save_t& checkpoint, traine
 }
 
 util::expected<base_replica_t> base_replica_t::make(util::gpu_arena_t& arena, trainer_config_t const& config,
-                                                    std::size_t vertices_per_mesh, util::gpu_numerics_t const& numerics,
+                                                    std::size_t vertices_per_mesh, ut::gpu_numerics_t const& numerics,
                                                     util::executor_stream_t& stream) noexcept {
     using result_t = util::expected<base_replica_t>;
     multimodal_batch_shape_t const& shape = config.batch;

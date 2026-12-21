@@ -132,7 +132,7 @@ inline constexpr std::array<char, refusal_length<class_, precision_>() + 1> refu
 template <cpu_class_t cpu_class_>
 consteval bool host_class_advances() noexcept {
     bool advances = false;
-    util::block_precisions<>::for_each([&]<typename precision_>() noexcept {
+    encoder::block_precisions<>::for_each([&]<typename precision_>() noexcept {
         advances = advances || (class_runs<vendored_residency_t::ram_k, cpu_class_, precision_>() &&
                                 class_advances<vendored_residency_t::ram_k, cpu_class_, precision_>());
     });
@@ -213,7 +213,7 @@ util::expected<encoder_verbs<residency_> const*> encoder_class_tables<residency_
     uform_scalar_t quantization) noexcept {
     encoder_verbs<residency_> const* picked = nullptr;
     util::status_t status {};
-    util::block_precisions<>::for_each([&]<typename precision_>() noexcept {
+    encoder::block_precisions<>::for_each([&]<typename precision_>() noexcept {
         if (quantization != quantization_of<precision_>) return;
         if constexpr (!encoder_dtype_compiled(quantization_of<precision_>)) return;
         else if constexpr (!class_runs<residency_, class_, precision_>())

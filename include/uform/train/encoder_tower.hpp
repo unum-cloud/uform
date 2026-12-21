@@ -64,6 +64,7 @@
 #include "uform/encoder/multimodal_batch.cuh" // `multimodal_batch_on_gpu_t`, `multimodal_batch_shape_t`, `modality_t`
 #include "uform/train/transformer_block.cuh"  // the block stack, `rope_angles_t`, shared `rmsnorm_*`
 #include "uform/utilities/types.hpp"          // `expected`, `expected_t`, `status_t`, `differentiable_weights_t`
+#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;

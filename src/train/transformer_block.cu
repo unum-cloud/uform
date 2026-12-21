@@ -302,7 +302,7 @@ static __global__ void transformer_rope_rows_kernel_(util::f32r2_span_t cosines,
 [[nodiscard]] static util::expected_t transformer_rotate_(util::bf16r2_span_t values, util::f32r1_span_t rows,
                                                           rope_angles_view_t angles, util::i16r2_view_t coords,
                                                           util::u32_t heads, util::f32_t angle_sign,
-                                                          util::gpu_numerics_t const& numerics,
+                                                          ut::gpu_numerics_t const& numerics,
                                                           util::executor_stream_t& stream) noexcept {
     std::size_t const tokens = values.extent(0), pairs_per_head = transformer_head_dim_k / 2u;
     util::f32r2_span_t const cosines {rows.data(), tokens, pairs_per_head};
@@ -474,7 +474,7 @@ static __global__ void transformer_token_rescale_kernel_(util::f32r2_view_t prod
 
 util::expected<transformer_scratch_t> transformer_scratch_t::make(
     util::gpu_arena_t& arena, transformer_block_config_t const& config, std::span<util::u32_t const> entry_inputs,
-    util::u32_t token_width, util::gpu_numerics_t const& numerics, util::executor_stream_t const& stream) noexcept {
+    util::u32_t token_width, ut::gpu_numerics_t const& numerics, util::executor_stream_t const& stream) noexcept {
     using result_t = util::expected<transformer_scratch_t>;
     if (config.hidden == 0 || config.max_tokens == 0)
         return result_t::fail(util::status_code_t::invalid_argument_k,
@@ -498,7 +498,7 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
                                           {hidden, config.max_segments}};
     std::size_t packed_bytes = 0;
     for (auto const& [columns, depth] : pack_shapes) {
-        auto [shape_bytes, measure_status] = util::pack_bytes_bf16(columns, depth, numerics);
+        auto [shape_bytes, measure_status] = ut::pack_bytes_bf16(columns, depth, numerics);
         if (!measure_status) return result_t::fail(std::move(measure_status));
         packed_bytes = fu::max_of(packed_bytes, shape_bytes);
     }
@@ -516,12 +516,12 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
         std::size_t const outputs = fixed ? weight_shapes[shape][0] : hidden;
         std::size_t const weight_inputs = fixed ? weight_shapes[shape][1] : entry_inputs[shape - fixed_shapes];
         if (outputs == 0 || weight_inputs == 0) continue;
-        auto [shape_bytes, measure_status] = util::multiply_workspace_bytes_bf16(outputs, weight_inputs, deepest,
+        auto [shape_bytes, measure_status] = ut::multiply_workspace_bytes_bf16(outputs, weight_inputs, deepest,
                                                                                  numerics, stream);
         if (!measure_status) return result_t::fail(std::move(measure_status));
         workspace_bytes = fu::max_of(workspace_bytes, shape_bytes);
     }
-    util::precision_numerics<transformer_block_bf16_t::precision_t> const& precision_kernels =
+    ut::precision_numerics<transformer_block_bf16_t::precision_t> const& precision_kernels =
         numerics.of<transformer_block_bf16_t::precision_t>();
     nk_size_t packed_keys_values_bytes = 0;
     if (nk_status_t const status = precision_kernels.attention_pack_size(
@@ -574,7 +574,7 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
 util::expected<transformer_block_bf16_t> transformer_block_bf16_t::make(util::gpu_arena_t& arena,
                                                                         transformer_scratch_t& scratch,
                                                                         transformer_block_config_t config,
-                                                                        util::gpu_numerics_t const& numerics) noexcept {
+                                                                        ut::gpu_numerics_t const& numerics) noexcept {
     if (config.hidden == 0 || config.hidden % transformer_head_dim_k != 0)
         return util::expected<transformer_block_bf16_t>::fail(util::status_code_t::unsupported_k,
                                                               "hidden must be a positive multiple of {} (got {})",
@@ -627,10 +627,10 @@ util::expected<transformer_block_bf16_t> transformer_block_bf16_t::make(util::gp
                                                           &block.gate_up_weight_, &block.down_weight_};
     for (std::size_t product = 0; product != 4; ++product) {
         std::size_t const outputs = weights[product]->extent(0), inputs = weights[product]->extent(1);
-        auto [pack, allocate_pack_status] = util::allocate_pack_bf16(outputs, inputs, block.numerics_, arena);
+        auto [pack, allocate_pack_status] = ut::allocate_pack_bf16(outputs, inputs, block.numerics_, arena);
         if (!allocate_pack_status)
             return util::expected<transformer_block_bf16_t>::fail(std::move(allocate_pack_status));
-        auto [pack_transposed, allocate_pack_transposed_status] = util::allocate_pack_bf16(inputs, outputs,
+        auto [pack_transposed, allocate_pack_transposed_status] = ut::allocate_pack_bf16(inputs, outputs,
                                                                                            block.numerics_, arena);
         if (!allocate_pack_transposed_status)
             return util::expected<transformer_block_bf16_t>::fail(std::move(allocate_pack_transposed_status));
@@ -768,7 +768,7 @@ util::expected_t transformer_block_bf16_t::project_residual_(util::bf16r2_view_t
                 scratch_->products_kernels, {.values = nk::as_values<nk_bf16_t>(nk::as_bytes(a))},
                 {.bytes = packed_weights_[product].view()}, residual, output, stream),
             "residual product");
-    util::expected_t staged = util::multiply_bf16(a, packed_weights_[product].view(), output,
+    util::expected_t staged = ut::multiply_bf16(a, packed_weights_[product].view(), output,
                                                   scratch_->product_workspace.span(), numerics_, stream);
     if (staged)
         staged = util::numkong_result(
@@ -790,7 +790,7 @@ util::expected_t transformer_block_bf16_t::swiglu_(util::executor_stream_t& stre
                 scratch_->gate_up_products.span(), stream),
             "SwiGLU product");
     // The gate/up product, SiLU of the gate times the up in Float32, and the cast narrowing it.
-    util::expected_t staged = util::multiply_bf16(
+    util::expected_t staged = ut::multiply_bf16(
         scratch_->mlp_normalized.view(), packed_weights_[product_gate_up_k].view(), scratch_->gate_up_products.span(),
         scratch_->product_workspace.span(), numerics_, stream);
     util::f32_t const* const gate = scratch_->gate_up_products.data();
@@ -823,7 +823,7 @@ util::expected_t transformer_block_bf16_t::project_qkv_(rope_angles_view_t angle
             "QK-norm product");
     std::size_t const qkv_stride = 3 * hidden * sizeof(util::f32_t),
                       qkv_narrow_stride = 3 * hidden * sizeof(util::bf16_t);
-    util::expected_t staged = util::multiply_bf16(scratch_->normalized.view(), packed_weights_[product_qkv_k].view(),
+    util::expected_t staged = ut::multiply_bf16(scratch_->normalized.view(), packed_weights_[product_qkv_k].view(),
                                                   scratch_->qkv_products.span(), scratch_->product_workspace.span(),
                                                   numerics_, stream);
     // `nk_cast` has no row stride, so narrowing V narrows whole rows; the QK-norm then overwrites
@@ -859,7 +859,7 @@ util::expected_t transformer_block_bf16_t::swiglu_backward_(util::bf16r2_view_t 
                 nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(gate_up_grad)), stream),
             "SwiGLU backward product");
     util::f32r2_span_t const silu_up_grad {scratch_->products.data(), tokens, ffn};
-    util::expected_t staged = util::multiply_bf16(output_grad, packed_weights_transposed_[product_down_k].view(),
+    util::expected_t staged = ut::multiply_bf16(output_grad, packed_weights_transposed_[product_down_k].view(),
                                                   silu_up_grad, scratch_->product_workspace.span(), numerics_, stream);
     if (staged)
         staged = util::launch_kernel(
@@ -934,7 +934,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     util::f32r2_span_t const hidden_products {scratch.products.data(), tokens, hidden};
     auto weight_gradient = [&](util::bf16r2_view_t product_grad, util::bf16r2_view_t product_input,
                                util::bf16r2_span_t weight_grad) noexcept {
-        return util::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
+        return ut::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
                                           scratch.packed_input.span(), scratch.weight_grad_products.span(),
                                           scratch.product_workspace.span(), numerics_, stream);
     };
@@ -949,7 +949,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     if (staged) staged = weight_gradient(output_grad_narrowed, scratch_->silu_up.view(), down_weight_grad_.span());
     if (staged) staged = swiglu_backward_(output_grad_narrowed, stream);
     if (staged)
-        staged = util::multiply_bf16(gate_up_grad, packed_weights_transposed_[product_gate_up_k].view(),
+        staged = ut::multiply_bf16(gate_up_grad, packed_weights_transposed_[product_gate_up_k].view(),
                                      hidden_products, scratch.product_workspace.span(), numerics_, stream);
     if (staged) staged = weight_gradient(gate_up_grad, scratch_->mlp_normalized.view(), gate_up_weight_grad_.span());
 
@@ -969,7 +969,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
                                                      nk_bf16_k, tokens * hidden, util::numkong_stream(stream)),
                                       "residual gradient narrowing");
     if (staged)
-        staged = util::multiply_bf16(hidden_narrowed, packed_weights_transposed_[product_out_k].view(), hidden_products,
+        staged = ut::multiply_bf16(hidden_narrowed, packed_weights_transposed_[product_out_k].view(), hidden_products,
                                      scratch.product_workspace.span(), numerics_, stream);
     if (staged) staged = weight_gradient(hidden_narrowed, scratch_->attn_output.view(), out_weight_grad_.span());
 
@@ -1004,7 +1004,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     // QKV projection backward, then the pre-attention norm backward adding
     // the residual-stream gradient.
     if (staged)
-        staged = util::multiply_bf16(scratch.packed_qkv.view(), packed_weights_transposed_[product_qkv_k].view(),
+        staged = ut::multiply_bf16(scratch.packed_qkv.view(), packed_weights_transposed_[product_qkv_k].view(),
                                      hidden_products, scratch.product_workspace.span(), numerics_, stream);
     if (staged)
         staged = weight_gradient(scratch.packed_qkv.view(), scratch_->normalized.view(), qkv_weight_grad_.span());
@@ -1026,7 +1026,7 @@ util::expected_t transformer_block_bf16_t::pack_weights(util::executor_stream_t&
         numerics_.of<precision_t>().swiglu_product ? static_cast<util::u32_t>(gate_up_weight_.extent(0)) : 0u, 0u};
     for (std::size_t product = 0; product != 4; ++product) {
         util::bf16r2_view_t const weight = weights[product]->view();
-        util::expected_t staged = util::pack_transposed_bf16(weight, packed_weights_transposed_[product].span(),
+        util::expected_t staged = ut::pack_transposed_bf16(weight, packed_weights_transposed_[product].span(),
                                                              numerics_, stream);
         // Interleaved in the weight gradients' product scratch, which the backward alone reads.
         util::bf16r2_span_t const interleaved {
@@ -1038,7 +1038,7 @@ util::expected_t transformer_block_bf16_t::pack_weights(util::executor_stream_t&
                                          dim3 {util::kernel_block_size_default_k, 1u, 1u}, stream, weight, interleaved,
                                          interleaved_rows[product]);
         if (staged)
-            staged = util::pack_bf16(interleaved_rows[product] ? util::bf16r2_view_t {interleaved} : weight,
+            staged = ut::pack_bf16(interleaved_rows[product] ? util::bf16r2_view_t {interleaved} : weight,
                                      packed_weights_[product].span(), numerics_, stream);
         if (!staged) return staged;
     }
@@ -1252,7 +1252,7 @@ util::expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weig
     std::size_t const ffn = static_cast<std::size_t>(config_.ffn_expansion) * hidden;
     std::size_t const tokens = config_.max_tokens;
     std::size_t const heads = hidden / transformer_head_dim_k;
-    util::precision_numerics<transformer_block_e4m3_t::precision_t> const& precision_kernels =
+    ut::precision_numerics<transformer_block_e4m3_t::precision_t> const& precision_kernels =
         numerics_.of<transformer_block_e4m3_t::precision_t>();
     bool const fused_qkv = precision_kernels.qk_norm_rope_product, fused_gate_up = precision_kernels.swiglu_product;
     util::gpu_arena_alloc<util::e4m3_t> e4m3_alloc {arena};

@@ -456,6 +456,13 @@ test("wasm: pixels, samples, receivers and refusals", { skip: wasmSkip || needsB
   assert.deepStrictEqual([heads, groups], [tokenWidth, choiceTemperatureGroups]);
   if (!groups) throwsStatus(() => model.textChoose(["stop?"], ["yn"], arena), Status.Unsupported);
   else assert.strictEqual(model.textChoose(["stop?"], ["yn"], arena).probabilities.data.length, 2);
+  const bytes = new Uint8Array(fs.readFileSync(checkpointPath)).buffer;
+  for (const cpuClassCeiling of ["ibm-power10", "wasm32-v128", "wasm64-extended"]) {
+    const capped = wasm.Model.loadRamBuffer(bytes, { cpuClassCeiling });
+    assert.strictEqual(capped.describe().context, context);
+    capped.free();
+  }
+  throwsStatus(() => wasm.Model.loadRamBuffer(bytes, { cpuClassCeiling: "unrecognized" }), Status.UnknownKind);
   arena.free();
   model.free();
   throwsStatus(() => model.describe(), Status.Uninitialized);

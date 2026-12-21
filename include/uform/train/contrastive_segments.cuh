@@ -113,8 +113,9 @@
 #include "uform/train/contrastive_relations.cuh"      // `contrastive_relations_view_t`, `contrastive_recipe_t`
 #include "uform/utilities/infiniband_collectives.cuh" // `colocated_domain_t`, `infiniband_all_reduce/all_gather` — level-2
 #include "uform/utilities/multimem_collectives.cuh" // `multimem_domain_t` — the main-owned level-1 force surface
-#include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`, the NumKong products
+#include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/types.hpp" // `expected_t`, `status_t`, `warp_size_k`, `kernel_block_size_default_k`
+#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;

@@ -65,6 +65,7 @@ using ue::multimodal_batch_shape_t;
 using ue::video_batch_shape_t;
 namespace util = unum::uform::utilities;
 using namespace unum::uform::train;
+namespace ut = unum::uform::train;
 using namespace unum::uform::test;
 
 /** The data a test geometry batches: text tokens alone, or every media slice as well. */
@@ -108,7 +109,7 @@ struct tier_t {
     mesh_t& mesh;
     util::cuda_executor_t& streams;
     std::span<util::i32_t const> devices;
-    util::gpu_numerics_t numerics;
+    ut::gpu_numerics_t numerics;
 };
 
 /**
@@ -902,7 +903,7 @@ static case_result_t test_spectrum_world(world_health_t& health, tier_t wide, ti
 
     // The coding rate over `devices`, each holding its slice of the world rows from `first_row`,
     // read back from every rank.
-    auto coding_rates = [&](mesh_t& mesh, std::span<util::i32_t const> devices, util::gpu_numerics_t const& numerics,
+    auto coding_rates = [&](mesh_t& mesh, std::span<util::i32_t const> devices, ut::gpu_numerics_t const& numerics,
                             std::size_t rows_per_gpu, std::size_t first_row,
                             std::vector<util::f32_t>& rates) noexcept -> expected_t {
         pooled_spectrum_config_t config;
@@ -1031,7 +1032,7 @@ int main(int argc, char** argv) {
     if (util::expected_t narrowed = narrow_mesh_(cheap_mesh, wide_mesh.topology, 1u);
         !expect_true(narrowed, "narrowed mesh: {}", narrowed.description_))
         return finish_test_run();
-    util::gpu_numerics_t const numerics = gpu_numerics_of(options.capabilities);
+    ut::gpu_numerics_t const numerics = gpu_numerics_of(options.capabilities);
     auto [wide_streams, wide_spawn_status] = spawn_test_executor(devices);
     auto [cheap_streams, cheap_spawn_status] = spawn_test_executor({devices.data(), 1});
     if (!expect_true(wide_spawn_status && cheap_spawn_status, "tier executors: {}{}", wide_spawn_status.description_,

@@ -25,6 +25,7 @@ using ue::patch_scalars;
 using ue::stage_frames_segment;
 using ue::stage_patches_segment;
 using namespace unum::uform::train;
+namespace ut = unum::uform::train;
 namespace util = unum::uform::utilities;
 
 /**
@@ -234,11 +235,11 @@ static util::expected_t head_forward_(util::bf16r2_view_t normalized, util::b8r1
                                       util::b8r1_tensor_arena_t const& packed_fc2, util::bf16r2_span_t hidden_state,
                                       util::bf16r2_span_t activated, util::f32r2_span_t products,
                                       util::b8r1_span_t workspace, util::bf16r2_span_t vertices,
-                                      util::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
+                                      ut::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
     std::size_t const cells = normalized.extent(0) * normalized.extent(1);
     dim3 const cell_grid {static_cast<util::u32_t>(util::divide_round_up(cells, util::kernel_block_size_default_k)), 1u,
                           1u};
-    util::expected_t staged = util::multiply_bf16(normalized, packed_fc1.view(), products, workspace, numerics, stream);
+    util::expected_t staged = ut::multiply_bf16(normalized, packed_fc1.view(), products, workspace, numerics, stream);
     if (staged)
         staged = util::numkong_result(numerics.cast(products.data(), nk_f32_k, hidden_state.data(), nk_bf16_k, cells,
                                                     util::numkong_stream(stream)),
@@ -246,7 +247,7 @@ static util::expected_t head_forward_(util::bf16r2_view_t normalized, util::b8r1
     if (staged)
         staged = util::launch_kernel(&tower_silu_kernel_, cell_grid, dim3 {util::kernel_block_size_default_k, 1u, 1u},
                                      stream, hidden_state.flatten<1>(), activated.flatten<1>());
-    if (staged) staged = util::multiply_bf16(activated, packed_fc2.view(), products, workspace, numerics, stream);
+    if (staged) staged = ut::multiply_bf16(activated, packed_fc2.view(), products, workspace, numerics, stream);
     if (staged)
         staged = util::numkong_result(
             numerics.cast(products.data(), nk_f32_k, vertices.data(), nk_bf16_k, cells, util::numkong_stream(stream)),
@@ -324,7 +325,7 @@ static util::expected_t project_media_entries(
     util::b8r1_tensor_arena_t& packed_image, util::f32r1_tensor_arena_t& video_mean,
     util::f32r1_tensor_arena_t& video_inverse_std, util::b8r1_tensor_arena_t& packed_video,
     util::b8r1_tensor_arena_t& packed_audio, util::f32r2_span_t entry_state, util::f32r1_span_t products,
-    util::b8r1_span_t workspace, util::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
+    util::b8r1_span_t workspace, ut::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
     std::size_t const columns = batch.tokens.extent(1);
     std::size_t const live_tokens = static_cast<std::size_t>(batch.tokens.extent(0)) * columns;
     std::size_t const hidden = entry_state.extent(1);
@@ -337,7 +338,7 @@ static util::expected_t project_media_entries(
 
     auto add_projection = [&](util::bf16r2_view_t patches,
                               util::b8r1_tensor_arena_t const& packed) noexcept -> expected_t {
-        util::expected_t staged = util::multiply_bf16(patches, packed.view(), projected, workspace, numerics, stream);
+        util::expected_t staged = ut::multiply_bf16(patches, packed.view(), projected, workspace, numerics, stream);
         if (staged)
             staged = util::numkong_result(numerics.sum_f32(entry_state.data(), projected.data(), live_tokens * hidden,
                                                            entry_state.data(), util::numkong_stream(stream)),
@@ -397,7 +398,7 @@ static util::expected_t project_media_weight_grads(
     util::bf16r2_tensor_arena_t& image_projection_grad, util::f32r1_tensor_arena_t& video_mean,
     util::f32r1_tensor_arena_t& video_inverse_std, util::bf16r2_tensor_arena_t& video_projection_grad,
     util::bf16r2_tensor_arena_t& audio_projection_grad, transformer_scratch_t& scratch,
-    util::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
+    ut::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
     std::size_t const columns = batch.tokens.extent(1);
     std::size_t const live_tokens = static_cast<std::size_t>(batch.tokens.extent(0)) * columns;
     dim3 const block_shape {util::kernel_block_size_default_k, 1u, 1u};
@@ -407,7 +408,7 @@ static util::expected_t project_media_weight_grads(
     modality_view_t const segment_modality = batch.segment_modality.view();
 
     auto weight_gradient = [&](util::bf16r2_view_t patches, util::bf16r2_span_t projection_grad) noexcept {
-        return util::weight_gradient_bf16(entry_grad, patches, projection_grad, scratch.transposed_grad.span(),
+        return ut::weight_gradient_bf16(entry_grad, patches, projection_grad, scratch.transposed_grad.span(),
                                           scratch.packed_input.span(), scratch.weight_grad_products.span(),
                                           scratch.product_workspace.span(), numerics, stream);
     };
@@ -454,7 +455,7 @@ static util::expected_t project_media_weight_grads(
 
 util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_t& arena, encoder_tower_config_t config,
                                                                 multimodal_batch_shape_t shape,
-                                                                util::gpu_numerics_t const& numerics,
+                                                                ut::gpu_numerics_t const& numerics,
                                                                 util::executor_stream_t& stream) noexcept {
     using result_t = util::expected<encoder_tower_bf16_t>;
     if (config.depth == 0)
@@ -623,7 +624,7 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
     }
 
     auto allocate_pack = [&](util::b8r1_tensor_arena_t& packed, std::size_t depth) noexcept -> expected_t {
-        auto [pack, allocate_status] = util::allocate_pack_bf16(hidden, depth, tower.numerics_, arena);
+        auto [pack, allocate_status] = ut::allocate_pack_bf16(hidden, depth, tower.numerics_, arena);
         if (!allocate_status) return util::expected_t::fail(std::move(allocate_status));
         packed = std::move(pack);
         return {};
@@ -666,7 +667,7 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
 }
 
 util::expected<tower_pool_t> tower_pool_t::make(util::gpu_arena_t& arena, transformer_block_config_t const& block,
-                                                util::gpu_numerics_t const& numerics,
+                                                ut::gpu_numerics_t const& numerics,
                                                 util::executor_stream_t& stream) noexcept {
     using result_t = util::expected<tower_pool_t>;
     tower_pool_t pool;
@@ -677,7 +678,7 @@ util::expected<tower_pool_t> tower_pool_t::make(util::gpu_arena_t& arena, transf
     // Live tokens of all segments together never exceed the batch, however they split.
     std::size_t const tokens = fu::min_of<std::size_t>(block.max_tokens, segments * block.max_segment_tokens);
     nk_size_t packed_bytes = 0;
-    if (nk_status_t const status = numerics.of<util::bf16_block_precision_t>().attention_pack_size(
+    if (nk_status_t const status = numerics.of<ue::bf16_block_precision_t>().attention_pack_size(
             heads, transformer_head_dim_k, tokens, segments, &packed_bytes);
         status != nk_success_k)
         return result_t::fail(util::status_code_t::device_k, "pool pack sizing failed: {}", nk_status_name(status));
@@ -713,12 +714,12 @@ util::expected_t tower_pool_t::forward(util::bf16r1_view_t query, util::bf16r2_v
     std::size_t const segments = pooled_.extent(0), hidden = pooled_.extent(1);
     std::size_t const heads = hidden / transformer_head_dim_k;
     nk_bf16_t const* const states_data = nk::as_values<nk_bf16_t>(nk::as_bytes(states)).data();
-    nk_status_t status = numerics_.of<util::bf16_block_precision_t>().attention_pack(
+    nk_status_t status = numerics_.of<ue::bf16_block_precision_t>().attention_pack(
         heads, transformer_head_dim_k, segment_offsets.data(), segment_lengths.data(), segments, states_data,
         hidden * sizeof(util::bf16_t), states_data, hidden * sizeof(util::bf16_t), packed_.data(), 0, segments * heads,
         util::numkong_stream(stream));
     if (status == nk_success_k)
-        status = numerics_.of<util::bf16_block_precision_t>().attend(
+        status = numerics_.of<ue::bf16_block_precision_t>().attend(
             heads, heads, transformer_head_dim_k, query_offsets_.data(), segments, transformer_attention_scale(),
             NUMKONG_SIZE_MAX, NUMKONG_SIZE_MAX, nk::as_values<nk_bf16_t>(nk::as_bytes(query)).data(), 0, packed_.data(),
             pooled_.data(), hidden * sizeof(util::f32_t), log_sum_exp_.data(), 0, NUMKONG_SIZE_MAX, NUMKONG_NULL, 0,
@@ -750,7 +751,7 @@ util::expected_t tower_pool_t::backward(util::bf16r1_view_t query, util::bf16r2_
     nk_status_t status = numerics_.cast(pooled_grad.data(), nk_bf16_k, pooled_grad_.data(), nk_f32_k, segments * hidden,
                                         util::numkong_stream(stream));
     if (status == nk_success_k)
-        status = numerics_.of<util::bf16_block_precision_t>().attend_gradients(
+        status = numerics_.of<ue::bf16_block_precision_t>().attend_gradients(
             heads, heads, transformer_head_dim_k, query_offsets_.data(), segments, transformer_attention_scale(),
             NUMKONG_SIZE_MAX, NUMKONG_SIZE_MAX, nk::as_values<nk_bf16_t>(nk::as_bytes(query)).data(), 0, packed_.data(),
             pooled_.data(), pooled_grad_.data(), hidden * sizeof(util::f32_t), log_sum_exp_.data(),
@@ -894,7 +895,7 @@ static __global__ void tower_token_normalize_backward_kernel_(util::f32r2_view_t
 
 util::expected<tower_token_head_t> tower_token_head_t::make(util::gpu_arena_t& arena,
                                                             transformer_block_config_t const& block, util::u32_t width,
-                                                            util::gpu_numerics_t const& numerics) noexcept {
+                                                            ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = util::expected<tower_token_head_t>;
     if (width == 0 || width % 8u != 0u)
         return result_t::fail(util::status_code_t::unsupported_k,
@@ -922,10 +923,10 @@ util::expected<tower_token_head_t> tower_token_head_t::make(util::gpu_arena_t& a
     if (!allocated)
         return result_t::fail(util::status_code_t::out_of_memory_k, "token head allocation failed (arena_used={})",
                               arena.used());
-    auto [pack, allocate_pack_status] = util::allocate_pack_bf16(width, hidden, head.numerics_, arena);
+    auto [pack, allocate_pack_status] = ut::allocate_pack_bf16(width, hidden, head.numerics_, arena);
     if (!allocate_pack_status) return result_t::fail(std::move(allocate_pack_status));
     head.packed_projection_ = std::move(pack);
-    auto [pack_transposed, allocate_pack_transposed_status] = util::allocate_pack_bf16(hidden, width, head.numerics_,
+    auto [pack_transposed, allocate_pack_transposed_status] = ut::allocate_pack_bf16(hidden, width, head.numerics_,
                                                                                        arena);
     if (!allocate_pack_transposed_status) return result_t::fail(std::move(allocate_pack_transposed_status));
     head.packed_projection_transposed_ = std::move(pack_transposed);
@@ -946,7 +947,7 @@ util::expected_t tower_token_head_t::forward(util::bf16r2_view_t states, multimo
         staged = util::launch_kernel(&rmsnorm_forward_kernel, row_grid, block_shape, stream, gathered_.view(),
                                      norm_scale_.view(), normalized_.span(), inverse_rms_.span(), epsilon_);
     if (staged)
-        staged = util::multiply_bf16(normalized_.view(), packed_projection_.view(), projected_.span(),
+        staged = ut::multiply_bf16(normalized_.view(), packed_projection_.view(), projected_.span(),
                                      util::b8r1_span_t {}, numerics_, stream);
     if (staged)
         staged = util::launch_kernel(&tower_token_normalize_kernel_, row_grid, block_shape, stream, projected_.view(),
@@ -971,12 +972,12 @@ util::expected_t tower_token_head_t::backward(util::bf16r2_view_t vectors_grad, 
                                                   stream, projected_.view(), inverse_norms_.view(), vectors_grad,
                                                   projected_grad_.span());
     if (staged)
-        staged = util::weight_gradient_bf16(projected_grad_.view(), normalized_.view(), projection_grad_.span(),
+        staged = ut::weight_gradient_bf16(projected_grad_.view(), normalized_.view(), projection_grad_.span(),
                                             scratch.transposed_grad.span(), scratch.packed_input.span(),
                                             scratch.weight_grad_products.span(), scratch.product_workspace.span(),
                                             numerics_, stream);
     if (staged)
-        staged = util::multiply_bf16(projected_grad_.view(), packed_projection_transposed_.view(), products,
+        staged = ut::multiply_bf16(projected_grad_.view(), packed_projection_transposed_.view(), products,
                                      scratch.product_workspace.span(), numerics_, stream);
     // The normalized stash is dead once the projection's weight gradient read it, so it holds the
     // narrowed data gradient into the norm's backward.
@@ -1013,7 +1014,7 @@ util::expected_t tower_token_head_t::fill(st::basic_vector<util::differentiable_
 }
 
 util::expected_t tower_token_head_t::pack_weights(util::executor_stream_t& stream) noexcept {
-    return util::pack_weight_bf16(projection_.view(), packed_projection_.span(), packed_projection_transposed_.span(),
+    return ut::pack_weight_bf16(projection_.view(), packed_projection_.span(), packed_projection_transposed_.span(),
                                   numerics_, stream);
 }
 
@@ -1028,7 +1029,7 @@ util::expected<tower_token_head_t> tower_token_head_t::snapshot(util::gpu_arena_
         copied = util::copy_device_to_device(projection_.view().flatten<1>(), copy.projection_.span().flatten<1>(),
                                              stream);
     if (copied)
-        copied = util::pack_bf16(copy.projection_.view(), copy.packed_projection_.span(), copy.numerics_, stream);
+        copied = ut::pack_bf16(copy.projection_.view(), copy.packed_projection_.span(), copy.numerics_, stream);
     if (!copied) return result_t::fail(std::move(copied));
     return result_t {std::move(copy)};
 }
@@ -1239,13 +1240,13 @@ util::expected_t encoder_tower_bf16_t::backward(util::bf16r2_view_t vertices_gra
         util::f32r2_span_t const head_products {scratch.products.data(), segments, hidden};
         auto weight_gradient = [&](util::bf16r2_view_t product_grad, util::bf16r2_view_t product_input,
                                    util::bf16r2_span_t weight_grad) noexcept {
-            return util::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
+            return ut::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
                                               scratch.packed_input.span(), scratch.weight_grad_products.span(),
                                               scratch.product_workspace.span(), numerics_, stream);
         };
         auto data_gradient = [&](util::bf16r2_view_t product_grad,
                                  util::b8r1_tensor_arena_t const& packed_transposed) noexcept {
-            util::expected_t multiplied = util::multiply_bf16(product_grad, packed_transposed.view(), head_products,
+            util::expected_t multiplied = ut::multiply_bf16(product_grad, packed_transposed.view(), head_products,
                                                               scratch.product_workspace.span(), numerics_, stream);
             if (multiplied)
                 multiplied = util::numkong_result(numerics_.cast(head_products.data(), nk_f32_k, segment_grad_a_.data(),
@@ -1387,10 +1388,10 @@ util::expected_t encoder_tower_bf16_t::backward(util::bf16r2_view_t vertices_gra
 util::expected_t encoder_tower_bf16_t::pack_weights(util::executor_stream_t& stream) noexcept {
     for (transformer_block_bf16_t& layer : blocks_)
         if (util::expected_t packed = layer.pack_weights(stream); !packed) return packed;
-    util::expected_t packed = util::pack_weight_bf16(head_fc1_.view(), packed_head_fc1_.span(),
+    util::expected_t packed = ut::pack_weight_bf16(head_fc1_.view(), packed_head_fc1_.span(),
                                                      packed_head_fc1_transposed_.span(), numerics_, stream);
     if (packed)
-        packed = util::pack_weight_bf16(head_fc2_.view(), packed_head_fc2_.span(), packed_head_fc2_transposed_.span(),
+        packed = ut::pack_weight_bf16(head_fc2_.view(), packed_head_fc2_.span(), packed_head_fc2_transposed_.span(),
                                         numerics_, stream);
     util::bf16r2_tensor_arena_t const* const projections[] = {&image_projection_, &video_projection_,
                                                               &audio_projection_};
@@ -1398,7 +1399,7 @@ util::expected_t encoder_tower_bf16_t::pack_weights(util::executor_stream_t& str
                                                 &packed_audio_projection_};
     for (std::size_t modality = 0; packed && modality != 3; ++modality)
         if (projections[modality]->data() != nullptr)
-            packed = util::pack_bf16(projections[modality]->view(), packs[modality]->span(), numerics_, stream);
+            packed = ut::pack_bf16(projections[modality]->view(), packs[modality]->span(), numerics_, stream);
     if (packed && config_.token_width != 0) packed = token_head_.pack_weights(stream);
     return packed;
 }
@@ -1525,8 +1526,8 @@ util::expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(util
     if (st::failed(twin.blocks_.resize(config_.depth)))
         return result_t::fail(util::status_code_t::out_of_memory_k, "twin block table allocation failed ({})",
                               config_.depth);
-    if (util::precision_numerics<util::e4m3_block_precision_t> const& e4m3_kernels =
-            numerics_.of<util::e4m3_block_precision_t>();
+    if (ut::precision_numerics<ue::e4m3_block_precision_t> const& e4m3_kernels =
+            numerics_.of<ue::e4m3_block_precision_t>();
         e4m3_kernels.load_products)
         if (util::expected_t loaded = util::numkong_result(e4m3_kernels.load_products(twin.products_kernels_, stream),
                                                            "fused products load");
@@ -1561,11 +1562,11 @@ util::expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(util
         auto [snapshot, snapshot_snapshot_status] = snapshot_weight_(weight, arena, stream, name);
         if (!snapshot_snapshot_status) return util::expected_t::fail(std::move(snapshot_snapshot_status));
         copy = std::move(snapshot);
-        auto [pack, allocate_status] = util::allocate_pack_bf16(weight.extent(0), weight.extent(1), twin.numerics_,
+        auto [pack, allocate_status] = ut::allocate_pack_bf16(weight.extent(0), weight.extent(1), twin.numerics_,
                                                                 arena);
         if (!allocate_status) return util::expected_t::fail(std::move(allocate_status));
         packed = std::move(pack);
-        return util::pack_bf16(copy.view(), packed.span(), twin.numerics_, stream);
+        return ut::pack_bf16(copy.view(), packed.span(), twin.numerics_, stream);
     };
     util::expected_t packed = snapshot_and_pack(head_fc1_.view(), twin.head_fc1_, twin.packed_head_fc1_, "head fc1");
     if (packed) packed = snapshot_and_pack(head_fc2_.view(), twin.head_fc2_, twin.packed_head_fc2_, "head fc2");

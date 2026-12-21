@@ -34,6 +34,7 @@
 #include "harness.hpp" // `run_test_case`, `expect_true`
 
 using namespace unum::uform::train;
+namespace ue = unum::uform::encoder;
 namespace util = unum::uform::utilities;
 using namespace unum::uform::test;
 namespace ut = unum::uform::train;
@@ -284,7 +285,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     nk_capability_t capabilities = 0;
     if (!expect_true(nk_capabilities_enabled_cuda(0, &capabilities) == nk_success_k, "capability query failed"))
         return {};
-    util::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
+    ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     auto [loss, make_loss_status] = contrastive_segments_t::make(arena, config, std::span {prefixes}, numerics);
     if (!expect_true(make_loss_status, "loss make: {}", make_loss_status.description_)) return {};
 
@@ -705,7 +706,7 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     nk_capability_t capabilities = 0;
     if (!expect_true(nk_capabilities_enabled_cuda(0, &capabilities) == nk_success_k, "capability query failed"))
         return {};
-    util::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
+    ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     auto [sharded_loss, make_sharded_loss_status] = contrastive_segments_t::make(arena, sharded_config, {prefixes, 1},
                                                                                  numerics);
     auto [global_loss, make_global_loss_status] = contrastive_segments_t::make(arena, global_config, {prefixes, 1},
@@ -874,7 +875,7 @@ static case_result_t test_distributed() {
     nk_capability_t capabilities = 0;
     if (!expect_true(nk_capabilities_enabled_cuda(0, &capabilities) == nk_success_k, "capability query failed"))
         return {};
-    util::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
+    ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     auto [distributed, make_distributed_status] = distributed_contrastive_segments_t::make(
         domain, colocated, arenas, streams, {towers, gpus}, {relations, gpus}, {grads, gpus}, config, {prefix_dims, 1},
         numerics);
@@ -1007,7 +1008,7 @@ static case_result_t test_cross_domain() {
     nk_capability_t capabilities = 0;
     if (!expect_true(nk_capabilities_enabled_cuda(0, &capabilities) == nk_success_k, "capability query failed"))
         return {};
-    util::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
+    ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     auto [distributed, make_distributed_status] = distributed_contrastive_segments_t::make(
         multimem, colocated, arenas, streams, {towers.data(), gpus}, {relations.data(), gpus}, {grads.data(), gpus},
         config, {prefix_dims, 1}, numerics);
@@ -1099,7 +1100,7 @@ static case_result_t test_pool_parity() {
     nk_capability_t capabilities = 0;
     if (!expect_true(nk_capabilities_enabled_cuda(0, &capabilities) == nk_success_k, "capability query failed"))
         return {};
-    util::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
+    ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     if ((stream).bind().failed()) return {};
     auto [arena, make_arena_status] = util::gpu_arena_t::make(0, 1ull << 30, {});
     if (!make_arena_status) {
@@ -1449,8 +1450,8 @@ static case_result_t test_pool_parity() {
     // rows under per-token scales, the E4M3 sums exact, so each output sits one rounding off its
     // oracle. Tokens 0 and 1 carry heads whose squares leave Float32 either way under a zero
     // epsilon, the tokens end inside a row tile, and the temporal positions pass 1024.
-    util::precision_numerics<util::e4m3_block_precision_t> const& e4m3_kernels =
-        numerics.of<util::e4m3_block_precision_t>();
+    ut::precision_numerics<ue::e4m3_block_precision_t> const& e4m3_kernels =
+        numerics.of<ue::e4m3_block_precision_t>();
     if (!e4m3_kernels.swiglu_product || !e4m3_kernels.residual_product || !e4m3_kernels.qk_norm_rope_product) return {};
     constexpr std::size_t fused_tokens_k = 192, ffn_k = 2 * hidden_k, qkv_columns_k = 3 * hidden_k;
     constexpr util::u32_t first_position_k = 1024;
@@ -1946,7 +1947,7 @@ static case_result_t test_tokens_oracle() {
     nk_capability_t capabilities = 0;
     if (!expect_true(nk_capabilities_enabled_cuda(0, &capabilities) == nk_success_k, "capability query failed"))
         return {};
-    util::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
+    ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     auto [loss, make_loss_status] = contrastive_tokens_t::make(arena, tokens_config_(1, 1), numerics);
     if (!expect_true(make_loss_status, "loss make: {}", make_loss_status.description_)) return {};
     util::f64_t const beta = 4.0;
@@ -2008,7 +2009,7 @@ static case_result_t test_tokens_distributed() {
     nk_capability_t capabilities = 0;
     if (!expect_true(nk_capabilities_enabled_cuda(0, &capabilities) == nk_success_k, "capability query failed"))
         return {};
-    util::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
+    ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     host_relations_t host;
     for (std::size_t rank = 0; rank != gpus; ++rank) append_tokens_relations(host, rank, gpus);
     std::size_t const world_segments = gpus * layout_t::segments_k;
@@ -2147,7 +2148,7 @@ static case_result_t test_tokens_cross_domain() {
     nk_capability_t capabilities = 0;
     if (!expect_true(nk_capabilities_enabled_cuda(0, &capabilities) == nk_success_k, "capability query failed"))
         return {};
-    util::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
+    ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     host_relations_t host;
     for (std::size_t world_gpu = 0; world_gpu != world_gpus; ++world_gpu)
         append_tokens_relations(host, world_gpu, world_gpus);

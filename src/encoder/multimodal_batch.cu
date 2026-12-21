@@ -149,7 +149,7 @@ static constexpr util::u32_t mixed_source_absent_k = ~util::u32_t {0};
                                                                 modality_t modality,
                                                                 util::u32_t columns_per_row) noexcept {
     util::u32_t const cells = media_cells(modality, columns_per_row);
-    if (cells != 0u) return (cursor + cells - 1u) / cells * cells;
+    if (cells != 0u) return util::round_up_to_multiple(cursor, cells);
     util::u32_t const room_in_row = columns_per_row - cursor % columns_per_row;
     return columns > room_in_row ? cursor + room_in_row : cursor;
 }

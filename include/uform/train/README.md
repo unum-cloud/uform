@@ -7,6 +7,7 @@ It adds gradients, losses and an optimizer to the towers of [`encoder/`](../enco
 
 Each header holds one part of a training run:
 
+- `numerics.cuh`: the NumKong kernel tables per block precision and the BFloat16 pack, product and weight-gradient helpers.
 - `encoder_tower.hpp`: the trainable tower, from each modality's entry through the blocks to the attention pool and projection head.
 - `transformer_block.cuh`: the pre-norm block, trained in BFloat16, and its forward-only E4M3 twin.
 - `multimodal_masking.hpp`: the masked-modeling objective and its byte, pixel and sample reconstruction heads.

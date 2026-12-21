@@ -16,6 +16,7 @@
 #include "uform/train/contrastive_segments.cuh"
 
 using namespace unum::uform::train;
+namespace ut = unum::uform::train;
 namespace util = unum::uform::utilities;
 
 util::expected<matryoshka_prefixes_t> matryoshka_prefixes_t::make(util::u32r1_view_t prefix_dims,
@@ -822,7 +823,7 @@ util::expected_t contrastive_pair_loss_t::operator()(util::f32r4_span_t logits, 
 util::expected<contrastive_segments_t> contrastive_segments_t::make(util::gpu_arena_t& arena,
                                                                     contrastive_segments_config_t config,
                                                                     util::u32r1_view_t prefix_dims,
-                                                                    util::gpu_numerics_t const& numerics) noexcept {
+                                                                    ut::gpu_numerics_t const& numerics) noexcept {
     if (config.from_vertices_per_gpu == 0 || config.hidden == 0)
         return util::expected<contrastive_segments_t>::fail(
             util::status_code_t::unsupported_k, "the segments loss scores pooled rows (vertices={} hidden={})",
@@ -898,7 +899,7 @@ util::expected<contrastive_segments_t> contrastive_segments_t::make(util::gpu_ar
                                               {width, to_vertices_per_gpu},
                                               {width, rows}};
         for (auto const& [columns, depth] : pack_shapes) {
-            auto [shape_bytes, measure_status] = util::pack_bytes_bf16(columns, depth, loss.numerics_);
+            auto [shape_bytes, measure_status] = ut::pack_bytes_bf16(columns, depth, loss.numerics_);
             if (!measure_status) return util::expected<contrastive_segments_t>::fail(std::move(measure_status));
             packed_bytes = fu::max_of(packed_bytes, shape_bytes);
         }
@@ -957,8 +958,8 @@ util::expected_t contrastive_segments_t::score_(util::bf16r2_view_t vertices,
     dim3 const neighbor_grid {config_.to_vertices_per_gpu, 1u, 1u};
     util::f32r2_view_t const from_vertex_norms_view = from_vertex_norms_.view();
     auto multiply = [&](util::bf16r2_view_t a, util::bf16r2_view_t b, util::f32r2_span_t c) noexcept {
-        util::expected_t multiplied = util::pack_bf16(b, packed_.span(), numerics_, stream);
-        if (multiplied) multiplied = util::multiply_bf16(a, packed_.view(), c, util::b8r1_span_t {}, numerics_, stream);
+        util::expected_t multiplied = ut::pack_bf16(b, packed_.span(), numerics_, stream);
+        if (multiplied) multiplied = ut::multiply_bf16(a, packed_.view(), c, util::b8r1_span_t {}, numerics_, stream);
         return multiplied;
     };
 
@@ -1106,8 +1107,8 @@ util::expected_t contrastive_segments_t::operator()(util::bf16r2_view_t vertices
         raw_dot_grad_bf16_[nk::all, nk::all, nk::range(0, num_neighbors), nk::slice];
     auto multiply_transposed = [&](util::bf16r2_view_t a, util::bf16r2_view_t b_transposed,
                                    util::f32r2_span_t c) noexcept {
-        util::expected_t multiplied = util::pack_transposed_bf16(b_transposed, packed_.span(), numerics_, stream);
-        if (multiplied) multiplied = util::multiply_bf16(a, packed_.view(), c, util::b8r1_span_t {}, numerics_, stream);
+        util::expected_t multiplied = ut::pack_transposed_bf16(b_transposed, packed_.span(), numerics_, stream);
+        if (multiplied) multiplied = ut::multiply_bf16(a, packed_.view(), c, util::b8r1_span_t {}, numerics_, stream);
         return multiplied;
     };
 
@@ -1216,7 +1217,7 @@ util::expected<distributed_contrastive_segments_t> distributed_contrastive_segme
     util::multimem_domain_t& domain, util::colocated_domain_t& colocated, std::span<util::gpu_arena_t> arenas,
     util::cuda_executor_t& streams, std::span<util::bf16r2_view_t const> towers,
     std::span<contrastive_relations_view_t const> relations, std::span<util::bf16r2_span_t const> from_vertices_grads,
-    contrastive_segments_config_t config, util::u32r1_view_t prefix_dims, util::gpu_numerics_t const& numerics,
+    contrastive_segments_config_t config, util::u32r1_view_t prefix_dims, ut::gpu_numerics_t const& numerics,
     util::f64_t timeout_seconds) noexcept {
     using result_t = util::expected<distributed_contrastive_segments_t>;
     std::size_t const gpus = arenas.size();

@@ -71,7 +71,7 @@ static __global__ void image_segments_kernel_(patch_grid_t const* grids, util::u
         }
         // Every image owns half a row from its start.
         util::u32_t const half_row = media_cells(modality_t::image_k, columns_per_row);
-        cursor = (cursor + half_row - 1u) / half_row * half_row;
+        cursor = util::round_up_to_multiple(cursor, half_row);
         if (cursor + columns > capacity) ++overflowed, columns = 0;
         segment_offsets[segment] = cursor;
         segment_lengths[segment] = columns;

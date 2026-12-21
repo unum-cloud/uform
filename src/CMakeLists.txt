@@ -528,6 +528,7 @@ if (UFORM_BUILD_TRAIN)
     add_library(
         uform_train STATIC
         utilities/vram_nvidia_schedule.cu
+        train/numerics.cu
         train/introspect.cu
         utilities/multimem_collectives.cu
         utilities/infiniband_collectives.cu

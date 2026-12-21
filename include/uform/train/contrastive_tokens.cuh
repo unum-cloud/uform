@@ -52,8 +52,9 @@
 #include "uform/utilities/infiniband_collectives.cuh" // `colocated_domain_t`, the cross-domain gathers and reduces
 #include "uform/utilities/multimem_collectives.cuh"   // `multimem_domain_t` — the main-owned level-1 surface
 #include "uform/encoder/multimodal_batch.hpp"         // `multimodal_batch_view_t`
-#include "uform/utilities/vram_nvidia_schedule.cuh"   // `executor_stream_t`, `launch_kernel`, the NumKong products
+#include "uform/utilities/vram_nvidia_schedule.cuh"   // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/types.hpp"                  // `expected_t`, `status_t`, `late_interaction_side_t`
+#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;

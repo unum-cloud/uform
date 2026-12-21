@@ -80,6 +80,7 @@ using ue::multimodal_batch_shape_t;
 using ue::video_batch_shape_t;
 namespace util = unum::uform::utilities;
 using namespace unum::uform::train;
+namespace ut = unum::uform::train;
 using namespace unum::uform::test;
 
 /** Download the BFloat16 scalars of @p device through @p staging into @p widened , widened once by
@@ -110,7 +111,7 @@ using namespace unum::uform::test;
 struct device_t {
     util::cuda_executor_t& executor;
     util::executor_stream_t& stream;
-    util::gpu_numerics_t numerics {};
+    ut::gpu_numerics_t numerics {};
 };
 
 /** Bytes one case's arena reserves: the omni replica at the test geometry needs about a
@@ -1336,7 +1337,7 @@ static void test_block_host_replay(device_t& device) {
     // slice, and two +2¹²⁷ terms an MMA step apart close the last, whose partial overflows.
     std::size_t const depth = ffn;
     util::f64_t const row_term = std::ldexp(1.0, 64), weight_term = std::ldexp(1.0, 63), sum = std::ldexp(1.0, 127);
-    auto [split_bytes, split_status] = util::multiply_workspace_bytes_bf16(tokens, hidden, depth, device.numerics,
+    auto [split_bytes, split_status] = ut::multiply_workspace_bytes_bf16(tokens, hidden, depth, device.numerics,
                                                                            device.stream);
     if (!expect_true(split_status && split_bytes != 0 && split_bytes <= scratch.product_workspace.size(),
                      "the [{}x{}x{}] product splits within the block's workspace", tokens, hidden, depth))
@@ -1360,16 +1361,16 @@ static void test_block_host_replay(device_t& device) {
     util::bf16_t* const device_rows = arena.allocate_object<util::bf16_t>(tokens * depth);
     util::bf16_t* const device_weights = arena.allocate_object<util::bf16_t>(hidden * depth);
     util::f32_t* const device_products = arena.allocate_object<util::f32_t>(tokens * hidden);
-    auto [packed_weights, pack_status] = util::allocate_pack_bf16(hidden, depth, device.numerics, arena);
+    auto [packed_weights, pack_status] = ut::allocate_pack_bf16(hidden, depth, device.numerics, arena);
     if (!expect_true(device_rows && device_weights && device_products && pack_status &&
                          upload_narrowed_(extreme_rows, staging, device_rows, device.stream) &&
                          upload_narrowed_(extreme_weights, weights_staging, device_weights, device.stream),
                      "extreme operands staging failed"))
         return;
-    util::expected_t multiplied = util::pack_bf16(util::bf16r2_view_t {device_weights, hidden, depth},
+    util::expected_t multiplied = ut::pack_bf16(util::bf16r2_view_t {device_weights, hidden, depth},
                                                   packed_weights.span(), device.numerics, device.stream);
     if (multiplied)
-        multiplied = util::multiply_bf16(util::bf16r2_view_t {device_rows, tokens, depth}, packed_weights.view(),
+        multiplied = ut::multiply_bf16(util::bf16r2_view_t {device_rows, tokens, depth}, packed_weights.view(),
                                          util::f32r2_span_t {device_products, tokens, hidden},
                                          scratch.product_workspace.span(), device.numerics, device.stream);
     if (!expect_true(multiplied, "extreme product: {}", multiplied.description_)) return;
@@ -1387,9 +1388,9 @@ static void test_block_host_replay(device_t& device) {
     // Float32 either way under a zero epsilon, NaN and ±∞ rows, a gate past BFloat16's range, ±∞
     // gates, a negative gate under a large gradient and up, and a row whose Float32 accumulation
     // overflows though its true sum is finite.
-    util::gpu_numerics_t const& numerics = device.numerics;
-    util::precision_numerics<util::bf16_block_precision_t> const& bf16_kernels =
-        numerics.of<util::bf16_block_precision_t>();
+    ut::gpu_numerics_t const& numerics = device.numerics;
+    ut::precision_numerics<ue::bf16_block_precision_t> const& bf16_kernels =
+        numerics.of<ue::bf16_block_precision_t>();
     if (!bf16_kernels.qk_norm_rope_product || !bf16_kernels.swiglu_product || !bf16_kernels.swiglu_backward_product ||
         !bf16_kernels.residual_product)
         return;
@@ -1448,10 +1449,10 @@ static void test_block_host_replay(device_t& device) {
             std::memcpy(interleaved.data() + row * hidden, fused_weights[product].data() + source * hidden,
                         hidden * sizeof(util::f64_t));
         }
-        auto [pack, fused_pack_status] = util::allocate_pack_bf16(columns, hidden, numerics, arena);
+        auto [pack, fused_pack_status] = ut::allocate_pack_bf16(columns, hidden, numerics, arena);
         fused_uploaded = fused_pack_status &&
                          upload_narrowed_(interleaved, staging, device_fused_weights, device.stream) &&
-                         util::pack_bf16(util::bf16r2_view_t {device_fused_weights, columns, hidden}, pack.span(),
+                         ut::pack_bf16(util::bf16r2_view_t {device_fused_weights, columns, hidden}, pack.span(),
                                          numerics, device.stream);
         cuStreamSynchronize(util::native_stream(device.stream));
         fused_packs[product] = std::move(pack);

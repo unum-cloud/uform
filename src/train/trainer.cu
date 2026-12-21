@@ -61,7 +61,7 @@ namespace ut = unum::uform::train;
  *  them, and the fused ones only where it does and the products bundle keeps the precision, which
  *  it always does for BFloat16. */
 template <typename precision_, nk_capability_t capabilities_>
-static util::precision_numerics<precision_> precision_numerics_of() noexcept {
+static ut::precision_numerics<precision_> precision_numerics_of() noexcept {
     using scalar_t = typename precision_::scalar_t;
     using products_kit_t = typename ue::vram_products_ladder<scalar_t, capabilities_>::kit_t;
     using attention_kit_t = typename ue::vram_attention_ladder<scalar_t, capabilities_>::kit_t;
@@ -69,7 +69,7 @@ static util::precision_numerics<precision_> precision_numerics_of() noexcept {
                                uf::encoder_dtype_compiled(uf::quantization_of<precision_>);
     constexpr bool fused_k = bundled_k && ue::a_fused_products_kit<products_kit_t>;
     constexpr bool fused_backward_k = bundled_k && ue::a_differentiable_fused_products_kit<products_kit_t>;
-    util::precision_numerics<precision_> numerics;
+    ut::precision_numerics<precision_> numerics;
     numerics.pack_size = products_kit_t::pack_size;
     numerics.pack = products_kit_t::pack;
     numerics.multiply = products_kit_t::multiply;
@@ -96,10 +96,10 @@ static util::precision_numerics<precision_> precision_numerics_of() noexcept {
 /** The kernels GPU class @p gpu_class_ trains with: its element-wise kit's, and one record per
  *  block precision. */
 template <uf::gpu_class_t gpu_class_>
-static util::gpu_numerics_t gpu_numerics_of() noexcept {
+static ut::gpu_numerics_t gpu_numerics_of() noexcept {
     constexpr nk_capability_t capabilities_k = uf::numkong_capabilities_of(gpu_class_);
     using elementwise_kit_t = typename ue::vram_elementwise_ladder<capabilities_k>::kit_t;
-    util::gpu_numerics_t numerics;
+    ut::gpu_numerics_t numerics;
     numerics.rope_bf16 = elementwise_kit_t::rope_bf16;
     numerics.cast = elementwise_kit_t::cast;
     numerics.sum_f32 = elementwise_kit_t::sum_f32;
@@ -107,7 +107,7 @@ static util::gpu_numerics_t gpu_numerics_of() noexcept {
     numerics.rmscast_bf16 = elementwise_kit_t::rmscast_bf16;
     numerics.swiglu_f32 = elementwise_kit_t::swiglu_f32;
     numerics.swiglu_bf16 = elementwise_kit_t::swiglu_bf16;
-    util::block_precisions_t::for_each([&]<typename precision_>() noexcept {
+    ut::block_precisions_t::for_each([&]<typename precision_>() noexcept {
         numerics.of<precision_>() = precision_numerics_of<precision_, capabilities_k>();
     });
     return numerics;
@@ -128,12 +128,12 @@ static uf::gpu_class_t nvidia_class_held_(nk_capability_t capabilities) noexcept
 /** The kernels of the newest compiled class on @p ladder whose kits @p capabilities hold, or an
  *  empty table where none does. */
 template <uf::gpu_class_t... classes_>
-static util::gpu_numerics_t gpu_numerics_of(uf::gpu_ladder<classes_...>, nk_capability_t capabilities) noexcept {
-    util::gpu_numerics_t numerics;
+static ut::gpu_numerics_t gpu_numerics_of(uf::gpu_ladder<classes_...>, nk_capability_t capabilities) noexcept {
+    ut::gpu_numerics_t numerics;
     auto rung = [&]<uf::gpu_class_t class_>() noexcept {
         if constexpr (uf::gpu_class_compiled(class_)) {
             nk_capability_t const wanted = uf::numkong_capabilities_of(class_);
-            if (!numerics.of<util::bf16_block_precision_t>().multiply && (capabilities & wanted) == wanted)
+            if (!numerics.of<ue::bf16_block_precision_t>().multiply && (capabilities & wanted) == wanted)
                 numerics = ::gpu_numerics_of<class_>();
         }
     };
@@ -141,7 +141,7 @@ static util::gpu_numerics_t gpu_numerics_of(uf::gpu_ladder<classes_...>, nk_capa
     return numerics;
 }
 
-util::gpu_numerics_t ut::gpu_numerics_of(nk_capability_t capabilities) noexcept {
+ut::gpu_numerics_t ut::gpu_numerics_of(nk_capability_t capabilities) noexcept {
     return ::gpu_numerics_of(uf::nvidia_ladder_t {}, capabilities);
 }
 
@@ -155,7 +155,7 @@ static constexpr util::u32_t absent_k = (std::numeric_limits<util::u32_t>::max)(
 [[nodiscard]] static util::u32_t placed_cursor_(util::u32_t cursor, util::u32_t kept, modality_t modality,
                                                 util::u32_t columns) noexcept {
     if (util::u32_t const cells = media_cells(modality, columns); cells != 0u)
-        return (cursor + cells - 1u) / cells * cells;
+        return util::round_up_to_multiple(cursor, cells);
     util::u32_t const room = columns - cursor % columns;
     return kept > room ? cursor + room : cursor;
 }
@@ -311,7 +311,7 @@ struct device_budget_t {
  *  of @ref trainer_t::make before the envelope is known. */
 [[nodiscard]] static util::expected_t prepare_(trainer_t& placed, mesh_t& mesh, util::cuda_executor_t& executor,
                                                trainer_config_t const& config, std::span<util::i32_t const> devices,
-                                               util::gpu_numerics_t const& numerics,
+                                               ut::gpu_numerics_t const& numerics,
                                                std::span<device_budget_t> budgets) noexcept {
     util::mesh_topology_t const& topology = mesh.topology;
     std::size_t const gpus = devices.size();
@@ -319,7 +319,7 @@ struct device_budget_t {
         return util::expected_t::fail(util::status_code_t::invalid_argument_k,
                                       "the trainer drives the mesh's {} devices, not {}",
                                       topology.shape.gpus_per_host_domain, gpus);
-    if (!numerics.of<util::bf16_block_precision_t>().multiply)
+    if (!numerics.of<ue::bf16_block_precision_t>().multiply)
         return util::expected_t::fail(util::status_code_t::unsupported_k, "No compiled GPU class fits these devices");
     if (config.regularizes() && !config.contrasts())
         return util::expected_t::fail(
@@ -377,7 +377,7 @@ struct device_budget_t {
  *  @p budgets , what it had free and held before the first probe. */
 [[nodiscard]] static util::expected_t probe_footprint_(mesh_t& mesh, util::cuda_executor_t& executor,
                                                        trainer_config_t config, std::span<util::i32_t const> devices,
-                                                       util::gpu_numerics_t const& numerics, util::u32_t rows,
+                                                       ut::gpu_numerics_t const& numerics, util::u32_t rows,
                                                        std::span<device_budget_t const> budgets,
                                                        std::span<footprint_t> footprints) noexcept {
     config.batch = batch_capacity(config.batch, rows, segments_per_row_(config));
@@ -493,7 +493,7 @@ struct device_budget_t {
 [[nodiscard]] static util::expected<envelope_t> measure_envelope_(mesh_t& mesh, util::cuda_executor_t& executor,
                                                                   trainer_config_t const& config,
                                                                   std::span<util::i32_t const> devices,
-                                                                  util::gpu_numerics_t const& numerics,
+                                                                  ut::gpu_numerics_t const& numerics,
                                                                   std::span<device_budget_t const> budgets) noexcept {
     using result_t = util::expected<envelope_t>;
     if (config.late_interacts() && config.batch.max_rows_per_gpu == 0)
@@ -793,7 +793,7 @@ struct device_budget_t {
 
 util::expected_t trainer_t::make(trainer_t& placed, mesh_t& mesh, util::cuda_executor_t& executor,
                                  trainer_config_t const& requested, std::span<util::i32_t const> devices,
-                                 util::gpu_numerics_t const& numerics) noexcept {
+                                 ut::gpu_numerics_t const& numerics) noexcept {
     device_budget_t budgets[util::max_gpus_per_host_k] = {};
     if (util::expected_t prepared = prepare_(placed, mesh, executor, requested, devices, numerics,
                                              {budgets, devices.size()});

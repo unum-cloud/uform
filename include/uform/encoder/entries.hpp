@@ -26,7 +26,8 @@
  */
 #pragma once
 
-#include <span> // `std::span` — the angles a tower copies
+#include <span>        // `std::span` — the angles a tower copies
+#include <type_traits> // `std::type_identity`, `std::is_same_v` — the precision records
 
 #include <numkong/capabilities.h> // `nk_capability_t`, `nk_stream_t`
 #include <numkong/types.h>        // `nk_bf16_t`, `nk_e4m3_t`
@@ -49,6 +50,7 @@ using util::u16_t;
 using util::u32_t;
 using util::u64_t;
 
+using util::b8r1_view_t;
 using util::f32r1_span_t;
 using util::f32r1_view_t;
 using util::f32r2_span_t;
@@ -125,5 +127,73 @@ inline constexpr unsigned entries_block_threads_k = 256;
 /** Most blocks a grid-stride entries kernel launches on any vendor; NVIDIA's training kernels
  *  cap at @c kernel_grid_cap_k instead. */
 inline constexpr std::size_t entries_grid_blocks_max_k = 1024;
+
+/** Rows of @p scalar_ values beside the per-row @c scales they were quantized with, which stay
+ *  empty where the rows carry their own range, as BFloat16 ones do. */
+template <typename scalar_>
+struct scaled_rows_view {
+    nk::tensor_view<scalar_, 2> values {};
+    f32r1_view_t scales {};
+};
+
+/** A packed B operand beside the one @c descale its values were divided by, a one-scalar view that
+ *  stays empty where the pack is unscaled, as a BFloat16 one is. */
+struct scaled_pack_view_t {
+    b8r1_view_t bytes {};
+    f32r1_view_t descale {};
+};
+
+/** The numerics of a block stack: the @p scalar_ its products and attention multiply, and the
+ *  @p residual_ its residual stream keeps between blocks. */
+template <typename scalar_, typename residual_>
+struct block_precision {
+    using scalar_t = scalar_;
+    using residual_t = residual_;
+};
+
+/** One @p record_ per precision of @p precisions_ , in their order, each read through @c of by its
+ *  precision, and @c for_each visiting the precisions in that order. */
+template <template <typename> typename record_, typename... precisions_>
+struct precision_records {
+    template <typename visitor_type_>
+    static constexpr void for_each(visitor_type_&& visitor) noexcept {
+        (visitor.template operator()<precisions_>(), ...);
+    }
+};
+
+template <template <typename> typename record_, typename precision_, typename... rest_>
+struct precision_records<record_, precision_, rest_...> {
+    record_<precision_> first {};
+    [[no_unique_address]] precision_records<record_, rest_...> rest {};
+
+    template <typename visitor_type_>
+    static constexpr void for_each(visitor_type_&& visitor) noexcept {
+        visitor.template operator()<precision_>();
+        precision_records<record_, rest_...>::for_each(visitor);
+    }
+
+    template <typename wanted_>
+    [[nodiscard]] constexpr record_<wanted_>& of() noexcept {
+        if constexpr (std::is_same_v<wanted_, precision_>) return first;
+        else return rest.template of<wanted_>();
+    }
+
+    template <typename wanted_>
+    [[nodiscard]] constexpr record_<wanted_> const& of() const noexcept {
+        if constexpr (std::is_same_v<wanted_, precision_>) return first;
+        else return rest.template of<wanted_>();
+    }
+};
+
+/** The BFloat16 blocks over a Float32 residual stream, the precision of training. */
+using bf16_block_precision_t = block_precision<nk_bf16_t, nk_f32_t>;
+
+/** The E4M3 blocks over a BFloat16 residual stream, the quantized inference precision. */
+using e4m3_block_precision_t = block_precision<nk_e4m3_t, nk_bf16_t>;
+
+/** Every block precision, one @p record_ each, in the order every dispatch folds over them; the
+ *  default record holds nothing, for a fold over the precisions alone. */
+template <template <typename> typename record_ = std::type_identity>
+using block_precisions = precision_records<record_, bf16_block_precision_t, e4m3_block_precision_t>;
 
 } // namespace unum::uform::encoder

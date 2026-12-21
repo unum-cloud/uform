@@ -19,6 +19,7 @@ using ue::modality_t;
 using ue::modality_view_t;
 using ue::multimodal_batch_view_t;
 using namespace unum::uform::train;
+namespace ut = unum::uform::train;
 namespace util = unum::uform::utilities;
 
 /** All-threads-get-the-total CTA max — the fixed-order sibling of @ref block_reduce_broadcast for
@@ -307,18 +308,18 @@ static __global__ void choices_scatter_kernel_(util::f32r2_view_t gathered_grad,
 /** Allocate off @p arena one linear head's NumKong packs and transients: its @b [outputs,hidden]
  *  weight packed both ways, the weight gradient's @c dYᵀ over @p rows states, the @c normalizedᵀ
  *  pack, and the Float32 products of all three products. */
-static util::expected_t allocate_head_products_(util::gpu_arena_t& arena, util::gpu_numerics_t const& numerics,
+static util::expected_t allocate_head_products_(util::gpu_arena_t& arena, ut::gpu_numerics_t const& numerics,
                                                 std::size_t outputs, std::size_t hidden, std::size_t rows,
                                                 util::b8r1_tensor_arena_t& packed_weight,
                                                 util::b8r1_tensor_arena_t& packed_weight_transposed,
                                                 util::bf16r1_tensor_arena_t& transposed_grad,
                                                 util::b8r1_tensor_arena_t& packed_input,
                                                 util::f32r1_tensor_arena_t& products) noexcept {
-    auto [forward, allocate_forward_status] = util::allocate_pack_bf16(outputs, hidden, numerics, arena);
+    auto [forward, allocate_forward_status] = ut::allocate_pack_bf16(outputs, hidden, numerics, arena);
     if (!allocate_forward_status) return util::expected_t::fail(std::move(allocate_forward_status));
-    auto [backward, allocate_backward_status] = util::allocate_pack_bf16(hidden, outputs, numerics, arena);
+    auto [backward, allocate_backward_status] = ut::allocate_pack_bf16(hidden, outputs, numerics, arena);
     if (!allocate_backward_status) return util::expected_t::fail(std::move(allocate_backward_status));
-    auto [input, allocate_input_status] = util::allocate_pack_bf16(hidden, rows, numerics, arena);
+    auto [input, allocate_input_status] = ut::allocate_pack_bf16(hidden, rows, numerics, arena);
     if (!allocate_input_status) return util::expected_t::fail(std::move(allocate_input_status));
     packed_weight = std::move(forward);
     packed_weight_transposed = std::move(backward);
@@ -336,7 +337,7 @@ static util::expected_t allocate_head_products_(util::gpu_arena_t& arena, util::
 }
 
 util::expected<masked_tokens_t> masked_tokens_t::make(util::gpu_arena_t& arena, masked_tokens_config_t config,
-                                                      util::gpu_numerics_t const& numerics) noexcept {
+                                                      ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = util::expected<masked_tokens_t>;
     if (config.vocabulary == 0 || config.hidden == 0 || config.max_tokens == 0)
         return result_t::fail(util::status_code_t::unsupported_k,
@@ -378,7 +379,7 @@ util::expected<masked_tokens_t> masked_tokens_t::make(util::gpu_arena_t& arena, 
 }
 
 util::expected_t masked_tokens_t::pack_weights(util::executor_stream_t& stream) noexcept {
-    return util::pack_weight_bf16(decoder_weight_.view(), packed_decoder_.span(), packed_decoder_transposed_.span(),
+    return ut::pack_weight_bf16(decoder_weight_.view(), packed_decoder_.span(), packed_decoder_transposed_.span(),
                                   numerics_, stream);
 }
 
@@ -435,7 +436,7 @@ util::expected_t masked_tokens_t::operator()(util::bf16r2_view_t normalized, uti
     util::expected_t staged = util::launch_kernel(&masked_count_kernel_, one_block, block_shape, stream, loss_weights,
                                                   gradient_scale_.span(), config_.weight);
     if (staged)
-        staged = util::multiply_bf16(normalized, packed_decoder_.view(), logits_.span(), util::b8r1_span_t {},
+        staged = ut::multiply_bf16(normalized, packed_decoder_.view(), logits_.span(), util::b8r1_span_t {},
                                      numerics_, stream);
     if (staged)
         staged = util::launch_kernel(&masked_cross_entropy_kernel_, row_grid, block_shape, stream, logits_.view(),
@@ -445,14 +446,14 @@ util::expected_t masked_tokens_t::operator()(util::bf16r2_view_t normalized, uti
         staged = util::launch_kernel(&masked_finalize_kernel_, one_block, block_shape, stream, position_loss_.view(),
                                      gradient_scale_.view(), loss_summands, config_.weight);
     if (staged)
-        staged = util::multiply_bf16(logit_grad, packed_decoder_transposed_.view(), normalized_products,
+        staged = ut::multiply_bf16(logit_grad, packed_decoder_transposed_.view(), normalized_products,
                                      util::b8r1_span_t {}, numerics_, stream);
     if (staged)
         staged = util::numkong_result(numerics_.cast(normalized_products.data(), nk_f32_k, normalized_grad.data(),
                                                      nk_bf16_k, tokens * hidden, util::numkong_stream(stream)),
                                       "masked token gradient narrowing");
     if (staged)
-        staged = util::weight_gradient_bf16(logit_grad, normalized, decoder_weight_grad_.span(),
+        staged = ut::weight_gradient_bf16(logit_grad, normalized, decoder_weight_grad_.span(),
                                             transposed_grad_.span(), packed_input_.span(), products_.span(),
                                             util::b8r1_span_t {}, numerics_, stream);
     return staged;
@@ -489,7 +490,7 @@ util::expected_t masked_tokens_t::choose(util::bf16r2_view_t normalized, multimo
                                                   normalized, batch, gathered_.span(), gradient_scale_.span(),
                                                   config.weight);
     if (staged)
-        staged = util::multiply_bf16(gathered_.view(), packed_decoder_.view(), logits, util::b8r1_span_t {}, numerics_,
+        staged = ut::multiply_bf16(gathered_.view(), packed_decoder_.view(), logits, util::b8r1_span_t {}, numerics_,
                                      stream);
     if (staged)
         staged = util::launch_kernel(&choices_cross_entropy_kernel_, segment_grid, block_shape, stream,
@@ -500,7 +501,7 @@ util::expected_t masked_tokens_t::choose(util::bf16r2_view_t normalized, multimo
                                      position_loss[nk::range(std::size_t {0}, segments), nk::slice],
                                      gradient_scale_.view(), loss_summands, config.weight);
     if (staged)
-        staged = util::multiply_bf16(logit_grad, packed_decoder_transposed_.view(), gathered_grad, util::b8r1_span_t {},
+        staged = ut::multiply_bf16(logit_grad, packed_decoder_transposed_.view(), gathered_grad, util::b8r1_span_t {},
                                      numerics_, stream);
     if (staged)
         staged = util::launch_kernel(&choices_scatter_kernel_, segment_grid, block_shape, stream,
@@ -510,7 +511,7 @@ util::expected_t masked_tokens_t::choose(util::bf16r2_view_t normalized, multimo
                                                      nk_f32_k, vocabulary * hidden, util::numkong_stream(stream)),
                                       "decoder gradient widening");
     if (staged)
-        staged = util::weight_gradient_bf16(logit_grad, gathered_.view(), decoder_weight_grad_.span(),
+        staged = ut::weight_gradient_bf16(logit_grad, gathered_.view(), decoder_weight_grad_.span(),
                                             transposed_grad_.span(), packed_input_.span(), weight_products,
                                             util::b8r1_span_t {}, numerics_, stream);
     if (staged)
@@ -657,7 +658,7 @@ static __global__ void patch_mae_loss_kernel_(util::bf16r2_view_t predicted, uti
 }
 
 util::expected<masked_patches_t> masked_patches_t::make(util::gpu_arena_t& arena, masked_patches_config_t config,
-                                                        util::gpu_numerics_t const& numerics) noexcept {
+                                                        ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = util::expected<masked_patches_t>;
     if (config.hidden == 0 || config.patch_pixels == 0 || config.max_patches == 0 || config.temporal_groups == 0 ||
         config.max_patches % config.temporal_groups != 0)
@@ -695,7 +696,7 @@ util::expected<masked_patches_t> masked_patches_t::make(util::gpu_arena_t& arena
 }
 
 util::expected_t masked_patches_t::pack_weights(util::executor_stream_t& stream) noexcept {
-    return util::pack_weight_bf16(recon_weight_.view(), packed_recon_.span(), packed_recon_transposed_.span(),
+    return ut::pack_weight_bf16(recon_weight_.view(), packed_recon_.span(), packed_recon_transposed_.span(),
                                   numerics_, stream);
 }
 
@@ -743,7 +744,7 @@ util::expected_t masked_patches_t::operator()(util::bf16r2_view_t normalized, ut
     util::expected_t staged = util::launch_kernel(&patch_count_kernel_, one_block, block_shape, stream, mask_.view(),
                                                   gradient_scale_.span(), config_.weight, patch_pixels);
     if (staged)
-        staged = util::multiply_bf16(normalized, packed_recon_.view(), predicted_products, util::b8r1_span_t {},
+        staged = ut::multiply_bf16(normalized, packed_recon_.view(), predicted_products, util::b8r1_span_t {},
                                      numerics_, stream);
     if (staged)
         staged = util::numkong_result(numerics_.cast(predicted_products.data(), nk_f32_k, predicted_.data(), nk_bf16_k,
@@ -757,7 +758,7 @@ util::expected_t masked_patches_t::operator()(util::bf16r2_view_t normalized, ut
         staged = util::launch_kernel(&masked_finalize_kernel_, one_block, block_shape, stream, position_loss_.view(),
                                      gradient_scale_.view(), loss_summands, config_.weight);
     if (staged)
-        staged = util::multiply_bf16(predicted_grad_.view(), packed_recon_transposed_.view(), normalized_products,
+        staged = ut::multiply_bf16(predicted_grad_.view(), packed_recon_transposed_.view(), normalized_products,
                                      util::b8r1_span_t {}, numerics_, stream);
     if (staged)
         staged = util::numkong_result(numerics_.cast(normalized_grad.data(), nk_bf16_k, widened_grad_.data(), nk_f32_k,
@@ -772,7 +773,7 @@ util::expected_t masked_patches_t::operator()(util::bf16r2_view_t normalized, ut
                                                      rows * hidden, util::numkong_stream(stream)),
                                       "normalized gradient narrowing");
     if (staged)
-        staged = util::weight_gradient_bf16(predicted_grad_.view(), normalized, recon_weight_grad_.span(),
+        staged = ut::weight_gradient_bf16(predicted_grad_.view(), normalized, recon_weight_grad_.span(),
                                             transposed_grad_.span(), packed_input_.span(), products_.span(),
                                             util::b8r1_span_t {}, numerics_, stream);
     return staged;
@@ -867,7 +868,7 @@ static __global__ void frame_mae_loss_kernel_(util::bf16r2_view_t predicted, uti
 }
 
 util::expected<masked_frames_t> masked_frames_t::make(util::gpu_arena_t& arena, masked_frames_config_t config,
-                                                      util::gpu_numerics_t const& numerics) noexcept {
+                                                      ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = util::expected<masked_frames_t>;
     if (config.hidden == 0 || config.chunk_samples == 0 || config.max_frames == 0)
         return result_t::fail(util::status_code_t::unsupported_k,
@@ -904,7 +905,7 @@ util::expected<masked_frames_t> masked_frames_t::make(util::gpu_arena_t& arena, 
 }
 
 util::expected_t masked_frames_t::pack_weights(util::executor_stream_t& stream) noexcept {
-    return util::pack_weight_bf16(recon_weight_.view(), packed_recon_.span(), packed_recon_transposed_.span(),
+    return ut::pack_weight_bf16(recon_weight_.view(), packed_recon_.span(), packed_recon_transposed_.span(),
                                   numerics_, stream);
 }
 
@@ -951,7 +952,7 @@ util::expected_t masked_frames_t::operator()(util::bf16r2_view_t normalized, uti
     util::expected_t staged = util::launch_kernel(&frame_count_kernel_, one_block, block_shape, stream, mask_.view(),
                                                   gradient_scale_.span(), config_.weight, chunk_samples);
     if (staged)
-        staged = util::multiply_bf16(normalized, packed_recon_.view(), predicted_products, util::b8r1_span_t {},
+        staged = ut::multiply_bf16(normalized, packed_recon_.view(), predicted_products, util::b8r1_span_t {},
                                      numerics_, stream);
     if (staged)
         staged = util::numkong_result(numerics_.cast(predicted_products.data(), nk_f32_k, predicted_.data(), nk_bf16_k,
@@ -965,7 +966,7 @@ util::expected_t masked_frames_t::operator()(util::bf16r2_view_t normalized, uti
         staged = util::launch_kernel(&masked_finalize_kernel_, one_block, block_shape, stream, position_loss_.view(),
                                      gradient_scale_.view(), loss_summands, config_.weight);
     if (staged)
-        staged = util::multiply_bf16(predicted_grad_.view(), packed_recon_transposed_.view(), normalized_products,
+        staged = ut::multiply_bf16(predicted_grad_.view(), packed_recon_transposed_.view(), normalized_products,
                                      util::b8r1_span_t {}, numerics_, stream);
     if (staged)
         staged = util::numkong_result(numerics_.cast(normalized_grad.data(), nk_bf16_k, widened_grad_.data(), nk_f32_k,
@@ -980,7 +981,7 @@ util::expected_t masked_frames_t::operator()(util::bf16r2_view_t normalized, uti
                                                      rows * hidden, util::numkong_stream(stream)),
                                       "normalized gradient narrowing");
     if (staged)
-        staged = util::weight_gradient_bf16(predicted_grad_.view(), normalized, recon_weight_grad_.span(),
+        staged = ut::weight_gradient_bf16(predicted_grad_.view(), normalized, recon_weight_grad_.span(),
                                             transposed_grad_.span(), packed_input_.span(), products_.span(),
                                             util::b8r1_span_t {}, numerics_, stream);
     return staged;

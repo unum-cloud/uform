@@ -26,6 +26,7 @@
 #include "uform/train/optimizer.hpp"                  // `distributed_adafactor_t`
 #include "uform/train/pooled_spectrum.cuh"            // `distributed_pooled_spectrum_t`
 #include "uform/train/base.cuh"                       // `trainer_config_t`, `base_replica_t`
+#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using encoder::late_interaction_side_t;

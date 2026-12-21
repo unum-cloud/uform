@@ -55,6 +55,7 @@
 #include "uform/utilities/multimem_collectives.cuh"   // `multimem_domain_t` — the main-owned level-1 gradient surface
 #include "uform/utilities/vram_nvidia_schedule.cuh"   // `executor_stream_t`, `launch_kernel`, `grid_size_for`
 #include "uform/utilities/types.hpp"                  // `expected`, `expected_t`, `status_t`, the scalar aliases
+#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;

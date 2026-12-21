@@ -13,6 +13,7 @@
 #include "uform/train/optimizer.hpp"
 
 using namespace unum::uform::train;
+namespace ut = unum::uform::train;
 namespace util = unum::uform::utilities;
 
 /** Read one gradient scalar at @p row , @p column : the reduced Float32 world sum when present —
@@ -230,7 +231,7 @@ static __global__ void adafactor_reduce_gradient_peer_kernel_(util::multimem_mem
 /** Enqueue the seeding of @p state 's Float32 master inside @p masters from its
  *  live BFloat16 weights. */
 [[nodiscard]] static util::expected_t seed_master_(adafactor_state_t const& state, util::f32r1_tensor_arena_t& masters,
-                                                   util::gpu_numerics_t const& numerics,
+                                                   ut::gpu_numerics_t const& numerics,
                                                    util::executor_stream_t& stream) noexcept {
     std::size_t const cols = state.weights.extent(1);
     return util::numkong_result(numerics.cast(state.weights.data(), nk_bf16_k, masters.data() + state.master_offset,
@@ -240,7 +241,7 @@ static __global__ void adafactor_reduce_gradient_peer_kernel_(util::multimem_mem
 
 util::expected<adafactor_t> adafactor_t::make(util::gpu_arena_t& arena,
                                               std::span<util::differentiable_weights_t const> weights,
-                                              adafactor_config_t config, util::gpu_numerics_t const& numerics,
+                                              adafactor_config_t config, ut::gpu_numerics_t const& numerics,
                                               util::executor_stream_t& stream) noexcept {
     using result_t = util::expected<adafactor_t>;
     std::size_t const count = weights.size();
@@ -406,7 +407,7 @@ util::expected_t adafactor_t::step(util::f32_t learning_rate, util::executor_str
 util::expected<distributed_adafactor_t> distributed_adafactor_t::make(
     util::multimem_domain_t& domain, util::infiniband_all_reduce<util::f32_t>& world_reduce,
     std::span<util::gpu_arena_t> arenas, std::span<util::differentiable_weights_t const> weights,
-    std::size_t weights_per_rank, adafactor_config_t config, util::gpu_numerics_t const& numerics,
+    std::size_t weights_per_rank, adafactor_config_t config, ut::gpu_numerics_t const& numerics,
     util::cuda_executor_t& streams, telemetry_ledger_t& ledger) noexcept {
     using result_t = util::expected<distributed_adafactor_t>;
     std::size_t const gpus = arenas.size();
@@ -484,7 +485,7 @@ util::expected_t distributed_adafactor_t::step(std::size_t rank, util::f32_t lea
     std::size_t const member = domain_->member_offset() + rank;
     util::gpu_fault_t* const fault = domain_->member(member).fault;
     util::f32_t* const window_base = domain_->payload(member).data() + window_.offset;
-    util::gpu_numerics_t const& numerics = ranks_[rank].state.numerics_;
+    ut::gpu_numerics_t const& numerics = ranks_[rank].state.numerics_;
     auto stage = [&]() noexcept -> expected_t {
         util::expected_t staged {};
         nk::tensor_view<adafactor_state_t, 1> const states = ranks_[rank].state.states();

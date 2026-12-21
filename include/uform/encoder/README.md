@@ -13,7 +13,7 @@ Each header holds one part of a tower or its batch:
 - `vram_tower.hpp`: the tower in one GPU's memory, every step queued once on a stream, for NVIDIA, AMD and Apple alike.
 - `ram_kits.hpp`: NumKong's CPU products, attention and element-wise kernels per capability, and a ladder per family.
 - `vram_kits.hpp`: the same per NVIDIA, AMD and Apple generation, each ladder ending at the vendor's generic kit.
-- `entries.hpp`: the packed batch layout, the rotary angle grids and the E4M3 scaling constants.
+- `entries.hpp`: the packed batch layout, the rotary angle grids, the E4M3 scaling constants, the scaled operand views and the block precisions.
 - `tower_kernels.cuh`: the element-wise bodies of the entries, shared by training kernels and every vendor's inference kernels.
 - `multimodal_batch.hpp`: training batches, one per GPU, whose allocator decides their residency.
 - `multimodal_batch.cuh`: the NVIDIA residencies of a batch, the coordinate fill, and the mixer shuffling batches across GPUs.

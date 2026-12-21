@@ -28,9 +28,9 @@
 #include <numkong/each.h>      // `nk_each_*`
 #include <numkong/memory.h>    // `nk_allocator_t`
 
-#include "uform/encoder/entries.hpp"       // `segment_layout_t`, `rope_grids_t`
+#include "uform/encoder/entries.hpp"       // `segment_layout_t`, `rope_grids_t`, `scaled_rows_view`, `scaled_pack_view_t`
 #include "uform/encoder/ram_kits.hpp"      // `highest_kit`
-#include "uform/utilities/types.hpp"       // `gpu_device_t`, `scaled_rows_view`, `scaled_pack_view_t`
+#include "uform/utilities/types.hpp"       // `gpu_device_t`
 #include "uform/utilities/vram_device.hpp" // `cuda_executor_t`, `hip_executor_t`, `metal_executor_t`
 
 namespace unum::uform::encoder {
@@ -112,14 +112,14 @@ struct vram_nvidia_entries_kit_t {
     /** SwiGLU of @c a · Bᵀ over the gate and up rows @p packed holds interleaved: SiLU of each gate
      *  times its up into @p silu_up @b [tokens,ffn] , rounded once, and the Float32 gate then up
      *  products into @p gate_up ; the gate and up rows together fill whole tiles of 128. */
-    static nk_status_t swiglu_product_bf16(products_t& products, util::scaled_rows_view<nk_bf16_t> a,
-                                           util::scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+    static nk_status_t swiglu_product_bf16(products_t& products, scaled_rows_view<nk_bf16_t> a,
+                                           scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
                                            stream_t& stream) noexcept;
 
     /** @c a · Bᵀ plus @p residual into the Float32 @p output , whose columns fill whole tiles of
      *  128; @p output may not alias @p residual . */
-    static nk_status_t residual_product_bf16(products_t& products, util::scaled_rows_view<nk_bf16_t> a,
-                                             util::scaled_pack_view_t packed, f32r2_view_t residual,
+    static nk_status_t residual_product_bf16(products_t& products, scaled_rows_view<nk_bf16_t> a,
+                                             scaled_pack_view_t packed, f32r2_view_t residual,
                                              f32r2_span_t output, stream_t& stream) noexcept;
 
     /** The Q|K|V product @c a · Bᵀ into @p qkv @b [tokens,3·hidden] , B each 128-wide head's
@@ -127,8 +127,8 @@ struct vram_nvidia_entries_kit_t {
      *  @p epsilon and rotated by the M-RoPE angles of its token's @p coords , from the three grids
      *  of @ref rope_grids_t , before its one rounding, its inverse RMS into @p inverse_rms
      *  @b [tokens,2·heads] , and V rounded as it is. */
-    static nk_status_t qk_norm_rope_product_bf16(products_t& products, util::scaled_rows_view<nk_bf16_t> a,
-                                                 util::scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+    static nk_status_t qk_norm_rope_product_bf16(products_t& products, scaled_rows_view<nk_bf16_t> a,
+                                                 scaled_pack_view_t packed, f32r2_view_t temporal_angles,
                                                  f32r2_view_t height_angles, f32r2_view_t width_angles,
                                                  i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv,
                                                  f32r2_span_t inverse_rms, stream_t& stream) noexcept;
@@ -136,23 +136,23 @@ struct vram_nvidia_entries_kit_t {
     /** The SwiGLU backward over the gradient @c a · Bᵀ of its output, against the Float32 gate and
      *  up products @p gate_up the forward stashed: their gradients into @p gate_up_grad , rounded
      *  once, which may not alias @p a . */
-    static nk_status_t swiglu_backward_product_bf16(products_t& products, util::scaled_rows_view<nk_bf16_t> a,
-                                                    util::scaled_pack_view_t packed, f32r2_view_t gate_up,
+    static nk_status_t swiglu_backward_product_bf16(products_t& products, scaled_rows_view<nk_bf16_t> a,
+                                                    scaled_pack_view_t packed, f32r2_view_t gate_up,
                                                     bf16r2_span_t gate_up_grad, stream_t& stream) noexcept;
 
     /** SwiGLU of the E4M3 @c a · Bᵀ over the gate and up rows @p packed holds interleaved into
      *  @p silu_up @b [tokens,ffn] , each Float32 sum first rescaled by its token's scale and the
      *  pack's descale, then rounded once; @p gate_up stays empty, as only training stashes its
      *  gate and up products. */
-    static nk_status_t swiglu_product_e4m3(products_t& products, util::scaled_rows_view<nk_e4m3_t> a,
-                                           util::scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+    static nk_status_t swiglu_product_e4m3(products_t& products, scaled_rows_view<nk_e4m3_t> a,
+                                           scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
                                            stream_t& stream) noexcept;
 
     /** The E4M3 @c a · Bᵀ rescaled as @ref swiglu_product_e4m3 rescales it, plus the BFloat16
      *  @p residual , into the BFloat16 @p output , rounded once; @p output may not alias
      *  @p residual . */
-    static nk_status_t residual_product_e4m3(products_t& products, util::scaled_rows_view<nk_e4m3_t> a,
-                                             util::scaled_pack_view_t packed, bf16r2_view_t residual,
+    static nk_status_t residual_product_e4m3(products_t& products, scaled_rows_view<nk_e4m3_t> a,
+                                             scaled_pack_view_t packed, bf16r2_view_t residual,
                                              bf16r2_span_t output, stream_t& stream) noexcept;
 
     /** The E4M3 Q|K|V product into @p qkv @b [tokens,3·hidden] , B interleaved as
@@ -160,8 +160,8 @@ struct vram_nvidia_entries_kit_t {
      *  @ref swiglu_product_e4m3 rescales it: each Q and K head unit-RMS-normalized and rotated
      *  before one rounding to E4M3, and V rounded once to E4M3; @p inverse_rms stays empty, as
      *  only training stashes it. */
-    static nk_status_t qk_norm_rope_product_e4m3(products_t& products, util::scaled_rows_view<nk_e4m3_t> a,
-                                                 util::scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+    static nk_status_t qk_norm_rope_product_e4m3(products_t& products, scaled_rows_view<nk_e4m3_t> a,
+                                                 scaled_pack_view_t packed, f32r2_view_t temporal_angles,
                                                  f32r2_view_t height_angles, f32r2_view_t width_angles,
                                                  i16r2_view_t coords, f32_t epsilon, e4m3r2_span_t qkv,
                                                  f32r2_span_t inverse_rms, stream_t& stream) noexcept;

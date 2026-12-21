@@ -164,9 +164,9 @@ inline constexpr uform_scalar_t scalars_k[] {
 template <typename precision_>
 inline constexpr uform_scalar_t quantization_of = uform_scalar_unknown_k;
 template <>
-inline constexpr uform_scalar_t quantization_of<util::bf16_block_precision_t> = uform_scalar_bf16_k;
+inline constexpr uform_scalar_t quantization_of<encoder::bf16_block_precision_t> = uform_scalar_bf16_k;
 template <>
-inline constexpr uform_scalar_t quantization_of<util::e4m3_block_precision_t> = uform_scalar_e4m3_k;
+inline constexpr uform_scalar_t quantization_of<encoder::e4m3_block_precision_t> = uform_scalar_e4m3_k;
 
 /** The spelling @c uform_scalar_name answers for @p scalar , like @c bf16 . */
 constexpr char const* scalar_name(uform_scalar_t scalar) noexcept {

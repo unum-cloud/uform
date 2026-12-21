@@ -323,8 +323,8 @@ nk_status_t ue::vram_nvidia_entries_kit_t::load_products(products_t& products, s
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_bf16(products_t& products,
-                                                               util::scaled_rows_view<nk_bf16_t> a,
-                                                               util::scaled_pack_view_t packed, bf16r2_span_t silu_up,
+                                                               ue::scaled_rows_view<nk_bf16_t> a,
+                                                               ue::scaled_pack_view_t packed, bf16r2_span_t silu_up,
                                                                f32r2_span_t gate_up, stream_t& stream) noexcept {
     std::size_t const tokens = a.values.extent(0), features = silu_up.extent(1);
     if (silu_up.extent(0) != tokens || gate_up.extent(0) != tokens || gate_up.extent(1) != 2 * features ||
@@ -339,8 +339,8 @@ nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_bf16(products_t& produ
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_bf16(products_t& products,
-                                                                 util::scaled_rows_view<nk_bf16_t> a,
-                                                                 util::scaled_pack_view_t packed, f32r2_view_t residual,
+                                                                 ue::scaled_rows_view<nk_bf16_t> a,
+                                                                 ue::scaled_pack_view_t packed, f32r2_view_t residual,
                                                                  f32r2_span_t output, stream_t& stream) noexcept {
     std::size_t const tokens = a.values.extent(0), columns = output.extent(1);
     if (output.extent(0) != tokens || residual.extent(0) != tokens || residual.extent(1) != columns ||
@@ -355,7 +355,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_bf16(products_t& pro
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16(
-    products_t& products, util::scaled_rows_view<nk_bf16_t> a, util::scaled_pack_view_t packed,
+    products_t& products, ue::scaled_rows_view<nk_bf16_t> a, ue::scaled_pack_view_t packed,
     f32r2_view_t temporal_angles, f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
     f32_t epsilon, bf16r2_span_t qkv, f32r2_span_t inverse_rms, stream_t& stream) noexcept {
     std::size_t const tokens = a.values.extent(0), heads = qkv.extent(1) / (3 * product_tile_k);
@@ -372,7 +372,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16(
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_backward_product_bf16(
-    products_t& products, util::scaled_rows_view<nk_bf16_t> a, util::scaled_pack_view_t packed, f32r2_view_t gate_up,
+    products_t& products, ue::scaled_rows_view<nk_bf16_t> a, ue::scaled_pack_view_t packed, f32r2_view_t gate_up,
     bf16r2_span_t gate_up_grad, stream_t& stream) noexcept {
     std::size_t const tokens = a.values.extent(0), features = gate_up.extent(1) / 2;
     if (gate_up.extent(0) != tokens || gate_up_grad.extent(0) != tokens || gate_up_grad.extent(1) != 2 * features ||
@@ -387,8 +387,8 @@ nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_backward_product_bf16(
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t& products,
-                                                               util::scaled_rows_view<nk_e4m3_t> a,
-                                                               util::scaled_pack_view_t packed, bf16r2_span_t silu_up,
+                                                               ue::scaled_rows_view<nk_e4m3_t> a,
+                                                               ue::scaled_pack_view_t packed, bf16r2_span_t silu_up,
                                                                f32r2_span_t gate_up, stream_t& stream) noexcept {
     if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     std::size_t const tokens = a.values.extent(0), features = silu_up.extent(1);
@@ -403,8 +403,8 @@ nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t& produ
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_e4m3(products_t& products,
-                                                                 util::scaled_rows_view<nk_e4m3_t> a,
-                                                                 util::scaled_pack_view_t packed,
+                                                                 ue::scaled_rows_view<nk_e4m3_t> a,
+                                                                 ue::scaled_pack_view_t packed,
                                                                  bf16r2_view_t residual, bf16r2_span_t output,
                                                                  stream_t& stream) noexcept {
     if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
@@ -421,7 +421,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_e4m3(products_t& pro
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3(
-    products_t& products, util::scaled_rows_view<nk_e4m3_t> a, util::scaled_pack_view_t packed,
+    products_t& products, ue::scaled_rows_view<nk_e4m3_t> a, ue::scaled_pack_view_t packed,
     f32r2_view_t temporal_angles, f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
     f32_t epsilon, e4m3r2_span_t qkv, f32r2_span_t inverse_rms, stream_t& stream) noexcept {
     if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle

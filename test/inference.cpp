@@ -26,13 +26,14 @@
  *  And it passes the checkup of @c tools/checkup.hpp that @c uform_eval runs without a task.
  *
  *  Usage: <tt>uform_test_inference --checkpoint tiny.safetensors</tt>, adding
- *  <tt>--states rust_states.f32 --embeddings rust_embeddings.f32</tt> for the Rust parity case.
+ *  <tt>--states rust_states.f32 --embeddings rust_embeddings.f32</tt> for the Rust parity case,
+ *  and <tt>--cpu-class</tt> or @c UFORM_TEST_CPU_CLASS for the class a load must pick.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
 #include <cmath>   // `std::fabs`, `std::sqrt`, `std::isfinite`, `std::isnan`
 #include <cstdio>  // `std::fopen`, `std::fread`
-#include <cstring> // `std::strlen`, `std::memset`
+#include <cstring> // `std::strlen`, `std::memset`, `std::strcmp`
 
 #include <algorithm>  // `std::equal`
 #include <array>      // `std::array`
@@ -526,10 +527,13 @@ static case_result_t test_token_vectors_unit_length(encoded_t const& reference, 
 
 /** The checkup @c uform_eval runs without a task keeps every invariant on the checkpoint at
  *  @p path , loaded through the C interface onto the calling thread in each compiled dtype the
- *  machine's class has kits for. */
-static case_result_t test_checkup(char const* path) {
-    bool checked = false;
+ *  machine's class has kits for. Where @p expected_cpu_class is named, some loaded precision
+ *  must pick it, so an emulated core that falls to a lower class fails; a class may advance in
+ *  one precision only, as Diamond Rapids does in E4M3. */
+static case_result_t test_checkup(char const* path, char const* expected_cpu_class) {
+    bool checked = false, matched = false;
     char const* refused = nullptr;
+    char const* picked = "none";
     for (uform_scalar_t const quantization : {uform_scalar_bf16_k, uform_scalar_e4m3_k}) {
         if (!precision_compiled(quantization)) continue;
         char const* const name = uform_scalar_name(quantization);
@@ -545,6 +549,16 @@ static case_result_t test_checkup(char const* path) {
             continue;
         }
         checked = true;
+        if (expected_cpu_class && outcome.status == uform_status_success_k) {
+            uform_outcome_t described {};
+            uform_model_description_t description {};
+            uform_model_describe_t describe {.model = host.model, .outcome = &described, .description = &description};
+            uform_model_describe(&describe);
+            if (expect_true(described.status == uform_status_success_k, "describe {}: {}", name, described.message)) {
+                picked = uform_cpu_class_name(description.cpu_class);
+                matched = matched || std::strcmp(picked, expected_cpu_class) == 0;
+            }
+        }
         uform_arena_init_t init {.arena = &host.arena, .outcome = &outcome};
         if (outcome.status == uform_status_success_k) uform_arena_init(&init);
         if (expect_true(outcome.status == uform_status_success_k, "load {}: {}", name, outcome.message))
@@ -552,7 +566,9 @@ static case_result_t test_checkup(char const* path) {
         uform_arena_free(host.arena);
         uform_model_free(host.model);
     }
-    return checked ? case_result_t {} : case_result_t::skipped(refused ? refused : left_out_k);
+    if (expected_cpu_class)
+        expect_true(matched, "CPU class: expected {}, got {}", expected_cpu_class, picked);
+    return checked || expected_cpu_class ? case_result_t {} : case_result_t::skipped(refused ? refused : left_out_k);
 }
 
 /** Saves every tensor and metadata pair of @p checkpoint to @p path twice, the second save
@@ -757,7 +773,7 @@ int main(int argc, char** argv) {
     run_test_case("test_large_file_offsets", test_large_file_offsets, std::string {path} + ".sparse");
     run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
-    run_test_case("test_checkup", test_checkup, path);
+    run_test_case("test_checkup", test_checkup, path, setting_text(argc, argv, "UFORM_TEST_CPU_CLASS", "--cpu-class"));
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
     auto [geometry, read_status] = geometry_t::from(checkpoint);
     if (!expect_true(read_status, "geometry: {}", read_status.description_)) return finish_test_run();

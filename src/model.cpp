@@ -71,7 +71,7 @@ static bool propagate_load_failure(util::status_t status, load_stage_t stage, uf
  *  neither or that this build left it out. */
 static bool blocks_run_in(uform_scalar_t quantization, uform_outcome_t* outcome) noexcept {
     bool named = false;
-    util::block_precisions<>::for_each(
+    ue::block_precisions<>::for_each(
         [&]<typename precision_>() noexcept { named = named || quantization == quantization_of<precision_>; });
     if (!named) return propagate_error(uform_status_unsupported_k, outcome, "Blocks run in bf16 or e4m3 only");
     if (!encoder_dtype_compiled(quantization))

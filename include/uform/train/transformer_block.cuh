@@ -45,10 +45,11 @@
 
 #include <numkong/tensor.hpp> // `nk::tensor_view`, `nk::tensor_span`, `nk::tensor`
 
-#include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`, `gpu_numerics_t`, the NumKong products
+#include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
 #include "uform/encoder/tower_kernels.cuh" // the rotary and E4M3 scaling bodies, `e4m3_range_k`
 #include "uform/utilities/types.hpp"       // `expected`, `expected_t`, `status_t`, the integer aliases
 #include "uform/utilities/vram_device.hpp" // `kernel_tables` - the fused products' module
+#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;
@@ -313,7 +314,7 @@ struct transformer_scratch_t {
 /** The training transformer block: BFloat16 products over a Float32 residual stream, forward and
  *  backward, with every weight, gradient and stash baked at @ref make . */
 struct transformer_block_bf16_t {
-    using precision_t = bf16_block_precision_t;
+    using precision_t = encoder::bf16_block_precision_t;
 
     /** Allocate the weights and their gradients, every stash the backward reads, and the weight
      *  packs; construction validates the config, and every call after it is a pure enqueue,
@@ -457,7 +458,7 @@ struct transformer_block_bf16_t {
  *  roughly a quarter of the training block's memory. Constructed only through
  *  @c transformer_block_bf16_t::quantize_weights , so an instance is always fully quantized. */
 struct transformer_block_e4m3_t {
-    using precision_t = e4m3_block_precision_t;
+    using precision_t = encoder::e4m3_block_precision_t;
 
     /** One quantized block forward — pure enqueue over the packed multi-segment layout. Norms and
      *  rotation run BFloat16; matmuls run E4M3 with @b per-token activation scales (folded back
