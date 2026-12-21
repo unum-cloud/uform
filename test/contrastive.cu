@@ -1449,14 +1449,15 @@ static case_result_t test_pool_parity() {
     // rows under per-token scales, the E4M3 sums exact, so each output sits one rounding off its
     // oracle. Tokens 0 and 1 carry heads whose squares leave Float32 either way under a zero
     // epsilon, the tokens end inside a row tile, and the temporal positions pass 1024.
-    if (!numerics.swiglu_product_e4m3 || !numerics.residual_product_e4m3 || !numerics.qk_norm_rope_product_e4m3)
-        return {};
+    util::precision_numerics<util::e4m3_block_precision_t> const& e4m3_kernels =
+        numerics.of<util::e4m3_block_precision_t>();
+    if (!e4m3_kernels.swiglu_product || !e4m3_kernels.residual_product || !e4m3_kernels.qk_norm_rope_product) return {};
     constexpr std::size_t fused_tokens_k = 192, ffn_k = 2 * hidden_k, qkv_columns_k = 3 * hidden_k;
     constexpr util::u32_t first_position_k = 1024;
     util::kernel_tables<util::cuda_module_t> products;
     auto [angles, make_angles_status] = rope_angles_t::make(arena, first_position_k + 8, rope_shape_t {}, 10000.0f,
                                                             stream);
-    if (!expect_true(make_angles_status && numerics.load_products(products, stream) == nk_success_k,
+    if (!expect_true(make_angles_status && e4m3_kernels.load_products(products, stream) == nk_success_k,
                      "fused E4M3 bring-up: {}", make_angles_status.description_))
         return {};
     auto const narrow_e4m3 = [](std::vector<util::f64_t>& values, std::vector<nk::e4m3_t>& narrow) noexcept {
@@ -1512,11 +1513,11 @@ static case_result_t test_pool_parity() {
         fused_uploaded = fused_uploaded && narrow_e4m3(interleaved, narrow) &&
                          cuMemcpyHtoD(util::device_address(device_weights), narrow.data(), narrow.size()) ==
                              CUDA_SUCCESS &&
-                         numerics.pack_size_e4m3(columns, hidden_k, &packed_bytes) == nk_success_k &&
+                         e4m3_kernels.pack_size(columns, hidden_k, &packed_bytes) == nk_success_k &&
                          util::allocate_uninitialized(fused_packs[product], {static_cast<std::size_t>(packed_bytes)},
                                                       util::gpu_arena_alloc<util::b8_t> {arena}) &&
-                         numerics.pack_e4m3(device_weights, columns, hidden_k, hidden_k, fused_packs[product].data(), 0,
-                                            columns, util::numkong_stream(stream)) == nk_success_k;
+                         e4m3_kernels.pack(device_weights, columns, hidden_k, hidden_k, fused_packs[product].data(), 0,
+                                           columns, util::numkong_stream(stream)) == nk_success_k;
         cuStreamSynchronize(util::native_stream(stream));
     }
     std::vector<util::f64_t> residual(fused_tokens_k * hidden_k);
@@ -1542,24 +1543,29 @@ static case_result_t test_pool_parity() {
     util::f32r1_view_t const token_scales {device_scales, fused_tokens_k}, weight_descale {device_descale, 1};
     rope_angles_view_t const angle_rows = angles.view();
     util::expected_t fused = util::numkong_result(
-        numerics.swiglu_product_e4m3(products, a, fused_packs[0].view(), token_scales, weight_descale,
-                                     nk::tensor_span<nk_bf16_t, 2> {device_silu_up, fused_tokens_k, ffn_k}, stream),
+        e4m3_kernels.swiglu_product(products, {a, token_scales}, {fused_packs[0].view(), weight_descale},
+                                    nk::tensor_span<nk_bf16_t, 2> {device_silu_up, fused_tokens_k, ffn_k}, {}, stream),
         "SwiGLU product");
     if (fused)
         fused = util::numkong_result(
-            numerics.residual_product_e4m3(
-                products, a, fused_packs[1].view(), token_scales, weight_descale,
+            e4m3_kernels.residual_product(
+                products, {a, token_scales}, {fused_packs[1].view(), weight_descale},
                 nk::as_values<nk_bf16_t>(nk::as_bytes(util::bf16r2_view_t {device_residual, fused_tokens_k, hidden_k})),
                 nk::tensor_span<nk_bf16_t, 2> {device_output, fused_tokens_k, hidden_k}, stream),
             "residual product");
     if (fused)
         fused = util::numkong_result(
-            numerics.qk_norm_rope_product_e4m3(
-                products, a, fused_packs[2].view(), token_scales, weight_descale, angle_rows.temporal,
+            e4m3_kernels.qk_norm_rope_product(
+                products, {a, token_scales}, {fused_packs[2].view(), weight_descale}, angle_rows.temporal,
                 angle_rows.height, angle_rows.width, util::i16r2_view_t {device_coordinates, fused_tokens_k, 3}, 0.0f,
-                nk::tensor_span<nk_e4m3_t, 2> {device_qkv, fused_tokens_k, qkv_columns_k}, stream),
+                nk::tensor_span<nk_e4m3_t, 2> {device_qkv, fused_tokens_k, qkv_columns_k}, {}, stream),
             "QK-norm product");
     if (!expect_true(fused, "fused E4M3 products: {}", fused.description_)) return {};
+    expect_true(
+        e4m3_kernels.swiglu_product(products, {a, token_scales}, {fused_packs[0].view(), weight_descale},
+                                    nk::tensor_span<nk_bf16_t, 2> {device_silu_up, fused_tokens_k, ffn_k},
+                                    util::f32r2_span_t {device_scales, 1, 1}, stream) == nk_unexpected_dimensions_k,
+        "an E4M3 fused product refuses a gate and up stash");
     cuStreamSynchronize(util::native_stream(stream));
     std::vector<util::f64_t> silu_up_got(fused_tokens_k * ffn_k), output_got(residual.size()),
         qkv_got(fused_tokens_k * qkv_columns_k);
@@ -1672,9 +1678,9 @@ static case_result_t test_pool_parity() {
                                             wide_scales.size() * sizeof(util::f32_t)) == CUDA_SUCCESS;
     if (!expect_true(wide_uploaded, "wide-scale operands upload failed")) return {};
     fused = util::numkong_result(
-        numerics.residual_product_e4m3(
-            products, a, fused_packs[1].view(), util::f32r1_view_t {device_wide_scales, fused_tokens_k},
-            util::f32r1_view_t {device_wide_scales + fused_tokens_k, 1},
+        e4m3_kernels.residual_product(
+            products, {a, util::f32r1_view_t {device_wide_scales, fused_tokens_k}},
+            {fused_packs[1].view(), util::f32r1_view_t {device_wide_scales + fused_tokens_k, 1}},
             nk::as_values<nk_bf16_t>(nk::as_bytes(util::bf16r2_view_t {device_residual, fused_tokens_k, hidden_k})),
             nk::tensor_span<nk_bf16_t, 2> {device_output, fused_tokens_k, hidden_k}, stream),
         "wide-scale residual product");

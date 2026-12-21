@@ -7,18 +7,20 @@
  *      and a ladder per family picking the highest kit a capability mask runs.
  *
  *  A kit names NumKong's per-capability kernels directly, never a @c _best dispatcher, so the class
- *  unit that instantiates a tower compiles its calls once, for its class. Where a capability has
- *  only some of a family's kernels, its kit takes the rest from its lineage, and @c capability_k is
- *  the union of every bit the kit calls, so a ladder admits it only on a mask holding them all. A
- *  kit this build's NumKong did not compile keeps its name with @c compiled_k false, so every
- *  ladder stays one list.
+ *  unit that instantiates a tower compiles its calls once, for its class. A products or attention
+ *  kit holds one dtype's kernels of one capability, named @c <dtype>_<capability>_*_kit_t , with
+ *  @c capability_k that capability's bit; a capability without a dtype's kernels has no kit for it,
+ *  so that dtype's ladder falls to an older rung. Only the serial class's mask reaches the serial
+ *  kits; a hardware class with no rung for a dtype picks @ref missing_kit_t and refuses that
+ *  dtype's blocks. An element-wise kit takes the kernels its capability lacks from its lineage, and
+ *  its @c capability_k is the union of every bit it calls, so a ladder admits it only on a mask
+ *  holding them all. A kit this build's NumKong did not compile keeps its name with @c compiled_k
+ *  false, so every ladder stays one list.
  *
- *  Every kit runs BFloat16 products, and E4M3 ones where its capability has them: precision is a
- *  runtime value of the tower, never a type, so a class whose products kit has no E4M3 kernel
- *  refuses an E4M3 load, as @c an_e4m3_products_kit tells. Where a whole ISA family lacks a kernel,
- *  its kits compose the operation from the family's own kernels, as @c mrope rotates without
- *  @c rope_bf16 , or, with nothing to compose from, reuse the serial kit's row, the only place a
- *  @c _serial kernel is named.
+ *  Where a whole ISA family lacks an element-wise kernel, its kits compose the operation from the
+ *  family's own kernels, as @c mrope rotates without @c rope_bf16 , or, with nothing to compose
+ *  from, reuse the serial kit's row, the only place a @c _serial kernel is named. Where it lacks
+ *  BFloat16 attention, @ref composed_bf16_attention builds one over the family's dot products.
  *
  *  The host entries close the file as @c inline @c static function templates over the element-wise
  *  kit: each works one row or one segment in Float32 through the kit's casts, reductions and
@@ -27,8 +29,12 @@
  */
 #pragma once
 
-#include <cmath>   // `std::fmax` — the E4M3 scale floor; `std::sqrt`, `std::exp` — the composed norms and gates
-#include <cstring> // `std::memcpy` — byte rows and angle rows
+#include <cmath>   // `std::fmax` — the E4M3 scale floor; `std::sqrt`, `std::exp`, `std::exp2` — the composed steps
+#include <cstring> // `std::memcpy` — byte rows, angle rows and the composed attention's pack
+
+#include <bit>     // `std::bit_cast` — the composed attention's BFloat16 rounding and widening
+#include <limits>  // `std::numeric_limits` — the composed softmax's floor
+#include <numbers> // `std::numbers::log2e_v`, `std::numbers::ln2_v` — the composed softmax's base
 
 #include <type_traits> // `std::conditional_t`, `std::is_same_v`
 
@@ -58,10 +64,17 @@ struct highest_kit<caps_, floor_, head_, tail_...> {
                                     typename highest_kit<caps_, floor_, tail_...>::type>;
 };
 
-/** Whether a products kit has E4M3 products; a class whose kit has none refuses E4M3 loads
- *  rather than fall to serial code. */
-template <typename products_kit_type_>
-concept an_e4m3_products_kit = requires { products_kit_type_::multiply_e4m3; };
+/** The pick of a products or attention ladder under a hardware mask holding none of its rungs:
+ *  compiled nowhere, so no tower takes it. */
+struct missing_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_serial_k;
+    static constexpr bool compiled_k = false;
+};
+
+/** The floor of a products or attention ladder: @p serial_kit_ on the serial class's mask alone,
+ *  so no hardware class runs a @c _serial kernel in place of a missing rung. */
+template <nk_capability_t caps_, typename serial_kit_>
+using serial_floor = std::conditional_t<caps_ == nk_cap_serial_k, serial_kit_, missing_kit_t>;
 
 /** Whether an element-wise kit has NumKong's rotation; @c mrope composes one without it. */
 template <typename elementwise_kit_type_>
@@ -69,199 +82,303 @@ concept a_rope_rotating_kit = requires { elementwise_kit_type_::rope_bf16; };
 
 #pragma region Products
 
-/** The packed products every CPU runs. */
-struct serial_products_kit_t {
+/** The BFloat16 packed products every CPU runs. */
+struct bf16_serial_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_serial_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_serial;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_serial;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_serial;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_serial;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_serial;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_serial;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_serial;
+    static constexpr auto pack = nk_dots_pack_bf16_serial;
+    static constexpr auto multiply = nk_dots_packed_bf16_serial;
+};
+
+/** The E4M3 packed products every CPU runs. */
+struct e4m3_serial_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_serial_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_serial;
+    static constexpr auto pack = nk_dots_pack_e4m3_serial;
+    static constexpr auto multiply = nk_dots_packed_e4m3_serial;
 };
 
 #if NUMKONG_TARGET_HASWELL
-struct haswell_products_kit_t {
+struct bf16_haswell_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_haswell;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_haswell;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_haswell;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_haswell;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_haswell;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_haswell;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_haswell;
+    static constexpr auto pack = nk_dots_pack_bf16_haswell;
+    static constexpr auto multiply = nk_dots_packed_bf16_haswell;
 };
 #else
-struct haswell_products_kit_t {
+struct bf16_haswell_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_HASWELL
+
+#if NUMKONG_TARGET_HASWELL
+struct e4m3_haswell_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_haswell;
+    static constexpr auto pack = nk_dots_pack_e4m3_haswell;
+    static constexpr auto multiply = nk_dots_packed_e4m3_haswell;
+};
+#else
+struct e4m3_haswell_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_HASWELL
 
 #if NUMKONG_TARGET_SKYLAKE
-struct skylake_products_kit_t {
+struct bf16_skylake_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_skylake;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_skylake;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_skylake;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_skylake;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_skylake;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_skylake;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_skylake;
+    static constexpr auto pack = nk_dots_pack_bf16_skylake;
+    static constexpr auto multiply = nk_dots_packed_bf16_skylake;
 };
 #else
-struct skylake_products_kit_t {
+struct bf16_skylake_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_SKYLAKE
+
+#if NUMKONG_TARGET_SKYLAKE
+struct e4m3_skylake_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_skylake;
+    static constexpr auto pack = nk_dots_pack_e4m3_skylake;
+    static constexpr auto multiply = nk_dots_packed_e4m3_skylake;
+};
+#else
+struct e4m3_skylake_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_SKYLAKE
 
 #if NUMKONG_TARGET_GENOA
-struct genoa_products_kit_t {
+struct bf16_genoa_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_genoa_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_genoa;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_genoa;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_genoa;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_genoa;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_genoa;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_genoa;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_genoa;
+    static constexpr auto pack = nk_dots_pack_bf16_genoa;
+    static constexpr auto multiply = nk_dots_packed_bf16_genoa;
 };
 #else
-struct genoa_products_kit_t {
+struct bf16_genoa_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_genoa_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_GENOA
+
+#if NUMKONG_TARGET_GENOA
+struct e4m3_genoa_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_genoa_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_genoa;
+    static constexpr auto pack = nk_dots_pack_e4m3_genoa;
+    static constexpr auto multiply = nk_dots_packed_e4m3_genoa;
+};
+#else
+struct e4m3_genoa_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_genoa_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_GENOA
 
 #if NUMKONG_TARGET_SAPPHIREAMX
-struct sapphireamx_products_kit_t {
+struct bf16_sapphireamx_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_sapphireamx;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_sapphireamx;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_sapphireamx;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_sapphireamx;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_sapphireamx;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_sapphireamx;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_sapphireamx;
+    static constexpr auto pack = nk_dots_pack_bf16_sapphireamx;
+    static constexpr auto multiply = nk_dots_packed_bf16_sapphireamx;
 };
 #else
-struct sapphireamx_products_kit_t {
+struct bf16_sapphireamx_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_SAPPHIREAMX
 
-#if NUMKONG_TARGET_SAPPHIREAMX && NUMKONG_TARGET_DIAMOND
-
-/** Diamond Rapids' FP8 products beside Sapphire Rapids' BFloat16 tiles. */
-struct diamond_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k | nk_cap_diamond_k;
+#if NUMKONG_TARGET_SAPPHIREAMX
+struct e4m3_sapphireamx_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_sapphireamx;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_sapphireamx;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_sapphireamx;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_diamond;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_diamond;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_diamond;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_sapphireamx;
+    static constexpr auto pack = nk_dots_pack_e4m3_sapphireamx;
+    static constexpr auto multiply = nk_dots_packed_e4m3_sapphireamx;
 };
 #else
-struct diamond_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k | nk_cap_diamond_k;
+struct e4m3_sapphireamx_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k;
     static constexpr bool compiled_k = false;
 };
-#endif // NUMKONG_TARGET_SAPPHIREAMX && NUMKONG_TARGET_DIAMOND
+#endif // NUMKONG_TARGET_SAPPHIREAMX
+
+#if NUMKONG_TARGET_DIAMOND
+
+/** Diamond Rapids' FP8 products, its BFloat16 ones Sapphire Rapids' tiles. */
+struct e4m3_diamond_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_diamond_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_diamond;
+    static constexpr auto pack = nk_dots_pack_e4m3_diamond;
+    static constexpr auto multiply = nk_dots_packed_e4m3_diamond;
+};
+#else
+struct e4m3_diamond_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_diamond_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_DIAMOND
 
 #if NUMKONG_TARGET_NEON
 
-/** The NEON floor: BFloat16 products only, as NumKong's FP8 products start at FHM. */
-struct neon_products_kit_t {
+/** The NEON floor's BFloat16 products, as NumKong's FP8 products start at FHM. */
+struct bf16_neon_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_neon_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_neon;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_neon;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_neon;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_neon;
+    static constexpr auto pack = nk_dots_pack_bf16_neon;
+    static constexpr auto multiply = nk_dots_packed_bf16_neon;
 };
 #else
-struct neon_products_kit_t {
+struct bf16_neon_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_neon_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_NEON
 
-#if NUMKONG_TARGET_NEONBFDOT && NUMKONG_TARGET_NEONFHM
+#if NUMKONG_TARGET_NEONBFDOT
 
-/** Armv8.6's BFloat16 dot products beside the FP16 fused multiplies its FP8 products widen
- *  through. */
-struct neonbfdot_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k | nk_cap_neonfhm_k;
+/** Armv8.6's BFloat16 dot products. */
+struct bf16_neonbfdot_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_neonbfdot;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_neonbfdot;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_neonbfdot;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_neonfhm;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_neonfhm;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_neonfhm;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_neonbfdot;
+    static constexpr auto pack = nk_dots_pack_bf16_neonbfdot;
+    static constexpr auto multiply = nk_dots_packed_bf16_neonbfdot;
 };
 #else
-struct neonbfdot_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k | nk_cap_neonfhm_k;
+struct bf16_neonbfdot_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k;
     static constexpr bool compiled_k = false;
 };
-#endif // NUMKONG_TARGET_NEONBFDOT && NUMKONG_TARGET_NEONFHM
+#endif // NUMKONG_TARGET_NEONBFDOT
 
-#if NUMKONG_TARGET_NEONBFDOT && NUMKONG_TARGET_NEONFP8
+#if NUMKONG_TARGET_NEONFHM
 
-/** Vera's native FP8 dot products beside the Armv8.6 BFloat16 ones. */
-struct neonfp8_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k | nk_cap_neonfp8_k;
+/** The FP8 products that widen through the FP16 fused multiplies. */
+struct e4m3_neonfhm_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonfhm_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_neonbfdot;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_neonbfdot;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_neonbfdot;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_neonfp8;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_neonfp8;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_neonfp8;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_neonfhm;
+    static constexpr auto pack = nk_dots_pack_e4m3_neonfhm;
+    static constexpr auto multiply = nk_dots_packed_e4m3_neonfhm;
 };
 #else
-struct neonfp8_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k | nk_cap_neonfp8_k;
+struct e4m3_neonfhm_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonfhm_k;
     static constexpr bool compiled_k = false;
 };
-#endif // NUMKONG_TARGET_NEONBFDOT && NUMKONG_TARGET_NEONFP8
+#endif // NUMKONG_TARGET_NEONFHM
+
+#if NUMKONG_TARGET_NEONFP8
+
+/** Vera's native FP8 dot products. */
+struct e4m3_neonfp8_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonfp8_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_neonfp8;
+    static constexpr auto pack = nk_dots_pack_e4m3_neonfp8;
+    static constexpr auto multiply = nk_dots_packed_e4m3_neonfp8;
+};
+#else
+struct e4m3_neonfp8_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonfp8_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_NEONFP8
 
 #if NUMKONG_TARGET_SME
-struct sme_products_kit_t {
+struct bf16_sme_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_sme_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_sme;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_sme;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_sme;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_sme;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_sme;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_sme;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_sme;
+    static constexpr auto pack = nk_dots_pack_bf16_sme;
+    static constexpr auto multiply = nk_dots_packed_bf16_sme;
 };
 #else
-struct sme_products_kit_t {
+struct bf16_sme_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sme_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_SME
+
+#if NUMKONG_TARGET_SME
+struct e4m3_sme_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sme_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_sme;
+    static constexpr auto pack = nk_dots_pack_e4m3_sme;
+    static constexpr auto multiply = nk_dots_packed_e4m3_sme;
+};
+#else
+struct e4m3_sme_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_sme_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_SME
 
 #if NUMKONG_TARGET_RVV
-struct rvv_products_kit_t {
+struct bf16_rvv_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_rvv;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_rvv;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_rvv;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_rvv;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_rvv;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_rvv;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_rvv;
+    static constexpr auto pack = nk_dots_pack_bf16_rvv;
+    static constexpr auto multiply = nk_dots_packed_bf16_rvv;
 };
 #else
-struct rvv_products_kit_t {
+struct bf16_rvv_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_RVV
+
+#if NUMKONG_TARGET_RVV
+struct e4m3_rvv_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_rvv;
+    static constexpr auto pack = nk_dots_pack_e4m3_rvv;
+    static constexpr auto multiply = nk_dots_packed_e4m3_rvv;
+};
+#else
+struct e4m3_rvv_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
     static constexpr bool compiled_k = false;
 };
@@ -269,238 +386,627 @@ struct rvv_products_kit_t {
 
 #if NUMKONG_TARGET_V128
 
-/** WebAssembly's fixed-width SIMD: BFloat16 products only, as NumKong's FP8 products need relaxed
- *  SIMD. */
-struct v128_products_kit_t {
+/** WebAssembly's fixed-width SIMD BFloat16 products, as NumKong's FP8 products need
+ *  relaxed SIMD. */
+struct bf16_v128_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_v128;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_v128;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_v128;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_v128;
+    static constexpr auto pack = nk_dots_pack_bf16_v128;
+    static constexpr auto multiply = nk_dots_packed_bf16_v128;
 };
 #else
-struct v128_products_kit_t {
+struct bf16_v128_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_V128
 
 #if NUMKONG_TARGET_V128RELAXED
-struct v128relaxed_products_kit_t {
+struct bf16_v128relaxed_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_v128relaxed;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_v128relaxed;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_v128relaxed;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_v128relaxed;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_v128relaxed;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_v128relaxed;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_v128relaxed;
+    static constexpr auto pack = nk_dots_pack_bf16_v128relaxed;
+    static constexpr auto multiply = nk_dots_packed_bf16_v128relaxed;
 };
 #else
-struct v128relaxed_products_kit_t {
+struct bf16_v128relaxed_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_V128RELAXED
 
-/** The products kit for one capability ceiling. */
+#if NUMKONG_TARGET_V128RELAXED
+struct e4m3_v128relaxed_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_v128relaxed;
+    static constexpr auto pack = nk_dots_pack_e4m3_v128relaxed;
+    static constexpr auto multiply = nk_dots_packed_e4m3_v128relaxed;
+};
+#else
+struct e4m3_v128relaxed_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_V128RELAXED
+
+#if NUMKONG_TARGET_POWERVSX
+struct bf16_powervsx_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powervsx_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_powervsx;
+    static constexpr auto pack = nk_dots_pack_bf16_powervsx;
+    static constexpr auto multiply = nk_dots_packed_bf16_powervsx;
+};
+#else
+struct bf16_powervsx_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powervsx_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_POWERVSX
+
+#if NUMKONG_TARGET_POWERMMA
+struct bf16_powermma_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powermma_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_powermma;
+    static constexpr auto pack = nk_dots_pack_bf16_powermma;
+    static constexpr auto multiply = nk_dots_packed_bf16_powermma;
+};
+#else
+struct bf16_powermma_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powermma_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_POWERMMA
+
+#if NUMKONG_TARGET_POWERMMA
+struct e4m3_powermma_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powermma_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_powermma;
+    static constexpr auto pack = nk_dots_pack_e4m3_powermma;
+    static constexpr auto multiply = nk_dots_packed_e4m3_powermma;
+};
+#else
+struct e4m3_powermma_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powermma_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_POWERMMA
+
+/** The products kit for one scalar and one capability ceiling; a capability without products of
+ *  the scalar falls to an older rung, and a hardware mask with none to @ref missing_kit_t . */
+template <typename scalar_type_, nk_capability_t caps_>
+struct products_ladder;
+
 template <nk_capability_t caps_>
-struct products_ladder {
+struct products_ladder<nk_bf16_t, caps_> {
     using kit_t =
-        typename highest_kit<caps_, serial_products_kit_t, diamond_products_kit_t, sapphireamx_products_kit_t,
-                             genoa_products_kit_t, skylake_products_kit_t, haswell_products_kit_t, sme_products_kit_t,
-                             neonfp8_products_kit_t, neonbfdot_products_kit_t, neon_products_kit_t, rvv_products_kit_t,
-                             v128relaxed_products_kit_t, v128_products_kit_t>::type;
+        typename highest_kit<caps_, serial_floor<caps_, bf16_serial_products_kit_t>, bf16_sapphireamx_products_kit_t,
+                             bf16_genoa_products_kit_t, bf16_skylake_products_kit_t, bf16_haswell_products_kit_t,
+                             bf16_sme_products_kit_t, bf16_neonbfdot_products_kit_t, bf16_neon_products_kit_t,
+                             bf16_rvv_products_kit_t, bf16_powermma_products_kit_t, bf16_powervsx_products_kit_t,
+                             bf16_v128relaxed_products_kit_t, bf16_v128_products_kit_t>::type;
+};
+
+template <nk_capability_t caps_>
+struct products_ladder<nk_e4m3_t, caps_> {
+    using kit_t =
+        typename highest_kit<caps_, serial_floor<caps_, e4m3_serial_products_kit_t>, e4m3_diamond_products_kit_t,
+                             e4m3_sapphireamx_products_kit_t, e4m3_genoa_products_kit_t, e4m3_skylake_products_kit_t,
+                             e4m3_haswell_products_kit_t, e4m3_sme_products_kit_t, e4m3_neonfp8_products_kit_t,
+                             e4m3_neonfhm_products_kit_t, e4m3_rvv_products_kit_t, e4m3_powermma_products_kit_t,
+                             e4m3_v128relaxed_products_kit_t>::type;
 };
 
 #pragma endregion Products
 
 #pragma region Attention
 
-/** The packed attention every CPU runs. */
-struct serial_attention_kit_t {
+/** The BFloat16 packed attention every CPU runs. */
+struct bf16_serial_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_serial_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_serial;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_serial;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_serial;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_serial;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_serial;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_serial;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_serial;
+    static constexpr auto pack = nk_attention_pack_bf16_serial;
+    static constexpr auto attend = nk_attention_packed_bf16_serial;
+};
+
+/** The E4M3 packed attention every CPU runs. */
+struct e4m3_serial_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_serial_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_serial;
+    static constexpr auto pack = nk_attention_pack_e4m3_serial;
+    static constexpr auto attend = nk_attention_packed_e4m3_serial;
 };
 
 #if NUMKONG_TARGET_HASWELL
-struct haswell_attention_kit_t {
+struct bf16_haswell_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_haswell;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_haswell;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_haswell;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_haswell;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_haswell;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_haswell;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_haswell;
+    static constexpr auto pack = nk_attention_pack_bf16_haswell;
+    static constexpr auto attend = nk_attention_packed_bf16_haswell;
 };
 #else
-struct haswell_attention_kit_t {
+struct bf16_haswell_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_HASWELL
+
+#if NUMKONG_TARGET_HASWELL
+struct e4m3_haswell_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_haswell;
+    static constexpr auto pack = nk_attention_pack_e4m3_haswell;
+    static constexpr auto attend = nk_attention_packed_e4m3_haswell;
+};
+#else
+struct e4m3_haswell_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_HASWELL
 
 #if NUMKONG_TARGET_SKYLAKE
-struct skylake_attention_kit_t {
+struct bf16_skylake_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_skylake;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_skylake;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_skylake;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_skylake;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_skylake;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_skylake;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_skylake;
+    static constexpr auto pack = nk_attention_pack_bf16_skylake;
+    static constexpr auto attend = nk_attention_packed_bf16_skylake;
 };
 #else
-struct skylake_attention_kit_t {
+struct bf16_skylake_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_SKYLAKE
+
+#if NUMKONG_TARGET_SKYLAKE
+struct e4m3_skylake_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_skylake;
+    static constexpr auto pack = nk_attention_pack_e4m3_skylake;
+    static constexpr auto attend = nk_attention_packed_e4m3_skylake;
+};
+#else
+struct e4m3_skylake_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_SKYLAKE
 
 #if NUMKONG_TARGET_GENOA
-struct genoa_attention_kit_t {
+struct bf16_genoa_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_genoa_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_genoa;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_genoa;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_genoa;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_genoa;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_genoa;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_genoa;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_genoa;
+    static constexpr auto pack = nk_attention_pack_bf16_genoa;
+    static constexpr auto attend = nk_attention_packed_bf16_genoa;
 };
 #else
-struct genoa_attention_kit_t {
+struct bf16_genoa_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_genoa_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_GENOA
+
+#if NUMKONG_TARGET_GENOA
+struct e4m3_genoa_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_genoa_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_genoa;
+    static constexpr auto pack = nk_attention_pack_e4m3_genoa;
+    static constexpr auto attend = nk_attention_packed_e4m3_genoa;
+};
+#else
+struct e4m3_genoa_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_genoa_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_GENOA
 
 #if NUMKONG_TARGET_SAPPHIREAMX
-struct sapphireamx_attention_kit_t {
+struct bf16_sapphireamx_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_sapphireamx;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_sapphireamx;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_sapphireamx;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_sapphireamx;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_sapphireamx;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_sapphireamx;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_sapphireamx;
+    static constexpr auto pack = nk_attention_pack_bf16_sapphireamx;
+    static constexpr auto attend = nk_attention_packed_bf16_sapphireamx;
 };
 #else
-struct sapphireamx_attention_kit_t {
+struct bf16_sapphireamx_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_SAPPHIREAMX
+
+#if NUMKONG_TARGET_SAPPHIREAMX
+struct e4m3_sapphireamx_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_sapphireamx;
+    static constexpr auto pack = nk_attention_pack_e4m3_sapphireamx;
+    static constexpr auto attend = nk_attention_packed_e4m3_sapphireamx;
+};
+#else
+struct e4m3_sapphireamx_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_sapphireamx_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_SAPPHIREAMX
 
 #if NUMKONG_TARGET_NEON
-struct neon_attention_kit_t {
+struct bf16_neon_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_neon_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_neon;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_neon;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_neon;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_neon;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_neon;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_neon;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_neon;
+    static constexpr auto pack = nk_attention_pack_bf16_neon;
+    static constexpr auto attend = nk_attention_packed_bf16_neon;
 };
 #else
-struct neon_attention_kit_t {
+struct bf16_neon_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_neon_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_NEON
 
-#if NUMKONG_TARGET_NEONBFDOT && NUMKONG_TARGET_NEONFHM
-
-/** Armv8.6's BFloat16 attention beside the FP16 fused multiplies its FP8 attention widens
- *  through. */
-struct neonbfdot_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k | nk_cap_neonfhm_k;
+#if NUMKONG_TARGET_NEON
+struct e4m3_neon_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neon_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_neonbfdot;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_neonbfdot;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_neonbfdot;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_neonfhm;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_neonfhm;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_neonfhm;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_neon;
+    static constexpr auto pack = nk_attention_pack_e4m3_neon;
+    static constexpr auto attend = nk_attention_packed_e4m3_neon;
 };
 #else
-struct neonbfdot_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k | nk_cap_neonfhm_k;
+struct e4m3_neon_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neon_k;
     static constexpr bool compiled_k = false;
 };
-#endif // NUMKONG_TARGET_NEONBFDOT && NUMKONG_TARGET_NEONFHM
+#endif // NUMKONG_TARGET_NEON
 
-#if NUMKONG_TARGET_SME
-struct sme_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_sme_k;
+#if NUMKONG_TARGET_NEONBFDOT
+
+/** Armv8.6's BFloat16 attention. */
+struct bf16_neonbfdot_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_sme;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_sme;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_sme;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_sme;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_sme;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_sme;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_neonbfdot;
+    static constexpr auto pack = nk_attention_pack_bf16_neonbfdot;
+    static constexpr auto attend = nk_attention_packed_bf16_neonbfdot;
 };
 #else
-struct sme_attention_kit_t {
+struct bf16_neonbfdot_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonbfdot_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_NEONBFDOT
+
+#if NUMKONG_TARGET_NEONFHM
+
+/** The FP8 attention that widens through the FP16 fused multiplies. */
+struct e4m3_neonfhm_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonfhm_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_neonfhm;
+    static constexpr auto pack = nk_attention_pack_e4m3_neonfhm;
+    static constexpr auto attend = nk_attention_packed_e4m3_neonfhm;
+};
+#else
+struct e4m3_neonfhm_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_neonfhm_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_NEONFHM
+
+#if NUMKONG_TARGET_SME
+struct bf16_sme_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sme_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_sme;
+    static constexpr auto pack = nk_attention_pack_bf16_sme;
+    static constexpr auto attend = nk_attention_packed_bf16_sme;
+};
+#else
+struct bf16_sme_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sme_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_SME
+
+#if NUMKONG_TARGET_SME
+struct e4m3_sme_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_sme_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_sme;
+    static constexpr auto pack = nk_attention_pack_e4m3_sme;
+    static constexpr auto attend = nk_attention_packed_e4m3_sme;
+};
+#else
+struct e4m3_sme_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_sme_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_SME
 
 #if NUMKONG_TARGET_RVV
-struct rvv_attention_kit_t {
+struct bf16_rvv_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_rvv;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_rvv;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_rvv;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_rvv;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_rvv;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_rvv;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_rvv;
+    static constexpr auto pack = nk_attention_pack_bf16_rvv;
+    static constexpr auto attend = nk_attention_packed_bf16_rvv;
 };
 #else
-struct rvv_attention_kit_t {
+struct bf16_rvv_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_RVV
+
+#if NUMKONG_TARGET_RVV
+struct e4m3_rvv_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_rvv;
+    static constexpr auto pack = nk_attention_pack_e4m3_rvv;
+    static constexpr auto attend = nk_attention_packed_e4m3_rvv;
+};
+#else
+struct e4m3_rvv_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_RVV
 
 #if NUMKONG_TARGET_V128RELAXED
-struct v128relaxed_attention_kit_t {
+struct bf16_v128relaxed_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_v128relaxed;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_v128relaxed;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_v128relaxed;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_v128relaxed;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_v128relaxed;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_v128relaxed;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_v128relaxed;
+    static constexpr auto pack = nk_attention_pack_bf16_v128relaxed;
+    static constexpr auto attend = nk_attention_packed_bf16_v128relaxed;
 };
 #else
-struct v128relaxed_attention_kit_t {
+struct bf16_v128relaxed_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_V128RELAXED
 
-/** The attention kit for one capability ceiling. */
+#if NUMKONG_TARGET_V128RELAXED
+struct e4m3_v128relaxed_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_v128relaxed;
+    static constexpr auto pack = nk_attention_pack_e4m3_v128relaxed;
+    static constexpr auto attend = nk_attention_packed_e4m3_v128relaxed;
+};
+#else
+struct e4m3_v128relaxed_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_V128RELAXED
+
+/** BFloat16 attention, over the full band, for a capability NumKong has dot products but no
+ *  attention for: @p dot_ scores a query row against a pack of plain key and value rows, and
+ *  Float32 loops the class unit's flags vectorize run the softmax over panels of keys and add the
+ *  value rows, each weight rounded once to BFloat16 as NumKong's BFloat16 attention reads them. */
+template <nk_capability_t capability_, auto dot_>
+struct composed_bf16_attention {
+    static constexpr nk_capability_t capability_k = capability_;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_bf16_t;
+
+    /** Keys one panel scores at a time, as NumKong's WebAssembly attention sweeps them. */
+    static constexpr nk_size_t panel_k = 512;
+
+    /** Scores @p panel key rows against @p query in base 2 into @p scores , raising @p max2 to
+     *  their maximum. */
+    static nk_status_t score_panel(nk_bf16_t const* query, nk_bf16_t const* key_rows, nk_size_t panel, nk_size_t depth,
+                                   nk_f32_t scale2, nk_f32_t* scores, nk_f32_t& max2) noexcept {
+        for (nk_size_t position = 0; position != panel; ++position) {
+            if (nk_status_t const scored = dot_(query, key_rows + position * depth, depth, scores + position, nullptr);
+                scored != nk_success_k)
+                return scored;
+            scores[position] *= scale2, max2 = std::fmax(max2, scores[position]);
+        }
+        return nk_success_k;
+    }
+
+    /** Adds to @p row the BFloat16 @p value times @p weight , rounded once to BFloat16. */
+    static void add_value(nk_f32_t* row, nk_bf16_t const* value, nk_f32_t weight, nk_size_t depth) noexcept {
+        nk_u32_t const bits = std::bit_cast<nk_u32_t>(weight);
+        nk_f32_t const rounded = std::bit_cast<nk_f32_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u);
+        for (nk_size_t channel = 0; channel != depth; ++channel)
+            row[channel] += rounded * std::bit_cast<nk_f32_t>(nk_u32_t {std::bit_cast<nk_u16_t>(value[channel])} << 16);
+    }
+
+    /** The bytes ahead of the rows: the segment and token counts, then the keys' offsets and
+     *  lengths, padded to a vector. */
+    static constexpr nk_size_t directory_bytes(nk_size_t segments) noexcept {
+        return ((3 + 2 * segments) * sizeof(nk_u32_t) + 15) / 16 * 16;
+    }
+
+    static nk_status_t pack_size(nk_size_t key_value_head_count, nk_size_t depth, nk_size_t token_count,
+                                 nk_size_t segment_count, nk_size_t* bytes) noexcept {
+        *bytes = directory_bytes(segment_count) + 2 * key_value_head_count * token_count * depth * sizeof(nk_bf16_t);
+        return nk_success_k;
+    }
+
+    static nk_status_t pack(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,
+                            nk_u32_t const* key_lengths, nk_size_t segment_count, nk_bf16_t const* keys,
+                            nk_size_t key_stride, nk_bf16_t const* values, nk_size_t value_stride,
+                            void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                            nk_stream_t stream) noexcept {
+        if (stream) return nk_device_memory_mismatch_k;
+        nk_u32_t* const directory = static_cast<nk_u32_t*>(key_value_packed);
+        nk_u32_t* const lengths = directory + 3 + segment_count;
+        nk_size_t const tokens = key_offsets[segment_count], row_bytes = depth * sizeof(nk_bf16_t);
+        if (tasks_begin == 0) {
+            directory[0] = static_cast<nk_u32_t>(segment_count), directory[1] = static_cast<nk_u32_t>(tokens);
+            std::memcpy(directory + 2, key_offsets, (segment_count + 1) * sizeof(nk_u32_t));
+            for (nk_size_t segment = 0; segment != segment_count; ++segment)
+                lengths[segment] = key_lengths ? key_lengths[segment] : key_offsets[segment + 1] - key_offsets[segment];
+        }
+        nk_bf16_t* const rows = reinterpret_cast<nk_bf16_t*>(static_cast<nk_byte_t*>(key_value_packed) +
+                                                             directory_bytes(segment_count));
+        for (nk_size_t task = tasks_begin; task < tasks_end && task < segment_count * key_value_head_count; ++task) {
+            nk_size_t const segment = task / key_value_head_count, head = task % key_value_head_count;
+            nk_size_t const first = key_offsets[segment];
+            nk_size_t const length = key_lengths ? key_lengths[segment] : key_offsets[segment + 1] - first;
+            for (nk_size_t key = first; key != first + length; ++key) {
+                std::memcpy(rows + (head * tokens + key) * depth,
+                            reinterpret_cast<nk_byte_t const*>(keys) + key * key_stride + head * row_bytes, row_bytes);
+                std::memcpy(rows + ((key_value_head_count + head) * tokens + key) * depth,
+                            reinterpret_cast<nk_byte_t const*>(values) + key * value_stride + head * row_bytes,
+                            row_bytes);
+            }
+        }
+        return nk_success_k;
+    }
+
+    static nk_status_t attend(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                              nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                              nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+                              nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,
+                              nk_size_t output_stride, nk_f32_t* log_sum_exp, nk_size_t tasks_begin,
+                              nk_size_t tasks_end, void*, nk_size_t, nk_stream_t stream) noexcept {
+        if (stream) return nk_device_memory_mismatch_k;
+        if (keys_before != NUMKONG_SIZE_MAX || keys_after != NUMKONG_SIZE_MAX) return nk_unsupported_k;
+        nk_u32_t const* const directory = static_cast<nk_u32_t const*>(key_value_packed);
+        nk_size_t const segments = directory[0], tokens = directory[1];
+        nk_u32_t const* const key_offsets = directory + 2;
+        nk_u32_t const* const key_lengths = key_offsets + segments + 1;
+        if (!key_value_head_count || head_count % key_value_head_count || query_offsets[segments] != query_token_count)
+            return nk_unexpected_dimensions_k;
+        nk_bf16_t const* const rows = reinterpret_cast<nk_bf16_t const*>(
+            static_cast<nk_byte_t const*>(key_value_packed) + directory_bytes(segments));
+        nk_size_t const head_group = head_count / key_value_head_count;
+        nk_f32_t const scale2 = scale * std::numbers::log2e_v<nk_f32_t>;
+        nk_f32_t scores[panel_k];
+        nk_size_t segment = 0;
+        for (nk_size_t task = query_offsets[0] * head_count > tasks_begin ? query_offsets[0] * head_count : tasks_begin;
+             task < tasks_end && task < query_token_count * head_count; ++task) {
+            nk_size_t const token = task / head_count, head = task % head_count;
+            while (query_offsets[segment + 1] <= token) ++segment;
+            nk_size_t const key_value_head = head / head_group, key_count = key_lengths[segment];
+            nk_bf16_t const* const query = reinterpret_cast<nk_bf16_t const*>(
+                                               reinterpret_cast<nk_byte_t const*>(queries) + token * query_stride) +
+                                           head * depth;
+            nk_bf16_t const* const key_rows = rows + (key_value_head * tokens + key_offsets[segment]) * depth;
+            nk_bf16_t const* const value_rows = key_rows + key_value_head_count * tokens * depth;
+            nk_f32_t* const row = reinterpret_cast<nk_f32_t*>(reinterpret_cast<nk_byte_t*>(output) +
+                                                              token * output_stride) +
+                                  head * depth;
+            for (nk_size_t channel = 0; channel != depth; ++channel) row[channel] = 0;
+            nk_f32_t max2 = std::numeric_limits<nk_f32_t>::lowest(), sum = 0;
+            for (nk_size_t panel_begin = 0; panel_begin < key_count; panel_begin += panel_k) {
+                nk_size_t const panel = key_count - panel_begin < panel_k ? key_count - panel_begin : panel_k;
+                nk_f32_t panel_max2 = max2;
+                if (nk_status_t const scored = score_panel(query, key_rows + panel_begin * depth, panel, depth, scale2,
+                                                           scores, panel_max2);
+                    scored != nk_success_k)
+                    return scored;
+                nk_f32_t const correction = std::exp2(max2 - panel_max2);
+                max2 = panel_max2, sum *= correction;
+                for (nk_size_t channel = 0; channel != depth; ++channel) row[channel] *= correction;
+                for (nk_size_t position = 0; position != panel; ++position) {
+                    nk_f32_t const weight = std::exp2(scores[position] - max2);
+                    sum += weight;
+                    add_value(row, value_rows + (panel_begin + position) * depth, weight, depth);
+                }
+            }
+            nk_f32_t const inverse_sum = sum > 0 ? 1 / sum : 0;
+            for (nk_size_t channel = 0; channel != depth; ++channel) row[channel] *= inverse_sum;
+            if (log_sum_exp)
+                log_sum_exp[task] = sum > 0 ? max2 * std::numbers::ln2_v<nk_f32_t> + std::log(sum)
+                                            : -std::numeric_limits<nk_f32_t>::infinity();
+        }
+        return nk_success_k;
+    }
+};
+
+#if NUMKONG_TARGET_V128
+
+/** WebAssembly's fixed-width SIMD BFloat16 attention, as NumKong's needs relaxed SIMD. */
+using bf16_v128_attention_kit_t = composed_bf16_attention<nk_cap_v128_k, nk_dot_bf16_v128>;
+#else
+struct bf16_v128_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_v128_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_V128
+
+#if NUMKONG_TARGET_POWERVSX
+
+/** IBM POWER's VSX BFloat16 attention, which NumKong has no kernel for. */
+using bf16_powervsx_attention_kit_t = composed_bf16_attention<nk_cap_powervsx_k, nk_dot_bf16_powervsx>;
+#else
+struct bf16_powervsx_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powervsx_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_POWERVSX
+
+/** The attention kit for one scalar and one capability ceiling; a capability without attention over
+ *  the scalar falls to an older rung, and a hardware mask with none to @ref missing_kit_t . */
+template <typename scalar_type_, nk_capability_t caps_>
+struct attention_ladder;
+
 template <nk_capability_t caps_>
-struct attention_ladder {
-    using kit_t = typename highest_kit<caps_, serial_attention_kit_t, sapphireamx_attention_kit_t,
-                                       genoa_attention_kit_t, skylake_attention_kit_t, haswell_attention_kit_t,
-                                       sme_attention_kit_t, neonbfdot_attention_kit_t, neon_attention_kit_t,
-                                       rvv_attention_kit_t, v128relaxed_attention_kit_t>::type;
+struct attention_ladder<nk_bf16_t, caps_> {
+    using kit_t =
+        typename highest_kit<caps_, serial_floor<caps_, bf16_serial_attention_kit_t>, bf16_sapphireamx_attention_kit_t,
+                             bf16_genoa_attention_kit_t, bf16_skylake_attention_kit_t, bf16_haswell_attention_kit_t,
+                             bf16_sme_attention_kit_t, bf16_neonbfdot_attention_kit_t, bf16_neon_attention_kit_t,
+                             bf16_rvv_attention_kit_t, bf16_powervsx_attention_kit_t, bf16_v128relaxed_attention_kit_t,
+                             bf16_v128_attention_kit_t>::type;
+};
+
+template <nk_capability_t caps_>
+struct attention_ladder<nk_e4m3_t, caps_> {
+    using kit_t =
+        typename highest_kit<caps_, serial_floor<caps_, e4m3_serial_attention_kit_t>, e4m3_sapphireamx_attention_kit_t,
+                             e4m3_genoa_attention_kit_t, e4m3_skylake_attention_kit_t, e4m3_haswell_attention_kit_t,
+                             e4m3_sme_attention_kit_t, e4m3_neonfhm_attention_kit_t, e4m3_neon_attention_kit_t,
+                             e4m3_rvv_attention_kit_t, e4m3_v128relaxed_attention_kit_t>::type;
 };
 
 #pragma endregion Attention

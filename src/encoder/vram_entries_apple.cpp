@@ -574,14 +574,14 @@ template <typename arguments_type_, std::size_t count_>
     return call.submit({window ? divide_round_up(window, simdgroups_k) : 1}, {simdgroups_k * 32});
 }
 
-/** The products of one Apple capability over NumKong's tiles: @p source_ 's library, its threads
- *  per tile, and the padding its packs take for BFloat16 and E4M3 rows. */
-template <typename kit_type_>
+/** The products of one Apple capability over NumKong's tiles: its library, its threads per tile,
+ *  and the padding its packs take for BFloat16 and E4M3 rows. */
+template <nk_capability_t capability_>
 struct metal_products_launches;
 
 #if NUMKONG_TARGET_METAL
 template <>
-struct metal_products_launches<metal_products_kit_t> {
+struct metal_products_launches<nk_cap_metal_k> {
     static constexpr char const* source_k = metal_source_k;
     static constexpr std::size_t threads_k = 256, bf16_width_k = 16, e4m3_width_k = 16;
     static constexpr char const* bf16_kernel_k = "nk_dots_bf16_metal_kernel_";
@@ -590,7 +590,7 @@ struct metal_products_launches<metal_products_kit_t> {
 #endif
 #if NUMKONG_TARGET_APPLE9
 template <>
-struct metal_products_launches<apple9_products_kit_t> {
+struct metal_products_launches<nk_cap_apple9_k> {
     static constexpr char const* source_k = apple9_source_k;
     static constexpr std::size_t threads_k = 128, bf16_width_k = 16, e4m3_width_k = 16;
     static constexpr char const* bf16_kernel_k = "nk_dots_bf16_apple9_kernel_";
@@ -599,7 +599,7 @@ struct metal_products_launches<apple9_products_kit_t> {
 #endif
 #if NUMKONG_TARGET_APPLE10
 template <>
-struct metal_products_launches<apple10_products_kit_t> {
+struct metal_products_launches<nk_cap_apple10_k> {
     static constexpr char const* source_k = apple10_source_k;
     static constexpr std::size_t threads_k = 128, bf16_width_k = 32, e4m3_width_k = 64;
     static constexpr char const* bf16_kernel_k = "nk_dots_bf16_apple10_kernel_";
@@ -613,12 +613,10 @@ template <typename kit_type_, typename value_type_>
                                            std::size_t rows, // vendor-boundary: NumKong's C signature
                                            std::size_t columns, std::size_t depth, std::size_t a_stride,
                                            std::size_t c_stride, nk_stream_t stream) noexcept {
-    using launches_t = metal_products_launches<kit_type_>;
+    using launches_t = metal_products_launches<kit_type_::capability_k>;
     constexpr bool bf16_k = sizeof(value_type_) == sizeof(nk_bf16_t);
     nk_size_t bytes = 0;
-    nk_status_t const sized = bf16_k ? kit_type_::pack_size_bf16(columns, depth, &bytes)
-                                     : kit_type_::pack_size_e4m3(columns, depth, &bytes);
-    if (sized != nk_success_k) return sized;
+    if (nk_status_t const sized = kit_type_::pack_size(columns, depth, &bytes); sized != nk_success_k) return sized;
     if (reinterpret_cast<std::size_t>(packed) & 15) return nk_misaligned_k;
     std::size_t const row_bytes = padded_values_(depth, bf16_k ? launches_t::bf16_width_k : launches_t::e4m3_width_k,
                                                  sizeof(value_type_)) *
@@ -636,7 +634,7 @@ template <typename kit_type_, typename value_type_>
                                        std::size_t b_stride, void* packed,
                                        std::size_t columns_begin, // vendor-boundary: NumKong's C signature
                                        std::size_t columns_end, nk_stream_t stream) noexcept {
-    using launches_t = metal_products_launches<kit_type_>;
+    using launches_t = metal_products_launches<kit_type_::capability_k>;
     constexpr bool bf16_k = sizeof(value_type_) == sizeof(nk_bf16_t);
     return cross_pack_(bf16_k ? "nk_dots_pack_bf16_metal_kernel_" : "nk_dots_pack_e4m3_metal_kernel_", b, columns,
                        depth, b_stride, packed, columns_begin, columns_end,
@@ -652,67 +650,151 @@ template <typename kit_type_>
                                             std::size_t stride, f32_t* result,
                                             std::size_t result_stride, // vendor-boundary: NumKong's C signature
                                             std::size_t rows_begin, std::size_t rows_end, nk_stream_t stream) noexcept {
-    using launches_t = metal_products_launches<kit_type_>;
+    using launches_t = metal_products_launches<kit_type_::capability_k>;
     return cross_(launches_t::source_k, launches_t::threads_k, launches_t::bf16_kernel_k, vectors, vectors, 0, result,
                   rows_begin, lesser_(rows_end, count), count, depth, depth * sizeof(nk_bf16_t), stride, stride,
                   result_stride, 1, stream);
 }
 
-/** Defines the products kit @p kit_ through the launches above. */
-#define uform_define_metal_products_(kit_)                                                                          \
-    nk_status_t ue::kit_::pack_bf16(                                                                                \
-        nk_bf16_t const* b, nk_size_t columns, nk_size_t depth, /* vendor-boundary: NumKong's C signature */        \
-        nk_size_t b_stride,                                     /* vendor-boundary: NumKong's C signature */        \
-        void* b_packed, nk_size_t columns_begin, nk_size_t columns_end, nk_stream_t stream) {                       \
-        return pack_<kit_>(b, columns, depth, b_stride, b_packed, columns_begin, columns_end, stream);              \
-    }                                                                                                               \
-    nk_status_t ue::kit_::multiply_bf16(nk_bf16_t const* a, void const* b_packed, nk_f32_t* c,                      \
-                                        nk_size_t rows, /* vendor-boundary: NumKong's C signature */                \
-                                        nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride, \
-                                        void*, nk_size_t, nk_stream_t stream) {                                     \
-        return multiply_<kit_>(a, b_packed, c, rows, columns, depth, a_stride, c_stride, stream);                   \
-    }                                                                                                               \
-    nk_status_t ue::kit_::symmetric_bf16(                                                                           \
-        nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth, nk_size_t stride, nk_f32_t* result,      \
-        nk_size_t result_stride, nk_size_t rows_begin, nk_size_t rows_end, void*, nk_size_t, nk_stream_t stream) {  \
-        return symmetric_<kit_>(vectors, vector_count, depth, stride, result, result_stride, rows_begin, rows_end,  \
-                                stream);                                                                            \
-    }                                                                                                               \
-    nk_status_t ue::kit_::pack_e4m3(                                                                                \
-        nk_e4m3_t const* b, nk_size_t columns, nk_size_t depth, /* vendor-boundary: NumKong's C signature */        \
-        nk_size_t b_stride,                                     /* vendor-boundary: NumKong's C signature */        \
-        void* b_packed, nk_size_t columns_begin, nk_size_t columns_end, nk_stream_t stream) {                       \
-        return pack_<kit_>(b, columns, depth, b_stride, b_packed, columns_begin, columns_end, stream);              \
-    }                                                                                                               \
-    nk_status_t ue::kit_::multiply_e4m3(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c,                      \
-                                        nk_size_t rows, /* vendor-boundary: NumKong's C signature */                \
-                                        nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride, \
-                                        void*, nk_size_t, nk_stream_t stream) {                                     \
-        return multiply_<kit_>(a, b_packed, c, rows, columns, depth, a_stride, c_stride, stream);                   \
-    }
-
 #if NUMKONG_TARGET_METAL
-uform_define_metal_products_(metal_products_kit_t)
-#endif
+nk_status_t ue::bf16_metal_products_kit_t::pack(nk_bf16_t const* b, nk_size_t columns,
+                                                nk_size_t depth,    /* vendor-boundary: NumKong's C signature */
+                                                nk_size_t b_stride, /* vendor-boundary: NumKong's C signature */
+                                                void* b_packed, nk_size_t columns_begin, nk_size_t columns_end,
+                                                nk_stream_t stream) noexcept {
+    return pack_<bf16_metal_products_kit_t>(b, columns, depth, b_stride, b_packed, columns_begin, columns_end, stream);
+}
+
+nk_status_t ue::bf16_metal_products_kit_t::multiply(nk_bf16_t const* a, void const* b_packed, nk_f32_t* c,
+                                                    nk_size_t rows, /* vendor-boundary: NumKong's C signature */
+                                                    nk_size_t columns, nk_size_t depth, nk_size_t a_stride,
+                                                    nk_size_t c_stride, void*, nk_size_t, nk_stream_t stream) noexcept {
+    return multiply_<bf16_metal_products_kit_t>(a, b_packed, c, rows, columns, depth, a_stride, c_stride, stream);
+}
+
+nk_status_t ue::bf16_metal_products_kit_t::symmetric(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth,
+                                                     nk_size_t stride, nk_f32_t* result, nk_size_t result_stride,
+                                                     nk_size_t rows_begin, nk_size_t rows_end, void*, nk_size_t,
+                                                     nk_stream_t stream) noexcept {
+    return symmetric_<bf16_metal_products_kit_t>(vectors, vector_count, depth, stride, result, result_stride,
+                                                 rows_begin, rows_end, stream);
+}
+
+nk_status_t ue::e4m3_metal_products_kit_t::pack(nk_e4m3_t const* b, nk_size_t columns,
+                                                nk_size_t depth,    /* vendor-boundary: NumKong's C signature */
+                                                nk_size_t b_stride, /* vendor-boundary: NumKong's C signature */
+                                                void* b_packed, nk_size_t columns_begin, nk_size_t columns_end,
+                                                nk_stream_t stream) noexcept {
+    return pack_<e4m3_metal_products_kit_t>(b, columns, depth, b_stride, b_packed, columns_begin, columns_end, stream);
+}
+
+nk_status_t ue::e4m3_metal_products_kit_t::multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c,
+                                                    nk_size_t rows, /* vendor-boundary: NumKong's C signature */
+                                                    nk_size_t columns, nk_size_t depth, nk_size_t a_stride,
+                                                    nk_size_t c_stride, void*, nk_size_t, nk_stream_t stream) noexcept {
+    return multiply_<e4m3_metal_products_kit_t>(a, b_packed, c, rows, columns, depth, a_stride, c_stride, stream);
+}
+#endif // NUMKONG_TARGET_METAL
+
 #if NUMKONG_TARGET_APPLE9
-    uform_define_metal_products_(apple9_products_kit_t)
-#endif
+nk_status_t ue::bf16_apple9_products_kit_t::pack(nk_bf16_t const* b, nk_size_t columns,
+                                                 nk_size_t depth,    /* vendor-boundary: NumKong's C signature */
+                                                 nk_size_t b_stride, /* vendor-boundary: NumKong's C signature */
+                                                 void* b_packed, nk_size_t columns_begin, nk_size_t columns_end,
+                                                 nk_stream_t stream) noexcept {
+    return pack_<bf16_apple9_products_kit_t>(b, columns, depth, b_stride, b_packed, columns_begin, columns_end, stream);
+}
+
+nk_status_t ue::bf16_apple9_products_kit_t::multiply(nk_bf16_t const* a, void const* b_packed, nk_f32_t* c,
+                                                     nk_size_t rows, /* vendor-boundary: NumKong's C signature */
+                                                     nk_size_t columns, nk_size_t depth, nk_size_t a_stride,
+                                                     nk_size_t c_stride, void*, nk_size_t,
+                                                     nk_stream_t stream) noexcept {
+    return multiply_<bf16_apple9_products_kit_t>(a, b_packed, c, rows, columns, depth, a_stride, c_stride, stream);
+}
+
+nk_status_t ue::bf16_apple9_products_kit_t::symmetric(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth,
+                                                      nk_size_t stride, nk_f32_t* result, nk_size_t result_stride,
+                                                      nk_size_t rows_begin, nk_size_t rows_end, void*, nk_size_t,
+                                                      nk_stream_t stream) noexcept {
+    return symmetric_<bf16_apple9_products_kit_t>(vectors, vector_count, depth, stride, result, result_stride,
+                                                  rows_begin, rows_end, stream);
+}
+
+nk_status_t ue::e4m3_apple9_products_kit_t::pack(nk_e4m3_t const* b, nk_size_t columns,
+                                                 nk_size_t depth,    /* vendor-boundary: NumKong's C signature */
+                                                 nk_size_t b_stride, /* vendor-boundary: NumKong's C signature */
+                                                 void* b_packed, nk_size_t columns_begin, nk_size_t columns_end,
+                                                 nk_stream_t stream) noexcept {
+    return pack_<e4m3_apple9_products_kit_t>(b, columns, depth, b_stride, b_packed, columns_begin, columns_end, stream);
+}
+
+nk_status_t ue::e4m3_apple9_products_kit_t::multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c,
+                                                     nk_size_t rows, /* vendor-boundary: NumKong's C signature */
+                                                     nk_size_t columns, nk_size_t depth, nk_size_t a_stride,
+                                                     nk_size_t c_stride, void*, nk_size_t,
+                                                     nk_stream_t stream) noexcept {
+    return multiply_<e4m3_apple9_products_kit_t>(a, b_packed, c, rows, columns, depth, a_stride, c_stride, stream);
+}
+#endif // NUMKONG_TARGET_APPLE9
+
 #if NUMKONG_TARGET_APPLE10
-        uform_define_metal_products_(apple10_products_kit_t)
-#endif
+nk_status_t ue::bf16_apple10_products_kit_t::pack(nk_bf16_t const* b, nk_size_t columns,
+                                                  nk_size_t depth,    /* vendor-boundary: NumKong's C signature */
+                                                  nk_size_t b_stride, /* vendor-boundary: NumKong's C signature */
+                                                  void* b_packed, nk_size_t columns_begin, nk_size_t columns_end,
+                                                  nk_stream_t stream) noexcept {
+    return pack_<bf16_apple10_products_kit_t>(b, columns, depth, b_stride, b_packed, columns_begin, columns_end,
+                                              stream);
+}
+
+nk_status_t ue::bf16_apple10_products_kit_t::multiply(nk_bf16_t const* a, void const* b_packed, nk_f32_t* c,
+                                                      nk_size_t rows, /* vendor-boundary: NumKong's C signature */
+                                                      nk_size_t columns, nk_size_t depth, nk_size_t a_stride,
+                                                      nk_size_t c_stride, void*, nk_size_t,
+                                                      nk_stream_t stream) noexcept {
+    return multiply_<bf16_apple10_products_kit_t>(a, b_packed, c, rows, columns, depth, a_stride, c_stride, stream);
+}
+
+nk_status_t ue::bf16_apple10_products_kit_t::symmetric(nk_bf16_t const* vectors, nk_size_t vector_count,
+                                                       nk_size_t depth, nk_size_t stride, nk_f32_t* result,
+                                                       nk_size_t result_stride, nk_size_t rows_begin,
+                                                       nk_size_t rows_end, void*, nk_size_t,
+                                                       nk_stream_t stream) noexcept {
+    return symmetric_<bf16_apple10_products_kit_t>(vectors, vector_count, depth, stride, result, result_stride,
+                                                   rows_begin, rows_end, stream);
+}
+
+nk_status_t ue::e4m3_apple10_products_kit_t::pack(nk_e4m3_t const* b, nk_size_t columns,
+                                                  nk_size_t depth,    /* vendor-boundary: NumKong's C signature */
+                                                  nk_size_t b_stride, /* vendor-boundary: NumKong's C signature */
+                                                  void* b_packed, nk_size_t columns_begin, nk_size_t columns_end,
+                                                  nk_stream_t stream) noexcept {
+    return pack_<e4m3_apple10_products_kit_t>(b, columns, depth, b_stride, b_packed, columns_begin, columns_end,
+                                              stream);
+}
+
+nk_status_t ue::e4m3_apple10_products_kit_t::multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c,
+                                                      nk_size_t rows, /* vendor-boundary: NumKong's C signature */
+                                                      nk_size_t columns, nk_size_t depth, nk_size_t a_stride,
+                                                      nk_size_t c_stride, void*, nk_size_t,
+                                                      nk_stream_t stream) noexcept {
+    return multiply_<e4m3_apple10_products_kit_t>(a, b_packed, c, rows, columns, depth, a_stride, c_stride, stream);
+}
+#endif // NUMKONG_TARGET_APPLE10
 
 #pragma endregion Products
 
 #pragma region Attention
 
-    /** The attention of one Apple capability over NumKong's passes: its library and the kernels of
-     *  its forward and backward passes, the backward's tile and threads. */
-    template <typename kit_type_>
-    struct metal_attention_launches;
+/** The attention of one Apple capability over NumKong's passes: its library and the kernels of
+ *  its forward and backward passes, the backward's tile and threads. */
+template <nk_capability_t capability_>
+struct metal_attention_launches;
 
 #if NUMKONG_TARGET_METAL
 template <>
-struct metal_attention_launches<metal_attention_kit_t> {
+struct metal_attention_launches<nk_cap_metal_k> {
     static constexpr char const* source_k = metal_source_k;
     static constexpr std::size_t backward_tile_k = 8, backward_threads_k = 256;
     static constexpr char const* bf16_kernel_k = "nk_attention_packed_bf16_metal_kernel_";
@@ -723,7 +805,7 @@ struct metal_attention_launches<metal_attention_kit_t> {
 #endif
 #if NUMKONG_TARGET_APPLE9
 template <>
-struct metal_attention_launches<apple9_attention_kit_t> {
+struct metal_attention_launches<nk_cap_apple9_k> {
     static constexpr char const* source_k = apple9_source_k;
     static constexpr std::size_t backward_tile_k = 32, backward_threads_k = 128;
     static constexpr char const* bf16_kernel_k = "nk_attention_packed_bf16_apple9_kernel_";
@@ -734,7 +816,7 @@ struct metal_attention_launches<apple9_attention_kit_t> {
 #endif
 #if NUMKONG_TARGET_APPLE10
 template <>
-struct metal_attention_launches<apple10_attention_kit_t> {
+struct metal_attention_launches<nk_cap_apple10_k> {
     static constexpr char const* source_k = apple10_source_k;
     static constexpr std::size_t backward_tile_k = 32, backward_threads_k = 128;
     static constexpr char const* bf16_kernel_k = "nk_attention_packed_bf16_apple10_kernel_";
@@ -818,7 +900,7 @@ template <typename kit_type_>
                                          f32_t* output, std::size_t output_stride, f32_t* log_sum_exp,
                                          std::size_t tasks_begin, std::size_t tasks_end, void* workspace,
                                          std::size_t workspace_bytes, nk_stream_t stream) noexcept {
-    using launches_t = metal_attention_launches<kit_type_>;
+    using launches_t = metal_attention_launches<kit_type_::capability_k>;
     if ((reinterpret_cast<std::size_t>(packed) & 15) ||
         ((reinterpret_cast<std::size_t>(queries) | query_stride) & (element_bytes - 1)) ||
         ((reinterpret_cast<std::size_t>(output) | output_stride | reinterpret_cast<std::size_t>(log_sum_exp) |
@@ -886,7 +968,7 @@ template <typename kit_type_>
     f32_t* key_gradient,               // vendor-boundary: NumKong's C signature
     f32_t* value_gradient, std::size_t key_value_gradient_stride, std::size_t tasks_begin, std::size_t tasks_end,
     nk_stream_t stream) noexcept {
-    using launches_t = metal_attention_launches<kit_type_>;
+    using launches_t = metal_attention_launches<kit_type_::capability_k>;
     constexpr std::size_t element_bytes_k = sizeof(nk_bf16_t);
     if ((reinterpret_cast<std::size_t>(packed) & 15) ||
         ((reinterpret_cast<std::size_t>(queries) | query_stride) & (element_bytes_k - 1)) ||
@@ -946,84 +1028,236 @@ template <typename kit_type_>
                        {launches_t::backward_threads_k});
 }
 
-/** Defines the attention kit @p kit_ through the launches above. */
-#define uform_define_metal_attention_(kit_)                                                                            \
-    nk_status_t ue::kit_::pack_bf16(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,      \
-                                    nk_u32_t const* key_lengths, nk_size_t segment_count, nk_bf16_t const* keys,       \
-                                    nk_size_t key_stride,    /* vendor-boundary: NumKong's C signature */              \
-                                    nk_bf16_t const* values, /* vendor-boundary: NumKong's C signature */              \
-                                    nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */              \
-                                    void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,                \
-                                    nk_stream_t stream) {                                                              \
-        return attention_pack_(capability_k, sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths, \
-                               segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,   \
-                               tasks_end, stream);                                                                     \
-    }                                                                                                                  \
-    nk_status_t ue::kit_::attend_bf16(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,           \
-                                      nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,      \
-                                      nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,           \
-                                      nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,          \
-                                      nk_size_t output_stride, nk_f32_t* log_sum_exp,                                  \
-                                      nk_size_t tasks_begin, /* vendor-boundary: NumKong's C signature */              \
-                                      nk_size_t tasks_end,   /* vendor-boundary: NumKong's C signature */              \
-                                      void* workspace,       /* vendor-boundary: NumKong's C signature */              \
-                                      nk_size_t workspace_bytes, nk_stream_t stream) {                                 \
-        return attend_<kit_>(sizeof(nk_bf16_t), metal_attention_launches<kit_>::bf16_kernel_k,                         \
-                             "nk_attention_split_bf16_metal_kernel_", "nk_attention_merge_bf16_metal_kernel_",         \
-                             head_count, key_value_head_count, depth, query_offsets, query_token_count, scale,         \
-                             keys_before, keys_after, queries, query_stride, key_value_packed, output, output_stride,  \
-                             log_sum_exp, tasks_begin, tasks_end, workspace, workspace_bytes, stream);                 \
-    }                                                                                                                  \
-    nk_status_t ue::kit_::attend_gradients_bf16(                                                                       \
-        nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* query_offsets,          \
-        nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after,                      \
-        nk_bf16_t const* queries, nk_size_t query_stride, void const* key_value_packed, nk_f32_t const* output,        \
-        nk_f32_t const* output_gradient, nk_size_t output_stride, nk_f32_t const* log_sum_exp,                         \
-        nk_f32_t* query_gradient, nk_size_t query_gradient_stride, nk_f32_t* key_gradient, nk_f32_t* value_gradient,   \
-        nk_size_t key_value_gradient_stride, nk_size_t tasks_begin, nk_size_t tasks_end, void*, nk_size_t,             \
-        nk_stream_t stream) {                                                                                          \
-        return attend_gradients_<kit_>(head_count, key_value_head_count, depth, query_offsets, query_token_count,      \
-                                       scale, keys_before, keys_after, queries, query_stride, key_value_packed,        \
-                                       output, output_gradient, output_stride, log_sum_exp, query_gradient,            \
-                                       query_gradient_stride, key_gradient, value_gradient, key_value_gradient_stride, \
-                                       tasks_begin, tasks_end, stream);                                                \
-    }                                                                                                                  \
-    nk_status_t ue::kit_::pack_e4m3(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,      \
-                                    nk_u32_t const* key_lengths, nk_size_t segment_count, nk_e4m3_t const* keys,       \
-                                    nk_size_t key_stride,    /* vendor-boundary: NumKong's C signature */              \
-                                    nk_e4m3_t const* values, /* vendor-boundary: NumKong's C signature */              \
-                                    nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */              \
-                                    void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,                \
-                                    nk_stream_t stream) {                                                              \
-        return attention_pack_(capability_k, sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths, \
-                               segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,   \
-                               tasks_end, stream);                                                                     \
-    }                                                                                                                  \
-    nk_status_t ue::kit_::attend_e4m3(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,           \
-                                      nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,      \
-                                      nk_size_t keys_before, nk_size_t keys_after, nk_e4m3_t const* queries,           \
-                                      nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,          \
-                                      nk_size_t output_stride, nk_f32_t* log_sum_exp,                                  \
-                                      nk_size_t tasks_begin, /* vendor-boundary: NumKong's C signature */              \
-                                      nk_size_t tasks_end,   /* vendor-boundary: NumKong's C signature */              \
-                                      void* workspace,       /* vendor-boundary: NumKong's C signature */              \
-                                      nk_size_t workspace_bytes, nk_stream_t stream) {                                 \
-        return attend_<kit_>(sizeof(nk_e4m3_t), metal_attention_launches<kit_>::e4m3_kernel_k,                         \
-                             "nk_attention_split_e4m3_metal_kernel_", "nk_attention_merge_e4m3_metal_kernel_",         \
-                             head_count, key_value_head_count, depth, query_offsets, query_token_count, scale,         \
-                             keys_before, keys_after, queries, query_stride, key_value_packed, output, output_stride,  \
-                             log_sum_exp, tasks_begin, tasks_end, workspace, workspace_bytes, stream);                 \
-    }
-
 #if NUMKONG_TARGET_METAL
-uform_define_metal_attention_(metal_attention_kit_t)
-#endif
+nk_status_t ue::bf16_metal_attention_kit_t::pack(nk_size_t key_value_head_count, nk_size_t depth,
+                                                 nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
+                                                 nk_size_t segment_count, nk_bf16_t const* keys,
+                                                 nk_size_t key_stride,    /* vendor-boundary: NumKong's C signature */
+                                                 nk_bf16_t const* values, /* vendor-boundary: NumKong's C signature */
+                                                 nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
+                                                 void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                                                 nk_stream_t stream) noexcept {
+    return attention_pack_(capability_k, sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths,
+                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
+                           tasks_end, stream);
+}
+
+nk_status_t ue::bf16_metal_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
+                                                   nk_size_t depth, nk_u32_t const* query_offsets,
+                                                   nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before,
+                                                   nk_size_t keys_after, nk_bf16_t const* queries,
+                                                   nk_size_t query_stride, void const* key_value_packed,
+                                                   nk_f32_t* output, nk_size_t output_stride, nk_f32_t* log_sum_exp,
+                                                   nk_size_t tasks_begin, /* vendor-boundary: NumKong's C signature */
+                                                   nk_size_t tasks_end,   /* vendor-boundary: NumKong's C signature */
+                                                   void* workspace,       /* vendor-boundary: NumKong's C signature */
+                                                   nk_size_t workspace_bytes, nk_stream_t stream) noexcept {
+    return attend_<bf16_metal_attention_kit_t>(
+        sizeof(nk_bf16_t), metal_attention_launches<bf16_metal_attention_kit_t::capability_k>::bf16_kernel_k,
+        "nk_attention_split_bf16_metal_kernel_", "nk_attention_merge_bf16_metal_kernel_", head_count,
+        key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after, queries,
+        query_stride, key_value_packed, output, output_stride, log_sum_exp, tasks_begin, tasks_end, workspace,
+        workspace_bytes, stream);
+}
+
+nk_status_t ue::bf16_metal_attention_kit_t::attend_gradients(
+    nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* query_offsets,
+    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+    nk_size_t query_stride, void const* key_value_packed, nk_f32_t const* output, nk_f32_t const* output_gradient,
+    nk_size_t output_stride, nk_f32_t const* log_sum_exp, nk_f32_t* query_gradient, nk_size_t query_gradient_stride,
+    nk_f32_t* key_gradient, nk_f32_t* value_gradient, nk_size_t key_value_gradient_stride, nk_size_t tasks_begin,
+    nk_size_t tasks_end, void*, nk_size_t, nk_stream_t stream) noexcept {
+    return attend_gradients_<bf16_metal_attention_kit_t>(
+        head_count, key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after,
+        queries, query_stride, key_value_packed, output, output_gradient, output_stride, log_sum_exp, query_gradient,
+        query_gradient_stride, key_gradient, value_gradient, key_value_gradient_stride, tasks_begin, tasks_end, stream);
+}
+
+nk_status_t ue::e4m3_metal_attention_kit_t::pack(nk_size_t key_value_head_count, nk_size_t depth,
+                                                 nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
+                                                 nk_size_t segment_count, nk_e4m3_t const* keys,
+                                                 nk_size_t key_stride,    /* vendor-boundary: NumKong's C signature */
+                                                 nk_e4m3_t const* values, /* vendor-boundary: NumKong's C signature */
+                                                 nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
+                                                 void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                                                 nk_stream_t stream) noexcept {
+    return attention_pack_(capability_k, sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths,
+                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
+                           tasks_end, stream);
+}
+
+nk_status_t ue::e4m3_metal_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
+                                                   nk_size_t depth, nk_u32_t const* query_offsets,
+                                                   nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before,
+                                                   nk_size_t keys_after, nk_e4m3_t const* queries,
+                                                   nk_size_t query_stride, void const* key_value_packed,
+                                                   nk_f32_t* output, nk_size_t output_stride, nk_f32_t* log_sum_exp,
+                                                   nk_size_t tasks_begin, /* vendor-boundary: NumKong's C signature */
+                                                   nk_size_t tasks_end,   /* vendor-boundary: NumKong's C signature */
+                                                   void* workspace,       /* vendor-boundary: NumKong's C signature */
+                                                   nk_size_t workspace_bytes, nk_stream_t stream) noexcept {
+    return attend_<e4m3_metal_attention_kit_t>(
+        sizeof(nk_e4m3_t), metal_attention_launches<e4m3_metal_attention_kit_t::capability_k>::e4m3_kernel_k,
+        "nk_attention_split_e4m3_metal_kernel_", "nk_attention_merge_e4m3_metal_kernel_", head_count,
+        key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after, queries,
+        query_stride, key_value_packed, output, output_stride, log_sum_exp, tasks_begin, tasks_end, workspace,
+        workspace_bytes, stream);
+}
+#endif // NUMKONG_TARGET_METAL
+
 #if NUMKONG_TARGET_APPLE9
-    uform_define_metal_attention_(apple9_attention_kit_t)
-#endif
+nk_status_t ue::bf16_apple9_attention_kit_t::pack(nk_size_t key_value_head_count, nk_size_t depth,
+                                                  nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
+                                                  nk_size_t segment_count, nk_bf16_t const* keys,
+                                                  nk_size_t key_stride,    /* vendor-boundary: NumKong's C signature */
+                                                  nk_bf16_t const* values, /* vendor-boundary: NumKong's C signature */
+                                                  nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
+                                                  void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                                                  nk_stream_t stream) noexcept {
+    return attention_pack_(capability_k, sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths,
+                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
+                           tasks_end, stream);
+}
+
+nk_status_t ue::bf16_apple9_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
+                                                    nk_size_t depth, nk_u32_t const* query_offsets,
+                                                    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before,
+                                                    nk_size_t keys_after, nk_bf16_t const* queries,
+                                                    nk_size_t query_stride, void const* key_value_packed,
+                                                    nk_f32_t* output, nk_size_t output_stride, nk_f32_t* log_sum_exp,
+                                                    nk_size_t tasks_begin, /* vendor-boundary: NumKong's C signature */
+                                                    nk_size_t tasks_end,   /* vendor-boundary: NumKong's C signature */
+                                                    void* workspace,       /* vendor-boundary: NumKong's C signature */
+                                                    nk_size_t workspace_bytes, nk_stream_t stream) noexcept {
+    return attend_<bf16_apple9_attention_kit_t>(
+        sizeof(nk_bf16_t), metal_attention_launches<bf16_apple9_attention_kit_t::capability_k>::bf16_kernel_k,
+        "nk_attention_split_bf16_metal_kernel_", "nk_attention_merge_bf16_metal_kernel_", head_count,
+        key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after, queries,
+        query_stride, key_value_packed, output, output_stride, log_sum_exp, tasks_begin, tasks_end, workspace,
+        workspace_bytes, stream);
+}
+
+nk_status_t ue::bf16_apple9_attention_kit_t::attend_gradients(
+    nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* query_offsets,
+    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+    nk_size_t query_stride, void const* key_value_packed, nk_f32_t const* output, nk_f32_t const* output_gradient,
+    nk_size_t output_stride, nk_f32_t const* log_sum_exp, nk_f32_t* query_gradient, nk_size_t query_gradient_stride,
+    nk_f32_t* key_gradient, nk_f32_t* value_gradient, nk_size_t key_value_gradient_stride, nk_size_t tasks_begin,
+    nk_size_t tasks_end, void*, nk_size_t, nk_stream_t stream) noexcept {
+    return attend_gradients_<bf16_apple9_attention_kit_t>(
+        head_count, key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after,
+        queries, query_stride, key_value_packed, output, output_gradient, output_stride, log_sum_exp, query_gradient,
+        query_gradient_stride, key_gradient, value_gradient, key_value_gradient_stride, tasks_begin, tasks_end, stream);
+}
+
+nk_status_t ue::e4m3_apple9_attention_kit_t::pack(nk_size_t key_value_head_count, nk_size_t depth,
+                                                  nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
+                                                  nk_size_t segment_count, nk_e4m3_t const* keys,
+                                                  nk_size_t key_stride,    /* vendor-boundary: NumKong's C signature */
+                                                  nk_e4m3_t const* values, /* vendor-boundary: NumKong's C signature */
+                                                  nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
+                                                  void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                                                  nk_stream_t stream) noexcept {
+    return attention_pack_(capability_k, sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths,
+                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
+                           tasks_end, stream);
+}
+
+nk_status_t ue::e4m3_apple9_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
+                                                    nk_size_t depth, nk_u32_t const* query_offsets,
+                                                    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before,
+                                                    nk_size_t keys_after, nk_e4m3_t const* queries,
+                                                    nk_size_t query_stride, void const* key_value_packed,
+                                                    nk_f32_t* output, nk_size_t output_stride, nk_f32_t* log_sum_exp,
+                                                    nk_size_t tasks_begin, /* vendor-boundary: NumKong's C signature */
+                                                    nk_size_t tasks_end,   /* vendor-boundary: NumKong's C signature */
+                                                    void* workspace,       /* vendor-boundary: NumKong's C signature */
+                                                    nk_size_t workspace_bytes, nk_stream_t stream) noexcept {
+    return attend_<e4m3_apple9_attention_kit_t>(
+        sizeof(nk_e4m3_t), metal_attention_launches<e4m3_apple9_attention_kit_t::capability_k>::e4m3_kernel_k,
+        "nk_attention_split_e4m3_metal_kernel_", "nk_attention_merge_e4m3_metal_kernel_", head_count,
+        key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after, queries,
+        query_stride, key_value_packed, output, output_stride, log_sum_exp, tasks_begin, tasks_end, workspace,
+        workspace_bytes, stream);
+}
+#endif // NUMKONG_TARGET_APPLE9
+
 #if NUMKONG_TARGET_APPLE10
-        uform_define_metal_attention_(apple10_attention_kit_t)
-#endif
+nk_status_t ue::bf16_apple10_attention_kit_t::pack(nk_size_t key_value_head_count, nk_size_t depth,
+                                                   nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
+                                                   nk_size_t segment_count, nk_bf16_t const* keys,
+                                                   nk_size_t key_stride,    /* vendor-boundary: NumKong's C signature */
+                                                   nk_bf16_t const* values, /* vendor-boundary: NumKong's C signature */
+                                                   nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
+                                                   void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                                                   nk_stream_t stream) noexcept {
+    return attention_pack_(capability_k, sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths,
+                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
+                           tasks_end, stream);
+}
+
+nk_status_t ue::bf16_apple10_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
+                                                     nk_size_t depth, nk_u32_t const* query_offsets,
+                                                     nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before,
+                                                     nk_size_t keys_after, nk_bf16_t const* queries,
+                                                     nk_size_t query_stride, void const* key_value_packed,
+                                                     nk_f32_t* output, nk_size_t output_stride, nk_f32_t* log_sum_exp,
+                                                     nk_size_t tasks_begin, /* vendor-boundary: NumKong's C signature */
+                                                     nk_size_t tasks_end,   /* vendor-boundary: NumKong's C signature */
+                                                     void* workspace,       /* vendor-boundary: NumKong's C signature */
+                                                     nk_size_t workspace_bytes, nk_stream_t stream) noexcept {
+    return attend_<bf16_apple10_attention_kit_t>(
+        sizeof(nk_bf16_t), metal_attention_launches<bf16_apple10_attention_kit_t::capability_k>::bf16_kernel_k,
+        "nk_attention_split_bf16_metal_kernel_", "nk_attention_merge_bf16_metal_kernel_", head_count,
+        key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after, queries,
+        query_stride, key_value_packed, output, output_stride, log_sum_exp, tasks_begin, tasks_end, workspace,
+        workspace_bytes, stream);
+}
+
+nk_status_t ue::bf16_apple10_attention_kit_t::attend_gradients(
+    nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* query_offsets,
+    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+    nk_size_t query_stride, void const* key_value_packed, nk_f32_t const* output, nk_f32_t const* output_gradient,
+    nk_size_t output_stride, nk_f32_t const* log_sum_exp, nk_f32_t* query_gradient, nk_size_t query_gradient_stride,
+    nk_f32_t* key_gradient, nk_f32_t* value_gradient, nk_size_t key_value_gradient_stride, nk_size_t tasks_begin,
+    nk_size_t tasks_end, void*, nk_size_t, nk_stream_t stream) noexcept {
+    return attend_gradients_<bf16_apple10_attention_kit_t>(
+        head_count, key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after,
+        queries, query_stride, key_value_packed, output, output_gradient, output_stride, log_sum_exp, query_gradient,
+        query_gradient_stride, key_gradient, value_gradient, key_value_gradient_stride, tasks_begin, tasks_end, stream);
+}
+
+nk_status_t ue::e4m3_apple10_attention_kit_t::pack(nk_size_t key_value_head_count, nk_size_t depth,
+                                                   nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
+                                                   nk_size_t segment_count, nk_e4m3_t const* keys,
+                                                   nk_size_t key_stride,    /* vendor-boundary: NumKong's C signature */
+                                                   nk_e4m3_t const* values, /* vendor-boundary: NumKong's C signature */
+                                                   nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
+                                                   void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                                                   nk_stream_t stream) noexcept {
+    return attention_pack_(capability_k, sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths,
+                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
+                           tasks_end, stream);
+}
+
+nk_status_t ue::e4m3_apple10_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
+                                                     nk_size_t depth, nk_u32_t const* query_offsets,
+                                                     nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before,
+                                                     nk_size_t keys_after, nk_e4m3_t const* queries,
+                                                     nk_size_t query_stride, void const* key_value_packed,
+                                                     nk_f32_t* output, nk_size_t output_stride, nk_f32_t* log_sum_exp,
+                                                     nk_size_t tasks_begin, /* vendor-boundary: NumKong's C signature */
+                                                     nk_size_t tasks_end,   /* vendor-boundary: NumKong's C signature */
+                                                     void* workspace,       /* vendor-boundary: NumKong's C signature */
+                                                     nk_size_t workspace_bytes, nk_stream_t stream) noexcept {
+    return attend_<e4m3_apple10_attention_kit_t>(
+        sizeof(nk_e4m3_t), metal_attention_launches<e4m3_apple10_attention_kit_t::capability_k>::e4m3_kernel_k,
+        "nk_attention_split_e4m3_metal_kernel_", "nk_attention_merge_e4m3_metal_kernel_", head_count,
+        key_value_head_count, depth, query_offsets, query_token_count, scale, keys_before, keys_after, queries,
+        query_stride, key_value_packed, output, output_stride, log_sum_exp, tasks_begin, tasks_end, workspace,
+        workspace_bytes, stream);
+}
+#endif // NUMKONG_TARGET_APPLE10
 
 #pragma endregion Attention
 
@@ -1031,8 +1265,8 @@ uform_define_metal_attention_(metal_attention_kit_t)
 
 #if NUMKONG_TARGET_METAL
 
-    /** Threads of every element-wise threadgroup, and the most an RMSNorm one takes. */
-    static constexpr std::size_t elementwise_threads_k = 256;
+/** Threads of every element-wise threadgroup, and the most an RMSNorm one takes. */
+static constexpr std::size_t elementwise_threads_k = 256;
 
 /** Encodes SwiGLU of @p value_bytes values, one thread per 16-byte chunk of a row, through the
  *  gated kernel, or the ungated one when @p up is null. */

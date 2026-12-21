@@ -823,26 +823,7 @@ UFORM_EXPORT uform_status_t uform_status_from_name(uform_bytes_view_t name, ufor
         uform_status_name, status);
 }
 
-UFORM_EXPORT char const* uform_scalar_name(uform_scalar_t scalar) {
-    switch (util::stored_enum_value(scalar)) {
-    case uform_scalar_unknown_k: return "unknown";
-    case uform_scalar_f64_k: return "f64";
-    case uform_scalar_f32_k: return "f32";
-    case uform_scalar_bf16_k: return "bf16";
-    case uform_scalar_f16_k: return "f16";
-    case uform_scalar_e5m2_k: return "e5m2";
-    case uform_scalar_e4m3_k: return "e4m3";
-    case uform_scalar_e3m2_k: return "e3m2";
-    case uform_scalar_e2m3_k: return "e2m3";
-    case uform_scalar_i8_k: return "i8";
-    case uform_scalar_i4x2_k: return "i4x2";
-    case uform_scalar_i32_k: return "i32";
-    case uform_scalar_u8_k: return "u8";
-    case uform_scalar_u4x2_k: return "u4x2";
-    case uform_scalar_u1x8_k: return "u1x8";
-    }
-    return "unrecognized";
-}
+UFORM_EXPORT char const* uform_scalar_name(uform_scalar_t scalar) { return scalar_name(scalar); }
 
 UFORM_EXPORT uform_status_t uform_scalar_from_name(uform_bytes_view_t name, uform_scalar_t* scalar) {
     return read_name<uform_scalar_t>(
@@ -865,31 +846,7 @@ UFORM_EXPORT uform_status_t uform_mood_from_name(uform_bytes_view_t name, uform_
     return read_name<uform_mood_t>(name, {uform_mood_parked_k, uform_mood_spinning_k}, uform_mood_name, mood);
 }
 
-UFORM_EXPORT char const* uform_cpu_class_name(uform_cpu_class_t cpu_class) {
-    switch (util::stored_enum_value(cpu_class)) {
-    case uform_cpu_class_unknown_k: return "unknown";
-    case uform_cpu_class_serial_k: return "serial";
-    case uform_cpu_class_intel_haswell_k: return "intel-haswell";
-    case uform_cpu_class_intel_sierra_k: return "intel-sierra";
-    case uform_cpu_class_intel_skylake_k: return "intel-skylake";
-    case uform_cpu_class_intel_icelake_k: return "intel-icelake";
-    case uform_cpu_class_amd_genoa_k: return "amd-genoa";
-    case uform_cpu_class_intel_sapphire_k: return "intel-sapphire";
-    case uform_cpu_class_intel_granite_k: return "intel-granite";
-    case uform_cpu_class_intel_diamond_k: return "intel-diamond";
-    case uform_cpu_class_aws_g2_k: return "aws-g2";
-    case uform_cpu_class_apple_m2_k: return "apple-m2";
-    case uform_cpu_class_apple_m4_k: return "apple-m4";
-    case uform_cpu_class_aws_g5_k: return "aws-g5";
-    case uform_cpu_class_nvidia_vera_k: return "nvidia-vera";
-    case uform_cpu_class_alibaba_c930_k: return "alibaba-c930";
-    case uform_cpu_class_ibm_power10_k: return "ibm-power10";
-    case uform_cpu_class_wasm32_v128_k: return "wasm32-v128";
-    case uform_cpu_class_wasm64_extended_k: return "wasm64-extended";
-    case uform_cpu_class_monoversioned_k: return "monoversioned";
-    }
-    return "unrecognized";
-}
+UFORM_EXPORT char const* uform_cpu_class_name(uform_cpu_class_t cpu_class) { return cpu_class_name(cpu_class); }
 
 UFORM_EXPORT uform_status_t uform_cpu_class_from_name(uform_bytes_view_t name, uform_cpu_class_t* cpu_class) {
     if (cpu_class && named(name, uform_cpu_class_name(uform_cpu_class_unknown_k)))

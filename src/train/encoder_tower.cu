@@ -677,8 +677,8 @@ util::expected<tower_pool_t> tower_pool_t::make(util::gpu_arena_t& arena, transf
     // Live tokens of all segments together never exceed the batch, however they split.
     std::size_t const tokens = fu::min_of<std::size_t>(block.max_tokens, segments * block.max_segment_tokens);
     nk_size_t packed_bytes = 0;
-    if (nk_status_t const status = numerics.attention_pack_size_bf16(heads, transformer_head_dim_k, tokens, segments,
-                                                                     &packed_bytes);
+    if (nk_status_t const status = numerics.of<util::bf16_block_precision_t>().attention_pack_size(
+            heads, transformer_head_dim_k, tokens, segments, &packed_bytes);
         status != nk_success_k)
         return result_t::fail(util::status_code_t::device_k, "pool pack sizing failed: {}", nk_status_name(status));
     st::basic_vector<util::u32_t> host;
@@ -713,16 +713,16 @@ util::expected_t tower_pool_t::forward(util::bf16r1_view_t query, util::bf16r2_v
     std::size_t const segments = pooled_.extent(0), hidden = pooled_.extent(1);
     std::size_t const heads = hidden / transformer_head_dim_k;
     nk_bf16_t const* const states_data = nk::as_values<nk_bf16_t>(nk::as_bytes(states)).data();
-    nk_status_t status = numerics_.attention_pack_bf16(
+    nk_status_t status = numerics_.of<util::bf16_block_precision_t>().attention_pack(
         heads, transformer_head_dim_k, segment_offsets.data(), segment_lengths.data(), segments, states_data,
         hidden * sizeof(util::bf16_t), states_data, hidden * sizeof(util::bf16_t), packed_.data(), 0, segments * heads,
         util::numkong_stream(stream));
     if (status == nk_success_k)
-        status = numerics_.attend_bf16(heads, heads, transformer_head_dim_k, query_offsets_.data(), segments,
-                                       transformer_attention_scale(), NUMKONG_SIZE_MAX, NUMKONG_SIZE_MAX,
-                                       nk::as_values<nk_bf16_t>(nk::as_bytes(query)).data(), 0, packed_.data(),
-                                       pooled_.data(), hidden * sizeof(util::f32_t), log_sum_exp_.data(), 0,
-                                       NUMKONG_SIZE_MAX, NUMKONG_NULL, 0, util::numkong_stream(stream));
+        status = numerics_.of<util::bf16_block_precision_t>().attend(
+            heads, heads, transformer_head_dim_k, query_offsets_.data(), segments, transformer_attention_scale(),
+            NUMKONG_SIZE_MAX, NUMKONG_SIZE_MAX, nk::as_values<nk_bf16_t>(nk::as_bytes(query)).data(), 0, packed_.data(),
+            pooled_.data(), hidden * sizeof(util::f32_t), log_sum_exp_.data(), 0, NUMKONG_SIZE_MAX, NUMKONG_NULL, 0,
+            util::numkong_stream(stream));
     if (status == nk_success_k)
         status = numerics_.cast(pooled_.data(), nk_f32_k, pooled.data(), nk_bf16_k, segments * hidden,
                                 util::numkong_stream(stream));
@@ -750,7 +750,7 @@ util::expected_t tower_pool_t::backward(util::bf16r1_view_t query, util::bf16r2_
     nk_status_t status = numerics_.cast(pooled_grad.data(), nk_bf16_k, pooled_grad_.data(), nk_f32_k, segments * hidden,
                                         util::numkong_stream(stream));
     if (status == nk_success_k)
-        status = numerics_.attend_gradients_bf16(
+        status = numerics_.of<util::bf16_block_precision_t>().attend_gradients(
             heads, heads, transformer_head_dim_k, query_offsets_.data(), segments, transformer_attention_scale(),
             NUMKONG_SIZE_MAX, NUMKONG_SIZE_MAX, nk::as_values<nk_bf16_t>(nk::as_bytes(query)).data(), 0, packed_.data(),
             pooled_.data(), pooled_grad_.data(), hidden * sizeof(util::f32_t), log_sum_exp_.data(),
@@ -1525,8 +1525,10 @@ util::expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(util
     if (st::failed(twin.blocks_.resize(config_.depth)))
         return result_t::fail(util::status_code_t::out_of_memory_k, "twin block table allocation failed ({})",
                               config_.depth);
-    if (numerics_.load_products)
-        if (util::expected_t loaded = util::numkong_result(numerics_.load_products(twin.products_kernels_, stream),
+    if (util::precision_numerics<util::e4m3_block_precision_t> const& e4m3_kernels =
+            numerics_.of<util::e4m3_block_precision_t>();
+        e4m3_kernels.load_products)
+        if (util::expected_t loaded = util::numkong_result(e4m3_kernels.load_products(twin.products_kernels_, stream),
                                                            "fused products load");
             !loaded)
             return result_t::fail(std::move(loaded));

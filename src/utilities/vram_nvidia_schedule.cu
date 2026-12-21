@@ -108,7 +108,8 @@ __global__ void __launch_bounds__(256) util::transpose_bf16_kernel(util::bf16r2_
 util::expected<std::size_t> util::pack_bytes_bf16(std::size_t columns, std::size_t depth,
                                                   util::gpu_numerics_t const& numerics) noexcept {
     nk_size_t bytes = 0;
-    if (nk_status_t const status = numerics.pack_size_bf16(columns, depth, &bytes); status != nk_success_k)
+    if (nk_status_t const status = numerics.of<util::bf16_block_precision_t>().pack_size(columns, depth, &bytes);
+        status != nk_success_k)
         return util::expected<std::size_t>::fail(util::status_code_t::device_k, "pack sizing [{}x{}] failed: {}",
                                                  columns, depth, nk_status_name(status));
     return util::expected<std::size_t> {static_cast<std::size_t>(bytes)};
@@ -131,10 +132,10 @@ util::expected<util::b8r1_tensor_arena_t> util::allocate_pack_bf16(std::size_t c
 util::expected_t util::pack_bf16(util::bf16r2_view_t b, util::b8r1_span_t packed, util::gpu_numerics_t const& numerics,
                                  util::executor_stream_t& stream) noexcept {
     std::size_t const columns = b.extent(0);
-    return util::numkong_result(
-        numerics.pack_bf16(nk::as_values<nk_bf16_t>(nk::as_bytes(b)).data(), columns, b.extent(1), b.stride_bytes(0),
-                           packed.data(), 0, columns, util::numkong_stream(stream)),
-        "packing");
+    return util::numkong_result(numerics.of<util::bf16_block_precision_t>().pack(
+                                    nk::as_values<nk_bf16_t>(nk::as_bytes(b)).data(), columns, b.extent(1),
+                                    b.stride_bytes(0), packed.data(), 0, columns, util::numkong_stream(stream)),
+                                "packing");
 }
 
 util::expected_t util::pack_transposed_bf16(util::bf16r2_view_t b_transposed, util::b8r1_span_t packed,
@@ -142,9 +143,9 @@ util::expected_t util::pack_transposed_bf16(util::bf16r2_view_t b_transposed, ut
                                             util::executor_stream_t& stream) noexcept {
     std::size_t const columns = b_transposed.extent(1);
     return util::numkong_result(
-        numerics.pack_transposed_bf16(nk::as_values<nk_bf16_t>(nk::as_bytes(b_transposed)).data(), columns,
-                                      b_transposed.extent(0), b_transposed.stride_bytes(0), packed.data(), 0, columns,
-                                      util::numkong_stream(stream)),
+        numerics.of<util::bf16_block_precision_t>().pack_transposed(
+            nk::as_values<nk_bf16_t>(nk::as_bytes(b_transposed)).data(), columns, b_transposed.extent(0),
+            b_transposed.stride_bytes(0), packed.data(), 0, columns, util::numkong_stream(stream)),
         "transposed packing");
 }
 
@@ -154,11 +155,11 @@ util::expected_t util::multiply_bf16(util::bf16r2_view_t a, util::b8r1_view_t pa
     if (c.extent(0) != a.extent(0))
         return util::expected_t::fail(util::status_code_t::unsupported_k, "[{}x{}]·Bᵀ cannot fill [{}x{}]", a.extent(0),
                                       a.extent(1), c.extent(0), c.extent(1));
-    return util::numkong_result(
-        numerics.multiply_bf16(nk::as_values<nk_bf16_t>(nk::as_bytes(a)).data(), packed_b.data(), c.data(), a.extent(0),
-                               c.extent(1), a.extent(1), a.stride_bytes(0), c.stride_bytes(0), workspace.data(),
-                               workspace.extent(0), util::numkong_stream(stream)),
-        "product");
+    return util::numkong_result(numerics.of<util::bf16_block_precision_t>().multiply(
+                                    nk::as_values<nk_bf16_t>(nk::as_bytes(a)).data(), packed_b.data(), c.data(),
+                                    a.extent(0), c.extent(1), a.extent(1), a.stride_bytes(0), c.stride_bytes(0),
+                                    workspace.data(), workspace.extent(0), util::numkong_stream(stream)),
+                                "product");
 }
 
 util::expected_t util::pack_weight_bf16(util::bf16r2_view_t weight, util::b8r1_span_t packed,
@@ -174,7 +175,8 @@ util::expected<std::size_t> util::multiply_workspace_bytes_bf16(std::size_t rows
                                                                 util::executor_stream_t const& stream) noexcept {
     nk_workspace_t workspace {};
     if (util::expected_t sized = util::numkong_result(
-            numerics.multiply_workspace_bf16(rows, columns, depth, &workspace, util::numkong_stream(stream)),
+            numerics.of<util::bf16_block_precision_t>().multiply_workspace(rows, columns, depth, &workspace,
+                                                                           util::numkong_stream(stream)),
             "product workspace sizing");
         !sized)
         return util::expected<std::size_t>::fail(std::move(sized));
@@ -194,10 +196,10 @@ util::expected_t util::weight_gradient_bf16(util::bf16r2_view_t output_grad, uti
     if (staged) staged = util::pack_transposed_bf16(input, packed_input, numerics, stream);
     if (staged)
         staged = util::numkong_result(
-            numerics.multiply_bf16(nk::as_values<nk_bf16_t>(nk::as_bytes(output_grad_transposed)).data(),
-                                   packed_input.data(), product.data(), outputs, inputs, tokens,
-                                   output_grad_transposed.stride_bytes(0), inputs * sizeof(util::f32_t),
-                                   workspace.data(), workspace.extent(0), util::numkong_stream(stream)),
+            numerics.of<util::bf16_block_precision_t>().multiply(
+                nk::as_values<nk_bf16_t>(nk::as_bytes(output_grad_transposed)).data(), packed_input.data(),
+                product.data(), outputs, inputs, tokens, output_grad_transposed.stride_bytes(0),
+                inputs * sizeof(util::f32_t), workspace.data(), workspace.extent(0), util::numkong_stream(stream)),
             "weight gradient product");
     if (staged)
         staged = util::numkong_result(numerics.cast(product.data(), nk_f32_k, weight_grad.data(), nk_bf16_k,

@@ -43,12 +43,19 @@ UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&ser
 A verb runs the variant its model picked at load through that variant's table, and never asks which residency or vendor the model holds.
 The tables are where the dispatch unit and the class units meet:
 
-- `encoder_punned.hpp` is what the dispatch unit and the class units agree on, and includes no tower: `encoder_verbs<residency>`, the `create`, `destroy`, `scratch_bytes` and `encode` pointers one variant compiles over its tower passed as `void*`, `encoder_class_tables<residency, class>`, whose `find` answers a class's table or null, and the ladder walks.
+- `encoder_punned.hpp` declares the ladder walks and `encoder_class_tables<residency, class>::find(quantization)` without including a tower.
+  The selected `encoder_verbs<residency>` holds the `create`, `destroy`, `scratch_bytes` and `encode` pointers for that precision over a tower passed as `void*`.
 - `encoder_specializations.hpp` is the one place variants are enumerated, and only class units include it.
-  `ram_tower_of` picks each kit from its family's ladder under the class's NumKong mask, and `vram_tower_of` does the same per GPU generation beside the vendor's entries kit.
-  `ram_bodies` and `vram_bodies` hold the static members each table entry points at, and `class_advances` drops a class whose tower matches its parent's, so its `find` answers null and the ladder falls through.
+  `ram_tower_of` picks each kit from its family's ladder under the class's NumKong mask, the BFloat16 products and attention for the entries, pool and heads beside the block precision's, and `vram_tower_of` does the same per GPU generation beside the vendor's entries kit.
+  Only the serial CPU class picks serial products and attention kits.
+  A host class missing a kit refuses the precision, while a device reports missing kernels through their status.
+  `ram_bodies` and `vram_bodies` hold the static members each table entry points at.
+  If a tower matches its nearest compiled ancestor's in one precision, `class_advances` leaves that entry out and the ladder continues.
+  A precision omitted from `UFORM_ENCODER_DTYPES` also has no entry.
   A compiled class whose kits, waiter and atomic reference all match its parent's fails to compile, as `host_class_tables::find` asserts it advances.
-- A class unit is two lines: `encoder/ram_variants_apple_m4.cpp` instantiates `encoder_class_tables<vendored_residency_t::ram_k, cpu_class_t::apple_m4_k>` and `host_class_tables<cpu_class_t::apple_m4_k>`, and `encoder/vram_variants_nvidia_hopper.cpp` instantiates the table of `vendored_residency_t::vram_nvidia_k`.
+- Each class unit instantiates `encoder_class_tables` once for all block precisions.
+  For example, `encoder/ram_variants_apple_m4.cpp` instantiates `encoder_class_tables<vendored_residency_t::ram_k, cpu_class_t::apple_m4_k>` and `host_class_tables<cpu_class_t::apple_m4_k>`.
+  `encoder/vram_variants_nvidia_hopper.cpp` instantiates `encoder_class_tables<vendored_residency_t::vram_nvidia_k, gpu_class_t::nvidia_hopper_k>`.
 - `uform_model_handle_t` keeps the picked table as `encoder_residency_tables_t`, one alternative per residency, and its towers as `void*`, which only that table's entries cast back.
 
 Every body is a static member of a template over its tower type, so no body compiled under one class's flags merges into a caller compiled for another.
@@ -72,11 +79,13 @@ A monoversioned build keeps one class per vendor, and `compiled_rungs` asserts e
 
 - `pick_cpu_ceiling` is the one caller of NumKong's and ForkUnion's CPU detection: it reads the detected masks, grants the AMX tiles there and drops them where the kernel refuses, then intersects them with the masks of the ceiling class, refusing a value no class takes as an invalid argument and an intersection no compiled class fits as unsupported, so a ceiling above the machine runs as the machine.
 - `host_verbs()` picks once per process the `host_verbs_t` of the newest class the machine admits, which every wait of the C layer goes through, while `uform_executor_for_ram` and `uform_executor_for_vram` keep their own ceiling.
-- `uform_model_load_ram` walks `pick_cpu_variant` to the newest rung with `cpu_class_compiled` and `cpu_rung_fits` under the load's ceiling, which `pick_cpu_ceiling` made sure exists.
+- `uform_model_load_ram` passes the block precision to `pick_cpu_variant`, which asks each compiled class under the load's ceiling for its table, newest first.
+  The first fitting class without kits for the precision ends the walk, and the load answers unsupported with its note, naming the class and the precision.
 - A monoversioned build compiles no `serial` unit and no named class, so a ceiling below its masks is refused rather than run on them.
 - A rung fits when its two masks are subsets of the ceiling's, so a ceiling the machine runs behaves as running on a machine of that class.
 - A device's GPU class is picked by what its loader runs: `pick_gpu_class` walks its vendor's ladder for the newest class at or under the ceiling that `gpu_class_serves`, whose NumKong kits `nk_capabilities_compiled_cuda`, `nk_capabilities_compiled_rocm` or `nk_capabilities_compiled_metal` all report running on the device.
-- `uform_model_load_vram` lets `visit_vram_residency` pick the vendor's residency and ladder from the devices' capabilities, and `pick_gpu_variant` walks it under the load's `gpu_class_ceiling`.
+- `uform_model_load_vram` lets `visit_vram_residency` pick the vendor's residency and ladder from the devices' capabilities.
+  After claiming the executor, `load_replicas` calls `pick_gpu_variant` once under the load's `gpu_class_ceiling` and packs every selected replica with the same table.
 - `cpu_class_compiled`, `gpu_class_compiled` and `gpu_vendor_compiled` read the `UFORM_TARGET_<CLASS>`, `UFORM_ARCH_CUDA_`, `UFORM_ARCH_ROCM_` and `UFORM_ARCH_METAL_` definitions `src/CMakeLists.txt` passes as 1 for every unit it compiled and 0 otherwise, so a ladder never asks for a table the build lacks.
 
 ## Waiters and Atomics

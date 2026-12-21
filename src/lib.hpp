@@ -33,6 +33,8 @@
 #include <utility>          // `std::to_underlying`
 #include <variant>          // `std::variant` - the executor's kind, the arena's residency, a deferred call
 
+#include <uform_features.h> // `encoder_dtype_compiled` - generated from `cmake/uform_features.cmake`
+
 #include <forkunion/atomics.hpp>      // `fu::standard_atomic_ref` & kin - the classes' atomic references
 #include <forkunion/capabilities.hpp> // `fu::x86_pause_t`, `fu::arm64_wfet_t` & waiter kin
 #include <forkunion/forkunion.hpp>    // `fu::pool_t`, `fu::topology_t`
@@ -47,7 +49,7 @@
 #include "uform/utilities/ram_device.hpp"  // `status_from_`, `no_memory_domain_k`, `spawn_pool`
 #include "uform/utilities/types.hpp"       // `status_t`, the integer aliases, `sz::string_view_t`, `st::basic_vector`
 #include "uform/utilities/vram_device.hpp" // `gpu_drivers_t`, `gpu_executor_t`, `spawn_gpu_executor`
-#include "uform/encoder/tower.hpp"         // `geometry_t`, `precision_t`, `outputs_t` - what a model's towers take
+#include "uform/encoder/tower.hpp"         // `geometry_t`, `outputs_t` - what a model's towers take
 
 namespace unum::uform {
 
@@ -157,6 +159,63 @@ inline constexpr uform_scalar_t scalars_k[] {
     uform_scalar_e5m2_k,    uform_scalar_e4m3_k, uform_scalar_e3m2_k, uform_scalar_e2m3_k, uform_scalar_i8_k,
     uform_scalar_i4x2_k,    uform_scalar_i32_k,  uform_scalar_u8_k,   uform_scalar_u4x2_k, uform_scalar_u1x8_k,
 };
+
+/** The quantization a load names to run its blocks in @p precision_ . */
+template <typename precision_>
+inline constexpr uform_scalar_t quantization_of = uform_scalar_unknown_k;
+template <>
+inline constexpr uform_scalar_t quantization_of<util::bf16_block_precision_t> = uform_scalar_bf16_k;
+template <>
+inline constexpr uform_scalar_t quantization_of<util::e4m3_block_precision_t> = uform_scalar_e4m3_k;
+
+/** The spelling @c uform_scalar_name answers for @p scalar , like @c bf16 . */
+constexpr char const* scalar_name(uform_scalar_t scalar) noexcept {
+    switch (util::stored_enum_value(scalar)) {
+    case uform_scalar_unknown_k: return "unknown";
+    case uform_scalar_f64_k: return "f64";
+    case uform_scalar_f32_k: return "f32";
+    case uform_scalar_bf16_k: return "bf16";
+    case uform_scalar_f16_k: return "f16";
+    case uform_scalar_e5m2_k: return "e5m2";
+    case uform_scalar_e4m3_k: return "e4m3";
+    case uform_scalar_e3m2_k: return "e3m2";
+    case uform_scalar_e2m3_k: return "e2m3";
+    case uform_scalar_i8_k: return "i8";
+    case uform_scalar_i4x2_k: return "i4x2";
+    case uform_scalar_i32_k: return "i32";
+    case uform_scalar_u8_k: return "u8";
+    case uform_scalar_u4x2_k: return "u4x2";
+    case uform_scalar_u1x8_k: return "u1x8";
+    }
+    return "unrecognized";
+}
+
+/** The spelling @c uform_cpu_class_name answers for @p cpu_class , like @c intel-haswell . */
+constexpr char const* cpu_class_name(uform_cpu_class_t cpu_class) noexcept {
+    switch (util::stored_enum_value(cpu_class)) {
+    case uform_cpu_class_unknown_k: return "unknown";
+    case uform_cpu_class_serial_k: return "serial";
+    case uform_cpu_class_intel_haswell_k: return "intel-haswell";
+    case uform_cpu_class_intel_sierra_k: return "intel-sierra";
+    case uform_cpu_class_intel_skylake_k: return "intel-skylake";
+    case uform_cpu_class_intel_icelake_k: return "intel-icelake";
+    case uform_cpu_class_amd_genoa_k: return "amd-genoa";
+    case uform_cpu_class_intel_sapphire_k: return "intel-sapphire";
+    case uform_cpu_class_intel_granite_k: return "intel-granite";
+    case uform_cpu_class_intel_diamond_k: return "intel-diamond";
+    case uform_cpu_class_aws_g2_k: return "aws-g2";
+    case uform_cpu_class_apple_m2_k: return "apple-m2";
+    case uform_cpu_class_apple_m4_k: return "apple-m4";
+    case uform_cpu_class_aws_g5_k: return "aws-g5";
+    case uform_cpu_class_nvidia_vera_k: return "nvidia-vera";
+    case uform_cpu_class_alibaba_c930_k: return "alibaba-c930";
+    case uform_cpu_class_ibm_power10_k: return "ibm-power10";
+    case uform_cpu_class_wasm32_v128_k: return "wasm32-v128";
+    case uform_cpu_class_wasm64_extended_k: return "wasm64-extended";
+    case uform_cpu_class_monoversioned_k: return "monoversioned";
+    }
+    return "unrecognized";
+}
 
 /** Whether @p table lists @p value, read as its C caller stored it. */
 template <typename value_type_, std::size_t count_>
@@ -1544,11 +1603,11 @@ struct uform_arena_handle_t {
     util::u64_t generation = 0;
 };
 
-/** What @c uform_model_t owns: the geometry its checkpoint held, the precision its blocks run in,
- *  and its packed towers, so the checkpoint closes after the load. */
+/** What @c uform_model_t owns: the geometry its checkpoint held, the quantization its blocks run
+ *  in, and its packed towers, so the checkpoint closes after the load. */
 struct uform_model_handle_t {
     uf::encoder::geometry_t geometry;
-    uf::encoder::precision_t precision = uf::encoder::precision_t::bf16_k;
+    uform_scalar_t quantization = uform_scalar_bf16_k;
 
     /** Bytes every tower holds together, by the extents and dtypes of what each packs. */
     std::size_t memory_usage = 0;

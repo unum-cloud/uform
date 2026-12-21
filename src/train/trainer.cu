@@ -56,44 +56,50 @@ namespace ut = unum::uform::train;
 
 #pragma region Numerics
 
-/** A products kit carrying UForm's fused products, which the Ampere-class kits do. */
-template <typename kit_type_>
-concept a_fused_products_kit = requires {
-    kit_type_::load_products;
-    kit_type_::swiglu_product_bf16;
-    kit_type_::residual_product_bf16;
-    kit_type_::qk_norm_rope_product_bf16;
-    kit_type_::swiglu_backward_product_bf16;
-    kit_type_::swiglu_product_e4m3;
-    kit_type_::residual_product_e4m3;
-    kit_type_::qk_norm_rope_product_e4m3;
-};
+/** The products and attention kernels of block precision @p precision_ under the capabilities
+ *  @p capabilities_ , each its ladder's pick: the training-only ones only where that kit carries
+ *  them, and the fused ones only where it does and the products bundle keeps the precision, which
+ *  it always does for BFloat16. */
+template <typename precision_, nk_capability_t capabilities_>
+static util::precision_numerics<precision_> precision_numerics_of() noexcept {
+    using scalar_t = typename precision_::scalar_t;
+    using products_kit_t = typename ue::vram_products_ladder<scalar_t, capabilities_>::kit_t;
+    using attention_kit_t = typename ue::vram_attention_ladder<scalar_t, capabilities_>::kit_t;
+    constexpr bool bundled_k = std::is_same_v<scalar_t, nk_bf16_t> ||
+                               uf::encoder_dtype_compiled(uf::quantization_of<precision_>);
+    constexpr bool fused_k = bundled_k && ue::a_fused_products_kit<products_kit_t>;
+    constexpr bool fused_backward_k = bundled_k && ue::a_differentiable_fused_products_kit<products_kit_t>;
+    util::precision_numerics<precision_> numerics;
+    numerics.pack_size = products_kit_t::pack_size;
+    numerics.pack = products_kit_t::pack;
+    numerics.multiply = products_kit_t::multiply;
+    numerics.attention_pack_size = attention_kit_t::pack_size;
+    numerics.attention_pack = attention_kit_t::pack;
+    numerics.attend = attention_kit_t::attend;
+    if constexpr (ue::a_differentiable_products_kit<products_kit_t>) {
+        numerics.pack_transposed = products_kit_t::pack_transposed;
+        numerics.multiply_workspace = products_kit_t::multiply_workspace;
+        numerics.symmetric = products_kit_t::symmetric;
+    }
+    if constexpr (ue::a_differentiable_attention_kit<attention_kit_t>)
+        numerics.attend_gradients = attention_kit_t::attend_gradients;
+    if constexpr (fused_k) {
+        numerics.load_products = products_kit_t::load_products;
+        numerics.swiglu_product = products_kit_t::swiglu_product;
+        numerics.residual_product = products_kit_t::residual_product;
+        numerics.qk_norm_rope_product = products_kit_t::qk_norm_rope_product;
+    }
+    if constexpr (fused_backward_k) numerics.swiglu_backward_product = products_kit_t::swiglu_backward_product;
+    return numerics;
+}
 
-/** The kernels GPU class @p gpu_class_ trains with, each its products, attention or
- *  element-wise kit's own. */
+/** The kernels GPU class @p gpu_class_ trains with: its element-wise kit's, and one record per
+ *  block precision. */
 template <uf::gpu_class_t gpu_class_>
 static util::gpu_numerics_t gpu_numerics_of() noexcept {
     constexpr nk_capability_t capabilities_k = uf::numkong_capabilities_of(gpu_class_);
-    using products_kit_t = typename uf::encoder::vram_products_ladder<capabilities_k>::kit_t;
-    using attention_kit_t = typename uf::encoder::vram_attention_ladder<capabilities_k>::kit_t;
-    using elementwise_kit_t = typename uf::encoder::vram_elementwise_ladder<capabilities_k>::kit_t;
+    using elementwise_kit_t = typename ue::vram_elementwise_ladder<capabilities_k>::kit_t;
     util::gpu_numerics_t numerics;
-    numerics.pack_size_bf16 = products_kit_t::pack_size_bf16;
-    numerics.pack_bf16 = products_kit_t::pack_bf16;
-    numerics.pack_transposed_bf16 = products_kit_t::pack_transposed_bf16;
-    numerics.multiply_bf16 = products_kit_t::multiply_bf16;
-    numerics.multiply_workspace_bf16 = products_kit_t::multiply_workspace_bf16;
-    numerics.symmetric_bf16 = products_kit_t::symmetric_bf16;
-    numerics.pack_size_e4m3 = products_kit_t::pack_size_e4m3;
-    numerics.pack_e4m3 = products_kit_t::pack_e4m3;
-    numerics.multiply_e4m3 = products_kit_t::multiply_e4m3;
-    numerics.attention_pack_size_bf16 = attention_kit_t::pack_size_bf16;
-    numerics.attention_pack_bf16 = attention_kit_t::pack_bf16;
-    numerics.attend_bf16 = attention_kit_t::attend_bf16;
-    numerics.attend_gradients_bf16 = attention_kit_t::attend_gradients_bf16;
-    numerics.attention_pack_size_e4m3 = attention_kit_t::pack_size_e4m3;
-    numerics.attention_pack_e4m3 = attention_kit_t::pack_e4m3;
-    numerics.attend_e4m3 = attention_kit_t::attend_e4m3;
     numerics.rope_bf16 = elementwise_kit_t::rope_bf16;
     numerics.cast = elementwise_kit_t::cast;
     numerics.sum_f32 = elementwise_kit_t::sum_f32;
@@ -101,18 +107,9 @@ static util::gpu_numerics_t gpu_numerics_of() noexcept {
     numerics.rmscast_bf16 = elementwise_kit_t::rmscast_bf16;
     numerics.swiglu_f32 = elementwise_kit_t::swiglu_f32;
     numerics.swiglu_bf16 = elementwise_kit_t::swiglu_bf16;
-    if constexpr (a_fused_products_kit<products_kit_t>) {
-        numerics.load_products = products_kit_t::load_products;
-        numerics.swiglu_product_bf16 = products_kit_t::swiglu_product_bf16;
-        numerics.residual_product_bf16 = products_kit_t::residual_product_bf16;
-        numerics.qk_norm_rope_product_bf16 = products_kit_t::qk_norm_rope_product_bf16;
-        numerics.swiglu_backward_product_bf16 = products_kit_t::swiglu_backward_product_bf16;
-    }
-    if constexpr (a_fused_products_kit<products_kit_t> && uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) {
-        numerics.swiglu_product_e4m3 = products_kit_t::swiglu_product_e4m3;
-        numerics.residual_product_e4m3 = products_kit_t::residual_product_e4m3;
-        numerics.qk_norm_rope_product_e4m3 = products_kit_t::qk_norm_rope_product_e4m3;
-    }
+    util::block_precisions_t::for_each([&]<typename precision_>() noexcept {
+        numerics.of<precision_>() = precision_numerics_of<precision_, capabilities_k>();
+    });
     return numerics;
 }
 
@@ -136,7 +133,8 @@ static util::gpu_numerics_t gpu_numerics_of(uf::gpu_ladder<classes_...>, nk_capa
     auto rung = [&]<uf::gpu_class_t class_>() noexcept {
         if constexpr (uf::gpu_class_compiled(class_)) {
             nk_capability_t const wanted = uf::numkong_capabilities_of(class_);
-            if (!numerics.multiply_bf16 && (capabilities & wanted) == wanted) numerics = ::gpu_numerics_of<class_>();
+            if (!numerics.of<util::bf16_block_precision_t>().multiply && (capabilities & wanted) == wanted)
+                numerics = ::gpu_numerics_of<class_>();
         }
     };
     (rung.template operator()<classes_>(), ...);
@@ -321,7 +319,7 @@ struct device_budget_t {
         return util::expected_t::fail(util::status_code_t::invalid_argument_k,
                                       "the trainer drives the mesh's {} devices, not {}",
                                       topology.shape.gpus_per_host_domain, gpus);
-    if (!numerics.multiply_bf16)
+    if (!numerics.of<util::bf16_block_precision_t>().multiply)
         return util::expected_t::fail(util::status_code_t::unsupported_k, "No compiled GPU class fits these devices");
     if (config.regularizes() && !config.contrasts())
         return util::expected_t::fail(

@@ -1388,8 +1388,10 @@ static void test_block_host_replay(device_t& device) {
     // gates, a negative gate under a large gradient and up, and a row whose Float32 accumulation
     // overflows though its true sum is finite.
     util::gpu_numerics_t const& numerics = device.numerics;
-    if (!numerics.qk_norm_rope_product_bf16 || !numerics.swiglu_product_bf16 ||
-        !numerics.swiglu_backward_product_bf16 || !numerics.residual_product_bf16)
+    util::precision_numerics<util::bf16_block_precision_t> const& bf16_kernels =
+        numerics.of<util::bf16_block_precision_t>();
+    if (!bf16_kernels.qk_norm_rope_product || !bf16_kernels.swiglu_product || !bf16_kernels.swiglu_backward_product ||
+        !bf16_kernels.residual_product)
         return;
     util::f64_t const infinity = std::numeric_limits<util::f64_t>::infinity();
     std::size_t const qkv_columns = 3 * hidden, gate_up_columns = 2 * ffn;
@@ -1477,23 +1479,30 @@ static void test_block_host_replay(device_t& device) {
     util::f32r2_view_t const residual {device_input, tokens, hidden};
     util::f32r2_span_t const fused_output {device_output, tokens, hidden};
     util::expected_t fused = util::numkong_result(
-        numerics.qk_norm_rope_product_bf16(scratch.products_kernels, bf16_rows(device_qk_rows, hidden),
-                                           fused_packs[0].view(), angle_rows.temporal, angle_rows.height,
-                                           angle_rows.width, coordinate_view, 0.0f, bf16_span(device_qkv, qkv_columns),
-                                           util::f32r2_span_t {device_inverse_rms, tokens, 2 * heads}, device.stream),
+        bf16_kernels.qk_norm_rope_product(scratch.products_kernels, {.values = bf16_rows(device_qk_rows, hidden)},
+                                          {.bytes = fused_packs[0].view()}, angle_rows.temporal, angle_rows.height,
+                                          angle_rows.width, coordinate_view, 0.0f, bf16_span(device_qkv, qkv_columns),
+                                          util::f32r2_span_t {device_inverse_rms, tokens, 2 * heads}, device.stream),
         "QK-norm product");
     if (fused)
         fused = util::numkong_result(
-            numerics.swiglu_product_bf16(scratch.products_kernels, bf16_rows(device_plain_rows, hidden),
-                                         fused_packs[1].view(), bf16_span(device_silu_up, ffn),
-                                         util::f32r2_span_t {device_gate_up, tokens, gate_up_columns}, device.stream),
+            bf16_kernels.swiglu_product(scratch.products_kernels, {.values = bf16_rows(device_plain_rows, hidden)},
+                                        {.bytes = fused_packs[1].view()}, bf16_span(device_silu_up, ffn),
+                                        util::f32r2_span_t {device_gate_up, tokens, gate_up_columns}, device.stream),
             "SwiGLU product");
     if (fused)
         fused = util::numkong_result(
-            numerics.residual_product_bf16(scratch.products_kernels, bf16_rows(device_plain_rows, hidden),
-                                           fused_packs[3].view(), residual, fused_output, device.stream),
+            bf16_kernels.residual_product(scratch.products_kernels, {.values = bf16_rows(device_plain_rows, hidden)},
+                                          {.bytes = fused_packs[3].view()}, residual, fused_output, device.stream),
             "residual product");
     if (!expect_true(fused, "fused products: {}", fused.description_)) return;
+    util::f32_t const stray_scale = 1;
+    expect_true(
+        bf16_kernels.swiglu_product(scratch.products_kernels, {bf16_rows(device_plain_rows, hidden), {&stray_scale, 1}},
+                                    {.bytes = fused_packs[1].view()}, bf16_span(device_silu_up, ffn),
+                                    util::f32r2_span_t {device_gate_up, tokens, gate_up_columns},
+                                    device.stream) == nk_unexpected_dimensions_k,
+        "a BFloat16 fused product refuses activation scales");
     cuStreamSynchronize(util::native_stream(device.stream));
 
     // The backward reads the forward's own Float32 stash with ±∞ gates on tokens 7 and 8 and a
@@ -1521,10 +1530,10 @@ static void test_block_host_replay(device_t& device) {
                                       util::f32r1_span_t {device_gate_up, gate_up_stash.size()}, device.stream);
     if (fused)
         fused = util::numkong_result(
-            numerics.swiglu_backward_product_bf16(scratch.products_kernels, bf16_rows(device_gradient_rows, hidden),
-                                                  fused_packs[2].view(),
-                                                  util::f32r2_view_t {device_gate_up, tokens, gate_up_columns},
-                                                  bf16_span(device_gate_up_grad, gate_up_columns), device.stream),
+            bf16_kernels.swiglu_backward_product(
+                scratch.products_kernels, {.values = bf16_rows(device_gradient_rows, hidden)},
+                {.bytes = fused_packs[2].view()}, util::f32r2_view_t {device_gate_up, tokens, gate_up_columns},
+                bf16_span(device_gate_up_grad, gate_up_columns), device.stream),
             "SwiGLU backward product");
     if (!expect_true(fused, "fused backward: {}", fused.description_)) return;
     cuStreamSynchronize(util::native_stream(device.stream));

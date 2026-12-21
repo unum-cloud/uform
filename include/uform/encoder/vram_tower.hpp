@@ -49,11 +49,16 @@ struct vram_placer {
 
 /** The steps of @c encode_steps over one device's memory, each queued once on its stream through
  *  the kits a GPU class picked and its vendor's entries kit. */
-template <typename products_kit_type_, typename attention_kit_type_, typename elementwise_kit_type_,
-          typename entries_kit_type_>
+template <typename products_kit_type_, typename attention_kit_type_, typename block_products_kit_type_,
+          typename block_attention_kit_type_, typename elementwise_kit_type_, typename entries_kit_type_>
+    requires an_encoder_kit_pair<products_kit_type_, attention_kit_type_> &&
+             std::same_as<typename products_kit_type_::scalar_t, nk_bf16_t> &&
+             an_encoder_kit_pair<block_products_kit_type_, block_attention_kit_type_>
 struct vram_steps {
     using products_kit_t = products_kit_type_;
     using attention_kit_t = attention_kit_type_;
+    using block_products_kit_t = block_products_kit_type_;
+    using block_attention_kit_t = block_attention_kit_type_;
     using elementwise_kit_t = elementwise_kit_type_;
     using entries_kit_t = entries_kit_type_;
 
@@ -131,33 +136,37 @@ struct vram_steps {
     }
 };
 
-/** The forward-only encoder on one GPU, its products, attention and element-wise steps from the
- *  kits it is handed, its own steps from its vendor's entries kit, and its load's host staging
- *  through @p staging_kit_type_ , the element-wise kit of the CPU class its unit compiles for. */
-template <typename products_kit_type_, typename attention_kit_type_, typename elementwise_kit_type_,
-          typename entries_kit_type_, typename staging_kit_type_>
+/** The forward-only encoder on one GPU, its entries, pool and heads on the BFloat16 products and
+ *  attention kits it is handed, its blocks on the block precision's, its element-wise steps on
+ *  @p elementwise_kit_type_ , its own steps from its vendor's entries kit, and its load's host
+ *  staging through @p staging_kit_type_ , the element-wise kit of its unit's CPU class. */
+template <typename products_kit_type_, typename attention_kit_type_, typename block_products_kit_type_,
+          typename block_attention_kit_type_, typename elementwise_kit_type_, typename entries_kit_type_,
+          typename staging_kit_type_>
 struct vram_tower {
-    using steps_t = vram_steps<products_kit_type_, attention_kit_type_, elementwise_kit_type_, entries_kit_type_>;
+    using steps_t = vram_steps<products_kit_type_, attention_kit_type_, block_products_kit_type_,
+                               block_attention_kit_type_, elementwise_kit_type_, entries_kit_type_>;
 
     /**
-     *  @brief Pack every weight of @p checkpoint on @p stream into memory @p policy allocates, in
-     *      @p precision for the block products, and return once every copy into them landed, on
-     *      success or failure, so neither a freed partial tower nor a finished one awaits @p stream
-     *      ; the tower frees on its device with no stream, so it may outlive @p stream .
+     *  @brief Pack every weight of @p checkpoint on @p stream into memory @p policy allocates, the
+     *      block products in the scalar of @p block_products_kit_type_ , and return once every copy
+     *      into them landed, on success or failure.
+     *
+     *  So neither a freed partial tower nor a finished one awaits @p stream ; the tower frees on
+     *  its device with no stream, so it may outlive @p stream .
      *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k A tensor is missing or misshapen.
      *  - @c status_code_t::device_k The device failed the copies.
      */
     [[nodiscard]] static expected<vram_tower> make(util::checkpoint_to_load_t const& checkpoint,
-                                                   geometry_t const& geometry, precision_t precision,
-                                                   nk_allocator_t policy,
+                                                   geometry_t const& geometry, nk_allocator_t policy,
                                                    typename entries_kit_type_::stream_t& stream) noexcept {
         // The weights allocate and free on no stream, outliving the one their packs queue on
         vram_placer<entries_kit_type_> const placer {nk::allocator<b8_t> {policy, nullptr},
                                                      entries_kit_type_::raw(stream), &stream};
-        auto [weights, status] = pack_weights<products_kit_type_, staging_kit_type_>(checkpoint, geometry, precision,
-                                                                                     placer);
+        auto [weights, status] = pack_weights<products_kit_type_, block_products_kit_type_, staging_kit_type_>(
+            checkpoint, geometry, placer);
         // The copies queued into the weights land before any path frees them or hands them out
         status_t const landed = stream.wait();
         if (!status) return expected<vram_tower>::fail(std::move(status));
@@ -169,7 +178,7 @@ struct vram_tower {
 
     /** The scratch bytes one call over @p tokens live tokens in @p segments items needs. */
     [[nodiscard]] expected<std::size_t> scratch_bytes(std::size_t tokens, std::size_t segments) const noexcept {
-        return scratch_bytes_of<attention_kit_type_>(weights_, tokens, segments);
+        return scratch_bytes_of<attention_kit_type_, block_attention_kit_type_>(weights_, tokens, segments);
     }
 
     /**

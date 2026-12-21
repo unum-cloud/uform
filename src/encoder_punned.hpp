@@ -13,6 +13,7 @@
 
 #include <span>        // `std::span` — the scratch a call writes, owned by its caller
 #include <type_traits> // `std::conditional_t`
+#include <utility>     // `std::move`
 
 #include "uform/encoder/vram_kits.hpp" // `vram_nvidia_entries_kit_t`, `vram_amd_entries_kit_t`, `vram_apple_entries_kit_t`
 
@@ -38,7 +39,7 @@ struct encoder_verbs {
     gpu_class_t gpu_class;
 
     util::expected<void*> (*create)(util::checkpoint_to_load_t const& checkpoint, encoder::geometry_t const& geometry,
-                                    encoder::precision_t precision, executor_t executor) noexcept;
+                                    executor_t executor) noexcept;
     void (*destroy)(void* tower) noexcept;
     util::expected<std::size_t> (*scratch_bytes)(void const* tower, std::size_t tokens, std::size_t segments,
                                                  executor_t executor) noexcept;
@@ -46,11 +47,11 @@ struct encoder_verbs {
                                util::bytes_span_t scratch, executor_t executor) noexcept;
 };
 
-/** The variant one class unit compiles for one residency: @c find answers its verb table, or null
- *  where the class picks nothing its parent does not, so a ladder falls to the next rung. */
+/** The variants one class unit compiles. A precision left out of the build or shared with the
+ *  parent answers null. A host class missing a kit refuses the precision with its own note. */
 template <vendored_residency_t residency_, auto class_>
 struct encoder_class_tables {
-    static encoder_verbs<residency_> const* find() noexcept;
+    static util::expected<encoder_verbs<residency_> const*> find(uform_scalar_t quantization) noexcept;
 };
 
 /** The vendor's capability group a device residency runs on. */
@@ -75,36 +76,43 @@ using entries_kit_of =
 template <vendored_residency_t residency_>
 using executor_of = typename entries_kit_of<residency_>::executor_t;
 
-/** The newest compiled class on @p ladder that fits under @p ceiling, as its verbs, one of which
- *  @ref pick_cpu_ceiling made sure of. */
+/** The newest class under @p ceiling that runs @p quantization . Duplicate kits pass the walk
+ *  to the parent. Missing kits end it with a refusal. */
 template <cpu_class_t... classes_>
-encoder_verbs<vendored_residency_t::ram_k> const* pick_cpu_variant(cpu_ladder<classes_...>,
-                                                                   cpu_ceiling_t ceiling) noexcept {
+util::expected<encoder_verbs<vendored_residency_t::ram_k> const*> pick_cpu_variant(cpu_ladder<classes_...>,
+                                                                                   uform_scalar_t quantization,
+                                                                                   cpu_ceiling_t ceiling) noexcept {
     encoder_verbs<vendored_residency_t::ram_k> const* picked = nullptr;
+    util::status_t status {};
     auto rung = [&]<cpu_class_t class_>() noexcept {
         if constexpr (cpu_class_compiled(class_))
-            if (!picked && cpu_rung_fits(class_, ceiling))
-                picked = encoder_class_tables<vendored_residency_t::ram_k, class_>::find();
+            if (!picked && status.succeeded() && cpu_rung_fits(class_, ceiling)) {
+                using tables_t = encoder_class_tables<vendored_residency_t::ram_k, class_>;
+                auto [verbs, rung_status] = tables_t::find(quantization);
+                picked = verbs;
+                status = rung_status;
+            }
     };
     (rung.template operator()<classes_>(), ...);
-    return picked;
+    return {std::move(picked), status};
 }
 
 /** No variant in a build without the residency's vendor. */
 template <vendored_residency_t residency_, gpu_class_t... classes_>
-encoder_verbs<residency_> const* pick_gpu_variant(gpu_ladder<classes_...>, uform_gpu_class_t,
-                                                  nk_capability_t) noexcept {
+util::expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_scalar_t,
+                                                                  uform_gpu_class_t, nk_capability_t) noexcept {
     return nullptr;
 }
 
-/** The newest class on @p ladder whose kits a device of @p device_capabilities runs, at or under
- *  @p ceiling , as its verbs. */
+/** The newest class under @p ceiling that runs @p quantization on @p device_capabilities . */
 template <vendored_residency_t residency_, gpu_class_t... classes_>
     requires(gpu_vendor_compiled(vendor_of(residency_)))
-encoder_verbs<residency_> const* pick_gpu_variant(gpu_ladder<classes_...>, uform_gpu_class_t ceiling,
-                                                  nk_capability_t device_capabilities) noexcept {
+util::expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_scalar_t quantization,
+                                                                  uform_gpu_class_t ceiling,
+                                                                  nk_capability_t device_capabilities) noexcept {
+    if (!(device_capabilities & vendor_of(residency_))) return nullptr;
     encoder_verbs<residency_> const* picked = nullptr;
-    if (!(device_capabilities & vendor_of(residency_))) return picked;
+    util::status_t status {};
     nk_capability_t const capped = ceiling == uform_gpu_class_unknown_k
                                        ? device_capabilities
                                        : numkong_capabilities_of(static_cast<gpu_class_t>(ceiling));
@@ -112,10 +120,15 @@ encoder_verbs<residency_> const* pick_gpu_variant(gpu_ladder<classes_...>, uform
     auto rung = [&]<gpu_class_t class_>() noexcept {
         constexpr nk_capability_t wanted = numkong_capabilities_of(class_);
         if constexpr (gpu_class_compiled(class_))
-            if (!picked && (usable & wanted) == wanted) picked = encoder_class_tables<residency_, class_>::find();
+            if (!picked && status.succeeded() && (usable & wanted) == wanted) {
+                using tables_t = encoder_class_tables<residency_, class_>;
+                auto [verbs, rung_status] = tables_t::find(quantization);
+                picked = verbs;
+                status = rung_status;
+            }
     };
     (rung.template operator()<classes_>(), ...);
-    return picked;
+    return {std::move(picked), status};
 }
 
 /** Calls @p visitor with the VRAM residency and the class ladder of the vendor

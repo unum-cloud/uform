@@ -11,7 +11,8 @@
  *  - Every CPU class this build compiled encodes through the C interface, loaded under a
  *    @c cpu_class_ceiling naming it, and matches the floor at the BFloat16 floor, its kernels
  *    summing in another order. A ceiling the load resolves to a lower class, one this machine does
- *    not run or whose kits match its parent's, skips.
+ *    not run or whose kits match its parent's, skips. A class without kits for a precision refuses
+ *    it with its note, and only the serial class serves the serial kernels.
  *  - Every device @c UFORM_DEVICES selects encodes through the newest class its vendor's ladder
  *    admits and matches the floor again at the same bound, its products accumulating in another
  *    order.
@@ -111,32 +112,22 @@ static std::size_t read_floats(char const* path, std::span<float> values) {
     return count;
 }
 
-/** Whether this build compiles block products in @p precision , by the query a binding reads. */
-static bool precision_compiled(precision_t precision) {
-    uform_scalar_t const scalar = precision == precision_t::e4m3_k ? uform_scalar_e4m3_k : uform_scalar_bf16_k;
-    return (uform_encoder_dtypes_compiled() >> scalar) & 1;
+/** Whether this build compiles block products in @p quantization , by the query a binding reads. */
+static bool precision_compiled(uform_scalar_t quantization) {
+    return (uform_encoder_dtypes_compiled() >> quantization) & 1;
 }
 
 static constexpr char const* left_out_k = "needs the precision in UFORM_ENCODER_DTYPES";
 
-/** Encodes the texts through @p verbs in @p precision into @p encoded : on @p executor , a pool
- *  for a host variant or a stream for a device one, the batch and the outputs in memory @p shared
- *  allocates, which both the host and the device address, waiting through @p wait after the packs
- *  and after the encode. Skips a class without E4M3 products, and leaves @p encoded empty unless
- *  every step succeeded. */
+/** Encodes the texts through @p verbs into @p encoded : on @p executor , a pool for a host variant
+ *  or a stream for a device one, the batch and the outputs in memory @p shared allocates, which
+ *  both the host and the device address, waiting through @p wait after the packs and after the
+ *  encode. Leaves @p encoded empty unless every step succeeded. */
 template <vendored_residency_t residency_, typename wait_type_>
 static case_result_t encode(encoder_verbs<residency_> const& verbs, checkpoint_to_load_t const& checkpoint,
-                            geometry_t const& geometry, precision_t precision,
-                            typename vendored_residency_executor<residency_>::type executor, nk_stream_t stream,
-                            nk_allocator_t shared, wait_type_ const& wait, encoded_t& encoded) {
-    auto [tower, create_status] = verbs.create(checkpoint, geometry, precision, executor);
-    if (!precision_compiled(precision))
-        return expect_true(create_status.status_ == status_code_t::unsupported_k,
-                           "tower: a left-out precision answers unsupported, not {}", create_status.description_)
-                   ? case_result_t::skipped(left_out_k)
-                   : case_result_t {};
-    if (!create_status && create_status.status_ == status_code_t::unsupported_k && precision == precision_t::e4m3_k)
-        return case_result_t::skipped("needs uform_scalar_e4m3_k products in the class");
+                            geometry_t const& geometry, typename vendored_residency_executor<residency_>::type executor,
+                            nk_stream_t stream, nk_allocator_t shared, wait_type_ const& wait, encoded_t& encoded) {
+    auto [tower, create_status] = verbs.create(checkpoint, geometry, executor);
     if (!expect_true(create_status, "tower: {}", create_status.description_)) return {};
     if (!expect_true(wait(), "tower: the packs failed to land")) return verbs.destroy(tower), case_result_t {};
 
@@ -261,29 +252,37 @@ static char const* cpu_class_spelling(uform_cpu_class_t value) {
 }
 
 /** Loads the checkpoint at @p path through the C interface under the ceiling @p class_ , in
- *  @p precision , and when the load picks that class, encodes the texts through
+ *  @p quantization , and when the load picks that class, encodes the texts through
  *  @c uform_text_encode and compares with the serial floor's @p reference . A ceiling the load
  *  resolves lower, as one the machine cannot run or whose kits match its parent's, would only
- *  repeat that lower class. */
+ *  repeat that lower class. Where the class has no kits for the precision, a machine running it
+ *  answers unsupported with its @p refusal note, as @c pick_cpu_variant ends the walk there. */
 [[maybe_unused]] static case_result_t test_class_parity(char const* path, uform_cpu_class_t class_,
-                                                        precision_t precision, encoded_t const& reference,
-                                                        double tolerance) {
+                                                        uform_scalar_t quantization, char const* refusal,
+                                                        encoded_t const& reference, double tolerance) {
     uform_outcome_t outcome {};
     uform_model_t model = nullptr;
-    uform_model_load_ram_t load {
-        .model = &model,
-        .outcome = &outcome,
-        .path = {reinterpret_cast<std::uint8_t const*>(path), std::strlen(path)},
-        .cpu_class_ceiling = class_,
-        .quantization = precision == precision_t::e4m3_k ? uform_scalar_e4m3_k : uform_scalar_bf16_k};
+    uform_model_load_ram_t load {.model = &model,
+                                 .outcome = &outcome,
+                                 .path = {reinterpret_cast<std::uint8_t const*>(path), std::strlen(path)},
+                                 .cpu_class_ceiling = class_,
+                                 .quantization = quantization};
     uform_model_load_ram(&load);
-    if (!precision_compiled(precision))
+    if (!precision_compiled(quantization))
         return expect_true(outcome.status == uform_status_unsupported_k && !model,
                            "load: a left-out precision answers unsupported, not {}", uform_status_name(outcome.status))
                    ? case_result_t::skipped(left_out_k)
                    : case_result_t {};
-    if (outcome.status == uform_status_unsupported_k && precision == precision_t::e4m3_k)
-        return case_result_t::skipped("needs uform_scalar_e4m3_k products in the class");
+    if (refusal) {
+        auto [machine, machine_status] = pick_cpu_ceiling(uform_cpu_class_unknown_k);
+        if (!machine_status || !cpu_rung_fits(cpu_class_of(class_), machine))
+            return uform_model_free(model), case_result_t::skipped("needs a machine that runs the class");
+        expect_true(outcome.status == uform_status_unsupported_k && !model && outcome.message &&
+                        std::strcmp(outcome.message, refusal) == 0,
+                    "load: {} answers {} rather than its refusal", cpu_class_spelling(class_),
+                    uform_status_name(outcome.status));
+        return uform_model_free(model), case_result_t {};
+    }
     if (!expect_true(outcome.status == uform_status_success_k, "load: {}", outcome.message)) return {};
     uform_model_description_t description {};
     uform_model_describe_t describe {.model = model, .outcome = &outcome, .description = &description};
@@ -327,19 +326,18 @@ static char const* cpu_class_spelling(uform_cpu_class_t value) {
     return {};
 }
 
-/** Encodes in @p precision on @p stream through @p verbs , the variant a device's vendor ladder
- *  picked, and compares with the serial floor's @p reference . */
+/** Encodes on @p stream through @p verbs , the variant a device's vendor ladder picked, and
+ *  compares with the serial floor's @p reference . */
 template <vendored_residency_t residency_, typename stream_type_>
 static case_result_t device_variant_parity(encoder_verbs<residency_> const* verbs,
                                            checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
-                                           precision_t precision, stream_type_& stream, nk_allocator_t shared,
-                                           encoded_t const& reference, double tolerance) {
+                                           stream_type_& stream, nk_allocator_t shared, encoded_t const& reference,
+                                           double tolerance) {
     if (!verbs) return case_result_t::skipped("needs a variant for the device's vendor");
     encoded_t encoded;
     nk_stream_t const raw = entries_kit_of<residency_>::raw(stream);
     case_result_t const encoded_or_skipped = encode(
-        *verbs, checkpoint, geometry, precision, stream, raw, shared, [&] { return stream.wait().succeeded(); },
-        encoded);
+        *verbs, checkpoint, geometry, stream, raw, shared, [&] { return stream.wait().succeeded(); }, encoded);
     check_agreement(uform_gpu_class_name(static_cast<uform_gpu_class_t>(verbs->gpu_class)), encoded, reference,
                     geometry.hidden, tolerance);
     return encoded_or_skipped;
@@ -382,11 +380,12 @@ static case_result_t device_variant_parity(encoder_verbs<residency_> const* verb
     return policy;
 }
 
-/** Encodes in @p precision on @p device through the newest class its vendor's ladder admits, and
- *  compares with the serial floor's @p reference . */
+/** Encodes in @p quantization on @p device through the newest class its vendor's ladder admits,
+ *  and compares with the serial floor's @p reference . */
 static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
-                                        uform_gpu_device_t device, precision_t precision, encoded_t const& reference,
-                                        double tolerance) {
+                                        uform_gpu_device_t device, uform_scalar_t quantization,
+                                        encoded_t const& reference, double tolerance) {
+    if (!precision_compiled(quantization)) return case_result_t::skipped(left_out_k);
     nk_capability_t vendor = nk_cap_cuda_k;
     if (device.vendor == uform_gpu_vendor_amd_k) vendor = nk_cap_rocm_k;
     if (device.vendor == uform_gpu_vendor_apple_k) vendor = nk_cap_metal_k;
@@ -410,9 +409,11 @@ static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, 
                 return true;
             auto& stream = std::get<executor_of<residency_>>(spawned).stream(0);
             if (!expect_true(stream.bind().succeeded(), "device: {}", device.vendor_ordinal)) return true;
-            result = device_variant_parity(
-                pick_gpu_variant<residency_>(ladder_type_ {}, uform_gpu_class_unknown_k, capabilities), checkpoint,
-                geometry, precision, stream, pinned_policy(row), reference, tolerance);
+            auto [picked, status] = pick_gpu_variant<residency_>(ladder_type_ {}, quantization,
+                                                                 uform_gpu_class_unknown_k, capabilities);
+            if (!expect_true(status.succeeded(), "device variant: {}", util::to_string(status.status_))) return true;
+            result = device_variant_parity(picked, checkpoint, geometry, stream, pinned_policy(row), reference,
+                                           tolerance);
         }
         return true;
     });
@@ -493,7 +494,7 @@ static case_result_t test_rust_parity(char const* states_path, char const* embed
                                       std::size_t hidden) {
     if (states_path == nullptr || embeddings_path == nullptr)
         return case_result_t::skipped("needs the states and embeddings dumps, through --states and --embeddings");
-    if (!precision_compiled(precision_t::bf16_k)) return case_result_t::skipped(left_out_k);
+    if (!precision_compiled(uform_scalar_bf16_k)) return case_result_t::skipped(left_out_k);
     encoded_t rust;
     rust.states.resize(reference.states.size()), rust.embeddings.resize(reference.embeddings.size());
     std::size_t const states_count = read_floats(states_path, rust.states);
@@ -509,7 +510,7 @@ static case_result_t test_rust_parity(char const* states_path, char const* embed
 /** Checks every token vector of the serial floor's @p reference has unit length at
  *  the BFloat16 floor. */
 static case_result_t test_token_vectors_unit_length(encoded_t const& reference, std::size_t width) {
-    if (!precision_compiled(precision_t::bf16_k)) return case_result_t::skipped(left_out_k);
+    if (!precision_compiled(uform_scalar_bf16_k)) return case_result_t::skipped(left_out_k);
     if (reference.token_vectors.empty()) return case_result_t::skipped("needs a checkpoint with a token head");
     f32r2_view_t const vectors {reference.token_vectors.data(), reference.token_vectors.size() / width, width};
     double worst = 0;
@@ -524,14 +525,14 @@ static case_result_t test_token_vectors_unit_length(encoded_t const& reference, 
 }
 
 /** The checkup @c uform_eval runs without a task keeps every invariant on the checkpoint at
- *  @p path , loaded through the C interface onto the calling thread in each compiled dtype. */
+ *  @p path , loaded through the C interface onto the calling thread in each compiled dtype the
+ *  machine's class has kits for. */
 static case_result_t test_checkup(char const* path) {
     bool checked = false;
-    for (precision_t const precision : {precision_t::bf16_k, precision_t::e4m3_k}) {
-        if (!precision_compiled(precision)) continue;
-        bool const e4m3 = precision == precision_t::e4m3_k;
-        uform_scalar_t const quantization = e4m3 ? uform_scalar_e4m3_k : uform_scalar_bf16_k;
-        char const* const name = e4m3 ? "e4m3" : "bf16";
+    char const* refused = nullptr;
+    for (uform_scalar_t const quantization : {uform_scalar_bf16_k, uform_scalar_e4m3_k}) {
+        if (!precision_compiled(quantization)) continue;
+        char const* const name = uform_scalar_name(quantization);
         uform_outcome_t outcome {};
         tools::checkup_model_t host;
         uform_model_load_ram_t load {.model = &host.model,
@@ -539,8 +540,10 @@ static case_result_t test_checkup(char const* path) {
                                      .path = {reinterpret_cast<std::uint8_t const*>(path), std::strlen(path)},
                                      .quantization = quantization};
         uform_model_load_ram(&load);
-        // Some CPU classes have no E4M3 products
-        if (e4m3 && outcome.status == uform_status_unsupported_k) continue;
+        if (outcome.status == uform_status_unsupported_k) {
+            refused = outcome.message; // the refusal itself is test_class_parity's to check
+            continue;
+        }
         checked = true;
         uform_arena_init_t init {.arena = &host.arena, .outcome = &outcome};
         if (outcome.status == uform_status_success_k) uform_arena_init(&init);
@@ -549,7 +552,7 @@ static case_result_t test_checkup(char const* path) {
         uform_arena_free(host.arena);
         uform_model_free(host.model);
     }
-    return checked ? case_result_t {} : case_result_t::skipped(left_out_k);
+    return checked ? case_result_t {} : case_result_t::skipped(refused ? refused : left_out_k);
 }
 
 /** Saves every tensor and metadata pair of @p checkpoint to @p path twice, the second save
@@ -713,18 +716,28 @@ static void test_large_file_offsets(std::string const& path) {
 }
 
 /** Runs @ref test_class_parity under a ceiling naming each class of the ladder this build compiled,
- *  in both precisions. */
+ *  in both precisions, and requires WebAssembly's fixed-width SIMD to serve BFloat16 even where it
+ *  is the floor itself. */
 template <cpu_class_t... classes_>
 static void run_class_parity(cpu_ladder<classes_...>, char const* path, encoded_t const& bf16_reference,
                              encoded_t const& e4m3_reference) {
     auto rung = [&]<cpu_class_t class_>() {
-        if constexpr (cpu_class_compiled(class_) && class_ != cpu_ladder_floor_k) {
+        if constexpr (cpu_class_compiled(class_)) {
+            using tables_t = encoder_class_tables<vendored_residency_t::ram_k, class_>;
+            auto [bf16, bf16_status] = tables_t::find(uform_scalar_bf16_k);
+            if constexpr (class_ == cpu_class_t::wasm32_v128_k)
+                if (precision_compiled(uform_scalar_bf16_k))
+                    expect_true(bf16_status && bf16, "wasm32-v128 needs BFloat16 kernels");
+            if constexpr (class_ == cpu_ladder_floor_k) return;
             uform_cpu_class_t const ceiling = static_cast<uform_cpu_class_t>(class_);
             std::string const label = fmt::format("test_class_parity({}, ", cpu_class_spelling(ceiling));
-            run_test_case((label + "precision_t::bf16_k)").c_str(), test_class_parity, path, ceiling,
-                          precision_t::bf16_k, bf16_reference, 5e-2);
-            run_test_case((label + "precision_t::e4m3_k)").c_str(), test_class_parity, path, ceiling,
-                          precision_t::e4m3_k, e4m3_reference, 1e-1);
+            run_test_case((label + "uform_scalar_bf16_k)").c_str(), test_class_parity, path, ceiling,
+                          uform_scalar_bf16_k, bf16_status.status_.note, bf16_reference, 5e-2);
+            char const* const e4m3_refusal = class_ == cpu_class_t::wasm32_v128_k
+                                                 ? "The wasm32-v128 class has no kernels for e4m3 blocks"
+                                                 : tables_t::find(uform_scalar_e4m3_k).status_.note;
+            run_test_case((label + "uform_scalar_e4m3_k)").c_str(), test_class_parity, path, ceiling,
+                          uform_scalar_e4m3_k, e4m3_refusal, e4m3_reference, 1e-1);
         }
     };
     (rung.template operator()<classes_>(), ...);
@@ -756,17 +769,23 @@ int main(int argc, char** argv) {
     auto [pool, pool_status] = util::spawn_pool<fu::pool_t>(topology, threads, fu::caller_inclusive_k);
     if (!expect_true(pool_status, "the pool should spawn")) return finish_test_run();
 
-    encoder_verbs<vendored_residency_t::ram_k> const& reference =
-        *encoder_class_tables<vendored_residency_t::ram_k, cpu_ladder_floor_k>::find();
     encoded_t bf16_reference, e4m3_reference;
     nk_allocator_t heap {};
     [[maybe_unused]] nk_status_t const heaped = nk_allocator_init_heap(&heap, nk_default_alignment_k);
-    auto const landed = [] { return true; }; // a host tower is done when its call returns
-    // A skip, like a monoversioned class without E4M3 products, leaves its reference empty
-    case_result_t const bf16_encoded = encode(reference, checkpoint, geometry, precision_t::bf16_k, pool, nullptr, heap,
-                                              landed, bf16_reference);
-    case_result_t const e4m3_encoded = encode(reference, checkpoint, geometry, precision_t::e4m3_k, pool, nullptr, heap,
-                                              landed, e4m3_reference);
+    // A precision this build leaves out, or the floor has no kits for, leaves its reference empty
+    auto const encode_on_floor = [&](uform_scalar_t quantization, encoded_t& reference) {
+        using floor_tables_t = encoder_class_tables<vendored_residency_t::ram_k, cpu_ladder_floor_k>;
+        auto [floor, status] = floor_tables_t::find(quantization);
+        if (!precision_compiled(quantization))
+            return expect_true(status && !floor, "tower: a left-out precision has a variant")
+                       ? case_result_t::skipped(left_out_k)
+                       : case_result_t {};
+        if (!status) return case_result_t::skipped(status.status_.note);
+        if (!expect_true(floor != nullptr, "tower: the floor has no variant")) return case_result_t {};
+        return encode(*floor, checkpoint, geometry, pool, nullptr, heap, [] { return true; }, reference);
+    };
+    case_result_t const bf16_encoded = encode_on_floor(uform_scalar_bf16_k, bf16_reference);
+    case_result_t const e4m3_encoded = encode_on_floor(uform_scalar_e4m3_k, e4m3_reference);
     if (!expect_true((bf16_encoded.skip_reason || !bf16_reference.states.empty()) &&
                          (e4m3_encoded.skip_reason || !e4m3_reference.states.empty()),
                      "the floor encodes in every precision it does not skip"))
@@ -776,14 +795,14 @@ int main(int argc, char** argv) {
     run_class_parity(cpu_ladder_t {}, path, bf16_reference, e4m3_reference);
     per_gpu_array<uform_gpu_device_t> const listed = listed_gpu_devices();
     for (i32_t const device : test_run.settings.devices) {
-        run_test_case(fmt::format("test_device_parity({}, precision_t::bf16_k)", device).c_str(), test_device_parity,
-                      checkpoint, geometry, listed[device], precision_t::bf16_k, bf16_reference, 5e-2);
+        run_test_case(fmt::format("test_device_parity({}, uform_scalar_bf16_k)", device).c_str(), test_device_parity,
+                      checkpoint, geometry, listed[device], uform_scalar_bf16_k, bf16_reference, 5e-2);
         if (e4m3_encoded.skip_reason)
-            run_test_case(fmt::format("test_device_parity({}, precision_t::e4m3_k)", device).c_str(),
+            run_test_case(fmt::format("test_device_parity({}, uform_scalar_e4m3_k)", device).c_str(),
                           [&] { return case_result_t::skipped(e4m3_encoded.skip_reason); });
         else
-            run_test_case(fmt::format("test_device_parity({}, precision_t::e4m3_k)", device).c_str(),
-                          test_device_parity, checkpoint, geometry, listed[device], precision_t::e4m3_k, e4m3_reference,
+            run_test_case(fmt::format("test_device_parity({}, uform_scalar_e4m3_k)", device).c_str(),
+                          test_device_parity, checkpoint, geometry, listed[device], uform_scalar_e4m3_k, e4m3_reference,
                           1e-1);
     }
     if (test_run.settings.devices.size() == 0)

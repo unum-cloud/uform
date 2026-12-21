@@ -6,10 +6,11 @@
  *      element-wise steps per NVIDIA, AMD and Apple generation, and a ladder per family whose floor
  *      is the vendor's generic kit.
  *
- *  Every kernel a kit names queues on the stream it is handed. Where a generation has only some
- *  of a family's kernels, its kit takes the rest from its vendor's earlier generations, and
- *  @c capability_k is the union of every bit the kit calls, as in @ref ram_kits.hpp . NVIDIA, AMD
- *  and Apple masks never overlap, so one ladder per family serves every vendor.
+ *  Every kernel a kit names queues on the stream it is handed. A products or attention kit holds
+ *  one dtype's kernels of one generation, and @c capability_k is that generation's bit, as in
+ *  @ref ram_kits.hpp , so a generation without a dtype's kernels has no kit for it and that dtype's
+ *  ladder falls to an older rung. NVIDIA, AMD and Apple masks never overlap, so one ladder per
+ *  family and dtype serves every vendor.
  *
  *  UForm's own steps come from one entries kit per vendor, declared here and defined by the
  *  vendor's unit beside the bundle of kernels it launches by name, so every class of a vendor
@@ -29,7 +30,7 @@
 
 #include "uform/encoder/entries.hpp"       // `segment_layout_t`, `rope_grids_t`
 #include "uform/encoder/ram_kits.hpp"      // `highest_kit`
-#include "uform/utilities/types.hpp"       // `gpu_device_t` - the listing row a class is picked over
+#include "uform/utilities/types.hpp"       // `gpu_device_t`, `scaled_rows_view`, `scaled_pack_view_t`
 #include "uform/utilities/vram_device.hpp" // `cuda_executor_t`, `hip_executor_t`, `metal_executor_t`
 
 namespace unum::uform::encoder {
@@ -111,55 +112,59 @@ struct vram_nvidia_entries_kit_t {
     /** SwiGLU of @c a · Bᵀ over the gate and up rows @p packed holds interleaved: SiLU of each gate
      *  times its up into @p silu_up @b [tokens,ffn] , rounded once, and the Float32 gate then up
      *  products into @p gate_up ; the gate and up rows together fill whole tiles of 128. */
-    static nk_status_t swiglu_product_bf16(products_t& products, bf16r2_view_t a, util::b8r1_view_t packed,
-                                           bf16r2_span_t silu_up, f32r2_span_t gate_up, stream_t& stream) noexcept;
+    static nk_status_t swiglu_product_bf16(products_t& products, util::scaled_rows_view<nk_bf16_t> a,
+                                           util::scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                           stream_t& stream) noexcept;
 
     /** @c a · Bᵀ plus @p residual into the Float32 @p output , whose columns fill whole tiles of
      *  128; @p output may not alias @p residual . */
-    static nk_status_t residual_product_bf16(products_t& products, bf16r2_view_t a, util::b8r1_view_t packed,
-                                             f32r2_view_t residual, f32r2_span_t output, stream_t& stream) noexcept;
+    static nk_status_t residual_product_bf16(products_t& products, util::scaled_rows_view<nk_bf16_t> a,
+                                             util::scaled_pack_view_t packed, f32r2_view_t residual,
+                                             f32r2_span_t output, stream_t& stream) noexcept;
 
     /** The Q|K|V product @c a · Bᵀ into @p qkv @b [tokens,3·hidden] , B each 128-wide head's
      *  channels @c k and @c k+64 interleaved: every Q and K head unit-RMS-normalized with
      *  @p epsilon and rotated by the M-RoPE angles of its token's @p coords , from the three grids
      *  of @ref rope_grids_t , before its one rounding, its inverse RMS into @p inverse_rms
      *  @b [tokens,2·heads] , and V rounded as it is. */
-    static nk_status_t qk_norm_rope_product_bf16(products_t& products, bf16r2_view_t a, util::b8r1_view_t packed,
-                                                 f32r2_view_t temporal_angles, f32r2_view_t height_angles,
-                                                 f32r2_view_t width_angles, i16r2_view_t coords, f32_t epsilon,
-                                                 bf16r2_span_t qkv, f32r2_span_t inverse_rms,
-                                                 stream_t& stream) noexcept;
+    static nk_status_t qk_norm_rope_product_bf16(products_t& products, util::scaled_rows_view<nk_bf16_t> a,
+                                                 util::scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                                 f32r2_view_t height_angles, f32r2_view_t width_angles,
+                                                 i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv,
+                                                 f32r2_span_t inverse_rms, stream_t& stream) noexcept;
 
     /** The SwiGLU backward over the gradient @c a · Bᵀ of its output, against the Float32 gate and
      *  up products @p gate_up the forward stashed: their gradients into @p gate_up_grad , rounded
      *  once, which may not alias @p a . */
-    static nk_status_t swiglu_backward_product_bf16(products_t& products, bf16r2_view_t a, util::b8r1_view_t packed,
-                                                    f32r2_view_t gate_up, bf16r2_span_t gate_up_grad,
-                                                    stream_t& stream) noexcept;
+    static nk_status_t swiglu_backward_product_bf16(products_t& products, util::scaled_rows_view<nk_bf16_t> a,
+                                                    util::scaled_pack_view_t packed, f32r2_view_t gate_up,
+                                                    bf16r2_span_t gate_up_grad, stream_t& stream) noexcept;
 
     /** SwiGLU of the E4M3 @c a · Bᵀ over the gate and up rows @p packed holds interleaved into
-     *  @p silu_up @b [tokens,ffn] , each Float32 sum first rescaled by its token's @p token_scales
-     *  and the weight's one @p descale , then rounded once. */
-    static nk_status_t swiglu_product_e4m3(products_t& products, e4m3r2_view_t a, util::b8r1_view_t packed,
-                                           f32r1_view_t token_scales, f32r1_view_t descale, bf16r2_span_t silu_up,
+     *  @p silu_up @b [tokens,ffn] , each Float32 sum first rescaled by its token's scale and the
+     *  pack's descale, then rounded once; @p gate_up stays empty, as only training stashes its
+     *  gate and up products. */
+    static nk_status_t swiglu_product_e4m3(products_t& products, util::scaled_rows_view<nk_e4m3_t> a,
+                                           util::scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
                                            stream_t& stream) noexcept;
 
     /** The E4M3 @c a · Bᵀ rescaled as @ref swiglu_product_e4m3 rescales it, plus the BFloat16
      *  @p residual , into the BFloat16 @p output , rounded once; @p output may not alias
      *  @p residual . */
-    static nk_status_t residual_product_e4m3(products_t& products, e4m3r2_view_t a, util::b8r1_view_t packed,
-                                             f32r1_view_t token_scales, f32r1_view_t descale, bf16r2_view_t residual,
+    static nk_status_t residual_product_e4m3(products_t& products, util::scaled_rows_view<nk_e4m3_t> a,
+                                             util::scaled_pack_view_t packed, bf16r2_view_t residual,
                                              bf16r2_span_t output, stream_t& stream) noexcept;
 
     /** The E4M3 Q|K|V product into @p qkv @b [tokens,3·hidden] , B interleaved as
      *  @ref qk_norm_rope_product_bf16 reads it and every sum rescaled as
      *  @ref swiglu_product_e4m3 rescales it: each Q and K head unit-RMS-normalized and rotated
-     *  before one rounding to E4M3, and V rounded once to E4M3. */
-    static nk_status_t qk_norm_rope_product_e4m3(products_t& products, e4m3r2_view_t a, util::b8r1_view_t packed,
-                                                 f32r1_view_t token_scales, f32r1_view_t descale,
-                                                 f32r2_view_t temporal_angles, f32r2_view_t height_angles,
-                                                 f32r2_view_t width_angles, i16r2_view_t coords, f32_t epsilon,
-                                                 e4m3r2_span_t qkv, stream_t& stream) noexcept;
+     *  before one rounding to E4M3, and V rounded once to E4M3; @p inverse_rms stays empty, as
+     *  only training stashes it. */
+    static nk_status_t qk_norm_rope_product_e4m3(products_t& products, util::scaled_rows_view<nk_e4m3_t> a,
+                                                 util::scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                                 f32r2_view_t height_angles, f32r2_view_t width_angles,
+                                                 i16r2_view_t coords, f32_t epsilon, e4m3r2_span_t qkv,
+                                                 f32r2_span_t inverse_rms, stream_t& stream) noexcept;
 };
 
 /** AMD's twin of @ref vram_nvidia_entries_kit_t , which @c vram_entries_amd.cpp defines. */
@@ -249,212 +254,331 @@ struct vram_apple_entries_kit_t {
 
 #pragma endregion Entries
 
+/** A products kit carrying UForm's fused products, which reuse the kit's own @c mma.sync mainloop:
+ *  SwiGLU, the residual add and the QK-norm with M-RoPE folded into the product's epilogue. */
+template <typename kit_type_>
+concept a_fused_products_kit = requires {
+    kit_type_::load_products;
+    kit_type_::swiglu_product;
+    kit_type_::residual_product;
+    kit_type_::qk_norm_rope_product;
+};
+
+/** A products kit training runs on: the transposed packs of the data gradients, the depth-split
+ *  workspace and the Gram products. */
+template <typename kit_type_>
+concept a_differentiable_products_kit = requires {
+    kit_type_::pack_transposed;
+    kit_type_::multiply_workspace;
+    kit_type_::symmetric;
+};
+
+/** A fused products kit training runs on, which also folds the SwiGLU backward into its product. */
+template <typename kit_type_>
+concept a_differentiable_fused_products_kit = a_fused_products_kit<kit_type_> &&
+                                              a_differentiable_products_kit<kit_type_> &&
+                                              requires { kit_type_::swiglu_backward_product; };
+
+/** An attention kit training runs on, with the gradients of its attention. */
+template <typename kit_type_>
+concept a_differentiable_attention_kit = requires { kit_type_::attend_gradients; };
+
 #pragma region Products
 
 #if NUMKONG_TARGET_CUDA
-struct cuda_products_kit_t {
+struct bf16_cuda_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_cuda;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_cuda;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_cuda;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_cuda;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_cuda;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_cuda;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_cuda;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_cuda;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_cuda;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_cuda;
+    static constexpr auto pack = nk_dots_pack_bf16_cuda;
+    static constexpr auto pack_transposed = nk_dots_pack_transposed_bf16_cuda;
+    static constexpr auto multiply = nk_dots_packed_bf16_cuda;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_cuda;
+    static constexpr auto symmetric = nk_dots_symmetric_bf16_cuda;
 };
 #else
-struct cuda_products_kit_t {
+struct bf16_cuda_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_CUDA
+
+#if NUMKONG_TARGET_CUDA
+struct e4m3_cuda_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_cuda;
+    static constexpr auto pack = nk_dots_pack_e4m3_cuda;
+    static constexpr auto multiply = nk_dots_packed_e4m3_cuda;
+};
+#else
+struct e4m3_cuda_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_CUDA
 
 #if NUMKONG_TARGET_AMPERE
-struct ampere_products_kit_t {
+
+/** Ampere's BFloat16 products, and UForm's fused ones over the same @c mma.sync mainloop. */
+struct bf16_ampere_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_ampere_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_ampere;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_ampere;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_ampere;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_ampere;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_ampere;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_ampere;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_ampere;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_ampere;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_ampere;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_ampere;
+    static constexpr auto pack = nk_dots_pack_bf16_ampere;
+    static constexpr auto pack_transposed = nk_dots_pack_transposed_bf16_ampere;
+    static constexpr auto multiply = nk_dots_packed_bf16_ampere;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_ampere;
+    static constexpr auto symmetric = nk_dots_symmetric_bf16_ampere;
     static constexpr auto load_products = vram_nvidia_entries_kit_t::load_products;
-    static constexpr auto swiglu_product_bf16 = vram_nvidia_entries_kit_t::swiglu_product_bf16;
-    static constexpr auto residual_product_bf16 = vram_nvidia_entries_kit_t::residual_product_bf16;
-    static constexpr auto qk_norm_rope_product_bf16 = vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16;
-    static constexpr auto swiglu_backward_product_bf16 = vram_nvidia_entries_kit_t::swiglu_backward_product_bf16;
-    static constexpr auto swiglu_product_e4m3 = vram_nvidia_entries_kit_t::swiglu_product_e4m3;
-    static constexpr auto residual_product_e4m3 = vram_nvidia_entries_kit_t::residual_product_e4m3;
-    static constexpr auto qk_norm_rope_product_e4m3 = vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3;
+    static constexpr auto swiglu_product = vram_nvidia_entries_kit_t::swiglu_product_bf16;
+    static constexpr auto residual_product = vram_nvidia_entries_kit_t::residual_product_bf16;
+    static constexpr auto qk_norm_rope_product = vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16;
+    static constexpr auto swiglu_backward_product = vram_nvidia_entries_kit_t::swiglu_backward_product_bf16;
 };
 #else
-struct ampere_products_kit_t {
+struct bf16_ampere_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_ampere_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_AMPERE
 
-#if NUMKONG_TARGET_AMPERE && NUMKONG_TARGET_HOPPER
+#if NUMKONG_TARGET_AMPERE
 
-/** Hopper's BFloat16 products beside Ampere's FP8 ones. */
-struct hopper_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_ampere_k | nk_cap_hopper_k;
+/** Ampere's E4M3 products, and UForm's fused ones over the same mainloop. */
+struct e4m3_ampere_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_ampere_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_hopper;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_hopper;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_hopper;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_hopper;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_hopper;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_hopper;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_ampere;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_ampere;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_ampere;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_ampere;
+    static constexpr auto pack = nk_dots_pack_e4m3_ampere;
+    static constexpr auto multiply = nk_dots_packed_e4m3_ampere;
+    static constexpr auto load_products = vram_nvidia_entries_kit_t::load_products;
+    static constexpr auto swiglu_product = vram_nvidia_entries_kit_t::swiglu_product_e4m3;
+    static constexpr auto residual_product = vram_nvidia_entries_kit_t::residual_product_e4m3;
+    static constexpr auto qk_norm_rope_product = vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3;
 };
 #else
-struct hopper_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_ampere_k | nk_cap_hopper_k;
+struct e4m3_ampere_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_ampere_k;
     static constexpr bool compiled_k = false;
 };
-#endif // NUMKONG_TARGET_AMPERE && NUMKONG_TARGET_HOPPER
+#endif // NUMKONG_TARGET_AMPERE
 
-#if NUMKONG_TARGET_BLACKWELL
-struct blackwell_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
+#if NUMKONG_TARGET_HOPPER
+struct bf16_hopper_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_hopper_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_blackwell;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_blackwell;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_blackwell;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_blackwell;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_blackwell;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_blackwell;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_blackwell;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_blackwell;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_blackwell;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_hopper;
+    static constexpr auto pack = nk_dots_pack_bf16_hopper;
+    static constexpr auto pack_transposed = nk_dots_pack_transposed_bf16_hopper;
+    static constexpr auto multiply = nk_dots_packed_bf16_hopper;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_hopper;
+    static constexpr auto symmetric = nk_dots_symmetric_bf16_hopper;
 };
 #else
-struct blackwell_products_kit_t {
+struct bf16_hopper_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_hopper_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_HOPPER
+
+#if NUMKONG_TARGET_BLACKWELL
+struct bf16_blackwell_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_blackwell;
+    static constexpr auto pack = nk_dots_pack_bf16_blackwell;
+    static constexpr auto pack_transposed = nk_dots_pack_transposed_bf16_blackwell;
+    static constexpr auto multiply = nk_dots_packed_bf16_blackwell;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_blackwell;
+    static constexpr auto symmetric = nk_dots_symmetric_bf16_blackwell;
+};
+#else
+struct bf16_blackwell_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_BLACKWELL
 
-#if NUMKONG_TARGET_AMPERE && NUMKONG_TARGET_BLACKWELLRTX
-
-/** Consumer Blackwell's FP8 products beside Ampere's BFloat16 ones. */
-struct blackwellrtx_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_ampere_k | nk_cap_blackwellrtx_k;
+#if NUMKONG_TARGET_BLACKWELL
+struct e4m3_blackwell_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_ampere;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_ampere;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_ampere;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_ampere;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_ampere;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_ampere;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_blackwellrtx;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_blackwellrtx;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_blackwellrtx;
-    static constexpr auto load_products = vram_nvidia_entries_kit_t::load_products;
-    static constexpr auto swiglu_product_bf16 = vram_nvidia_entries_kit_t::swiglu_product_bf16;
-    static constexpr auto residual_product_bf16 = vram_nvidia_entries_kit_t::residual_product_bf16;
-    static constexpr auto qk_norm_rope_product_bf16 = vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16;
-    static constexpr auto swiglu_backward_product_bf16 = vram_nvidia_entries_kit_t::swiglu_backward_product_bf16;
-    static constexpr auto swiglu_product_e4m3 = vram_nvidia_entries_kit_t::swiglu_product_e4m3;
-    static constexpr auto residual_product_e4m3 = vram_nvidia_entries_kit_t::residual_product_e4m3;
-    static constexpr auto qk_norm_rope_product_e4m3 = vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_blackwell;
+    static constexpr auto pack = nk_dots_pack_e4m3_blackwell;
+    static constexpr auto multiply = nk_dots_packed_e4m3_blackwell;
 };
 #else
-struct blackwellrtx_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_ampere_k | nk_cap_blackwellrtx_k;
+struct e4m3_blackwell_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     static constexpr bool compiled_k = false;
 };
-#endif // NUMKONG_TARGET_AMPERE && NUMKONG_TARGET_BLACKWELLRTX
+#endif // NUMKONG_TARGET_BLACKWELL
 
-#if NUMKONG_TARGET_ROCM
-struct rocm_products_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
+#if NUMKONG_TARGET_BLACKWELLRTX
+
+/** Consumer Blackwell's E4M3 products, and UForm's fused ones over the same mainloop. */
+struct e4m3_blackwellrtx_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwellrtx_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_rocm;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_rocm;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_rocm;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_rocm;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_rocm;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_rocm;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_rocm;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_rocm;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_rocm;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_blackwellrtx;
+    static constexpr auto pack = nk_dots_pack_e4m3_blackwellrtx;
+    static constexpr auto multiply = nk_dots_packed_e4m3_blackwellrtx;
+    static constexpr auto load_products = vram_nvidia_entries_kit_t::load_products;
+    static constexpr auto swiglu_product = vram_nvidia_entries_kit_t::swiglu_product_e4m3;
+    static constexpr auto residual_product = vram_nvidia_entries_kit_t::residual_product_e4m3;
+    static constexpr auto qk_norm_rope_product = vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3;
 };
 #else
-struct rocm_products_kit_t {
+struct e4m3_blackwellrtx_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwellrtx_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_BLACKWELLRTX
+
+#if NUMKONG_TARGET_ROCM
+struct bf16_rocm_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_rocm;
+    static constexpr auto pack = nk_dots_pack_bf16_rocm;
+    static constexpr auto pack_transposed = nk_dots_pack_transposed_bf16_rocm;
+    static constexpr auto multiply = nk_dots_packed_bf16_rocm;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_rocm;
+    static constexpr auto symmetric = nk_dots_symmetric_bf16_rocm;
+};
+#else
+struct bf16_rocm_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_ROCM
+
+#if NUMKONG_TARGET_ROCM
+struct e4m3_rocm_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_rocm;
+    static constexpr auto pack = nk_dots_pack_e4m3_rocm;
+    static constexpr auto multiply = nk_dots_packed_e4m3_rocm;
+};
+#else
+struct e4m3_rocm_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_ROCM
 
 #if NUMKONG_TARGET_CDNA3
-struct cdna3_products_kit_t {
+struct bf16_cdna3_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna3_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_cdna3;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_cdna3;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_cdna3;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_cdna3;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_cdna3;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_cdna3;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_cdna3;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_cdna3;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_cdna3;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_cdna3;
+    static constexpr auto pack = nk_dots_pack_bf16_cdna3;
+    static constexpr auto pack_transposed = nk_dots_pack_transposed_bf16_cdna3;
+    static constexpr auto multiply = nk_dots_packed_bf16_cdna3;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_cdna3;
+    static constexpr auto symmetric = nk_dots_symmetric_bf16_cdna3;
 };
 #else
-struct cdna3_products_kit_t {
+struct bf16_cdna3_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna3_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_CDNA3
+
+#if NUMKONG_TARGET_CDNA3
+struct e4m3_cdna3_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna3_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_cdna3;
+    static constexpr auto pack = nk_dots_pack_e4m3_cdna3;
+    static constexpr auto multiply = nk_dots_packed_e4m3_cdna3;
+};
+#else
+struct e4m3_cdna3_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna3_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_CDNA3
 
 #if NUMKONG_TARGET_CDNA4
-struct cdna4_products_kit_t {
+struct bf16_cdna4_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_cdna4;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_cdna4;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_cdna4;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_cdna4;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_cdna4;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_cdna4;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_cdna4;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_cdna4;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_cdna4;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_cdna4;
+    static constexpr auto pack = nk_dots_pack_bf16_cdna4;
+    static constexpr auto pack_transposed = nk_dots_pack_transposed_bf16_cdna4;
+    static constexpr auto multiply = nk_dots_packed_bf16_cdna4;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_cdna4;
+    static constexpr auto symmetric = nk_dots_symmetric_bf16_cdna4;
 };
 #else
-struct cdna4_products_kit_t {
+struct bf16_cdna4_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_CDNA4
+
+#if NUMKONG_TARGET_CDNA4
+struct e4m3_cdna4_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_cdna4;
+    static constexpr auto pack = nk_dots_pack_e4m3_cdna4;
+    static constexpr auto multiply = nk_dots_packed_e4m3_cdna4;
+};
+#else
+struct e4m3_cdna4_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_CDNA4
 
 #if NUMKONG_TARGET_CDNA5
-struct cdna5_products_kit_t {
+struct bf16_cdna5_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_cdna5;
-    static constexpr auto pack_bf16 = nk_dots_pack_bf16_cdna5;
-    static constexpr auto pack_transposed_bf16 = nk_dots_pack_transposed_bf16_cdna5;
-    static constexpr auto multiply_bf16 = nk_dots_packed_bf16_cdna5;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_cdna5;
-    static constexpr auto symmetric_bf16 = nk_dots_symmetric_bf16_cdna5;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_cdna5;
-    static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_cdna5;
-    static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_cdna5;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_cdna5;
+    static constexpr auto pack = nk_dots_pack_bf16_cdna5;
+    static constexpr auto pack_transposed = nk_dots_pack_transposed_bf16_cdna5;
+    static constexpr auto multiply = nk_dots_packed_bf16_cdna5;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_cdna5;
+    static constexpr auto symmetric = nk_dots_symmetric_bf16_cdna5;
 };
 #else
-struct cdna5_products_kit_t {
+struct bf16_cdna5_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_CDNA5
+
+#if NUMKONG_TARGET_CDNA5
+struct e4m3_cdna5_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_cdna5;
+    static constexpr auto pack = nk_dots_pack_e4m3_cdna5;
+    static constexpr auto multiply = nk_dots_packed_e4m3_cdna5;
+};
+#else
+struct e4m3_cdna5_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
     static constexpr bool compiled_k = false;
 };
@@ -462,22 +586,47 @@ struct cdna5_products_kit_t {
 
 #if NUMKONG_TARGET_METAL
 
-/** The generic Metal products, from Apple7 on: NumKong's pack sizes, and the packs and tiles of its
- *  kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers. */
-struct metal_products_kit_t {
+/** The generic Metal BFloat16 products, from Apple7 on: NumKong's pack sizes, and the packs and
+ *  tiles of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers. */
+struct bf16_metal_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_metal_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_metal;
-    static decltype(nk_dots_pack_bf16_metal) pack_bf16;
-    static decltype(nk_dots_packed_bf16_metal) multiply_bf16;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_metal;
-    static decltype(nk_dots_symmetric_bf16_metal) symmetric_bf16;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_metal;
-    static decltype(nk_dots_pack_e4m3_metal) pack_e4m3;
-    static decltype(nk_dots_packed_e4m3_metal) multiply_e4m3;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_metal;
+    static nk_status_t pack(nk_bf16_t const* b, nk_size_t columns, nk_size_t depth, nk_size_t b_stride, void* b_packed,
+                            nk_size_t columns_begin, nk_size_t columns_end, nk_stream_t stream) noexcept;
+    static nk_status_t multiply(nk_bf16_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
+                                nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
+                                void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_metal;
+    static nk_status_t symmetric(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth, nk_size_t stride,
+                                 nk_f32_t* result, nk_size_t result_stride, nk_size_t rows_begin, nk_size_t rows_end,
+                                 void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
 };
 #else
-struct metal_products_kit_t {
+struct bf16_metal_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_metal_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_METAL
+
+#if NUMKONG_TARGET_METAL
+
+/** The generic Metal E4M3 products, from Apple7 on: NumKong's pack sizes, and the packs and tiles
+ *  of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers. */
+struct e4m3_metal_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_metal_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_metal;
+    static nk_status_t pack(nk_e4m3_t const* b, nk_size_t columns, nk_size_t depth, nk_size_t b_stride, void* b_packed,
+                            nk_size_t columns_begin, nk_size_t columns_end, nk_stream_t stream) noexcept;
+    static nk_status_t multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
+                                nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
+                                void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+};
+#else
+struct e4m3_metal_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_metal_k;
     static constexpr bool compiled_k = false;
 };
@@ -485,21 +634,45 @@ struct metal_products_kit_t {
 
 #if NUMKONG_TARGET_APPLE9
 
-/** The Apple9 products of the M3 and M4 GPUs, dispatched as the generic Metal ones are. */
-struct apple9_products_kit_t {
+/** The Apple9 BFloat16 products of the M3 and M4 GPUs, dispatched as the generic Metal ones are. */
+struct bf16_apple9_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_apple9;
-    static decltype(nk_dots_pack_bf16_apple9) pack_bf16;
-    static decltype(nk_dots_packed_bf16_apple9) multiply_bf16;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_apple9;
-    static decltype(nk_dots_symmetric_bf16_apple9) symmetric_bf16;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_apple9;
-    static decltype(nk_dots_pack_e4m3_apple9) pack_e4m3;
-    static decltype(nk_dots_packed_e4m3_apple9) multiply_e4m3;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_apple9;
+    static nk_status_t pack(nk_bf16_t const* b, nk_size_t columns, nk_size_t depth, nk_size_t b_stride, void* b_packed,
+                            nk_size_t columns_begin, nk_size_t columns_end, nk_stream_t stream) noexcept;
+    static nk_status_t multiply(nk_bf16_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
+                                nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
+                                void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_apple9;
+    static nk_status_t symmetric(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth, nk_size_t stride,
+                                 nk_f32_t* result, nk_size_t result_stride, nk_size_t rows_begin, nk_size_t rows_end,
+                                 void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
 };
 #else
-struct apple9_products_kit_t {
+struct bf16_apple9_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_APPLE9
+
+#if NUMKONG_TARGET_APPLE9
+
+/** The Apple9 E4M3 products of the M3 and M4 GPUs, dispatched as the generic Metal ones are. */
+struct e4m3_apple9_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_apple9;
+    static nk_status_t pack(nk_e4m3_t const* b, nk_size_t columns, nk_size_t depth, nk_size_t b_stride, void* b_packed,
+                            nk_size_t columns_begin, nk_size_t columns_end, nk_stream_t stream) noexcept;
+    static nk_status_t multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
+                                nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
+                                void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+};
+#else
+struct e4m3_apple9_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
     static constexpr bool compiled_k = false;
 };
@@ -507,21 +680,47 @@ struct apple9_products_kit_t {
 
 #if NUMKONG_TARGET_APPLE10
 
-/** The Apple10 products of the M5 GPUs on Metal 4 tensors, dispatched as the generic ones are. */
-struct apple10_products_kit_t {
+/** The Apple10 BFloat16 products of the M5 GPUs on Metal 4 tensors, dispatched as the generic ones
+ *  are. */
+struct bf16_apple10_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_dots_pack_size_bf16_apple10;
-    static decltype(nk_dots_pack_bf16_apple10) pack_bf16;
-    static decltype(nk_dots_packed_bf16_apple10) multiply_bf16;
-    static constexpr auto multiply_workspace_bf16 = nk_dots_packed_workspace_bf16_apple10;
-    static decltype(nk_dots_symmetric_bf16_apple10) symmetric_bf16;
-    static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_apple10;
-    static decltype(nk_dots_pack_e4m3_apple10) pack_e4m3;
-    static decltype(nk_dots_packed_e4m3_apple10) multiply_e4m3;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_apple10;
+    static nk_status_t pack(nk_bf16_t const* b, nk_size_t columns, nk_size_t depth, nk_size_t b_stride, void* b_packed,
+                            nk_size_t columns_begin, nk_size_t columns_end, nk_stream_t stream) noexcept;
+    static nk_status_t multiply(nk_bf16_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
+                                nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
+                                void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_apple10;
+    static nk_status_t symmetric(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth, nk_size_t stride,
+                                 nk_f32_t* result, nk_size_t result_stride, nk_size_t rows_begin, nk_size_t rows_end,
+                                 void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
 };
 #else
-struct apple10_products_kit_t {
+struct bf16_apple10_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_APPLE10
+
+#if NUMKONG_TARGET_APPLE10
+
+/** The Apple10 E4M3 products of the M5 GPUs on Metal 4 tensors, dispatched as the generic ones
+ *  are. */
+struct e4m3_apple10_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_dots_pack_size_e4m3_apple10;
+    static nk_status_t pack(nk_e4m3_t const* b, nk_size_t columns, nk_size_t depth, nk_size_t b_stride, void* b_packed,
+                            nk_size_t columns_begin, nk_size_t columns_end, nk_stream_t stream) noexcept;
+    static nk_status_t multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
+                                nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
+                                void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+};
+#else
+struct e4m3_apple10_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
     static constexpr bool compiled_k = false;
 };
@@ -534,14 +733,29 @@ using vendor_floor_kit =
     std::conditional_t<(caps_ & nk_cap_rocm_k) != 0, rocm_kit_type_,
                        std::conditional_t<(caps_ & nk_cap_metal_k) != 0, metal_kit_type_, cuda_kit_type_>>;
 
-/** The products kit for one device mask, its vendor's generic kit the floor. */
+/** The products kit for one scalar and one device mask, its vendor's generic kit the floor; a
+ *  generation without products of the scalar falls to an older rung. */
+template <typename scalar_type_, nk_capability_t caps_>
+struct vram_products_ladder;
+
 template <nk_capability_t caps_>
-struct vram_products_ladder {
-    using floor_t = vendor_floor_kit<caps_, rocm_products_kit_t, metal_products_kit_t, cuda_products_kit_t>;
+struct vram_products_ladder<nk_bf16_t, caps_> {
+    using floor_t =
+        vendor_floor_kit<caps_, bf16_rocm_products_kit_t, bf16_metal_products_kit_t, bf16_cuda_products_kit_t>;
     using kit_t =
-        typename highest_kit<caps_, floor_t, blackwell_products_kit_t, blackwellrtx_products_kit_t,
-                             hopper_products_kit_t, ampere_products_kit_t, cdna5_products_kit_t, cdna4_products_kit_t,
-                             cdna3_products_kit_t, apple10_products_kit_t, apple9_products_kit_t>::type;
+        typename highest_kit<caps_, floor_t, bf16_blackwell_products_kit_t, bf16_hopper_products_kit_t,
+                             bf16_ampere_products_kit_t, bf16_cdna5_products_kit_t, bf16_cdna4_products_kit_t,
+                             bf16_cdna3_products_kit_t, bf16_apple10_products_kit_t, bf16_apple9_products_kit_t>::type;
+};
+
+template <nk_capability_t caps_>
+struct vram_products_ladder<nk_e4m3_t, caps_> {
+    using floor_t =
+        vendor_floor_kit<caps_, e4m3_rocm_products_kit_t, e4m3_metal_products_kit_t, e4m3_cuda_products_kit_t>;
+    using kit_t =
+        typename highest_kit<caps_, floor_t, e4m3_blackwell_products_kit_t, e4m3_blackwellrtx_products_kit_t,
+                             e4m3_ampere_products_kit_t, e4m3_cdna5_products_kit_t, e4m3_cdna4_products_kit_t,
+                             e4m3_cdna3_products_kit_t, e4m3_apple10_products_kit_t, e4m3_apple9_products_kit_t>::type;
 };
 
 #pragma endregion Products
@@ -549,175 +763,264 @@ struct vram_products_ladder {
 #pragma region Attention
 
 #if NUMKONG_TARGET_CUDA
-struct cuda_attention_kit_t {
+struct bf16_cuda_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_cuda;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_cuda;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_cuda;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_cuda;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_cuda;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_cuda;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_cuda;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_cuda;
+    static constexpr auto pack = nk_attention_pack_bf16_cuda;
+    static constexpr auto attend = nk_attention_packed_bf16_cuda;
+    static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_cuda;
 };
 #else
-struct cuda_attention_kit_t {
+struct bf16_cuda_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_CUDA
+
+#if NUMKONG_TARGET_CUDA
+struct e4m3_cuda_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_cuda;
+    static constexpr auto pack = nk_attention_pack_e4m3_cuda;
+    static constexpr auto attend = nk_attention_packed_e4m3_cuda;
+};
+#else
+struct e4m3_cuda_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_CUDA
 
 #if NUMKONG_TARGET_AMPERE
-struct ampere_attention_kit_t {
+struct bf16_ampere_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_ampere_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_ampere;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_ampere;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_ampere;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_ampere;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_ampere;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_ampere;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_ampere;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_ampere;
+    static constexpr auto pack = nk_attention_pack_bf16_ampere;
+    static constexpr auto attend = nk_attention_packed_bf16_ampere;
+    static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_ampere;
 };
 #else
-struct ampere_attention_kit_t {
+struct bf16_ampere_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_ampere_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_AMPERE
+
+#if NUMKONG_TARGET_AMPERE
+struct e4m3_ampere_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_ampere_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_ampere;
+    static constexpr auto pack = nk_attention_pack_e4m3_ampere;
+    static constexpr auto attend = nk_attention_packed_e4m3_ampere;
+};
+#else
+struct e4m3_ampere_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_ampere_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_AMPERE
 
 #if NUMKONG_TARGET_HOPPER
-struct hopper_attention_kit_t {
+struct bf16_hopper_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_hopper_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_hopper;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_hopper;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_hopper;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_hopper;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_hopper;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_hopper;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_hopper;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_hopper;
+    static constexpr auto pack = nk_attention_pack_bf16_hopper;
+    static constexpr auto attend = nk_attention_packed_bf16_hopper;
+    static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_hopper;
 };
 #else
-struct hopper_attention_kit_t {
+struct bf16_hopper_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_hopper_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_HOPPER
+
+#if NUMKONG_TARGET_HOPPER
+struct e4m3_hopper_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_hopper_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_hopper;
+    static constexpr auto pack = nk_attention_pack_e4m3_hopper;
+    static constexpr auto attend = nk_attention_packed_e4m3_hopper;
+};
+#else
+struct e4m3_hopper_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_hopper_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_HOPPER
 
 #if NUMKONG_TARGET_BLACKWELL
-struct blackwell_attention_kit_t {
+struct bf16_blackwell_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_blackwell;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_blackwell;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_blackwell;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_blackwell;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_blackwell;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_blackwell;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_blackwell;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_blackwell;
+    static constexpr auto pack = nk_attention_pack_bf16_blackwell;
+    static constexpr auto attend = nk_attention_packed_bf16_blackwell;
+    static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_blackwell;
 };
 #else
-struct blackwell_attention_kit_t {
+struct bf16_blackwell_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_BLACKWELL
 
-#if NUMKONG_TARGET_AMPERE && NUMKONG_TARGET_BLACKWELLRTX
-
-/** Consumer Blackwell's FP8 attention beside Ampere's BFloat16 one. */
-struct blackwellrtx_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_ampere_k | nk_cap_blackwellrtx_k;
+#if NUMKONG_TARGET_BLACKWELL
+struct e4m3_blackwell_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_ampere;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_ampere;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_ampere;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_ampere;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_blackwellrtx;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_blackwellrtx;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_blackwellrtx;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_blackwell;
+    static constexpr auto pack = nk_attention_pack_e4m3_blackwell;
+    static constexpr auto attend = nk_attention_packed_e4m3_blackwell;
 };
 #else
-struct blackwellrtx_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_ampere_k | nk_cap_blackwellrtx_k;
+struct e4m3_blackwell_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     static constexpr bool compiled_k = false;
 };
-#endif // NUMKONG_TARGET_AMPERE && NUMKONG_TARGET_BLACKWELLRTX
+#endif // NUMKONG_TARGET_BLACKWELL
 
-#if NUMKONG_TARGET_ROCM
-struct rocm_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
+#if NUMKONG_TARGET_BLACKWELLRTX
+struct e4m3_blackwellrtx_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwellrtx_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_rocm;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_rocm;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_rocm;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_rocm;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_rocm;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_rocm;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_rocm;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_blackwellrtx;
+    static constexpr auto pack = nk_attention_pack_e4m3_blackwellrtx;
+    static constexpr auto attend = nk_attention_packed_e4m3_blackwellrtx;
 };
 #else
-struct rocm_attention_kit_t {
+struct e4m3_blackwellrtx_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_blackwellrtx_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_BLACKWELLRTX
+
+#if NUMKONG_TARGET_ROCM
+struct bf16_rocm_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_rocm;
+    static constexpr auto pack = nk_attention_pack_bf16_rocm;
+    static constexpr auto attend = nk_attention_packed_bf16_rocm;
+    static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_rocm;
+};
+#else
+struct bf16_rocm_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_ROCM
 
-#if NUMKONG_TARGET_ROCM && NUMKONG_TARGET_CDNA3
-
-/** CDNA3's BFloat16 attention beside the generic ROCm FP8 one. */
-struct cdna3_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_rocm_k | nk_cap_cdna3_k;
+#if NUMKONG_TARGET_ROCM
+struct e4m3_rocm_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_cdna3;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_cdna3;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_cdna3;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_cdna3;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_rocm;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_rocm;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_rocm;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_rocm;
+    static constexpr auto pack = nk_attention_pack_e4m3_rocm;
+    static constexpr auto attend = nk_attention_packed_e4m3_rocm;
 };
 #else
-struct cdna3_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_rocm_k | nk_cap_cdna3_k;
+struct e4m3_rocm_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     static constexpr bool compiled_k = false;
 };
-#endif // NUMKONG_TARGET_ROCM && NUMKONG_TARGET_CDNA3
+#endif // NUMKONG_TARGET_ROCM
 
-#if NUMKONG_TARGET_CDNA4
-struct cdna4_attention_kit_t {
-    static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
+#if NUMKONG_TARGET_CDNA3
+struct bf16_cdna3_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna3_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_cdna4;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_cdna4;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_cdna4;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_cdna4;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_cdna4;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_cdna4;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_cdna4;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_cdna3;
+    static constexpr auto pack = nk_attention_pack_bf16_cdna3;
+    static constexpr auto attend = nk_attention_packed_bf16_cdna3;
+    static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_cdna3;
 };
 #else
-struct cdna4_attention_kit_t {
+struct bf16_cdna3_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna3_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_CDNA3
+
+#if NUMKONG_TARGET_CDNA4
+struct bf16_cdna4_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_cdna4;
+    static constexpr auto pack = nk_attention_pack_bf16_cdna4;
+    static constexpr auto attend = nk_attention_packed_bf16_cdna4;
+    static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_cdna4;
+};
+#else
+struct bf16_cdna4_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_CDNA4
+
+#if NUMKONG_TARGET_CDNA4
+struct e4m3_cdna4_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_cdna4;
+    static constexpr auto pack = nk_attention_pack_e4m3_cdna4;
+    static constexpr auto attend = nk_attention_packed_e4m3_cdna4;
+};
+#else
+struct e4m3_cdna4_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_CDNA4
 
 #if NUMKONG_TARGET_CDNA5
-struct cdna5_attention_kit_t {
+struct bf16_cdna5_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_cdna5;
-    static constexpr auto pack_bf16 = nk_attention_pack_bf16_cdna5;
-    static constexpr auto attend_bf16 = nk_attention_packed_bf16_cdna5;
-    static constexpr auto attend_gradients_bf16 = nk_attention_packed_gradients_bf16_cdna5;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_cdna5;
-    static constexpr auto pack_e4m3 = nk_attention_pack_e4m3_cdna5;
-    static constexpr auto attend_e4m3 = nk_attention_packed_e4m3_cdna5;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_cdna5;
+    static constexpr auto pack = nk_attention_pack_bf16_cdna5;
+    static constexpr auto attend = nk_attention_packed_bf16_cdna5;
+    static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_cdna5;
 };
 #else
-struct cdna5_attention_kit_t {
+struct bf16_cdna5_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_CDNA5
+
+#if NUMKONG_TARGET_CDNA5
+struct e4m3_cdna5_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_cdna5;
+    static constexpr auto pack = nk_attention_pack_e4m3_cdna5;
+    static constexpr auto attend = nk_attention_packed_e4m3_cdna5;
+};
+#else
+struct e4m3_cdna5_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
     static constexpr bool compiled_k = false;
 };
@@ -725,21 +1028,67 @@ struct cdna5_attention_kit_t {
 
 #if NUMKONG_TARGET_METAL
 
-/** The generic Metal attention, from Apple7 on: NumKong's pack sizes, and the packs and passes
- *  of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers. */
-struct metal_attention_kit_t {
+/** The generic Metal BFloat16 attention, from Apple7 on: NumKong's pack sizes, and the packs and
+ *  passes of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers. */
+struct bf16_metal_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_metal_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_metal;
-    static decltype(nk_attention_pack_bf16_metal) pack_bf16;
-    static decltype(nk_attention_packed_bf16_metal) attend_bf16;
-    static decltype(nk_attention_packed_gradients_bf16_metal) attend_gradients_bf16;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_metal;
-    static decltype(nk_attention_pack_e4m3_metal) pack_e4m3;
-    static decltype(nk_attention_packed_e4m3_metal) attend_e4m3;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_metal;
+    static nk_status_t pack(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,
+                            nk_u32_t const* key_lengths, nk_size_t segment_count, nk_bf16_t const* keys,
+                            nk_size_t key_stride, nk_bf16_t const* values, nk_size_t value_stride,
+                            void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                            nk_stream_t stream) noexcept;
+    static nk_status_t attend(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                              nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                              nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+                              nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,
+                              nk_size_t output_stride, nk_f32_t* log_sum_exp, nk_size_t tasks_begin,
+                              nk_size_t tasks_end, void* workspace, nk_size_t workspace_bytes,
+                              nk_stream_t stream) noexcept;
+    static nk_status_t attend_gradients(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                                        nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                                        nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+                                        nk_size_t query_stride, void const* key_value_packed, nk_f32_t const* output,
+                                        nk_f32_t const* output_gradient, nk_size_t output_stride,
+                                        nk_f32_t const* log_sum_exp, nk_f32_t* query_gradient,
+                                        nk_size_t query_gradient_stride, nk_f32_t* key_gradient,
+                                        nk_f32_t* value_gradient, nk_size_t key_value_gradient_stride,
+                                        nk_size_t tasks_begin, nk_size_t tasks_end, void* workspace,
+                                        nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
 };
 #else
-struct metal_attention_kit_t {
+struct bf16_metal_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_metal_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_METAL
+
+#if NUMKONG_TARGET_METAL
+
+/** The generic Metal E4M3 attention, from Apple7 on: NumKong's pack sizes, and the packs and passes
+ *  of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers. */
+struct e4m3_metal_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_metal_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_metal;
+    static nk_status_t pack(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,
+                            nk_u32_t const* key_lengths, nk_size_t segment_count, nk_e4m3_t const* keys,
+                            nk_size_t key_stride, nk_e4m3_t const* values, nk_size_t value_stride,
+                            void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                            nk_stream_t stream) noexcept;
+    static nk_status_t attend(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                              nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                              nk_size_t keys_before, nk_size_t keys_after, nk_e4m3_t const* queries,
+                              nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,
+                              nk_size_t output_stride, nk_f32_t* log_sum_exp, nk_size_t tasks_begin,
+                              nk_size_t tasks_end, void* workspace, nk_size_t workspace_bytes,
+                              nk_stream_t stream) noexcept;
+};
+#else
+struct e4m3_metal_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_metal_k;
     static constexpr bool compiled_k = false;
 };
@@ -747,20 +1096,66 @@ struct metal_attention_kit_t {
 
 #if NUMKONG_TARGET_APPLE9
 
-/** The Apple9 attention of the M3 and M4 GPUs, dispatched as the generic Metal one is. */
-struct apple9_attention_kit_t {
+/** The Apple9 BFloat16 attention of the M3 and M4 GPUs, dispatched as the generic Metal ones
+ *  are. */
+struct bf16_apple9_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_apple9;
-    static decltype(nk_attention_pack_bf16_apple9) pack_bf16;
-    static decltype(nk_attention_packed_bf16_apple9) attend_bf16;
-    static decltype(nk_attention_packed_gradients_bf16_apple9) attend_gradients_bf16;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_apple9;
-    static decltype(nk_attention_pack_e4m3_apple9) pack_e4m3;
-    static decltype(nk_attention_packed_e4m3_apple9) attend_e4m3;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_apple9;
+    static nk_status_t pack(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,
+                            nk_u32_t const* key_lengths, nk_size_t segment_count, nk_bf16_t const* keys,
+                            nk_size_t key_stride, nk_bf16_t const* values, nk_size_t value_stride,
+                            void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                            nk_stream_t stream) noexcept;
+    static nk_status_t attend(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                              nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                              nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+                              nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,
+                              nk_size_t output_stride, nk_f32_t* log_sum_exp, nk_size_t tasks_begin,
+                              nk_size_t tasks_end, void* workspace, nk_size_t workspace_bytes,
+                              nk_stream_t stream) noexcept;
+    static nk_status_t attend_gradients(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                                        nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                                        nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+                                        nk_size_t query_stride, void const* key_value_packed, nk_f32_t const* output,
+                                        nk_f32_t const* output_gradient, nk_size_t output_stride,
+                                        nk_f32_t const* log_sum_exp, nk_f32_t* query_gradient,
+                                        nk_size_t query_gradient_stride, nk_f32_t* key_gradient,
+                                        nk_f32_t* value_gradient, nk_size_t key_value_gradient_stride,
+                                        nk_size_t tasks_begin, nk_size_t tasks_end, void* workspace,
+                                        nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
 };
 #else
-struct apple9_attention_kit_t {
+struct bf16_apple9_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_APPLE9
+
+#if NUMKONG_TARGET_APPLE9
+
+/** The Apple9 E4M3 attention of the M3 and M4 GPUs, dispatched as the generic Metal ones are. */
+struct e4m3_apple9_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_apple9;
+    static nk_status_t pack(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,
+                            nk_u32_t const* key_lengths, nk_size_t segment_count, nk_e4m3_t const* keys,
+                            nk_size_t key_stride, nk_e4m3_t const* values, nk_size_t value_stride,
+                            void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                            nk_stream_t stream) noexcept;
+    static nk_status_t attend(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                              nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                              nk_size_t keys_before, nk_size_t keys_after, nk_e4m3_t const* queries,
+                              nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,
+                              nk_size_t output_stride, nk_f32_t* log_sum_exp, nk_size_t tasks_begin,
+                              nk_size_t tasks_end, void* workspace, nk_size_t workspace_bytes,
+                              nk_stream_t stream) noexcept;
+};
+#else
+struct e4m3_apple9_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
     static constexpr bool compiled_k = false;
 };
@@ -768,33 +1163,96 @@ struct apple9_attention_kit_t {
 
 #if NUMKONG_TARGET_APPLE10
 
-/** The Apple10 attention of the M5 GPUs on Metal 4 tensors, dispatched as the generic one is. */
-struct apple10_attention_kit_t {
+/** The Apple10 BFloat16 attention of the M5 GPUs on Metal 4 tensors, dispatched as the generic ones
+ *  are. */
+struct bf16_apple10_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
     static constexpr bool compiled_k = true;
-    static constexpr auto pack_size_bf16 = nk_attention_pack_size_bf16_apple10;
-    static decltype(nk_attention_pack_bf16_apple10) pack_bf16;
-    static decltype(nk_attention_packed_bf16_apple10) attend_bf16;
-    static decltype(nk_attention_packed_gradients_bf16_apple10) attend_gradients_bf16;
-    static constexpr auto pack_size_e4m3 = nk_attention_pack_size_e4m3_apple10;
-    static decltype(nk_attention_pack_e4m3_apple10) pack_e4m3;
-    static decltype(nk_attention_packed_e4m3_apple10) attend_e4m3;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_attention_pack_size_bf16_apple10;
+    static nk_status_t pack(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,
+                            nk_u32_t const* key_lengths, nk_size_t segment_count, nk_bf16_t const* keys,
+                            nk_size_t key_stride, nk_bf16_t const* values, nk_size_t value_stride,
+                            void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                            nk_stream_t stream) noexcept;
+    static nk_status_t attend(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                              nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                              nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+                              nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,
+                              nk_size_t output_stride, nk_f32_t* log_sum_exp, nk_size_t tasks_begin,
+                              nk_size_t tasks_end, void* workspace, nk_size_t workspace_bytes,
+                              nk_stream_t stream) noexcept;
+    static nk_status_t attend_gradients(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                                        nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                                        nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+                                        nk_size_t query_stride, void const* key_value_packed, nk_f32_t const* output,
+                                        nk_f32_t const* output_gradient, nk_size_t output_stride,
+                                        nk_f32_t const* log_sum_exp, nk_f32_t* query_gradient,
+                                        nk_size_t query_gradient_stride, nk_f32_t* key_gradient,
+                                        nk_f32_t* value_gradient, nk_size_t key_value_gradient_stride,
+                                        nk_size_t tasks_begin, nk_size_t tasks_end, void* workspace,
+                                        nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
 };
 #else
-struct apple10_attention_kit_t {
+struct bf16_apple10_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
     static constexpr bool compiled_k = false;
 };
 #endif // NUMKONG_TARGET_APPLE10
 
-/** The attention kit for one device mask, its vendor's generic kit the floor. */
+#if NUMKONG_TARGET_APPLE10
+
+/** The Apple10 E4M3 attention of the M5 GPUs on Metal 4 tensors, dispatched as the generic ones
+ *  are. */
+struct e4m3_apple10_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
+    static constexpr bool compiled_k = true;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_apple10;
+    static nk_status_t pack(nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* key_offsets,
+                            nk_u32_t const* key_lengths, nk_size_t segment_count, nk_e4m3_t const* keys,
+                            nk_size_t key_stride, nk_e4m3_t const* values, nk_size_t value_stride,
+                            void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
+                            nk_stream_t stream) noexcept;
+    static nk_status_t attend(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                              nk_u32_t const* query_offsets, nk_size_t query_token_count, nk_f32_t scale,
+                              nk_size_t keys_before, nk_size_t keys_after, nk_e4m3_t const* queries,
+                              nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output,
+                              nk_size_t output_stride, nk_f32_t* log_sum_exp, nk_size_t tasks_begin,
+                              nk_size_t tasks_end, void* workspace, nk_size_t workspace_bytes,
+                              nk_stream_t stream) noexcept;
+};
+#else
+struct e4m3_apple10_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_APPLE10
+
+/** The attention kit for one scalar and one device mask, its vendor's generic kit the floor; a
+ *  generation without attention over the scalar falls to an older rung. */
+template <typename scalar_type_, nk_capability_t caps_>
+struct vram_attention_ladder;
+
 template <nk_capability_t caps_>
-struct vram_attention_ladder {
-    using floor_t = vendor_floor_kit<caps_, rocm_attention_kit_t, metal_attention_kit_t, cuda_attention_kit_t>;
-    using kit_t = typename highest_kit<caps_, floor_t, blackwell_attention_kit_t, blackwellrtx_attention_kit_t,
-                                       hopper_attention_kit_t, ampere_attention_kit_t, cdna5_attention_kit_t,
-                                       cdna4_attention_kit_t, cdna3_attention_kit_t, apple10_attention_kit_t,
-                                       apple9_attention_kit_t>::type;
+struct vram_attention_ladder<nk_bf16_t, caps_> {
+    using floor_t =
+        vendor_floor_kit<caps_, bf16_rocm_attention_kit_t, bf16_metal_attention_kit_t, bf16_cuda_attention_kit_t>;
+    using kit_t = typename highest_kit<caps_, floor_t, bf16_blackwell_attention_kit_t, bf16_hopper_attention_kit_t,
+                                       bf16_ampere_attention_kit_t, bf16_cdna5_attention_kit_t,
+                                       bf16_cdna4_attention_kit_t, bf16_cdna3_attention_kit_t,
+                                       bf16_apple10_attention_kit_t, bf16_apple9_attention_kit_t>::type;
+};
+
+template <nk_capability_t caps_>
+struct vram_attention_ladder<nk_e4m3_t, caps_> {
+    using floor_t =
+        vendor_floor_kit<caps_, e4m3_rocm_attention_kit_t, e4m3_metal_attention_kit_t, e4m3_cuda_attention_kit_t>;
+    using kit_t =
+        typename highest_kit<caps_, floor_t, e4m3_blackwell_attention_kit_t, e4m3_blackwellrtx_attention_kit_t,
+                             e4m3_hopper_attention_kit_t, e4m3_ampere_attention_kit_t, e4m3_cdna5_attention_kit_t,
+                             e4m3_cdna4_attention_kit_t, e4m3_apple10_attention_kit_t,
+                             e4m3_apple9_attention_kit_t>::type;
 };
 
 #pragma endregion Attention

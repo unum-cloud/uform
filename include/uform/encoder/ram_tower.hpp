@@ -68,11 +68,17 @@ struct ram_placer_t {
  *  through the kits a CPU class picked; a step's first failure latches through
  *  @p atomic_ref_template_ . The host entries are @c inline @c static templates over the
  *  element-wise kit, so no two class units share a copy. */
-template <typename products_kit_type_, typename attention_kit_type_, typename elementwise_kit_type_,
+template <typename products_kit_type_, typename attention_kit_type_, typename block_products_kit_type_,
+          typename block_attention_kit_type_, typename elementwise_kit_type_,
           template <typename> class atomic_ref_template_, typename pool_type_>
+    requires an_encoder_kit_pair<products_kit_type_, attention_kit_type_> &&
+             std::same_as<typename products_kit_type_::scalar_t, nk_bf16_t> &&
+             an_encoder_kit_pair<block_products_kit_type_, block_attention_kit_type_>
 struct ram_steps {
     using products_kit_t = products_kit_type_;
     using attention_kit_t = attention_kit_type_;
+    using block_products_kit_t = block_products_kit_type_;
+    using block_attention_kit_t = block_attention_kit_type_;
     using elementwise_kit_t = elementwise_kit_type_;
 
     pool_type_& pool;
@@ -194,28 +200,30 @@ struct ram_steps {
     }
 };
 
-/** The forward-only encoder on host memory, its products, attention and element-wise steps from
- *  the kits it is handed, and its shared words through @p atomic_ref_template_ . */
-template <typename products_kit_type_, typename attention_kit_type_, typename elementwise_kit_type_,
+/** The forward-only encoder on host memory, its entries, pool and heads on the BFloat16 products
+ *  and attention kits it is handed, its blocks on the block precision's, its element-wise steps on
+ *  @p elementwise_kit_type_ , and its shared words through @p atomic_ref_template_ . */
+template <typename products_kit_type_, typename attention_kit_type_, typename block_products_kit_type_,
+          typename block_attention_kit_type_, typename elementwise_kit_type_,
           template <typename> class atomic_ref_template_>
 struct ram_tower {
 
     /**
-     *  @brief Pack every weight of @p checkpoint into NumKong's aligned heap, in @p precision for
-     *      the block products.
+     *  @brief Pack every weight of @p checkpoint into NumKong's aligned heap, the block products in
+     *      the scalar of @p block_products_kit_type_ .
      *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k A tensor is missing or misshapen.
      */
     [[nodiscard]] static expected<ram_tower> make(util::checkpoint_to_load_t const& checkpoint,
-                                                  geometry_t const& geometry, precision_t precision) noexcept {
+                                                  geometry_t const& geometry) noexcept {
         nk_allocator_t policy {};
         if (nk_status_t const status = nk_allocator_init_heap(&policy, nk_default_alignment_k); status != nk_success_k)
             return expected<ram_tower>::fail(tower_status_of(status), "tower memory setup failed: {}",
                                              nk_status_name(status));
         ram_placer_t const placer {nk::allocator<b8_t> {policy, nullptr}, nullptr};
-        auto [weights, pack_status] = pack_weights<products_kit_type_, elementwise_kit_type_>(checkpoint, geometry,
-                                                                                              precision, placer);
+        auto [weights, pack_status] = pack_weights<products_kit_type_, block_products_kit_type_, elementwise_kit_type_>(
+            checkpoint, geometry, placer);
         if (!pack_status) return expected<ram_tower>::fail(std::move(pack_status));
         ram_tower tower;
         tower.weights_ = std::move(weights);
@@ -228,7 +236,8 @@ struct ram_tower {
                                                       std::size_t threads) const noexcept {
         scratch_cursor_t measure;
         [[maybe_unused]] entries_rows_t const unplaced = reserve_entries(measure, weights_.geometry, threads);
-        auto [activations, status] = scratch_bytes_of<attention_kit_type_>(weights_, tokens, segments);
+        auto [activations, status] = scratch_bytes_of<attention_kit_type_, block_attention_kit_type_>(weights_, tokens,
+                                                                                                      segments);
         if (!status) return expected<std::size_t>::fail(std::move(status));
         return expected<std::size_t> {measure.used + activations};
     }
@@ -238,7 +247,8 @@ struct ram_tower {
     [[nodiscard]] expected_t encode(multimodal_batch_view_t batch, outputs_t outputs, bytes_span_t scratch,
                                     pool_type_& pool) const noexcept {
         scratch_cursor_t cursor {scratch};
-        ram_steps<products_kit_type_, attention_kit_type_, elementwise_kit_type_, atomic_ref_template_, pool_type_>
+        ram_steps<products_kit_type_, attention_kit_type_, block_products_kit_type_, block_attention_kit_type_,
+                  elementwise_kit_type_, atomic_ref_template_, pool_type_>
             steps {pool, reserve_entries(cursor, weights_.geometry, pool.threads_count())};
         if (scratch.size() < cursor.used)
             return expected_t::fail(util::status_code_t::out_of_memory_k,

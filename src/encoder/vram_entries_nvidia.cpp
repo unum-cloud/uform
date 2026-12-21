@@ -322,107 +322,117 @@ nk_status_t ue::vram_nvidia_entries_kit_t::load_products(products_t& products, s
     return product_functions_(products, stream, functions);
 }
 
-nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_bf16(products_t& products, bf16r2_view_t a,
-                                                               util::b8r1_view_t packed, bf16r2_span_t silu_up,
+nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_bf16(products_t& products,
+                                                               util::scaled_rows_view<nk_bf16_t> a,
+                                                               util::scaled_pack_view_t packed, bf16r2_span_t silu_up,
                                                                f32r2_span_t gate_up, stream_t& stream) noexcept {
-    std::size_t const tokens = a.extent(0), features = silu_up.extent(1);
+    std::size_t const tokens = a.values.extent(0), features = silu_up.extent(1);
     if (silu_up.extent(0) != tokens || gate_up.extent(0) != tokens || gate_up.extent(1) != 2 * features ||
-        (2 * features) % product_tile_k != 0)
+        (2 * features) % product_tile_k != 0 || !a.scales.empty() || !packed.descale.empty())
         return nk_unexpected_dimensions_k;
     if (tokens == 0 || features == 0) return nk_success_k;
-    if (nk_status_t const checked = product_operands_(packed, a, silu_up, gate_up); checked != nk_success_k)
+    if (nk_status_t const checked = product_operands_(packed.bytes, a.values, silu_up, gate_up);
+        checked != nk_success_k)
         return checked;
-    return launch_product_(products, product_t::swiglu_k, product_blocks_(tokens, 2 * features), stream, a, packed,
-                           silu_up, gate_up);
+    return launch_product_(products, product_t::swiglu_k, product_blocks_(tokens, 2 * features), stream, a.values,
+                           packed.bytes, silu_up, gate_up);
 }
 
-nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_bf16(products_t& products, bf16r2_view_t a,
-                                                                 util::b8r1_view_t packed, f32r2_view_t residual,
+nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_bf16(products_t& products,
+                                                                 util::scaled_rows_view<nk_bf16_t> a,
+                                                                 util::scaled_pack_view_t packed, f32r2_view_t residual,
                                                                  f32r2_span_t output, stream_t& stream) noexcept {
-    std::size_t const tokens = a.extent(0), columns = output.extent(1);
+    std::size_t const tokens = a.values.extent(0), columns = output.extent(1);
     if (output.extent(0) != tokens || residual.extent(0) != tokens || residual.extent(1) != columns ||
-        columns % product_tile_k != 0)
+        columns % product_tile_k != 0 || !a.scales.empty() || !packed.descale.empty())
         return nk_unexpected_dimensions_k;
     if (tokens == 0 || columns == 0) return nk_success_k;
-    if (nk_status_t const checked = product_operands_(packed, a, residual, output); checked != nk_success_k)
+    if (nk_status_t const checked = product_operands_(packed.bytes, a.values, residual, output);
+        checked != nk_success_k)
         return checked;
-    return launch_product_(products, product_t::residual_k, product_blocks_(tokens, columns), stream, a, packed,
-                           residual, output);
+    return launch_product_(products, product_t::residual_k, product_blocks_(tokens, columns), stream, a.values,
+                           packed.bytes, residual, output);
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16(
-    products_t& products, bf16r2_view_t a, util::b8r1_view_t packed, f32r2_view_t temporal_angles,
-    f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv,
-    f32r2_span_t inverse_rms, stream_t& stream) noexcept {
-    std::size_t const tokens = a.extent(0), heads = qkv.extent(1) / (3 * product_tile_k);
+    products_t& products, util::scaled_rows_view<nk_bf16_t> a, util::scaled_pack_view_t packed,
+    f32r2_view_t temporal_angles, f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
+    f32_t epsilon, bf16r2_span_t qkv, f32r2_span_t inverse_rms, stream_t& stream) noexcept {
+    std::size_t const tokens = a.values.extent(0), heads = qkv.extent(1) / (3 * product_tile_k);
     if (qkv.extent(0) != tokens || qkv.extent(1) != 3 * heads * product_tile_k || inverse_rms.extent(0) != tokens ||
-        inverse_rms.extent(1) != 2 * heads || coords.extent(0) < tokens || coords.extent(1) < 3)
+        inverse_rms.extent(1) != 2 * heads || coords.extent(0) < tokens || coords.extent(1) < 3 || !a.scales.empty() ||
+        !packed.descale.empty())
         return nk_unexpected_dimensions_k;
     if (tokens == 0 || heads == 0) return nk_success_k;
-    if (nk_status_t const checked = product_operands_(packed, a, qkv); checked != nk_success_k) return checked;
-    return launch_product_(products, product_t::qk_norm_rope_k, product_blocks_(tokens, qkv.extent(1)), stream, a,
-                           packed, rope_grids_t {temporal_angles, height_angles, width_angles}, coords, epsilon, qkv,
-                           inverse_rms);
-}
-
-nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_backward_product_bf16(products_t& products, bf16r2_view_t a,
-                                                                        util::b8r1_view_t packed, f32r2_view_t gate_up,
-                                                                        bf16r2_span_t gate_up_grad,
-                                                                        stream_t& stream) noexcept {
-    std::size_t const tokens = a.extent(0), features = gate_up.extent(1) / 2;
-    if (gate_up.extent(0) != tokens || gate_up_grad.extent(0) != tokens || gate_up_grad.extent(1) != 2 * features ||
-        features % product_tile_k != 0)
-        return nk_unexpected_dimensions_k;
-    if (tokens == 0 || features == 0) return nk_success_k;
-    if (nk_status_t const checked = product_operands_(packed, a, gate_up, gate_up_grad); checked != nk_success_k)
+    if (nk_status_t const checked = product_operands_(packed.bytes, a.values, qkv); checked != nk_success_k)
         return checked;
-    return launch_product_(products, product_t::swiglu_backward_k, product_blocks_(tokens, features), stream, a, packed,
-                           gate_up, gate_up_grad);
+    return launch_product_(products, product_t::qk_norm_rope_k, product_blocks_(tokens, qkv.extent(1)), stream,
+                           a.values, packed.bytes, rope_grids_t {temporal_angles, height_angles, width_angles}, coords,
+                           epsilon, qkv, inverse_rms);
 }
 
-nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t& products, e4m3r2_view_t a,
-                                                               util::b8r1_view_t packed, f32r1_view_t token_scales,
-                                                               f32r1_view_t descale, bf16r2_span_t silu_up,
-                                                               stream_t& stream) noexcept {
-    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
-    std::size_t const tokens = a.extent(0), features = silu_up.extent(1);
-    if (silu_up.extent(0) != tokens || token_scales.extent(0) < tokens || descale.extent(0) != 1 ||
-        (2 * features) % product_tile_k != 0)
+nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_backward_product_bf16(
+    products_t& products, util::scaled_rows_view<nk_bf16_t> a, util::scaled_pack_view_t packed, f32r2_view_t gate_up,
+    bf16r2_span_t gate_up_grad, stream_t& stream) noexcept {
+    std::size_t const tokens = a.values.extent(0), features = gate_up.extent(1) / 2;
+    if (gate_up.extent(0) != tokens || gate_up_grad.extent(0) != tokens || gate_up_grad.extent(1) != 2 * features ||
+        features % product_tile_k != 0 || !a.scales.empty() || !packed.descale.empty())
         return nk_unexpected_dimensions_k;
     if (tokens == 0 || features == 0) return nk_success_k;
-    if (nk_status_t const checked = product_operands_(packed, a, silu_up); checked != nk_success_k) return checked;
-    return launch_product_(products, product_t::swiglu_e4m3_k, product_blocks_(tokens, 2 * features), stream, a, packed,
-                           token_scales, descale, silu_up);
+    if (nk_status_t const checked = product_operands_(packed.bytes, a.values, gate_up, gate_up_grad);
+        checked != nk_success_k)
+        return checked;
+    return launch_product_(products, product_t::swiglu_backward_k, product_blocks_(tokens, features), stream, a.values,
+                           packed.bytes, gate_up, gate_up_grad);
 }
 
-nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_e4m3(products_t& products, e4m3r2_view_t a,
-                                                                 util::b8r1_view_t packed, f32r1_view_t token_scales,
-                                                                 f32r1_view_t descale, bf16r2_view_t residual,
-                                                                 bf16r2_span_t output, stream_t& stream) noexcept {
+nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t& products,
+                                                               util::scaled_rows_view<nk_e4m3_t> a,
+                                                               util::scaled_pack_view_t packed, bf16r2_span_t silu_up,
+                                                               f32r2_span_t gate_up, stream_t& stream) noexcept {
     if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
-    std::size_t const tokens = a.extent(0), columns = output.extent(1);
+    std::size_t const tokens = a.values.extent(0), features = silu_up.extent(1);
+    if (silu_up.extent(0) != tokens || a.scales.extent(0) < tokens || packed.descale.extent(0) != 1 ||
+        (2 * features) % product_tile_k != 0 || !gate_up.empty())
+        return nk_unexpected_dimensions_k;
+    if (tokens == 0 || features == 0) return nk_success_k;
+    if (nk_status_t const checked = product_operands_(packed.bytes, a.values, silu_up); checked != nk_success_k)
+        return checked;
+    return launch_product_(products, product_t::swiglu_e4m3_k, product_blocks_(tokens, 2 * features), stream, a.values,
+                           packed.bytes, a.scales, packed.descale, silu_up);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_e4m3(products_t& products,
+                                                                 util::scaled_rows_view<nk_e4m3_t> a,
+                                                                 util::scaled_pack_view_t packed,
+                                                                 bf16r2_view_t residual, bf16r2_span_t output,
+                                                                 stream_t& stream) noexcept {
+    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    std::size_t const tokens = a.values.extent(0), columns = output.extent(1);
     if (output.extent(0) != tokens || residual.extent(0) != tokens || residual.extent(1) != columns ||
-        token_scales.extent(0) < tokens || descale.extent(0) != 1 || columns % product_tile_k != 0)
+        a.scales.extent(0) < tokens || packed.descale.extent(0) != 1 || columns % product_tile_k != 0)
         return nk_unexpected_dimensions_k;
     if (tokens == 0 || columns == 0) return nk_success_k;
-    if (nk_status_t const checked = product_operands_(packed, a, residual, output); checked != nk_success_k)
+    if (nk_status_t const checked = product_operands_(packed.bytes, a.values, residual, output);
+        checked != nk_success_k)
         return checked;
-    return launch_product_(products, product_t::residual_e4m3_k, product_blocks_(tokens, columns), stream, a, packed,
-                           token_scales, descale, residual, output);
+    return launch_product_(products, product_t::residual_e4m3_k, product_blocks_(tokens, columns), stream, a.values,
+                           packed.bytes, a.scales, packed.descale, residual, output);
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3(
-    products_t& products, e4m3r2_view_t a, util::b8r1_view_t packed, f32r1_view_t token_scales, f32r1_view_t descale,
+    products_t& products, util::scaled_rows_view<nk_e4m3_t> a, util::scaled_pack_view_t packed,
     f32r2_view_t temporal_angles, f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
-    f32_t epsilon, e4m3r2_span_t qkv, stream_t& stream) noexcept {
+    f32_t epsilon, e4m3r2_span_t qkv, f32r2_span_t inverse_rms, stream_t& stream) noexcept {
     if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
-    std::size_t const tokens = a.extent(0), heads = qkv.extent(1) / (3 * product_tile_k);
-    if (qkv.extent(0) != tokens || qkv.extent(1) != 3 * heads * product_tile_k || token_scales.extent(0) < tokens ||
-        descale.extent(0) != 1 || coords.extent(0) < tokens || coords.extent(1) < 3)
+    std::size_t const tokens = a.values.extent(0), heads = qkv.extent(1) / (3 * product_tile_k);
+    if (qkv.extent(0) != tokens || qkv.extent(1) != 3 * heads * product_tile_k || a.scales.extent(0) < tokens ||
+        packed.descale.extent(0) != 1 || coords.extent(0) < tokens || coords.extent(1) < 3 || !inverse_rms.empty())
         return nk_unexpected_dimensions_k;
     if (tokens == 0 || heads == 0) return nk_success_k;
-    if (nk_status_t const checked = product_operands_(packed, a, qkv); checked != nk_success_k) return checked;
-    return launch_product_(products, product_t::qk_norm_rope_e4m3_k, product_blocks_(tokens, qkv.extent(1)), stream, a,
-                           packed, token_scales, descale, rope_grids_t {temporal_angles, height_angles, width_angles},
-                           coords, epsilon, qkv);
+    if (nk_status_t const checked = product_operands_(packed.bytes, a.values, qkv); checked != nk_success_k)
+        return checked;
+    return launch_product_(products, product_t::qk_norm_rope_e4m3_k, product_blocks_(tokens, qkv.extent(1)), stream,
+                           a.values, packed.bytes, a.scales, packed.descale,
+                           rope_grids_t {temporal_angles, height_angles, width_angles}, coords, epsilon, qkv);
 }

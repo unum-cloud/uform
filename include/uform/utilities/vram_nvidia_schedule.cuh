@@ -201,51 +201,37 @@ template <typename value_type_, std::size_t rank_>
 
 /** NumKong's per-capability kernel shapes the training engine calls, where they
  *  take typed scalars. */
-using dots_pack_bf16_kernel_t = nk_status_t (*)(nk_bf16_t const* b, nk_size_t columns, nk_size_t depth,
-                                                nk_size_t b_stride, void* b_packed, nk_size_t columns_begin,
-                                                nk_size_t columns_end, nk_stream_t stream);
-using dots_pack_e4m3_kernel_t = nk_status_t (*)(nk_e4m3_t const* b, nk_size_t columns, nk_size_t depth,
-                                                nk_size_t b_stride, void* b_packed, nk_size_t columns_begin,
-                                                nk_size_t columns_end, nk_stream_t stream);
-using dots_packed_bf16_kernel_t = nk_status_t (*)(nk_bf16_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
-                                                  nk_size_t columns, nk_size_t depth, nk_size_t a_stride,
-                                                  nk_size_t c_stride, void* workspace, nk_size_t workspace_bytes,
-                                                  nk_stream_t stream);
-using dots_symmetric_bf16_kernel_t = nk_status_t (*)(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth,
-                                                     nk_size_t stride, nk_f32_t* result, nk_size_t result_stride,
-                                                     nk_size_t rows_begin, nk_size_t rows_end, void* workspace,
-                                                     nk_size_t workspace_bytes, nk_stream_t stream);
-using dots_packed_e4m3_kernel_t = nk_status_t (*)(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
-                                                  nk_size_t columns, nk_size_t depth, nk_size_t a_stride,
-                                                  nk_size_t c_stride, void* workspace, nk_size_t workspace_bytes,
-                                                  nk_stream_t stream);
-using attention_pack_bf16_kernel_t = nk_status_t (*)(nk_size_t key_value_head_count, nk_size_t depth,
-                                                     nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
-                                                     nk_size_t segment_count, nk_bf16_t const* keys,
-                                                     nk_size_t key_stride, nk_bf16_t const* values,
-                                                     nk_size_t value_stride, void* key_value_packed,
-                                                     nk_size_t tasks_begin, nk_size_t tasks_end, nk_stream_t stream);
-using attention_pack_e4m3_kernel_t = nk_status_t (*)(nk_size_t key_value_head_count, nk_size_t depth,
-                                                     nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
-                                                     nk_size_t segment_count, nk_e4m3_t const* keys,
-                                                     nk_size_t key_stride, nk_e4m3_t const* values,
-                                                     nk_size_t value_stride, void* key_value_packed,
-                                                     nk_size_t tasks_begin, nk_size_t tasks_end, nk_stream_t stream);
-using attention_packed_bf16_kernel_t = nk_status_t (*)(
+template <typename scalar_>
+using dots_pack_kernel = nk_status_t (*)(scalar_ const* b, nk_size_t columns, nk_size_t depth, nk_size_t b_stride,
+                                         void* b_packed, nk_size_t columns_begin, nk_size_t columns_end,
+                                         nk_stream_t stream);
+template <typename scalar_>
+using dots_packed_kernel = nk_status_t (*)(scalar_ const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
+                                           nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
+                                           void* workspace, nk_size_t workspace_bytes, nk_stream_t stream);
+template <typename scalar_>
+using dots_symmetric_kernel = nk_status_t (*)(scalar_ const* vectors, nk_size_t vector_count, nk_size_t depth,
+                                              nk_size_t stride, nk_f32_t* result, nk_size_t result_stride,
+                                              nk_size_t rows_begin, nk_size_t rows_end, void* workspace,
+                                              nk_size_t workspace_bytes, nk_stream_t stream);
+template <typename scalar_>
+using attention_pack_kernel = nk_status_t (*)(nk_size_t key_value_head_count, nk_size_t depth,
+                                              nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
+                                              nk_size_t segment_count, scalar_ const* keys, nk_size_t key_stride,
+                                              scalar_ const* values, nk_size_t value_stride, void* key_value_packed,
+                                              nk_size_t tasks_begin, nk_size_t tasks_end, nk_stream_t stream);
+template <typename scalar_>
+using attention_packed_kernel = nk_status_t (*)(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
+                                                nk_u32_t const* query_offsets, nk_size_t query_token_count,
+                                                nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after,
+                                                scalar_ const* queries, nk_size_t query_stride,
+                                                void const* key_value_packed, nk_f32_t* output, nk_size_t output_stride,
+                                                nk_f32_t* log_sum_exp, nk_size_t tasks_begin, nk_size_t tasks_end,
+                                                void* workspace, nk_size_t workspace_bytes, nk_stream_t stream);
+template <typename scalar_>
+using attention_packed_gradients_kernel = nk_status_t (*)(
     nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* query_offsets,
-    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
-    nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output, nk_size_t output_stride,
-    nk_f32_t* log_sum_exp, nk_size_t tasks_begin, nk_size_t tasks_end, void* workspace, nk_size_t workspace_bytes,
-    nk_stream_t stream);
-using attention_packed_e4m3_kernel_t = nk_status_t (*)(
-    nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* query_offsets,
-    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after, nk_e4m3_t const* queries,
-    nk_size_t query_stride, void const* key_value_packed, nk_f32_t* output, nk_size_t output_stride,
-    nk_f32_t* log_sum_exp, nk_size_t tasks_begin, nk_size_t tasks_end, void* workspace, nk_size_t workspace_bytes,
-    nk_stream_t stream);
-using attention_packed_gradients_bf16_kernel_t = nk_status_t (*)(
-    nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* query_offsets,
-    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after, nk_bf16_t const* queries,
+    nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after, scalar_ const* queries,
     nk_size_t query_stride, void const* key_value_packed, nk_f32_t const* output, nk_f32_t const* output_gradient,
     nk_size_t output_stride, nk_f32_t const* log_sum_exp, nk_f32_t* query_gradient, nk_size_t query_gradient_stride,
     nk_f32_t* key_gradient, nk_f32_t* value_gradient, nk_size_t key_value_gradient_stride, nk_size_t tasks_begin,
@@ -273,62 +259,64 @@ using each_swiglu_bf16_kernel_t = nk_status_t (*)(nk_bf16_t const* gate, nk_bf16
                                                   nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale,
                                                   nk_f32_t output_scale, nk_stream_t stream);
 
+/** The shapes of UForm's fused products, one per operation across block precisions: the scales ride
+ *  inside the operands, and the training-only stashes stay empty where nothing trains; the BFloat16
+ *  views take NumKong's scalar, as the encoder's kits do. */
 using load_products_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products, executor_stream_t const& stream);
-using swiglu_product_bf16_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                     nk::tensor_view<nk_bf16_t, 2> a, b8r1_view_t packed,
-                                                     nk::tensor_span<nk_bf16_t, 2> silu_up, f32r2_span_t gate_up,
-                                                     executor_stream_t& stream);
-using residual_product_bf16_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                       nk::tensor_view<nk_bf16_t, 2> a, b8r1_view_t packed,
-                                                       f32r2_view_t residual, f32r2_span_t output,
+template <typename scalar_>
+using swiglu_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products, scaled_rows_view<scalar_> a,
+                                              scaled_pack_view_t packed, nk::tensor_span<nk_bf16_t, 2> silu_up,
+                                              f32r2_span_t gate_up, executor_stream_t& stream);
+template <typename precision_>
+using residual_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                scaled_rows_view<typename precision_::scalar_t> a,
+                                                scaled_pack_view_t packed,
+                                                nk::tensor_view<typename precision_::residual_t, 2> residual,
+                                                nk::tensor_span<typename precision_::residual_t, 2> output,
+                                                executor_stream_t& stream);
+template <typename scalar_>
+using qk_norm_rope_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products, scaled_rows_view<scalar_> a,
+                                                    scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                                    f32r2_view_t height_angles, f32r2_view_t width_angles,
+                                                    i16r2_view_t coords, f32_t epsilon, nk::tensor_span<scalar_, 2> qkv,
+                                                    f32r2_span_t inverse_rms, executor_stream_t& stream);
+template <typename scalar_>
+using swiglu_backward_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                       scaled_rows_view<scalar_> a, scaled_pack_view_t packed,
+                                                       f32r2_view_t gate_up, nk::tensor_span<nk_bf16_t, 2> gate_up_grad,
                                                        executor_stream_t& stream);
-using qk_norm_rope_product_bf16_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                           nk::tensor_view<nk_bf16_t, 2> a, b8r1_view_t packed,
-                                                           f32r2_view_t temporal_angles, f32r2_view_t height_angles,
-                                                           f32r2_view_t width_angles, i16r2_view_t coords,
-                                                           f32_t epsilon, nk::tensor_span<nk_bf16_t, 2> qkv,
-                                                           f32r2_span_t inverse_rms, executor_stream_t& stream);
-using swiglu_backward_product_bf16_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                              nk::tensor_view<nk_bf16_t, 2> a, b8r1_view_t packed,
-                                                              f32r2_view_t gate_up,
-                                                              nk::tensor_span<nk_bf16_t, 2> gate_up_grad,
-                                                              executor_stream_t& stream);
-using swiglu_product_e4m3_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                     nk::tensor_view<nk_e4m3_t, 2> a, b8r1_view_t packed,
-                                                     f32r1_view_t token_scales, f32r1_view_t descale,
-                                                     nk::tensor_span<nk_bf16_t, 2> silu_up, executor_stream_t& stream);
-using residual_product_e4m3_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                       nk::tensor_view<nk_e4m3_t, 2> a, b8r1_view_t packed,
-                                                       f32r1_view_t token_scales, f32r1_view_t descale,
-                                                       nk::tensor_view<nk_bf16_t, 2> residual,
-                                                       nk::tensor_span<nk_bf16_t, 2> output, executor_stream_t& stream);
-using qk_norm_rope_product_e4m3_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                           nk::tensor_view<nk_e4m3_t, 2> a, b8r1_view_t packed,
-                                                           f32r1_view_t token_scales, f32r1_view_t descale,
-                                                           f32r2_view_t temporal_angles, f32r2_view_t height_angles,
-                                                           f32r2_view_t width_angles, i16r2_view_t coords,
-                                                           f32_t epsilon, nk::tensor_span<nk_e4m3_t, 2> qkv,
-                                                           executor_stream_t& stream);
 
-/** The NumKong kernels the training engine calls, each the GPU class's own, and the fused products
- *  of the classes whose kits carry them, null elsewhere; @c src/ fills it. */
+/** The products and attention kernels one block precision runs, each its GPU class's own kit's,
+ *  null where that kit lacks them: the training-only ones in a precision nothing trains, and the
+ *  fused products in a kit without them, so its blocks take the split path. */
+template <typename precision_>
+struct precision_numerics {
+    using scalar_t = typename precision_::scalar_t;
+
+    nk_dots_pack_size_punned_t pack_size = nullptr;
+    dots_pack_kernel<scalar_t> pack = nullptr;
+    dots_pack_kernel<scalar_t> pack_transposed = nullptr;
+    dots_packed_kernel<scalar_t> multiply = nullptr;
+    nk_dots_packed_workspace_punned_t multiply_workspace = nullptr;
+    dots_symmetric_kernel<scalar_t> symmetric = nullptr;
+    nk_attention_pack_size_punned_t attention_pack_size = nullptr;
+    attention_pack_kernel<scalar_t> attention_pack = nullptr;
+    attention_packed_kernel<scalar_t> attend = nullptr;
+    attention_packed_gradients_kernel<scalar_t> attend_gradients = nullptr;
+    load_products_kernel_t load_products = nullptr;
+    swiglu_product_kernel<scalar_t> swiglu_product = nullptr;
+    residual_product_kernel<precision_> residual_product = nullptr;
+    qk_norm_rope_product_kernel<scalar_t> qk_norm_rope_product = nullptr;
+    swiglu_backward_product_kernel<scalar_t> swiglu_backward_product = nullptr;
+};
+
+/** One @ref precision_numerics record per block precision the engine runs. */
+using block_precisions_t = block_precisions<precision_numerics>;
+
+/** The NumKong kernels the training engine calls, each the GPU class's own: the element-wise ones
+ *  every precision shares, and one record per block precision, read as @c of<precision_t>() ;
+ *  @c src/ fills it. */
 struct gpu_numerics_t {
-    nk_dots_pack_size_punned_t pack_size_bf16 = nullptr;
-    dots_pack_bf16_kernel_t pack_bf16 = nullptr;
-    dots_pack_bf16_kernel_t pack_transposed_bf16 = nullptr;
-    dots_packed_bf16_kernel_t multiply_bf16 = nullptr;
-    nk_dots_packed_workspace_punned_t multiply_workspace_bf16 = nullptr;
-    dots_symmetric_bf16_kernel_t symmetric_bf16 = nullptr;
-    nk_dots_pack_size_punned_t pack_size_e4m3 = nullptr;
-    dots_pack_e4m3_kernel_t pack_e4m3 = nullptr;
-    dots_packed_e4m3_kernel_t multiply_e4m3 = nullptr;
-    nk_attention_pack_size_punned_t attention_pack_size_bf16 = nullptr;
-    attention_pack_bf16_kernel_t attention_pack_bf16 = nullptr;
-    attention_packed_bf16_kernel_t attend_bf16 = nullptr;
-    attention_packed_gradients_bf16_kernel_t attend_gradients_bf16 = nullptr;
-    nk_attention_pack_size_punned_t attention_pack_size_e4m3 = nullptr;
-    attention_pack_e4m3_kernel_t attention_pack_e4m3 = nullptr;
-    attention_packed_e4m3_kernel_t attend_e4m3 = nullptr;
     attention_rope_bf16_kernel_t rope_bf16 = nullptr;
     nk_kernel_cast_punned_t cast = nullptr;
     each_sum_f32_kernel_t sum_f32 = nullptr;
@@ -336,14 +324,16 @@ struct gpu_numerics_t {
     each_rmscast_bf16_kernel_t rmscast_bf16 = nullptr;
     each_swiglu_f32_kernel_t swiglu_f32 = nullptr;
     each_swiglu_bf16_kernel_t swiglu_bf16 = nullptr;
-    load_products_kernel_t load_products = nullptr;
-    swiglu_product_bf16_kernel_t swiglu_product_bf16 = nullptr;
-    residual_product_bf16_kernel_t residual_product_bf16 = nullptr;
-    qk_norm_rope_product_bf16_kernel_t qk_norm_rope_product_bf16 = nullptr;
-    swiglu_backward_product_bf16_kernel_t swiglu_backward_product_bf16 = nullptr;
-    swiglu_product_e4m3_kernel_t swiglu_product_e4m3 = nullptr;
-    residual_product_e4m3_kernel_t residual_product_e4m3 = nullptr;
-    qk_norm_rope_product_e4m3_kernel_t qk_norm_rope_product_e4m3 = nullptr;
+    block_precisions_t precisions {};
+
+    template <typename precision_>
+    constexpr precision_numerics<precision_>& of() noexcept {
+        return precisions.template of<precision_>();
+    }
+    template <typename precision_>
+    constexpr precision_numerics<precision_> const& of() const noexcept {
+        return precisions.template of<precision_>();
+    }
 };
 
 #pragma endregion Numerics

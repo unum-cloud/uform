@@ -390,7 +390,7 @@ util::expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::mak
                               "the regularizers need whole warps of channels and the world's rows to hold the " //
                               "rank's (hidden={} rows={} world rows={})",
                               hidden, rows, config.rows_per_world);
-    if (coding_rate && numerics.symmetric_bf16 == nullptr)
+    if (coding_rate && numerics.of<util::bf16_block_precision_t>().symmetric == nullptr)
         return result_t::fail(util::status_code_t::unsupported_k, "No symmetric BFloat16 Gram kernel here");
     if (gated && (weights_per_rank == 0 || weights.size() != gpus * weights_per_rank))
         return result_t::fail(util::status_code_t::invalid_argument_k,
@@ -518,9 +518,10 @@ util::expected_t distributed_pooled_spectrum_t::coding_rate_(std::size_t rank, u
         spectrum_tile_block_k, stream, pooled, state.inverse_norms.view(), state.transposed.span());
     if (staged)
         staged = util::numkong_result(
-            numerics_.symmetric_bf16(nk::as_values<nk_bf16_t>(nk::as_bytes(state.transposed.view())).data(), hidden,
-                                     rows_padded, rows_padded * sizeof(util::bf16_t), gram.data(),
-                                     hidden * sizeof(util::f32_t), 0, hidden, nullptr, 0, util::numkong_stream(stream)),
+            numerics_.of<util::bf16_block_precision_t>().symmetric(
+                nk::as_values<nk_bf16_t>(nk::as_bytes(state.transposed.view())).data(), hidden, rows_padded,
+                rows_padded * sizeof(util::bf16_t), gram.data(), hidden * sizeof(util::f32_t), 0, hidden, nullptr, 0,
+                util::numkong_stream(stream)),
             "pooled Gram");
     if (staged) staged = world_sum_(rank, window_.offset, gram_reduce_, factor.flatten<1>(), stream);
     if (staged)
