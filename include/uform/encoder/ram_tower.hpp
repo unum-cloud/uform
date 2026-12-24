@@ -29,6 +29,10 @@ struct entries_rows_t {
     /** @b [threads,width] each thread's row, as wide as the widest row an entry widens. */
     f32r2_span_t workers {};
 
+    /** @b [threads·product_tile_rows_k,width] each thread's strip of Float32 sums, as wide as the
+     *  widest block product, which a fused product finishes before it moves on. */
+    f32r2_span_t tiles {};
+
     /** @b [2·patch_scalars] the gain and bias rows of @c fill_patch_affine , refilled
      *  per staged modality. */
     f32r1_span_t affine {};
@@ -40,9 +44,10 @@ struct entries_rows_t {
 [[nodiscard]] inline static entries_rows_t reserve_entries(scratch_cursor_t& cursor, geometry_t const& geometry,
                                                            std::size_t threads) noexcept {
     std::size_t const patch = patch_scalars(geometry);
-    std::size_t const width = fu::max_of<std::size_t>(fu::max_of<std::size_t>(3 * geometry.hidden, 2 * geometry.ffn()),
-                                                      patch);
-    return {cursor.take<f32_t>(threads, width), cursor.take<f32_t>(2 * patch)};
+    std::size_t const products = fu::max_of<std::size_t>(3 * geometry.hidden, 2 * geometry.ffn());
+    f32r2_span_t const workers = cursor.take<f32_t>(threads, fu::max_of<std::size_t>(products, patch));
+    f32r2_span_t const tiles = cursor.take<f32_t>(threads * product_tile_rows_k, products);
+    return {workers, tiles, cursor.take<f32_t>(2 * patch)};
 }
 
 /** Places a tower's arrays in NumKong's aligned heap, copying with @c memcpy . */
@@ -118,6 +123,62 @@ struct ram_steps {
             std::size_t const first = index * tile;
             return body(first, fu::min_of(tile, tasks - first));
         });
+    }
+
+    /** Run @p body over @p tasks rows in strips of up to @ref product_tile_rows_k , each with its
+     *  first row, its rows, its thread's strip of @ref entries_rows_t::tiles and its thread's row
+     *  of @ref entries_rows_t::workers , reporting the first NumKong failure. */
+    template <typename body_type_>
+    [[nodiscard]] expected_t tiles(std::size_t tasks, sz::string_view_t what, body_type_ const& body) noexcept {
+        std::size_t const tile = fu::min_of<std::size_t>(product_tile_rows_k, share(tasks));
+        std::size_t const width = rows.tiles.extent(1), workers_width = rows.workers.extent(1);
+        nk_status_t failure = nk_success_k;
+        fu::status_t const status = fu::dispatched_status(
+            pool.for_n(util::divide_round_up(tasks, tile), [&](std::size_t index, std::size_t thread) noexcept {
+                std::size_t const first = index * tile;
+                f32r2_span_t const strip {rows.tiles.row(thread * product_tile_rows_k).data(), product_tile_rows_k,
+                                          width};
+                f32r1_span_t const wide {rows.workers.row(thread).data(), workers_width};
+                nk_status_t const step = body(first, fu::min_of(tile, tasks - first), strip, wide);
+                if (step != nk_success_k)
+                    atomic_ref_template_<nk_status_t> {failure}.store(step, std::memory_order_relaxed);
+            }));
+        if (expected_t refused = dispatched(status, what); !refused) return refused;
+        return checked(failure, what);
+    }
+
+    /** @c silu(gate) · up of @p a against the @c [gate|up] pack @p packed into @p silu_up . */
+    [[nodiscard]] expected_t swiglu_product(scaled_rows_view<typename block_products_kit_type_::scalar_t> a,
+                                            scaled_pack_view_t packed, bf16r2_span_t silu_up) noexcept {
+        return tiles(a.values.extent(0), "SwiGLU product",
+                     [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t) noexcept {
+                         return swiglu_product_tile<block_products_kit_type_, elementwise_kit_type_>(
+                             a, packed, first, count, tile, silu_up);
+                     });
+    }
+
+    /** @c a · Bᵀ plus @p residual into @p output , Float32 for BFloat16 blocks and BFloat16 for
+     *  E4M3 ones. */
+    template <typename residual_type_>
+    [[nodiscard]] expected_t residual_product(scaled_rows_view<typename block_products_kit_type_::scalar_t> a,
+                                              scaled_pack_view_t packed, nk::tensor_view<residual_type_, 2> residual,
+                                              nk::tensor_span<residual_type_, 2> output) noexcept {
+        return tiles(a.values.extent(0), "residual product",
+                     [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t wide) noexcept {
+                         return residual_product_tile<block_products_kit_type_, elementwise_kit_type_>(
+                             a, packed, first, count, tile, residual, output, wide);
+                     });
+    }
+
+    /** The Q|K|V product into @p qkv , every Q and K head RMS-normalized and turned by M-RoPE. */
+    [[nodiscard]] expected_t qk_norm_rope_product(scaled_rows_view<typename block_products_kit_type_::scalar_t> a,
+                                                  scaled_pack_view_t packed, rope_grids_t angles, i16r2_view_t coords,
+                                                  std::size_t head_width, f32_t epsilon, bf16r2_span_t qkv) noexcept {
+        return tiles(a.values.extent(0), "QK-norm product",
+                     [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t wide) noexcept {
+                         return qk_norm_rope_product_tile<block_products_kit_type_, elementwise_kit_type_>(
+                             a, packed, first, count, tile, angles, coords, head_width, epsilon, qkv, wide);
+                     });
     }
 
     [[nodiscard]] expected_t zero(util::bytes_span_t target) noexcept {

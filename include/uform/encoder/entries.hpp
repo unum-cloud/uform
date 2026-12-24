@@ -182,8 +182,8 @@ concept an_elementwise_kit = requires {
 };
 
 /** The element-wise kernels a host tower's steps and a device load's staging call: the device set
- *  plus the scaling, blending, reduction and trigonometry that device towers run inside their
- *  entries kits instead. */
+ *  plus the scaling, blending, reduction, trigonometry and Float32 RMS-norm that device towers run
+ *  inside their entries kits instead. */
 template <typename kit_type_>
 concept a_host_elementwise_kit = an_elementwise_kit<kit_type_> && requires {
     kit_type_::scale_f32;
@@ -192,6 +192,7 @@ concept a_host_elementwise_kit = an_elementwise_kit<kit_type_> && requires {
     kit_type_::reduce_f32;
     kit_type_::sine_f32;
     kit_type_::cosine_f32;
+    kit_type_::rmsnorm_f32;
 };
 
 /** Rows of @p scalar_ values beside the per-row @c scales they were quantized with, which stay

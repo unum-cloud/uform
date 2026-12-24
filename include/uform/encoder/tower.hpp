@@ -66,6 +66,16 @@ concept a_tower_steps =
     an_attention_kit<typename steps_type_::block_attention_kit_t> &&
     an_elementwise_kit<typename steps_type_::elementwise_kit_t>;
 
+/** Steps that finish each block product in its own strip of rows: the SwiGLU, the residual add and
+ *  the QK-norm with M-RoPE. */
+template <typename steps_type_>
+concept a_fused_tower_steps = a_tower_steps<steps_type_> && requires {
+    &steps_type_::swiglu_product;
+    &steps_type_::qk_norm_rope_product;
+    &steps_type_::template residual_product<std::conditional_t<
+        std::is_same_v<typename steps_type_::block_products_kit_t::scalar_t, nk_bf16_t>, f32_t, nk_bf16_t>>;
+};
+
 /** Rows of any scalar NumKong casts, as the bytes they span, @b [rows,row_bytes] , each row packed
  *  with @c dtype values. */
 struct rows_span_t {
@@ -757,7 +767,59 @@ template <a_tower_steps steps_type_>
         return rows_span_t {e4m3r2_span_t {a.shadow.data(), tokens, width}, nk_e4m3_k};
     };
 
+    auto pack_of = [&](packed_weight_t const& weight) noexcept {
+        f32r1_view_t const descale = wide_residual_k ? f32r1_view_t {} : f32r1_view_t {&weight.descale, 1};
+        return scaled_pack_view_t {b8r1_view_t {util::bytes_view_t {weight.bytes}}, descale};
+    };
+    auto bf16_rows = [&](bf16r2_view_t values) noexcept { return scaled_rows_view<nk_bf16_t> {values, {}}; };
+    auto e4m3_rows = [&](std::size_t width) noexcept {
+        return scaled_rows_view<nk_e4m3_t> {e4m3r2_view_t {a.shadow.data(), tokens, width}, a.token_scales};
+    };
+
     // Templates, so a tower instantiates only its own precision's recipe
+    auto run_fused_bf16_block = [&]<typename block_type_>(block_type_ const& block, auto& fused) noexcept {
+        packed_weight_t const* const products = block.products;
+        staged = rmscast(a.wide_residual, block.pre_norm, a.normalized, 1, hidden);
+        if (staged)
+            staged = fused.qk_norm_rope_product(bf16_rows(a.normalized), pack_of(products[product_qkv_k]),
+                                                weights.angle_grids, a.coords, head_width, epsilon, a.qkv);
+        if (staged) staged = attend({a.qkv, nk_bf16_k});
+        if (staged) staged = cast({products_of(tokens, hidden), nk_f32_k}, {a.normalized, nk_bf16_k});
+        if (staged)
+            staged = fused.residual_product(bf16_rows(a.normalized), pack_of(products[product_out_k]),
+                                            f32r2_view_t {a.wide_residual}, a.wide_joined);
+        if (staged) staged = rmscast(a.wide_joined, block.post_norm, a.normalized, 1, hidden);
+        if (staged)
+            staged = fused.swiglu_product(bf16_rows(a.normalized), pack_of(products[product_gate_up_k]),
+                                          a.narrow_activated);
+        if (staged)
+            staged = fused.residual_product(bf16_rows(a.narrow_activated), pack_of(products[product_down_k]),
+                                            f32r2_view_t {a.wide_joined}, a.wide_residual);
+    };
+    auto run_fused_e4m3_block = [&]<typename block_type_>(block_type_ const& block, auto& fused) noexcept {
+        packed_weight_t const* const products = block.products;
+        staged = rmsnorm(a.narrow_residual, block.pre_norm, a.normalized, 1, hidden);
+        if (staged) staged = quantize(a.normalized);
+        if (staged)
+            staged = fused.qk_norm_rope_product(e4m3_rows(hidden), pack_of(products[product_qkv_k]),
+                                                weights.angle_grids, a.coords, head_width, epsilon, a.qkv);
+        if (staged) staged = cast({a.qkv, nk_bf16_k}, shadow_of(3 * hidden));
+        if (staged) staged = attend(shadow_of(3 * hidden));
+        if (staged)
+            staged = steps.quantize(f32r2_view_t {products_of(tokens, hidden)},
+                                    e4m3r2_span_t {a.shadow.data(), tokens, hidden}, a.token_scales);
+        if (staged)
+            staged = fused.residual_product(e4m3_rows(hidden), pack_of(products[product_out_k]),
+                                            bf16r2_view_t {a.narrow_residual}, a.narrow_joined);
+        if (staged) staged = rmsnorm(a.narrow_joined, block.post_norm, a.normalized, 1, hidden);
+        if (staged) staged = quantize(a.normalized);
+        if (staged)
+            staged = fused.swiglu_product(e4m3_rows(hidden), pack_of(products[product_gate_up_k]), a.narrow_activated);
+        if (staged) staged = quantize(a.narrow_activated);
+        if (staged)
+            staged = fused.residual_product(e4m3_rows(ffn), pack_of(products[product_down_k]),
+                                            bf16r2_view_t {a.narrow_joined}, a.narrow_residual);
+    };
     auto run_bf16_block = [&]<typename block_type_>(block_type_ const& block) noexcept {
         packed_weight_t const* const products = block.products;
         f32r2_span_t const qkv_products = products_of(tokens, 3 * hidden);
@@ -820,7 +882,9 @@ template <a_tower_steps steps_type_>
         if (staged) staged = rescale(block, product_down_k, a.narrow_joined, a.narrow_residual);
     };
     for (block_weights_t const& block : weights.blocks) {
-        if constexpr (wide_residual_k) run_bf16_block(block);
+        if constexpr (a_fused_tower_steps<steps_type_> && wide_residual_k) run_fused_bf16_block(block, steps);
+        else if constexpr (a_fused_tower_steps<steps_type_>) run_fused_e4m3_block(block, steps);
+        else if constexpr (wide_residual_k) run_bf16_block(block);
         else run_e4m3_block(block);
         if (!staged) return staged;
     }

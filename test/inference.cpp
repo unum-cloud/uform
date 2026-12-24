@@ -37,8 +37,10 @@
 
 #include <algorithm>  // `std::equal`
 #include <array>      // `std::array`
+#include <bit>        // `std::bit_cast` — BFloat16 steps between two results
 #include <filesystem> // `std::filesystem::exists`, `std::filesystem::remove` — the round trip's files
 #include <limits>     // `std::numeric_limits` — a mismatched non-finite lane's difference
+#include <memory>     // `std::align` — the fused products' packs
 #include <span>       // `std::span` — the Rust dumps' destination
 #include <string>     // `std::string` — the round trip's path
 #include <utility>    // `std::in_range` — whether a mapping fits the address space
@@ -747,6 +749,261 @@ static void test_large_file_offsets(std::string const& path) {
 #endif // !UFORM_OS_WINDOWS_
 }
 
+/** The most BFloat16 steps between columns @c [begin,end) of @p got and @p want , each difference
+ *  counted at the scale of the larger value or of the row's RMS, so results near zero compare at
+ *  the row's magnitude; a non-finite value matches only its own bits. */
+static f64_t most_steps(bf16r2_view_t got, bf16r2_view_t want, std::size_t begin, std::size_t end) noexcept {
+    auto const widened = [](nk_bf16_t value) noexcept {
+        return static_cast<f64_t>(std::bit_cast<f32_t>(std::uint32_t {std::bit_cast<std::uint16_t>(value)} << 16));
+    };
+    f64_t most = 0;
+    for (std::size_t row = 0; row != got.extent(0); ++row) {
+        f64_t squares = 0;
+        for (std::size_t column = begin; column != end; ++column)
+            squares += widened(want[row, column]) * widened(want[row, column]);
+        f64_t const rms = std::sqrt(squares / static_cast<f64_t>(end - begin));
+        for (std::size_t column = begin; column != end; ++column) {
+            f64_t const got_value = widened(got[row, column]), want_value = widened(want[row, column]);
+            if (!std::isfinite(got_value) || !std::isfinite(want_value)) {
+                if (std::bit_cast<std::uint16_t>(got[row, column]) != std::bit_cast<std::uint16_t>(want[row, column]))
+                    return std::numeric_limits<f64_t>::infinity();
+                continue;
+            }
+            f64_t const scale = fu::max_of(fu::max_of(std::fabs(got_value), std::fabs(want_value)), rms);
+            if (scale == 0.0) continue;                                // both values and the whole row are zero
+            f64_t const step = std::ldexp(1.0, std::ilogb(scale) - 7); // a BFloat16 keeps 7 fraction bits
+            most = fu::max_of(most, std::fabs(got_value - want_value) / step);
+        }
+    }
+    return most;
+}
+
+/**
+ *  @brief The host fused products' strip bodies against the split composition of the same serial
+ *      kits, over 70 rows, two strips: four 128-wide heads and a 512-wide SwiGLU.
+ *
+ *  The residual and V land within 1 BFloat16 step and the SwiGLU within 1 or 3. Q and K land within
+ *  3 steps for BFloat16 blocks and 4 for E4M3 ones, as the split path rounds after its norm and its
+ *  rotation, and E4M3's after its rescale too, where the strip rounds once.
+ */
+template <a_products_kit products_kit_type_>
+static case_result_t test_fused_products() {
+    using elementwise_t = serial_elementwise_kit_t;
+    using scalar_t = typename products_kit_type_::scalar_t;
+    constexpr bool e4m3_k = std::is_same_v<scalar_t, nk_e4m3_t>;
+    constexpr nk_dtype_t dtype_k = e4m3_k ? nk_e4m3_k : nk_bf16_k;
+    constexpr std::size_t tokens = 70, heads = 4, head_width = 128, hidden = heads * head_width, ffn = 512;
+    constexpr std::size_t pairs = head_width / 2, positions = 8, strip_rows = product_tile_rows_k;
+    split_mix_generator_t random {case_stream_key()};
+    auto const uniform = [&](f32_t low, f32_t high) noexcept {
+        return low + (high - low) * static_cast<f32_t>(random.below(1u << 20)) / static_cast<f32_t>(1u << 20);
+    };
+    auto const narrowed = [&](std::size_t count) {
+        std::vector<f32_t> wide(count);
+        for (f32_t& value : wide) value = uniform(-1.0f, 1.0f);
+        std::vector<scalar_t> narrow(count);
+        [[maybe_unused]] nk_status_t const cast = elementwise_t::cast(wide.data(), nk_f32_k, narrow.data(), dtype_k,
+                                                                      count, nullptr);
+        return narrow;
+    };
+    std::vector<scalar_t> const inputs = narrowed(tokens * hidden), ffn_inputs = narrowed(tokens * ffn);
+    std::vector<f32_t> token_scales(tokens);
+    for (f32_t& scale : token_scales) scale = uniform(0.5f, 2.0f);
+    f32_t const descale = 0.75f;
+    f32r1_view_t const scales_view = e4m3_k ? f32r1_view_t {token_scales.data(), tokens} : f32r1_view_t {};
+    f32r1_view_t const descale_view = e4m3_k ? f32r1_view_t {&descale, 1} : f32r1_view_t {};
+    scaled_rows_view<scalar_t> const a {{inputs.data(), tokens, hidden}, scales_view};
+    scaled_rows_view<scalar_t> const a_ffn {{ffn_inputs.data(), tokens, ffn}, scales_view};
+
+    // Each weight packs into its own buffer, aligned for NumKong's packs.
+    std::vector<std::vector<util::b8_t>> packs;
+    auto const packed_of = [&](std::size_t columns, std::size_t depth) {
+        std::vector<scalar_t> const weights = narrowed(columns * depth);
+        nk_size_t bytes = 0;
+        [[maybe_unused]] nk_status_t const sized = products_kit_type_::pack_size(columns, depth, &bytes);
+        std::vector<util::b8_t>& buffer = packs.emplace_back(bytes + 64);
+        void* aligned = buffer.data();
+        std::size_t room = buffer.size();
+        aligned = std::align(64, bytes, aligned, room);
+        [[maybe_unused]] nk_status_t const packed = products_kit_type_::pack(
+            weights.data(), columns, depth, depth * sizeof(scalar_t), aligned, 0, columns, nullptr);
+        return scaled_pack_view_t {{static_cast<util::b8_t const*>(aligned), bytes}, descale_view};
+    };
+    scaled_pack_view_t const qkv_pack = packed_of(3 * hidden, hidden), gate_up_pack = packed_of(2 * ffn, hidden);
+    scaled_pack_view_t const down_pack = packed_of(hidden, ffn);
+
+    // The split path's products and BFloat16 rows, E4M3 sums rescaled as that path does
+    std::vector<f32_t> products(tokens * 3 * hidden), wide(4 * 3 * hidden);
+    auto const split_products = [&](scaled_rows_view<scalar_t> rows, scaled_pack_view_t pack, std::size_t columns) {
+        [[maybe_unused]] nk_status_t const multiplied = products_kit_type_::multiply(
+            rows.values.data(), pack.bytes.data(), products.data(), tokens, columns, rows.values.extent(1),
+            rows.values.stride_bytes(0), columns * sizeof(f32_t), nullptr, 0, nullptr);
+        return f32r2_span_t {products.data(), tokens, columns};
+    };
+    auto const rescaled_rows = [&](f32r2_view_t sums, bf16r2_view_t residual, bf16r2_span_t values) {
+        for (std::size_t row = 0; row != tokens; ++row) [[maybe_unused]]
+            nk_status_t const rescaled = rescale_tokens<elementwise_t>(sums, row, scales_view, descale, residual,
+                                                                       values, f32r1_span_t {std::span<f32_t> {wide}});
+    };
+    std::vector<f32_t> strip(strip_rows * 3 * hidden);
+    auto const strips = [&](std::size_t columns, auto const& body) {
+        for (std::size_t first = 0; first < tokens; first += strip_rows) {
+            nk_status_t const done = body(first, fu::min_of(strip_rows, tokens - first),
+                                          f32r2_span_t {strip.data(), strip_rows, columns});
+            expect_true(done == nk_success_k, "the strip at row {} failed: {}", first, nk_status_name(done));
+        }
+    };
+
+    // SwiGLU
+    std::vector<nk_bf16_t> fused_silu(tokens * ffn), split_silu(tokens * ffn), gate_up(tokens * 2 * ffn);
+    bf16r2_span_t const fused_silu_rows {fused_silu.data(), tokens, ffn},
+        split_silu_rows {split_silu.data(), tokens, ffn};
+    strips(2 * ffn, [&](std::size_t first, std::size_t count, f32r2_span_t tile) {
+        return swiglu_product_tile<products_kit_type_, elementwise_t>(a, gate_up_pack, first, count, tile,
+                                                                      fused_silu_rows);
+    });
+    f32r2_span_t const gate_up_sums = split_products(a, gate_up_pack, 2 * ffn);
+    std::size_t const sums_stride = gate_up_sums.stride_bytes(0);
+    if constexpr (e4m3_k) {
+        bf16r2_span_t const gate_up_rows {gate_up.data(), tokens, 2 * ffn};
+        rescaled_rows(gate_up_sums, {}, gate_up_rows);
+        [[maybe_unused]] nk_status_t const gated = elementwise_t::swiglu_bf16(
+            gate_up.data(), gate_up.data() + ffn, split_silu.data(), tokens, ffn, gate_up_rows.stride_bytes(0),
+            gate_up_rows.stride_bytes(0), split_silu_rows.stride_bytes(0), 1.0f, 1.0f, nullptr);
+    }
+    else {
+        [[maybe_unused]] nk_status_t const gated = elementwise_t::swiglu_f32(
+            gate_up_sums.data(), gate_up_sums.data() + ffn, gate_up_sums.data(), tokens, ffn, sums_stride, sums_stride,
+            sums_stride, 1.0f, 1.0f, nullptr);
+        for (std::size_t row = 0; row != tokens; ++row) [[maybe_unused]]
+            nk_status_t const narrowed_row = elementwise_t::cast(
+                gate_up_sums.row(row).data(), nk_f32_k, split_silu_rows.row(row).data(), nk_bf16_k, ffn, nullptr);
+    }
+    f64_t const silu_steps = most_steps(fused_silu_rows, split_silu_rows, 0, ffn);
+    expect_true(silu_steps <= (e4m3_k ? 3.0 : 1.0), "SwiGLU: {} BFloat16 steps from the split path", silu_steps);
+
+    // Residual, a BFloat16 block's in Float32 and an E4M3 block's in BFloat16
+    if constexpr (e4m3_k) {
+        std::vector<nk_bf16_t> const residual = [&] {
+            std::vector<f32_t> drawn(tokens * hidden);
+            for (f32_t& value : drawn) value = uniform(-4.0f, 4.0f);
+            std::vector<nk_bf16_t> narrow(tokens * hidden);
+            [[maybe_unused]] nk_status_t const cast = elementwise_t::cast(drawn.data(), nk_f32_k, narrow.data(),
+                                                                          nk_bf16_k, drawn.size(), nullptr);
+            return narrow;
+        }();
+        std::vector<nk_bf16_t> fused_out(tokens * hidden), split_out(tokens * hidden);
+        bf16r2_view_t const residual_rows {residual.data(), tokens, hidden};
+        bf16r2_span_t const fused_rows {fused_out.data(), tokens, hidden},
+            split_rows {split_out.data(), tokens, hidden};
+        strips(hidden, [&](std::size_t first, std::size_t count, f32r2_span_t tile) {
+            return residual_product_tile<products_kit_type_, elementwise_t>(a_ffn, down_pack, first, count, tile,
+                                                                            residual_rows, fused_rows,
+                                                                            f32r1_span_t {std::span<f32_t> {wide}});
+        });
+        rescaled_rows(split_products(a_ffn, down_pack, hidden), residual_rows, split_rows);
+        f64_t const steps = most_steps(fused_rows, split_rows, 0, hidden);
+        expect_true(steps <= 1.0, "residual: {} BFloat16 steps from the split path", steps);
+    }
+    else {
+        std::vector<f32_t> residual(tokens * hidden), fused_out(tokens * hidden);
+        for (f32_t& value : residual) value = uniform(-4.0f, 4.0f);
+        f32r2_view_t const residual_rows {residual.data(), tokens, hidden};
+        f32r2_span_t const fused_rows {fused_out.data(), tokens, hidden};
+        strips(hidden, [&](std::size_t first, std::size_t count, f32r2_span_t tile) {
+            return residual_product_tile<products_kit_type_, elementwise_t>(a_ffn, down_pack, first, count, tile,
+                                                                            residual_rows, fused_rows,
+                                                                            f32r1_span_t {std::span<f32_t> {wide}});
+        });
+        f32r2_span_t const sums = split_products(a_ffn, down_pack, hidden);
+        std::size_t mismatched = 0;
+        for (std::size_t row = 0; row != tokens; ++row)
+            for (std::size_t column = 0; column != hidden; ++column)
+                mismatched += std::bit_cast<std::uint32_t>(sums[row, column] + residual_rows[row, column]) !=
+                              std::bit_cast<std::uint32_t>(fused_rows[row, column]);
+        expect_true(mismatched == 0, "residual: {} Float32 sums differ from the split path", mismatched);
+    }
+
+    // QK-norm and M-RoPE, the angle grids splitting the 64 pairs 16, 24 and 24
+    std::vector<f32_t> grids_data(positions * pairs);
+    for (f32_t& angle : grids_data) angle = uniform(0.0f, 8.0f);
+    rope_grids_t const grids {{grids_data.data(), positions, 16},
+                              {grids_data.data() + positions * 16, positions, 24},
+                              {grids_data.data() + positions * 40, positions, 24}};
+    std::vector<i16_t> coords_data(tokens * 3);
+    for (i16_t& coordinate : coords_data) coordinate = static_cast<i16_t>(random.below(positions + 4)) - 2;
+    i16r2_view_t const coords {coords_data.data(), tokens, 3};
+    f32_t const epsilon = 1e-6f;
+    std::vector<nk_bf16_t> fused_qkv(tokens * 3 * hidden), split_qkv(tokens * 3 * hidden);
+    bf16r2_span_t const fused_rows {fused_qkv.data(), tokens, 3 * hidden};
+    bf16r2_span_t const split_rows {split_qkv.data(), tokens, 3 * hidden};
+    strips(3 * hidden, [&](std::size_t first, std::size_t count, f32r2_span_t tile) {
+        return qk_norm_rope_product_tile<products_kit_type_, elementwise_t>(a, qkv_pack, first, count, tile, grids,
+                                                                            coords, head_width, epsilon, fused_rows,
+                                                                            f32r1_span_t {std::span<f32_t> {wide}});
+    });
+    f32r2_span_t const qkv_sums = split_products(a, qkv_pack, 3 * hidden);
+    if constexpr (e4m3_k) {
+        rescaled_rows(qkv_sums, {}, split_rows);
+        [[maybe_unused]] nk_status_t const normalized = elementwise_t::rmsnorm_bf16(
+            split_qkv.data(), nullptr, split_qkv.data(), tokens, 2 * heads, head_width, split_rows.stride_bytes(0),
+            split_rows.stride_bytes(0), epsilon, nullptr);
+    }
+    else {
+        [[maybe_unused]] nk_status_t const cast = elementwise_t::cast(qkv_sums.data(), nk_f32_k, split_qkv.data(),
+                                                                      nk_bf16_k, tokens * 3 * hidden, nullptr);
+        [[maybe_unused]] nk_status_t const normalized = elementwise_t::rmscast_bf16(
+            qkv_sums.data(), nullptr, split_qkv.data(), tokens, 2 * heads, head_width, qkv_sums.stride_bytes(0),
+            split_rows.stride_bytes(0), epsilon, nullptr);
+    }
+    for (std::size_t row = 0; row != tokens; ++row) [[maybe_unused]]
+        nk_status_t const turned = mrope<elementwise_t>(split_rows, row, 0, 2 * heads, head_width, coords, grids,
+                                                        f32r1_span_t {std::span<f32_t> {wide}});
+    f64_t const qk_steps = most_steps(fused_rows, split_rows, 0, 2 * hidden);
+    f64_t const v_steps = most_steps(fused_rows, split_rows, 2 * hidden, 3 * hidden);
+    expect_true(qk_steps <= (e4m3_k ? 4.0 : 3.0), "Q and K: {} BFloat16 steps from the split path", qk_steps);
+    expect_true(v_steps <= 1.0, "V: {} BFloat16 steps from the split path", v_steps);
+    return {};
+}
+
+/** The host rescale of E4M3 sums against a Float64 oracle at the edges of Float32: descales of
+ *  2^120 against token scales of 2^-12, 2^20 and 2^-140, a product that leaves Float32 though the
+ *  rescaled sums do not, and NaN and infinite token scales, which propagate. */
+static case_result_t test_rescale_edges() {
+    constexpr std::size_t columns = 8;
+    f32_t const descale = 0x1p120f;
+    for (f32_t const token_scale : {0x1p-12f, 0x1p20f, 0x1p-140f}) {
+        f32_t sums[columns], addend[columns];
+        for (std::size_t column = 0; column != columns; ++column)
+            sums[column] = 0x1p-118f * static_cast<f32_t>(column + 1), addend[column] = 0.25f * column;
+        f32_t added[columns];
+        std::memcpy(added, sums, sizeof(sums));
+        nk_status_t const scaled = rescale_row<serial_elementwise_kit_t>(sums, columns, {descale, token_scale, 0},
+                                                                         nullptr);
+        nk_status_t const blended = rescale_row<serial_elementwise_kit_t>(added, columns, {descale, token_scale, 0},
+                                                                          addend);
+        expect_true(scaled == nk_success_k && blended == nk_success_k, "the rescale failed at {}", token_scale);
+        for (std::size_t column = 0; column != columns; ++column) {
+            f64_t const oracle = 0x1p-118 * static_cast<f64_t>(column + 1) * 0x1p120 * token_scale;
+            f64_t const tolerance = std::fabs(oracle) * 0x1p-22;
+            expect_true(std::fabs(sums[column] - oracle) <= tolerance, "rescaled {} at {}: {} for {}", column,
+                        token_scale, sums[column], oracle);
+            expect_true(std::fabs(added[column] - (oracle + addend[column])) <= tolerance + 0x1p-22,
+                        "blended {} at {}: {} for {}", column, token_scale, added[column], oracle + addend[column]);
+        }
+    }
+    for (f32_t const token_scale : {std::numeric_limits<f32_t>::quiet_NaN(), std::numeric_limits<f32_t>::infinity()}) {
+        f32_t sums[columns] = {1.0f, -1.0f, 2.0f, -2.0f, 0.5f, -0.5f, 4.0f, -4.0f};
+        nk_status_t const scaled = rescale_row<serial_elementwise_kit_t>(sums, columns, {descale, token_scale, 0},
+                                                                         nullptr);
+        expect_true(scaled == nk_success_k, "the rescale failed at a non-finite scale");
+        for (f32_t const sum : sums)
+            expect_true(std::isnan(token_scale) ? std::isnan(sum) : std::isinf(sum), "a non-finite token scale gave {}",
+                        sum);
+    }
+    return {};
+}
+
 /** Runs @ref test_class_parity under a ceiling naming each class of the ladder this build compiled,
  *  in both precisions, and requires WebAssembly's fixed-width SIMD to serve BFloat16 even where it
  *  is the floor itself. */
@@ -791,6 +1048,9 @@ int main(int argc, char** argv) {
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
     run_test_case("test_checkup", test_checkup, path, setting_text(argc, argv, "UFORM_TEST_CPU_CLASS", "--cpu-class"));
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
+    run_test_case("test_fused_products(uform_scalar_bf16_k)", test_fused_products<bf16_serial_products_kit_t>);
+    run_test_case("test_fused_products(uform_scalar_e4m3_k)", test_fused_products<e4m3_serial_products_kit_t>);
+    run_test_case("test_rescale_edges", test_rescale_edges);
     auto [geometry, read_status] = geometry_t::from(checkpoint);
     if (!expect_true(read_status, "geometry: {}", read_status.description_)) return finish_test_run();
 

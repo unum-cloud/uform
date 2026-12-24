@@ -47,6 +47,7 @@
 #include <numkong/trigonometry.h> // `nk_trig_sin_f32_*`, `nk_trig_cos_f32_*`
 
 #include "uform/encoder/entries.hpp"      // `segment_layout_t`, `rope_grids_t`, `e4m3_range_k`
+#include "uform/encoder/product_epilogues.hpp" // `rescale` — the fused products' E4M3 scales
 #include "uform/utilities/ram_device.hpp" // `fu::dispatched_status`, the pools the integer entries split across
 
 namespace unum::uform::encoder {
@@ -861,6 +862,8 @@ struct serial_elementwise_kit_t {
     static constexpr auto rope_bf16 = nk_attention_rope_bf16_serial;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_serial;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_serial;
+    static constexpr auto rmsnorm_f32 = nk_each_rmsnorm_f32_serial;
+    static constexpr auto rope_f32 = nk_attention_rope_f32_serial;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_serial;
     static constexpr auto swiglu_bf16 = nk_each_swiglu_bf16_serial;
 };
@@ -879,6 +882,8 @@ struct haswell_elementwise_kit_t {
     static constexpr auto rope_bf16 = nk_attention_rope_bf16_haswell;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_haswell;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_haswell;
+    static constexpr auto rmsnorm_f32 = nk_each_rmsnorm_f32_haswell;
+    static constexpr auto rope_f32 = nk_attention_rope_f32_haswell;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_haswell;
     static constexpr auto swiglu_bf16 = nk_each_swiglu_bf16_haswell;
 };
@@ -900,6 +905,8 @@ struct skylake_elementwise_kit_t {
     static constexpr auto rope_bf16 = nk_attention_rope_bf16_skylake;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_skylake;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_skylake;
+    static constexpr auto rmsnorm_f32 = nk_each_rmsnorm_f32_skylake;
+    static constexpr auto rope_f32 = nk_attention_rope_f32_skylake;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_skylake;
     static constexpr auto swiglu_bf16 = nk_each_swiglu_bf16_skylake;
 };
@@ -923,6 +930,8 @@ struct icelake_elementwise_kit_t {
     static constexpr auto rope_bf16 = nk_attention_rope_bf16_skylake;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_skylake;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_skylake;
+    static constexpr auto rmsnorm_f32 = nk_each_rmsnorm_f32_skylake;
+    static constexpr auto rope_f32 = nk_attention_rope_f32_skylake;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_skylake;
     static constexpr auto swiglu_bf16 = nk_each_swiglu_bf16_skylake;
 };
@@ -946,6 +955,8 @@ struct genoa_elementwise_kit_t {
     static constexpr auto rope_bf16 = nk_attention_rope_bf16_skylake;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_skylake;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_genoa;
+    static constexpr auto rmsnorm_f32 = nk_each_rmsnorm_f32_skylake;
+    static constexpr auto rope_f32 = nk_attention_rope_f32_skylake;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_skylake;
     static constexpr auto swiglu_bf16 = nk_each_swiglu_bf16_skylake;
 };
@@ -969,6 +980,8 @@ struct sapphire_elementwise_kit_t {
     static constexpr auto rope_bf16 = nk_attention_rope_bf16_skylake;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_skylake;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_genoa;
+    static constexpr auto rmsnorm_f32 = nk_each_rmsnorm_f32_skylake;
+    static constexpr auto rope_f32 = nk_attention_rope_f32_skylake;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_skylake;
     static constexpr auto swiglu_bf16 = nk_each_swiglu_bf16_skylake;
 };
@@ -990,6 +1003,8 @@ struct neon_elementwise_kit_t {
     static constexpr auto rope_bf16 = nk_attention_rope_bf16_neon;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_neon;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_neon;
+    static constexpr auto rmsnorm_f32 = nk_each_rmsnorm_f32_neon;
+    static constexpr auto rope_f32 = nk_attention_rope_f32_neon;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_neon;
     static constexpr auto swiglu_bf16 = nk_each_swiglu_bf16_neon;
 };
@@ -997,10 +1012,10 @@ struct neon_elementwise_kit_t {
 using neon_elementwise_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_NEON
 
-/** RMSNorm over BFloat16 rows and its Float32-input twin, for classes NumKong ships no fused kernel
- *  for: each group widens a stack chunk at a time through @p cast_ , sums its squares through
- *  @p dot_f32_ , and takes the inverse RMS and the gain through @p scale_f32_ or @p fma_f32_ before
- *  narrowing back, with NumKong's signature and a null gain meaning one. */
+/** RMSNorm over BFloat16 rows, its Float32-input twin and its all-Float32 twin, for classes NumKong
+ *  ships no fused kernel for: each group widens a stack chunk at a time through @p cast_ , sums its
+ *  squares through @p dot_f32_ , and takes the inverse RMS and the gain through @p scale_f32_ or
+ *  @p fma_f32_ before storing, with NumKong's signature and a null gain meaning one. */
 template <auto cast_, auto dot_f32_, auto scale_f32_, auto fma_f32_>
 struct composed_norms {
 
@@ -1021,17 +1036,24 @@ struct composed_norms {
         return normalize_(x, nk_f32_k, gamma, y, rows, groups, columns, x_stride, y_stride, epsilon, stream);
     }
 
+    static nk_status_t rmsnorm_f32(nk_f32_t const* x, nk_f32_t const* gamma, nk_f32_t* y,
+                                   nk_size_t rows, // vendor-boundary
+                                   nk_size_t groups, nk_size_t columns, nk_size_t x_stride, nk_size_t y_stride,
+                                   nk_f32_t epsilon, nk_stream_t stream) noexcept {
+        return normalize_(x, nk_f32_k, gamma, y, rows, groups, columns, x_stride, y_stride, epsilon, stream);
+    }
+
   private:
-    template <typename input_type_>
-    static nk_status_t normalize_(input_type_ const* x, nk_dtype_t dtype, nk_f32_t const* gamma, nk_bf16_t* y,
+    template <typename input_type_, typename output_type_>
+    static nk_status_t normalize_(input_type_ const* x, nk_dtype_t dtype, nk_f32_t const* gamma, output_type_* y,
                                   nk_size_t rows, nk_size_t groups, nk_size_t columns, nk_size_t x_stride,
                                   nk_size_t y_stride, nk_f32_t epsilon, nk_stream_t stream) noexcept {
         std::array<std::size_t, 2> const extents {rows, groups * columns};
         nk::tensor_view<input_type_, 2> const x_rows {x, extents, {static_cast<std::ptrdiff_t>(x_stride), sizeof(*x)}};
-        nk::tensor_span<nk_bf16_t, 2> const y_rows {y, extents, {static_cast<std::ptrdiff_t>(y_stride), sizeof(*y)}};
+        nk::tensor_span<output_type_, 2> const y_rows {y, extents, {static_cast<std::ptrdiff_t>(y_stride), sizeof(*y)}};
         for (nk_size_t row = 0; row != rows; ++row) {
             input_type_ const* const x_row = x_rows[row, nk::slice].data();
-            nk_bf16_t* const y_row = y_rows[row, nk::slice].data();
+            output_type_* const y_row = y_rows[row, nk::slice].data();
             for (nk_size_t group = 0; group != groups; ++group)
                 if (nk_status_t const status = normalize_group_(x_row + group * columns, dtype, gamma,
                                                                 y_row + group * columns, columns, epsilon, stream);
@@ -1042,9 +1064,9 @@ struct composed_norms {
     }
 
     /** Normalizes one group of @p columns from @p source into @p target , a chunk at a time. */
-    template <typename input_type_>
+    template <typename input_type_, typename output_type_>
     static nk_status_t normalize_group_(input_type_ const* source, nk_dtype_t dtype, nk_f32_t const* gamma,
-                                        nk_bf16_t* target, nk_size_t columns, nk_f32_t epsilon,
+                                        output_type_* target, nk_size_t columns, nk_f32_t epsilon,
                                         nk_stream_t stream) noexcept {
         nk_f32_t chunk[chunk_k];
         nk_f32_t const zero = 0.0f;
@@ -1052,19 +1074,30 @@ struct composed_norms {
         for (nk_size_t first = 0; first < columns; first += chunk_k) {
             nk_size_t const count = columns - first < chunk_k ? columns - first : chunk_k;
             nk_f64_t squares = 0;
-            nk_status_t status = cast_(source + first, dtype, chunk, nk_f32_k, count, stream);
-            if (status == nk_success_k) status = dot_f32_(chunk, chunk, count, &squares, stream);
-            if (status != nk_success_k) return status;
+            nk_f32_t const* widened = chunk;
+            if constexpr (std::is_same_v<input_type_, nk_f32_t>) widened = source + first;
+            else if (nk_status_t const cast = cast_(source + first, dtype, chunk, nk_f32_k, count, stream);
+                     cast != nk_success_k)
+                return cast;
+            if (nk_status_t const status = dot_f32_(widened, widened, count, &squares, stream); status != nk_success_k)
+                return status;
             sum_of_squares += squares;
         }
         nk_f32_t const inverse_rms = 1.0f / std::sqrt(static_cast<nk_f32_t>(sum_of_squares / columns) + epsilon);
         for (nk_size_t first = 0; first < columns; first += chunk_k) {
             nk_size_t const count = columns - first < chunk_k ? columns - first : chunk_k;
-            nk_status_t status = cast_(source + first, dtype, chunk, nk_f32_k, count, stream);
-            if (status == nk_success_k)
-                status = gamma ? fma_f32_(chunk, gamma + first, chunk, count, &inverse_rms, &zero, chunk, stream)
-                               : scale_f32_(chunk, count, &inverse_rms, &zero, chunk, stream);
-            if (status == nk_success_k) status = cast_(chunk, nk_f32_k, target + first, nk_bf16_k, count, stream);
+            nk_f32_t const* widened = chunk;
+            if constexpr (std::is_same_v<input_type_, nk_f32_t>) widened = source + first;
+            else if (nk_status_t const cast = cast_(source + first, dtype, chunk, nk_f32_k, count, stream);
+                     cast != nk_success_k)
+                return cast;
+            nk_f32_t* scaled = chunk;
+            if constexpr (std::is_same_v<output_type_, nk_f32_t>) scaled = target + first;
+            nk_status_t status = gamma ? fma_f32_(widened, gamma + first, widened, count, &inverse_rms, &zero, scaled,
+                                                  stream)
+                                       : scale_f32_(widened, count, &inverse_rms, &zero, scaled, stream);
+            if constexpr (!std::is_same_v<output_type_, nk_f32_t>)
+                if (status == nk_success_k) status = cast_(chunk, nk_f32_k, target + first, nk_bf16_k, count, stream);
             if (status != nk_success_k) return status;
         }
         return nk_success_k;
@@ -1164,6 +1197,7 @@ struct rvv_elementwise_kit_t {
     using gates_t = composed_swiglu<nk_cast_rvv>;
     static constexpr auto rmscast_bf16 = norms_t::rmscast_bf16;
     static constexpr auto rmsnorm_bf16 = norms_t::rmsnorm_bf16;
+    static constexpr auto rmsnorm_f32 = norms_t::rmsnorm_f32;
     static constexpr auto swiglu_f32 = gates_t::swiglu_f32;
     static constexpr auto swiglu_bf16 = gates_t::swiglu_bf16;
 };
@@ -1189,6 +1223,8 @@ struct v128_elementwise_kit_t {
     static constexpr auto rope_bf16 = serial_elementwise_kit_t::rope_bf16;
     static constexpr auto rmscast_bf16 = serial_elementwise_kit_t::rmscast_bf16;
     static constexpr auto rmsnorm_bf16 = serial_elementwise_kit_t::rmsnorm_bf16;
+    static constexpr auto rmsnorm_f32 = serial_elementwise_kit_t::rmsnorm_f32;
+    static constexpr auto rope_f32 = serial_elementwise_kit_t::rope_f32;
     static constexpr auto swiglu_f32 = serial_elementwise_kit_t::swiglu_f32;
     static constexpr auto swiglu_bf16 = serial_elementwise_kit_t::swiglu_bf16;
 };
@@ -1216,6 +1252,7 @@ struct v128relaxed_elementwise_kit_t {
     using gates_t = composed_swiglu<nk_cast_v128relaxed>;
     static constexpr auto rmscast_bf16 = norms_t::rmscast_bf16;
     static constexpr auto rmsnorm_bf16 = norms_t::rmsnorm_bf16;
+    static constexpr auto rmsnorm_f32 = norms_t::rmsnorm_f32;
     static constexpr auto swiglu_f32 = gates_t::swiglu_f32;
     static constexpr auto swiglu_bf16 = gates_t::swiglu_bf16;
 };
@@ -1341,6 +1378,25 @@ template <typename pool_type_>
     }));
 }
 
+/** The angles of row @p row 's @p pairs rotary pairs into @p angle , each coordinate clamped into
+ *  its grid, temporal pairs first, with their cosines and sines behind them. */
+template <a_host_elementwise_kit elementwise_kit_type_>
+[[nodiscard]] inline static nk_status_t rope_turns(std::size_t row, std::size_t pairs, i16r2_view_t coords,
+                                                   rope_grids_t angles, f32_t* angle) noexcept {
+    f32_t *const cosine = angle + pairs, *const sine = cosine + pairs;
+    f32r2_view_t const grids[3] = {angles.temporal, angles.height, angles.width};
+    std::size_t gathered = 0;
+    for (std::size_t axis = 0; axis != 3; ++axis) {
+        i16_t const coordinate = coords[row, axis];
+        std::size_t position = coordinate > 0 ? static_cast<std::size_t>(coordinate) : 0;
+        if (position >= grids[axis].extent(0)) position = grids[axis].extent(0) - 1u;
+        std::memcpy(angle + gathered, grids[axis].row(position).data(), grids[axis].extent(1) * sizeof(f32_t));
+        gathered += grids[axis].extent(1);
+    }
+    nk_status_t const status = elementwise_kit_type_::cosine_f32(angle, pairs, cosine, nullptr);
+    return status == nk_success_k ? elementwise_kit_type_::sine_f32(angle, pairs, sine, nullptr) : status;
+}
+
 /** Rotate row @p row 's @p heads head vectors from column @p role_offset in place: the NeoX
  *  split-half pair @c (k,k+head_width/2) turns by its angle at the row's @c (t,h,w) , each
  *  coordinate clamped into its grid. The row's angles gather into @p wide , temporal pairs first,
@@ -1352,17 +1408,7 @@ template <a_host_elementwise_kit elementwise_kit_type_>
                                               f32r1_span_t wide) noexcept {
     std::size_t const pairs = head_width / 2u;
     f32_t *const angle = wide.data(), *const cosine = angle + pairs, *const sine = cosine + pairs;
-    f32r2_view_t const grids[3] = {angles.temporal, angles.height, angles.width};
-    std::size_t gathered = 0;
-    for (std::size_t axis = 0; axis != 3; ++axis) {
-        i16_t const coordinate = coords[row, axis];
-        std::size_t position = coordinate > 0 ? static_cast<std::size_t>(coordinate) : 0;
-        if (position >= grids[axis].extent(0)) position = grids[axis].extent(0) - 1u;
-        std::memcpy(angle + gathered, grids[axis].row(position).data(), grids[axis].extent(1) * sizeof(f32_t));
-        gathered += grids[axis].extent(1);
-    }
-    nk_status_t status = elementwise_kit_type_::cosine_f32(angle, pairs, cosine, nullptr);
-    if (status == nk_success_k) status = elementwise_kit_type_::sine_f32(angle, pairs, sine, nullptr);
+    nk_status_t status = rope_turns<elementwise_kit_type_>(row, pairs, coords, angles, angle);
     nk_bf16_t* const rotated = values.row(row).data() + role_offset;
     if constexpr (a_rope_rotating_kit<elementwise_kit_type_>) {
         std::size_t const stride = values.extent(1) * sizeof(nk_bf16_t);
@@ -1442,6 +1488,178 @@ template <a_host_elementwise_kit elementwise_kit_type_>
     }
     if (status == nk_success_k)
         status = elementwise_kit_type_::cast(wide.data(), nk_f32_k, values.row(row).data(), nk_bf16_k, width, nullptr);
+    return status;
+}
+
+/** The host spellings @ref rescale takes its arithmetic through. */
+struct host_scalars_t {
+    static f32_t fma(f32_t a, f32_t b, f32_t c) noexcept { return std::fma(a, b, c); }
+    static f32_t frexp(f32_t value, int* exponent) noexcept { return std::frexp(value, exponent); }
+    static f32_t power_of_two(int exponent) noexcept {
+        return std::bit_cast<f32_t>(static_cast<u32_t>(exponent + 127) << 23);
+    }
+};
+
+/** One token's rescale of its E4M3 sums on a host. */
+using host_rescale_t = rescale<host_scalars_t>;
+
+/** Row @p sums of @p columns rescaled by @p rescaled , plus the Float32 @p addend where it is not
+ *  null: one pass through the kit where the three factors multiply to a normal Float32, one per
+ *  factor at the edges, so no partial product leaves Float32 if the result is finite. */
+template <a_host_elementwise_kit elementwise_kit_type_>
+[[nodiscard]] inline static nk_status_t rescale_row(f32_t* sums, std::size_t columns, host_rescale_t rescaled,
+                                                    f32_t const* addend) noexcept {
+    f32_t const one = 1.0f, zero = -0.0f, weight = rescaled.first * rescaled.second * rescaled.third;
+    auto const last = [&](f32_t const& factor) noexcept {
+        return addend ? elementwise_kit_type_::blend_f32(sums, addend, columns, &factor, &one, sums, nullptr)
+                      : elementwise_kit_type_::scale_f32(sums, columns, &factor, &zero, sums, nullptr);
+    };
+    if (std::isnormal(weight)) return last(weight);
+    nk_status_t status = elementwise_kit_type_::scale_f32(sums, columns, &rescaled.first, &zero, sums, nullptr);
+    if (status == nk_success_k)
+        status = elementwise_kit_type_::scale_f32(sums, columns, &rescaled.second, &zero, sums, nullptr);
+    return status == nk_success_k ? last(rescaled.third) : status;
+}
+
+/** Whether an element-wise kit has NumKong's Float32 rotation; a fused product composes one
+ *  without it. */
+template <typename elementwise_kit_type_>
+concept a_rope_f32_rotating_kit = requires { elementwise_kit_type_::rope_f32; };
+
+/** Turn @p heads Float32 head vectors of @p head_width from @p rotated in place by the NeoX
+ *  split-half @p cosine and @p sine , with two fused multiplies per half, through @p turned . */
+template <a_host_elementwise_kit elementwise_kit_type_>
+[[nodiscard]] inline static nk_status_t turn_heads_f32(f32_t* rotated, std::size_t heads, std::size_t head_width,
+                                                       f32_t const* cosine, f32_t const* sine, f32_t* turned) noexcept {
+    std::size_t const pairs = head_width / 2;
+    f32_t const one = 1.0f, zero = 0.0f, minus_one = -1.0f;
+    nk_status_t status = nk_success_k;
+    for (std::size_t head = 0; status == nk_success_k && head != heads; ++head) {
+        f32_t *const low = rotated + head * head_width, *const high = low + pairs;
+        // turned = low × sine + high × cosine, then low = low × cosine − high × sine
+        status = elementwise_kit_type_::fma_f32(low, sine, sine, pairs, &one, &zero, turned, nullptr);
+        if (status == nk_success_k)
+            status = elementwise_kit_type_::fma_f32(high, cosine, turned, pairs, &one, &one, turned, nullptr);
+        if (status == nk_success_k)
+            status = elementwise_kit_type_::fma_f32(high, sine, sine, pairs, &one, &zero, high, nullptr);
+        if (status == nk_success_k)
+            status = elementwise_kit_type_::fma_f32(low, cosine, high, pairs, &one, &minus_one, low, nullptr);
+        if (status == nk_success_k) std::memcpy(high, turned, pairs * sizeof(f32_t));
+    }
+    return status;
+}
+
+/** The Float32 sums of rows @c [first,first+count) of @p a against @p packed into @p tile , each
+ *  E4M3 row rescaled by its token's scale and the pack's descale; BFloat16 sums stay unscaled. */
+template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_>
+[[nodiscard]] inline static nk_status_t product_tile(scaled_rows_view<typename products_kit_type_::scalar_t> a,
+                                                     scaled_pack_view_t packed, std::size_t first, std::size_t count,
+                                                     std::size_t columns, f32r2_span_t tile) noexcept {
+    if (nk_status_t const multiplied = products_kit_type_::multiply(
+            a.values.row(first).data(), packed.bytes.data(), tile.data(), count, columns, a.values.extent(1),
+            a.values.stride_bytes(0), tile.stride_bytes(0), nullptr, 0, nullptr);
+        multiplied != nk_success_k)
+        return multiplied;
+    nk_status_t status = nk_success_k;
+    if constexpr (std::is_same_v<typename products_kit_type_::scalar_t, nk_e4m3_t>)
+        for (std::size_t row = 0; status == nk_success_k && row != count; ++row)
+            status = rescale_row<elementwise_kit_type_>(tile.row(row).data(), columns,
+                                                        {packed.descale[0], a.scales[first + row], 0}, nullptr);
+    return status;
+}
+
+/** Rows @c [first,first+count) of the SwiGLU product: @c silu(gate) · up of @p a against the
+ *  @c [gate|up] pack @p packed , finished in @p tile and rounded once into @p silu_up . */
+template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_>
+[[nodiscard]] inline static nk_status_t swiglu_product_tile(scaled_rows_view<typename products_kit_type_::scalar_t> a,
+                                                            scaled_pack_view_t packed, std::size_t first,
+                                                            std::size_t count, f32r2_span_t tile,
+                                                            bf16r2_span_t silu_up) noexcept {
+    std::size_t const features = silu_up.extent(1), stride = tile.stride_bytes(0);
+    nk_status_t status = product_tile<products_kit_type_, elementwise_kit_type_>(a, packed, first, count, 2 * features,
+                                                                                 tile);
+    f32_t* const sums = tile.data();
+    if (status == nk_success_k)
+        status = elementwise_kit_type_::swiglu_f32(sums, sums + features, sums, count, features, stride, stride, stride,
+                                                   1.0f, 1.0f, nullptr);
+    for (std::size_t row = 0; status == nk_success_k && row != count; ++row)
+        status = elementwise_kit_type_::cast(tile.row(row).data(), nk_f32_k, silu_up.row(first + row).data(), nk_bf16_k,
+                                             features, nullptr);
+    return status;
+}
+
+/** Rows @c [first,first+count) of the residual product, @c a · Bᵀ plus @p residual : a BFloat16
+ *  product adds its Float32 residual into Float32 @p output , an E4M3 one widens its BFloat16
+ *  residual into @p wide , folds it into the rescale and rounds once into BFloat16 @p output . */
+template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_, typename residual_type_>
+[[nodiscard]] inline static nk_status_t residual_product_tile(scaled_rows_view<typename products_kit_type_::scalar_t> a,
+                                                              scaled_pack_view_t packed, std::size_t first,
+                                                              std::size_t count, f32r2_span_t tile,
+                                                              nk::tensor_view<residual_type_, 2> residual,
+                                                              nk::tensor_span<residual_type_, 2> output,
+                                                              f32r1_span_t wide) noexcept {
+    std::size_t const columns = output.extent(1);
+    if constexpr (std::is_same_v<residual_type_, f32_t>) {
+        nk_status_t status = product_tile<products_kit_type_, elementwise_kit_type_>(a, packed, first, count, columns,
+                                                                                     tile);
+        for (std::size_t row = 0; status == nk_success_k && row != count; ++row)
+            status = elementwise_kit_type_::sum_f32(tile.row(row).data(), residual.row(first + row).data(), columns,
+                                                    output.row(first + row).data(), nullptr);
+        return status;
+    }
+    else {
+        if (nk_status_t const multiplied = products_kit_type_::multiply(
+                a.values.row(first).data(), packed.bytes.data(), tile.data(), count, columns, a.values.extent(1),
+                a.values.stride_bytes(0), tile.stride_bytes(0), nullptr, 0, nullptr);
+            multiplied != nk_success_k)
+            return multiplied;
+        nk_status_t status = nk_success_k;
+        for (std::size_t row = 0; status == nk_success_k && row != count; ++row) {
+            f32_t* const sums = tile.row(row).data();
+            status = elementwise_kit_type_::cast(residual.row(first + row).data(), nk_bf16_k, wide.data(), nk_f32_k,
+                                                 columns, nullptr);
+            if (status == nk_success_k)
+                status = rescale_row<elementwise_kit_type_>(sums, columns,
+                                                            {packed.descale[0], a.scales[first + row], 0}, wide.data());
+            if (status == nk_success_k)
+                status = elementwise_kit_type_::cast(sums, nk_f32_k, output.row(first + row).data(), nk_bf16_k, columns,
+                                                     nullptr);
+        }
+        return status;
+    }
+}
+
+/** Rows @c [first,first+count) of the Q|K|V product: every Q and K head of @p head_width
+ *  RMS-normalized with @p epsilon and turned by M-RoPE at the row's coordinates, in Float32, then
+ *  the whole row rounded once into @p qkv ; @p wide holds one row's angles and, for a kit without
+ *  NumKong's Float32 rotation, its turned halves. */
+template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_>
+[[nodiscard]] inline static nk_status_t qk_norm_rope_product_tile(
+    scaled_rows_view<typename products_kit_type_::scalar_t> a, scaled_pack_view_t packed, std::size_t first,
+    std::size_t count, f32r2_span_t tile, rope_grids_t angles, i16r2_view_t coords, std::size_t head_width,
+    f32_t epsilon, bf16r2_span_t qkv, f32r1_span_t wide) noexcept {
+    std::size_t const columns = qkv.extent(1), heads = columns / (3 * head_width), pairs = head_width / 2;
+    std::size_t const stride = tile.stride_bytes(0);
+    nk_status_t status = product_tile<products_kit_type_, elementwise_kit_type_>(a, packed, first, count, columns,
+                                                                                 tile);
+    if (status == nk_success_k)
+        status = elementwise_kit_type_::rmsnorm_f32(tile.data(), nullptr, tile.data(), count, 2 * heads, head_width,
+                                                    stride, stride, epsilon, nullptr);
+    f32_t *const angle = wide.data(), *const cosine = angle + pairs, *const sine = cosine + pairs;
+    for (std::size_t row = 0; status == nk_success_k && row != count; ++row) {
+        f32_t* const rotated = tile.row(row).data();
+        status = rope_turns<elementwise_kit_type_>(first + row, pairs, coords, angles, angle);
+        if constexpr (a_rope_f32_rotating_kit<elementwise_kit_type_>) {
+            if (status == nk_success_k)
+                status = elementwise_kit_type_::rope_f32(rotated, cosine, sine, rotated, 1, 2 * heads, head_width,
+                                                         stride, stride, nullptr);
+        }
+        else if (status == nk_success_k)
+            status = turn_heads_f32<elementwise_kit_type_>(rotated, 2 * heads, head_width, cosine, sine, sine + pairs);
+        if (status == nk_success_k)
+            status = elementwise_kit_type_::cast(rotated, nk_f32_k, qkv.row(first + row).data(), nk_bf16_k, columns,
+                                                 nullptr);
+    }
     return status;
 }
 
