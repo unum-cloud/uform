@@ -13,8 +13,8 @@
  *    summing in another order. A ceiling the load resolves to a lower class, one this machine does
  *    not run or whose kits match its parent's, skips. A class without kits for a precision refuses
  *    it with its note, and only the serial class serves the serial kernels.
- *  - Every device @c UFORM_DEVICES selects encodes through the newest class its vendor's ladder
- *    admits and matches the floor again at the same bound, its products accumulating in another
+ *  - Every device @c UFORM_DEVICES selects encodes through each class of its vendor's ladder it
+ *    runs and matches the floor again at the same bound, its products accumulating in another
  *    order.
  *  - With the Rust crate's dumps, the floor's BFloat16 states and embeddings match them. The crate
  *    deviates from the training recipe in three known places, so agreement is expected at the
@@ -400,8 +400,8 @@ static case_result_t device_variant_parity(encoder_verbs<residency_> const* verb
     return policy;
 }
 
-/** Encodes in @p quantization on @p device through the newest class its vendor's ladder admits,
- *  and compares with the serial floor's @p reference . */
+/** Encodes in @p quantization on @p device through every class of its vendor's ladder it runs,
+ *  and compares each with the serial floor's @p reference . */
 static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
                                         uform_gpu_device_t device, uform_scalar_t quantization,
                                         encoded_t const& reference, double tolerance) {
@@ -429,11 +429,20 @@ static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, 
                 return true;
             auto& stream = std::get<executor_of<residency_>>(spawned).stream(0);
             if (!expect_true(stream.bind().succeeded(), "device: {}", device.vendor_ordinal)) return true;
-            auto [picked, status] = pick_gpu_variant<residency_>(ladder_type_ {}, quantization,
-                                                                 uform_gpu_class_unknown_k, capabilities);
-            if (!expect_true(status.succeeded(), "device variant: {}", util::to_string(status.status_))) return true;
-            result = device_variant_parity(picked, checkpoint, geometry, stream, pinned_policy(row), reference,
-                                           tolerance);
+            // Each class the device runs, newest first, as a ceiling picks the newest under it
+            [&]<gpu_class_t... classes_>(gpu_ladder<classes_...>) {
+                encoder_verbs<residency_> const* previous = nullptr;
+                auto run = [&](uform_gpu_class_t ceiling) {
+                    auto [picked, status] = pick_gpu_variant<residency_>(ladder_type_ {}, quantization, ceiling,
+                                                                         capabilities);
+                    if (!expect_true(status.succeeded(), "device variant: {}", util::to_string(status.status_))) return;
+                    if (!picked || picked == previous) return;
+                    previous = picked;
+                    result = device_variant_parity(picked, checkpoint, geometry, stream, pinned_policy(row), reference,
+                                                   tolerance);
+                };
+                (run(static_cast<uform_gpu_class_t>(classes_)), ...);
+            }(ladder_type_ {});
         }
         return true;
     });
@@ -749,10 +758,11 @@ static void test_large_file_offsets(std::string const& path) {
 #endif // !UFORM_OS_WINDOWS_
 }
 
-/** The most BFloat16 steps between columns @c [begin,end) of @p got and @p want , each difference
- *  counted at the scale of the larger value or of the row's RMS, so results near zero compare at
- *  the row's magnitude; a non-finite value matches only its own bits. */
-static f64_t most_steps(bf16r2_view_t got, bf16r2_view_t want, std::size_t begin, std::size_t end) noexcept {
+/** The most steps of a format keeping @p fraction_bits between columns @c [begin,end) of @p got and
+ *  @p want , each difference counted at the scale of the larger value or of the row's RMS, so
+ *  results near zero compare at the row's magnitude; a non-finite value matches only itself. */
+static f64_t most_steps(bf16r2_view_t got, bf16r2_view_t want, std::size_t begin, std::size_t end,
+                        int fraction_bits = 7) noexcept {
     auto const widened = [](nk_bf16_t value) noexcept {
         return static_cast<f64_t>(std::bit_cast<f32_t>(std::uint32_t {std::bit_cast<std::uint16_t>(value)} << 16));
     };
@@ -770,8 +780,8 @@ static f64_t most_steps(bf16r2_view_t got, bf16r2_view_t want, std::size_t begin
                 continue;
             }
             f64_t const scale = fu::max_of(fu::max_of(std::fabs(got_value), std::fabs(want_value)), rms);
-            if (scale == 0.0) continue;                                // both values and the whole row are zero
-            f64_t const step = std::ldexp(1.0, std::ilogb(scale) - 7); // a BFloat16 keeps 7 fraction bits
+            if (scale == 0.0) continue; // both values and the whole row are zero
+            f64_t const step = std::ldexp(1.0, std::ilogb(scale) - fraction_bits);
             most = fu::max_of(most, std::fabs(got_value - want_value) / step);
         }
     }
@@ -782,9 +792,10 @@ static f64_t most_steps(bf16r2_view_t got, bf16r2_view_t want, std::size_t begin
  *  @brief The host fused products' strip bodies against the split composition of the same serial
  *      kits, over 70 rows, two strips: four 128-wide heads and a 512-wide SwiGLU.
  *
- *  The residual and V land within 1 BFloat16 step and the SwiGLU within 1 or 3. Q and K land within
- *  3 steps for BFloat16 blocks and 4 for E4M3 ones, as the split path rounds after its norm and its
- *  rotation, and E4M3's after its rescale too, where the strip rounds once.
+ *  The residual lands within 1 BFloat16 step and the SwiGLU within 1 or 3. A BFloat16 block's Q
+ *  and K land within 3 steps and its V within 1, as the split path rounds after its norm and its
+ *  rotation, where the strip rounds once. An E4M3 block's Q|K|V land within 1 E4M3 step of the
+ *  split path's, which rounds them through BFloat16 first, where the strip rounds them once.
  */
 template <a_products_kit products_kit_type_>
 static case_result_t test_fused_products() {
@@ -934,14 +945,19 @@ static case_result_t test_fused_products() {
     for (i16_t& coordinate : coords_data) coordinate = static_cast<i16_t>(random.below(positions + 4)) - 2;
     i16r2_view_t const coords {coords_data.data(), tokens, 3};
     f32_t const epsilon = 1e-6f;
+    std::vector<scalar_t> narrow_qkv(tokens * 3 * hidden);
     std::vector<nk_bf16_t> fused_qkv(tokens * 3 * hidden), split_qkv(tokens * 3 * hidden);
     bf16r2_span_t const fused_rows {fused_qkv.data(), tokens, 3 * hidden};
     bf16r2_span_t const split_rows {split_qkv.data(), tokens, 3 * hidden};
     strips(3 * hidden, [&](std::size_t first, std::size_t count, f32r2_span_t tile) {
-        return qk_norm_rope_product_tile<products_kit_type_, elementwise_t>(a, qkv_pack, first, count, tile, grids,
-                                                                            coords, head_width, epsilon, fused_rows,
-                                                                            f32r1_span_t {std::span<f32_t> {wide}});
+        return qk_norm_rope_product_tile<products_kit_type_, elementwise_t>(
+            a, qkv_pack, first, count, tile, grids, coords, head_width, epsilon,
+            nk::tensor_span<scalar_t, 2> {narrow_qkv.data(), tokens, 3 * hidden},
+            f32r1_span_t {std::span<f32_t> {wide}});
     });
+    nk_status_t const unpacked = elementwise_t::cast(narrow_qkv.data(), dtype_k, fused_qkv.data(), nk_bf16_k,
+                                                     tokens * 3 * hidden, nullptr);
+    expect_true(unpacked == nk_success_k, "widening the fused Q|K|V failed: {}", nk_status_name(unpacked));
     f32r2_span_t const qkv_sums = split_products(a, qkv_pack, 3 * hidden);
     if constexpr (e4m3_k) {
         rescaled_rows(qkv_sums, {}, split_rows);
@@ -959,10 +975,20 @@ static case_result_t test_fused_products() {
     for (std::size_t row = 0; row != tokens; ++row) [[maybe_unused]]
         nk_status_t const turned = mrope<elementwise_t>(split_rows, row, 0, 2 * heads, head_width, coords, grids,
                                                         f32r1_span_t {std::span<f32_t> {wide}});
-    f64_t const qk_steps = most_steps(fused_rows, split_rows, 0, 2 * hidden);
-    f64_t const v_steps = most_steps(fused_rows, split_rows, 2 * hidden, 3 * hidden);
-    expect_true(qk_steps <= (e4m3_k ? 4.0 : 3.0), "Q and K: {} BFloat16 steps from the split path", qk_steps);
-    expect_true(v_steps <= 1.0, "V: {} BFloat16 steps from the split path", v_steps);
+    if constexpr (e4m3_k) {
+        // The split path rounds its BFloat16 rows on to E4M3 before attention
+        nk_status_t const rounded = elementwise_t::cast(split_qkv.data(), nk_bf16_k, narrow_qkv.data(), nk_e4m3_k,
+                                                        tokens * 3 * hidden, nullptr);
+        nk_status_t const restored = elementwise_t::cast(narrow_qkv.data(), nk_e4m3_k, split_qkv.data(), nk_bf16_k,
+                                                         tokens * 3 * hidden, nullptr);
+        expect_true(rounded == nk_success_k && restored == nk_success_k, "rounding the split Q|K|V failed");
+    }
+    int const fraction_bits = e4m3_k ? 3 : 7;
+    char const* const format = e4m3_k ? "E4M3" : "BFloat16";
+    f64_t const qk_steps = most_steps(fused_rows, split_rows, 0, 2 * hidden, fraction_bits);
+    f64_t const v_steps = most_steps(fused_rows, split_rows, 2 * hidden, 3 * hidden, fraction_bits);
+    expect_true(qk_steps <= (e4m3_k ? 1.0 : 3.0), "Q and K: {} {} steps from the split path", qk_steps, format);
+    expect_true(v_steps <= 1.0, "V: {} {} steps from the split path", v_steps, format);
     return {};
 }
 

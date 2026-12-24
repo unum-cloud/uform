@@ -46,10 +46,9 @@
 #include <numkong/tensor.hpp> // `nk::tensor_view`, `nk::tensor_span`, `nk::tensor`
 
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
-#include "uform/encoder/tower_kernels.cuh" // the rotary and E4M3 scaling bodies, `e4m3_range_k`
-#include "uform/utilities/types.hpp"       // `expected`, `expected_t`, `status_t`, the integer aliases
-#include "uform/utilities/vram_device.hpp" // `kernel_tables` - the fused products' module
-#include "uform/train/numerics.cuh"        // `gpu_numerics_t`, the NumKong products
+#include "uform/encoder/tower_kernels.cuh"          // the rotary and E4M3 scaling bodies, `e4m3_range_k`
+#include "uform/utilities/types.hpp"                // `expected`, `expected_t`, `status_t`, the integer aliases
+#include "uform/train/numerics.cuh"                 // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;
@@ -301,7 +300,7 @@ struct transformer_scratch_t {
 
     /** The fused products' kernels, loaded on the scratch's device at @ref make where the kits
      *  carry them, and unloaded with it. */
-    kernel_tables<cuda_module_t> products_kernels {};
+    products_t products_kernels {};
 
     /** BFloat16 A operands: the pre-attention norm output, the attention output, the post-attention
      *  norm output, SiLU · up, and the normalized and rotated Q|K|V the attention reads. */
@@ -465,7 +464,7 @@ struct transformer_block_e4m3_t {
      *  after each product); attention runs unscaled E4M3 over the ragged segments. */
     [[nodiscard]] expected_t forward(bf16r2_view_t input, bf16r2_span_t output, u32r1_view_t segment_offsets,
                                      u32r1_view_t segment_lengths, rope_angles_view_t angles, i16r2_view_t coords,
-                                     kernel_tables<cuda_module_t>& products, executor_stream_t& stream) noexcept;
+                                     products_t const& products, executor_stream_t& stream) noexcept;
 
     /** The baked geometry. */
     [[nodiscard]] transformer_block_config_t const& config() const noexcept { return config_; }
@@ -490,8 +489,8 @@ struct transformer_block_e4m3_t {
      *  @param[in,out] stream The stream every launch enqueues on.
      */
     [[nodiscard]] expected_t project_(std::size_t product, e4m3r2_view_t activations, f32r1_view_t token_scales,
-                                      bf16r2_view_t residual, bf16r2_span_t values,
-                                      kernel_tables<cuda_module_t>& products, executor_stream_t& stream) noexcept;
+                                      bf16r2_view_t residual, bf16r2_span_t values, products_t const& products,
+                                      executor_stream_t& stream) noexcept;
 
     /** The baked geometry. */
     transformer_block_config_t config_ {};

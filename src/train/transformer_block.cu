@@ -1062,8 +1062,7 @@ util::expected_t transformer_block_bf16_t::pack_keys_values_(util::u32r1_view_t 
 util::expected_t transformer_block_e4m3_t::forward(util::bf16r2_view_t input, util::bf16r2_span_t output,
                                                    util::u32r1_view_t segment_offsets,
                                                    util::u32r1_view_t segment_lengths, rope_angles_view_t angles,
-                                                   util::i16r2_view_t coords,
-                                                   util::kernel_tables<util::cuda_module_t>& products,
+                                                   util::i16r2_view_t coords, ut::products_t const& products,
                                                    util::executor_stream_t& stream) noexcept {
     std::size_t const tokens = input.extent(0);
     util::u32_t const hidden = config_.hidden;
@@ -1212,8 +1211,7 @@ util::expected_t transformer_block_e4m3_t::forward(util::bf16r2_view_t input, ut
 
 util::expected_t transformer_block_e4m3_t::project_(std::size_t product, util::e4m3r2_view_t activations,
                                                     util::f32r1_view_t token_scales, util::bf16r2_view_t residual,
-                                                    util::bf16r2_span_t values,
-                                                    util::kernel_tables<util::cuda_module_t>& products,
+                                                    util::bf16r2_span_t values, ut::products_t const& products,
                                                     util::executor_stream_t& stream) noexcept {
     util::f32r1_view_t const weight_descale {weight_descales_.data() + product, 1};
     if (numerics_.of<precision_t>().residual_product && !residual.empty())

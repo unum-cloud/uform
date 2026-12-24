@@ -52,6 +52,10 @@ struct entries_rows_t {
 
 /** Places a tower's arrays in NumKong's aligned heap, copying with @c memcpy . */
 struct ram_placer_t {
+
+    /** Host products read their weights in checkpoint order. */
+    static constexpr pack_order_t pack_order_k = pack_order_t::checkpoint_k;
+
     [[no_unique_address]] nk::allocator<b8_t> allocator {};
     nk_stream_t stream = nullptr;
 
@@ -170,10 +174,12 @@ struct ram_steps {
                      });
     }
 
-    /** The Q|K|V product into @p qkv , every Q and K head RMS-normalized and turned by M-RoPE. */
-    [[nodiscard]] expected_t qk_norm_rope_product(scaled_rows_view<typename block_products_kit_type_::scalar_t> a,
-                                                  scaled_pack_view_t packed, rope_grids_t angles, i16r2_view_t coords,
-                                                  std::size_t head_width, f32_t epsilon, bf16r2_span_t qkv) noexcept {
+    /** The Q|K|V product into @p qkv , every Q and K head RMS-normalized and turned by M-RoPE, in
+     *  BFloat16 for BFloat16 blocks and E4M3 for E4M3 ones. */
+    [[nodiscard]] expected_t qk_norm_rope_product(
+        scaled_rows_view<typename block_products_kit_type_::scalar_t> a, scaled_pack_view_t packed, rope_grids_t angles,
+        i16r2_view_t coords, std::size_t head_width, f32_t epsilon,
+        nk::tensor_span<typename block_products_kit_type_::scalar_t, 2> qkv) noexcept {
         return tiles(a.values.extent(0), "QK-norm product",
                      [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t wide) noexcept {
                          return qk_norm_rope_product_tile<block_products_kit_type_, elementwise_kit_type_>(

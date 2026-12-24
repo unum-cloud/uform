@@ -1454,7 +1454,7 @@ static case_result_t test_pool_parity() {
     if (!e4m3_kernels.swiglu_product || !e4m3_kernels.residual_product || !e4m3_kernels.qk_norm_rope_product) return {};
     constexpr std::size_t fused_tokens_k = 192, ffn_k = 2 * hidden_k, qkv_columns_k = 3 * hidden_k;
     constexpr util::u32_t first_position_k = 1024;
-    util::kernel_tables<util::cuda_module_t> products;
+    ut::products_t products;
     auto [angles, make_angles_status] = rope_angles_t::make(arena, first_position_k + 8, rope_shape_t {}, 10000.0f,
                                                             stream);
     if (!expect_true(make_angles_status && e4m3_kernels.load_products(products, stream) == nk_success_k,
@@ -1585,8 +1585,7 @@ static case_result_t test_pool_parity() {
         return {};
 
     // The composition: E4M3 dot into Float32, the token and weight scales, then SwiGLU, the
-    // residual add, or the QK-norm and rotation, rounded once into the output type; V rounds
-    // through BFloat16 first, which stays within one E4M3 spacing.
+    // residual add, or the QK-norm and rotation, rounded once into the output type.
     std::vector<util::f64_t> silu_up_wanted(silu_up_got.size()), output_wanted(output_got.size()),
         qkv_wanted(qkv_got.size());
     rope_shape_t const rope_shape {};

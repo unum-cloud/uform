@@ -27,6 +27,8 @@ settings(
                                        "AV(_|[A-Z][a-z]|ERROR|IO|BSF|DISCARD_|FMT_|MEDIA_|SEEK_)", "swr_", "tj[A-Z]", "WebP",
                                        "DL([A-Z][a-z]|PACK_)", "yyjson_", "ibv_", "IBV_", "mlx5dv_"],
     rustfmt_command = "cargo +stable fmt",
+    # HIP overloads no float sincos, so AMD's scalars call sincosf, the one name its header gives the float case.
+    math_spellings_exempt = ["src/encoder/vram_products_amd.cuh"],
     std_collections_baseline_paths = [],
     # The types of the static objects that predate the rule against them, as an alternation added lines may still name.
     static_objects_kept = ["gpu_runtime_t"],

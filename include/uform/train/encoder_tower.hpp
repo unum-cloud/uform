@@ -517,7 +517,7 @@ struct encoder_tower_e4m3_t {
 
     /** The fused products' kernels every block calls, loaded on the device at quantization where
      *  the kits carry them, and unloaded with the twin. */
-    kernel_tables<cuda_module_t> products_kernels_ {};
+    products_t products_kernels_ {};
 
     /** The @b [vocabulary,hidden] BFloat16 token embedding table (forward only, no gradient). */
     bf16r2_tensor_arena_t entry_weight_ {};

@@ -374,7 +374,12 @@ endif ()
 uform_variants(encoder ram cpu ${uform_cpu_classes_})
 if (UFORM_CUDA_ARCH)
     uform_variants(encoder vram nvidia ${uform_nvidia_classes_})
-    target_sources(uform_encoder_vram_nvidia_variants PRIVATE encoder/vram_entries_nvidia.cpp)
+    # The datacenter Blackwell products' launch records go through NumKong's own record and tensor-map encoder, which
+    # only a CUDA unit's host code reaches
+    target_sources(
+        uform_encoder_vram_nvidia_variants PRIVATE encoder/vram_entries_nvidia.cpp encoder/vram_records_nvidia.cu
+    )
+    set_source_files_properties(encoder/vram_records_nvidia.cu PROPERTIES COMPILE_OPTIONS --expt-relaxed-constexpr)
     target_link_libraries(
         uform_encoder_vram_nvidia_variants
         PRIVATE $<BUILD_INTERFACE:numkong::cuda_capabilities_compiled>
@@ -394,21 +399,22 @@ if (UFORM_CUDA_ARCH)
                                             stringzilla::static smashtable::header
     )
     target_compile_options(uform_encoder_nvidia_device PRIVATE --expt-relaxed-constexpr)
-    # The fused products run Ampere's `mma.sync`, so their bundle takes the configured codes Ampere runs, and only training
-    # calls them, so a build without UFORM_BUILD_TRAIN leaves the bundle empty. The release set carries `compute_80` PTX,
-    # and a `120f` cubin where E4M3 is kept, as the consumer Blackwell FP8 MMA needs the family feature the driver leaves
-    # out when it compiles that PTX at load.
+    # The fused products run Ampere's `mma.sync`, so their bundle takes the configured codes Ampere runs, and every
+    # fused tower loads them with its weights, so every CUDA build carries the bundle. The release set carries
+    # `compute_80` PTX, a `90a` cubin for Hopper's warpgroup MMA, a `100f` cubin, the only code holding datacenter
+    # Blackwell's `tcgen05` products, and a `120f` cubin where E4M3 is kept, as the consumer Blackwell FP8 MMA needs
+    # the family feature the driver leaves out when it compiles that PTX at load.
     set(uform_products_nvidia_codes_)
     set(uform_products_nvidia_source_ encoder/vram_products_nvidia.cu)
     if ("e4m3" IN_LIST UFORM_ENCODER_DTYPES)
         set(uform_products_nvidia_source_ encoder/vram_products_nvidia_e4m3.cu)
     endif ()
-    if (UFORM_BUILD_TRAIN AND UFORM_CUDA_ARCH STREQUAL "all")
-        set(uform_products_nvidia_codes_ 80-virtual)
+    if (UFORM_CUDA_ARCH STREQUAL "all")
+        set(uform_products_nvidia_codes_ 80-virtual 90a-real 100f-real)
         if ("e4m3" IN_LIST UFORM_ENCODER_DTYPES)
             list(APPEND uform_products_nvidia_codes_ 120f-real)
         endif ()
-    elseif (UFORM_BUILD_TRAIN)
+    else ()
         foreach (code_ IN LISTS CMAKE_CUDA_ARCHITECTURES)
             foreach (ampere_architecture_ IN LISTS numkong_target_ampere_architectures)
                 if (code_ MATCHES "^${ampere_architecture_}(-real|-virtual)?$")
@@ -445,6 +451,25 @@ if (UFORM_ROCM_ARCH)
         uform_encoder_vram_amd_variants amd uform_encoder_amd ${uform_encoder_amd_kernels_}
         CODES ${CMAKE_HIP_ARCHITECTURES}
     )
+    # Each CDNA generation runs its own MFMA or WMMA mainloop under the same names, so the products bundle takes the
+    # configured codes of the CDNA generations NumKong targets.
+    set(uform_products_amd_codes_)
+    foreach (code_ IN LISTS CMAKE_HIP_ARCHITECTURES)
+        if (code_ IN_LIST numkong_target_cdna3_architectures
+            OR code_ IN_LIST numkong_target_cdna4_architectures
+            OR code_ IN_LIST numkong_target_cdna5_architectures
+        )
+            list(APPEND uform_products_amd_codes_ ${code_})
+        endif ()
+    endforeach ()
+    set(uform_products_amd_source_ encoder/vram_products_amd.hip)
+    if ("e4m3" IN_LIST UFORM_ENCODER_DTYPES)
+        set(uform_products_amd_source_ encoder/vram_products_amd_e4m3.hip)
+    endif ()
+    uform_gpu_bundle(
+        uform_encoder_vram_amd_variants amd uform_products_amd ${uform_products_amd_source_}
+        CODES ${uform_products_amd_codes_}
+    )
 endif ()
 # Apple's kernels travel as source, NumKong's MSL and UForm's embedded alike, and every device compiles them at first
 # use, so no Metal toolchain builds them. Metal, Foundation, I/O Kit and the Objective-C runtime are opened at first
@@ -459,7 +484,10 @@ if (UFORM_METAL_ARCH)
         PRIVATE $<BUILD_INTERFACE:numkong::metal_capabilities_compiled>
         PUBLIC ${CMAKE_DL_LIBS}
     )
-    target_compile_options(uform_encoder_vram_apple_variants PRIVATE "--embed-dir=${numkong_SOURCE_DIR}/include")
+    target_compile_options(
+        uform_encoder_vram_apple_variants PRIVATE "--embed-dir=${numkong_SOURCE_DIR}/include"
+                                                  "--embed-dir=${PROJECT_SOURCE_DIR}/include"
+    )
 endif ()
 target_compile_definitions(uform_host PUBLIC ${uform_cpu_gates_} ${uform_gpu_gates_})
 # Training runs on NVIDIA alone: without UFORM_BUILD_TRAIN its verbs refuse, and with it `uform_nvidia_train` below
@@ -730,8 +758,9 @@ endif ()
 if (TARGET numkong_rocm_)
     target_link_libraries(uform_static INTERFACE hip::host)
 endif ()
+# The archive carries NumKong's Metal objects, so it names the frameworks NumKong's Metal target links, IOKit among them
 if (TARGET numkong_metal_)
-    target_link_libraries(uform_static INTERFACE "-framework Metal" "-framework Foundation")
+    target_link_libraries(uform_static INTERFACE "-framework Metal" "-framework Foundation" "-framework IOKit")
 endif ()
 # The host code opens each GPU vendor's driver and each codec at first use, linking none, and glibc before 2.34 keeps
 # `dlopen` in libdl.

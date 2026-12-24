@@ -16,7 +16,8 @@
 #include <numkong/tensor.hpp>     // `nk::tensor_view`, `nk::tensor_span`
 
 #include "uform/encoder/entries.hpp"                // `scaled_rows_view`, `scaled_pack_view_t`, `block_precisions`
-#include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `kernel_tables`, `gpu_arena_t`
+#include "uform/encoder/vram_kits.hpp"              // `vram_nvidia_entries_kit_t::products_t`
+#include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `gpu_arena_t`
 #include "uform/utilities/types.hpp"                // `expected`, `expected_t`, the rank-tagged views
 
 namespace unum::uform::train {
@@ -84,32 +85,32 @@ using each_swiglu_bf16_kernel_t = nk_status_t (*)(nk_bf16_t const* gate, nk_bf16
                                                   nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale,
                                                   nk_f32_t output_scale, nk_stream_t stream);
 
-/** The shapes of UForm's fused products, one per operation across block precisions: the scales ride
+/*  The shapes of UForm's fused products, one per operation across block precisions: the scales ride
  *  inside the operands, and the training-only stashes stay empty where nothing trains; the BFloat16
  *  views take NumKong's scalar, as the encoder's kits do. */
-using load_products_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products, executor_stream_t const& stream);
+
+/** One owner's loaded fused product kernels. */
+using products_t = encoder::vram_nvidia_entries_kit_t::products_t;
+using load_products_kernel_t = nk_status_t (*)(products_t& products, executor_stream_t const& stream);
 template <typename scalar_>
-using swiglu_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                              encoder::scaled_rows_view<scalar_> a, encoder::scaled_pack_view_t packed,
-                                              nk::tensor_span<nk_bf16_t, 2> silu_up, f32r2_span_t gate_up,
-                                              executor_stream_t& stream);
+using swiglu_product_kernel = nk_status_t (*)(products_t const& products, encoder::scaled_rows_view<scalar_> a,
+                                              encoder::scaled_pack_view_t packed, nk::tensor_span<nk_bf16_t, 2> silu_up,
+                                              f32r2_span_t gate_up, executor_stream_t& stream);
 template <encoder::a_block_precision precision_>
-using residual_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+using residual_product_kernel = nk_status_t (*)(products_t const& products,
                                                 encoder::scaled_rows_view<typename precision_::scalar_t> a,
                                                 encoder::scaled_pack_view_t packed,
                                                 nk::tensor_view<typename precision_::residual_t, 2> residual,
                                                 nk::tensor_span<typename precision_::residual_t, 2> output,
                                                 executor_stream_t& stream);
 template <typename scalar_>
-using qk_norm_rope_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                    encoder::scaled_rows_view<scalar_> a,
+using qk_norm_rope_product_kernel = nk_status_t (*)(products_t const& products, encoder::scaled_rows_view<scalar_> a,
                                                     encoder::scaled_pack_view_t packed, f32r2_view_t temporal_angles,
                                                     f32r2_view_t height_angles, f32r2_view_t width_angles,
                                                     i16r2_view_t coords, f32_t epsilon, nk::tensor_span<scalar_, 2> qkv,
                                                     f32r2_span_t inverse_rms, executor_stream_t& stream);
 template <typename scalar_>
-using swiglu_backward_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
-                                                       encoder::scaled_rows_view<scalar_> a,
+using swiglu_backward_product_kernel = nk_status_t (*)(products_t const& products, encoder::scaled_rows_view<scalar_> a,
                                                        encoder::scaled_pack_view_t packed, f32r2_view_t gate_up,
                                                        nk::tensor_span<nk_bf16_t, 2> gate_up_grad,
                                                        executor_stream_t& stream);

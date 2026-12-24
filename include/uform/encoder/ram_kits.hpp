@@ -46,9 +46,9 @@
 #include <numkong/reduce.h>       // `nk_reduce_minmax_f32_*`
 #include <numkong/trigonometry.h> // `nk_trig_sin_f32_*`, `nk_trig_cos_f32_*`
 
-#include "uform/encoder/entries.hpp"      // `segment_layout_t`, `rope_grids_t`, `e4m3_range_k`
+#include "uform/encoder/entries.hpp"           // `segment_layout_t`, `rope_grids_t`, `e4m3_range_k`
 #include "uform/encoder/product_epilogues.hpp" // `rescale` — the fused products' E4M3 scales
-#include "uform/utilities/ram_device.hpp" // `fu::dispatched_status`, the pools the integer entries split across
+#include "uform/utilities/ram_device.hpp"      // `fu::dispatched_status`, the pools the integer entries split across
 
 namespace unum::uform::encoder {
 
@@ -1631,13 +1631,15 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_
 
 /** Rows @c [first,first+count) of the Q|K|V product: every Q and K head of @p head_width
  *  RMS-normalized with @p epsilon and turned by M-RoPE at the row's coordinates, in Float32, then
- *  the whole row rounded once into @p qkv ; @p wide holds one row's angles and, for a kit without
- *  NumKong's Float32 rotation, its turned halves. */
-template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_>
+ *  the whole row rounded once into @p qkv , BFloat16 or E4M3; @p wide holds one row's angles and,
+ *  for a kit without NumKong's Float32 rotation, its turned halves. */
+template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_, typename qkv_type_>
+    requires std::same_as<qkv_type_, nk_bf16_t> || std::same_as<qkv_type_, nk_e4m3_t>
 [[nodiscard]] inline static nk_status_t qk_norm_rope_product_tile(
     scaled_rows_view<typename products_kit_type_::scalar_t> a, scaled_pack_view_t packed, std::size_t first,
     std::size_t count, f32r2_span_t tile, rope_grids_t angles, i16r2_view_t coords, std::size_t head_width,
-    f32_t epsilon, bf16r2_span_t qkv, f32r1_span_t wide) noexcept {
+    f32_t epsilon, nk::tensor_span<qkv_type_, 2> qkv, f32r1_span_t wide) noexcept {
+    constexpr nk_dtype_t qkv_dtype_k = std::same_as<qkv_type_, nk_bf16_t> ? nk_bf16_k : nk_e4m3_k;
     std::size_t const columns = qkv.extent(1), heads = columns / (3 * head_width), pairs = head_width / 2;
     std::size_t const stride = tile.stride_bytes(0);
     nk_status_t status = product_tile<products_kit_type_, elementwise_kit_type_>(a, packed, first, count, columns,
@@ -1657,7 +1659,7 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_
         else if (status == nk_success_k)
             status = turn_heads_f32<elementwise_kit_type_>(rotated, 2 * heads, head_width, cosine, sine, sine + pairs);
         if (status == nk_success_k)
-            status = elementwise_kit_type_::cast(rotated, nk_f32_k, qkv.row(first + row).data(), nk_bf16_k, columns,
+            status = elementwise_kit_type_::cast(rotated, nk_f32_k, qkv.row(first + row).data(), qkv_dtype_k, columns,
                                                  nullptr);
     }
     return status;

@@ -29,6 +29,7 @@
 
 #include <cmath>   // `std::sqrt`
 #include <cstddef> // `std::size_t`
+#include <cstring> // `std::memcpy` — pairing rows before a pack
 
 #include <concepts>    // `std::same_as`
 #include <span>        // `std::span` — the scratch a call writes, owned by its caller
@@ -134,6 +135,9 @@ struct packed_weight_t {
 
     /** The per-tensor scale an E4M3 pack multiplies back, @c max_abs/240 ; one for BFloat16. */
     f32_t descale = 1.0f;
+
+    /** The same E4M3 descale where the products read their operands, for the fused products. */
+    placed_array<f32_t> placed_descale {};
 };
 
 /** One block's weights: the four products in the load's dtype, and the two norm gains
@@ -380,13 +384,31 @@ template <a_host_elementwise_kit staging_kit_type_, typename placer_type_>
 }
 
 /** Pack @p weight into @p packed in the scalar of @p products_kit_type_ — E4M3 first divides by its
- *  own @c max_abs/240 descale on the host, through @p staging_kit_type_ . The operand is placed
- *  beside the pack first, as a device pack reads device memory. */
+ *  own @c max_abs/240 descale on the host, through @p staging_kit_type_ . Rows are paired within
+ *  each group of @p paired_rows where it is not zero: row @c 2k of a group takes row @c k of its
+ *  first half, and row @c 2k+1 row @c k of its second. Each operand is placed beside its pack
+ *  first, as a device pack reads device memory. */
 template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_type_, typename placer_type_>
-[[nodiscard]] static expected_t pack_product(bf16r2_view_t weight, placer_type_ const& placer,
-                                             packed_weight_t& packed) noexcept {
+[[nodiscard]] static expected_t pack_product(bf16r2_view_t weight, placer_type_ const& placer, packed_weight_t& packed,
+                                             std::size_t paired_rows = 0) noexcept {
     using scalar_t = typename products_kit_type_::scalar_t;
     std::size_t const outputs = weight.extent(0), inputs = weight.extent(1), scalars = outputs * inputs;
+    st::basic_vector<nk_bf16_t> paired;
+    if (paired_rows) {
+        if (outputs % paired_rows || paired_rows % 2)
+            return expected_t::fail(util::status_code_t::invalid_argument_k, "{} rows pair in no groups of {}", outputs,
+                                    paired_rows);
+        if (st::failed(paired.resize(st::assume_uninitialized, scalars)))
+            return expected_t::fail(util::status_code_t::out_of_memory_k, "pairing staging failed ({} scalars)",
+                                    scalars);
+        std::size_t const half = paired_rows / 2;
+        for (std::size_t row = 0; row != outputs; ++row) {
+            std::size_t const group = row - row % paired_rows, within = row % paired_rows;
+            std::size_t const source = group + within / 2 + (within % 2) * half;
+            std::memcpy(paired.data() + row * inputs, &weight[source, 0], inputs * sizeof(nk_bf16_t));
+        }
+        weight = bf16r2_view_t {paired.data(), outputs, inputs};
+    }
     packed.outputs = outputs, packed.inputs = inputs;
     nk_size_t bytes = 0;
     if (nk_status_t const status = products_kit_type_::pack_size(outputs, inputs, &bytes); status != nk_success_k)
@@ -409,6 +431,10 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_
             f32r1_span_t {&packed.descale, 1}, f32r1_span_t {wide.data(), scalars});
         if (status != nk_success_k) return checked(status, "quantization");
         values = {shadow.data(), scalars};
+        if (expected_t placed = placer.place(std::span<f32_t const> {&packed.descale, 1}, packed.placed_descale,
+                                             "pack descale");
+            !placed)
+            return placed;
     }
     placed_array<scalar_t> operand;
     expected_t placed = placer.place(values, operand, "pack operand");
@@ -422,10 +448,10 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_
 template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_type_, typename placer_type_>
 [[nodiscard]] static expected_t load_product(util::checkpoint_to_load_t const& checkpoint, sz::string_view_t name,
                                              std::size_t rows, std::size_t columns, placer_type_ const& placer,
-                                             packed_weight_t& packed) noexcept {
+                                             packed_weight_t& packed, std::size_t paired_rows = 0) noexcept {
     auto [tensor, status] = lookup_tensor(checkpoint, name, rows, columns);
     if (!status) return expected_t::fail(std::move(status));
-    return pack_product<products_kit_type_, staging_kit_type_>(tensor, placer, packed);
+    return pack_product<products_kit_type_, staging_kit_type_>(tensor, placer, packed, paired_rows);
 }
 
 /**
@@ -453,6 +479,10 @@ template <a_products_kit products_kit_type_, a_products_kit block_products_kit_t
     sz::string_t name;
     sz::string_view_t const parts[4] = {"qkv", "out", "gate_up", "down"};
     std::size_t const extents[4][2] = {{3 * hidden, hidden}, {hidden, hidden}, {2 * ffn, hidden}, {hidden, ffn}};
+    // A placer for fused products pairs the Q|K|V heads and the gate|up rows they combine
+    bool const paired = placer_type_::pack_order_k == pack_order_t::paired_k &&
+                        a_fused_products_kit<block_products_kit_type_>;
+    std::size_t const paired_rows[4] = {paired ? geometry.head_width : 0, 0, paired ? 2 * ffn : 0, 0};
     for (std::size_t index = 0; index != geometry.depth; ++index) {
         block_weights_t& block = weights.blocks[index];
         expected_t loaded {};
@@ -461,7 +491,8 @@ template <a_products_kit products_kit_type_, a_products_kit block_products_kit_t
             if (!util::format_into(name, "model.blocks.{}.{}", index, parts[product]))
                 return result_t::fail(util::status_code_t::out_of_memory_k, "Block product name staging failed");
             loaded = load_product<block_products_kit_type_, staging_kit_type_>(
-                checkpoint, name.view(), extents[product][0], extents[product][1], placer, block.products[product]);
+                checkpoint, name.view(), extents[product][0], extents[product][1], placer, block.products[product],
+                paired_rows[product]);
         }
         name.clear();
         if (loaded && !util::format_into(name, "model.blocks.{}.pre_norm", index))
@@ -766,9 +797,14 @@ template <a_tower_steps steps_type_>
     auto shadow_of = [&](std::size_t width) noexcept {
         return rows_span_t {e4m3r2_span_t {a.shadow.data(), tokens, width}, nk_e4m3_k};
     };
+    // The fused QK-norm reads the shadow, so its E4M3 rows land in the BFloat16 Q|K|V's bytes
+    auto narrow_qkv = [&]() noexcept {
+        e4m3r2_span_t const bytes = nk::as_writable_values<nk_e4m3_t>(rows_span_t {a.qkv, nk_bf16_k}.bytes);
+        return e4m3r2_span_t {bytes.data(), tokens, 3 * hidden};
+    };
 
     auto pack_of = [&](packed_weight_t const& weight) noexcept {
-        f32r1_view_t const descale = wide_residual_k ? f32r1_view_t {} : f32r1_view_t {&weight.descale, 1};
+        f32r1_view_t const descale = wide_residual_k ? f32r1_view_t {} : f32r1_view_t {weight.placed_descale.data(), 1};
         return scaled_pack_view_t {b8r1_view_t {util::bytes_view_t {weight.bytes}}, descale};
     };
     auto bf16_rows = [&](bf16r2_view_t values) noexcept { return scaled_rows_view<nk_bf16_t> {values, {}}; };
@@ -802,9 +838,8 @@ template <a_tower_steps steps_type_>
         if (staged) staged = quantize(a.normalized);
         if (staged)
             staged = fused.qk_norm_rope_product(e4m3_rows(hidden), pack_of(products[product_qkv_k]),
-                                                weights.angle_grids, a.coords, head_width, epsilon, a.qkv);
-        if (staged) staged = cast({a.qkv, nk_bf16_k}, shadow_of(3 * hidden));
-        if (staged) staged = attend(shadow_of(3 * hidden));
+                                                weights.angle_grids, a.coords, head_width, epsilon, narrow_qkv());
+        if (staged) staged = attend({narrow_qkv(), nk_e4m3_k});
         if (staged)
             staged = steps.quantize(f32r2_view_t {products_of(tokens, hidden)},
                                     e4m3r2_span_t {a.shadow.data(), tokens, hidden}, a.token_scales);

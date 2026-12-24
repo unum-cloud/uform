@@ -49,6 +49,7 @@ using util::token_id_t;
 using util::u16_t;
 using util::u32_t;
 using util::u64_t;
+using util::u8_t;
 
 using util::b8r1_view_t;
 using util::f32r1_span_t;
@@ -216,6 +217,24 @@ template <typename scalar_, typename residual_>
 struct block_precision {
     using scalar_t = scalar_;
     using residual_t = residual_;
+};
+
+/** A products kit carrying UForm's fused products, which run the kit's own mainloop:
+ *  SwiGLU, the residual add and the QK-norm with M-RoPE folded into the product's epilogue. */
+template <typename kit_type_>
+concept a_fused_products_kit = requires {
+    kit_type_::load_products;
+    kit_type_::swiglu_product;
+    kit_type_::residual_product;
+    kit_type_::qk_norm_rope_product;
+};
+
+/** The row order a placer packs a block's Q|K|V and gate|up products in: the checkpoint's, or
+ *  paired, each 128-wide head's channels @c k and @c k+64 and each gate with its up interleaved,
+ *  so a fused product's epilogue holds a pair in one thread. */
+enum class pack_order_t : u8_t {
+    checkpoint_k,
+    paired_k,
 };
 
 /** A block precision: the scalar its products and attention multiply and the residual its stream

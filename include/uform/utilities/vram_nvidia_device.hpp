@@ -60,6 +60,11 @@ enum cuda_device_attribute_t : int {
     cuda_attribute_compute_capability_minor_k = 76,
 };
 
+/** The @c CUfunction_attribute values UForm sets. */
+enum cuda_function_attribute_t : int {
+    cuda_function_max_dynamic_shared_bytes_k = 8,
+};
+
 /** The @c CUmem_advise values the table's managed memory takes. */
 enum cuda_memory_advice_t : int {
     cuda_advise_read_mostly_k = 1,

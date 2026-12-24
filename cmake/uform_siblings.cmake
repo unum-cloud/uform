@@ -51,7 +51,7 @@ set(NUMKONG_ROCM_ARCH "${UFORM_ROCM_ARCH}")
 set(NUMKONG_METAL_ARCH "${UFORM_METAL_ARCH}")
 uform_sibling(
     numkong FETCHCONTENT_SOURCE_DIR_NUMKONG https://github.com/ashvardanian/NumKong
-    08130026c5ce430251290ed6ce4890b74ca27d56 # 8.0.0-rc.1
+    622030053005bf11e7cc7f1552cb78cc3a31fd41 # 8.0.0-rc.1
 )
 uform_sibling(
     stringzilla FETCHCONTENT_SOURCE_DIR_STRINGZILLA https://github.com/ashvardanian/StringZilla

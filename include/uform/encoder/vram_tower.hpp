@@ -27,6 +27,9 @@ template <an_entries_kit entries_kit_type_>
 struct vram_placer {
     using stream_t = typename entries_kit_type_::stream_t;
 
+    /** A device's fused products read their weights paired. */
+    static constexpr pack_order_t pack_order_k = pack_order_t::paired_k;
+
     [[no_unique_address]] nk::allocator<b8_t> allocator {};
 
     /** The raw handle of @c stream_record , which the packs queue on. */
@@ -66,9 +69,24 @@ struct vram_steps {
 
     using stream_t = typename entries_kit_t::stream_t;
 
+    /** Whether this tower's blocks run fused products: a block products kit carrying them. */
+    static constexpr bool fused_k = a_fused_products_kit<block_products_kit_t>;
+
+    /** The scalar of a block product's inputs, and of the Q|K|V rows its QK-norm writes. */
+    using block_scalar_t = typename block_products_kit_t::scalar_t;
+
+    /** The residual a fused product adds: Float32 beside BFloat16 blocks, BFloat16 beside E4M3. */
+    using fused_residual_t = std::conditional_t<std::same_as<block_scalar_t, nk_bf16_t>, f32_t, nk_bf16_t>;
+
+    /** The head width the fused QK-norm product tiles. */
+    static constexpr std::size_t fused_head_width_k = 128;
+
     /** The stream record every step queues on; the products, attention and elementwise kits take
      *  its raw handle. */
     stream_t* stream_record = nullptr;
+
+    /** The fused product kernels the tower loaded with its weights. */
+    typename entries_kit_t::products_t const* products = nullptr;
 
     [[nodiscard]] nk_stream_t stream() const noexcept { return entries_kit_t::raw(*stream_record); }
 
@@ -136,6 +154,42 @@ struct vram_steps {
             entries_kit_t::rescale_tokens(products, token_scales, weight_descale, residual, values, *stream_record),
             "rescale");
     }
+
+    /** @c silu(gate) · up of @p a against the paired @c [gate|up] pack @p packed , into
+     *  @p silu_up . */
+    [[nodiscard]] expected_t swiglu_product(scaled_rows_view<block_scalar_t> a, scaled_pack_view_t packed,
+                                            bf16r2_span_t silu_up) noexcept
+        requires fused_k
+    {
+        return checked(block_products_kit_t::swiglu_product(*products, a, packed, silu_up, {}, *stream_record),
+                       "SwiGLU product");
+    }
+
+    /** @c a · Bᵀ plus @p residual into @p output , Float32 for BFloat16 blocks and BFloat16 for
+     *  E4M3 ones. */
+    template <std::same_as<fused_residual_t> residual_type_>
+    [[nodiscard]] expected_t residual_product(scaled_rows_view<block_scalar_t> a, scaled_pack_view_t packed,
+                                              nk::tensor_view<residual_type_, 2> residual,
+                                              nk::tensor_span<residual_type_, 2> output) noexcept
+        requires fused_k
+    {
+        return checked(block_products_kit_t::residual_product(*products, a, packed, residual, output, *stream_record),
+                       "residual product");
+    }
+
+    /** The Q|K|V product into @p qkv over the paired pack @p packed , every Q and K head
+     *  RMS-normalized and turned by M-RoPE; the kernels tile whole 128-wide heads, the only width
+     *  @ref vram_tower::make lets a fused tower load. */
+    [[nodiscard]] expected_t qk_norm_rope_product(scaled_rows_view<block_scalar_t> a, scaled_pack_view_t packed,
+                                                  rope_grids_t angles, i16r2_view_t coords, std::size_t, f32_t epsilon,
+                                                  nk::tensor_span<block_scalar_t, 2> qkv) noexcept
+        requires fused_k
+    {
+        return checked(
+            block_products_kit_t::qk_norm_rope_product(*products, a, packed, angles.temporal, angles.height,
+                                                       angles.width, coords, epsilon, qkv, {}, *stream_record),
+            "QK-norm product");
+    }
 };
 
 /** The forward-only encoder on one GPU, its entries, pool and heads on the BFloat16 products and
@@ -168,6 +222,11 @@ struct vram_tower {
     [[nodiscard]] static expected<vram_tower> make(util::checkpoint_to_load_t const& checkpoint,
                                                    geometry_t const& geometry, nk_allocator_t policy,
                                                    typename entries_kit_type_::stream_t& stream) noexcept {
+        if constexpr (steps_t::fused_k)
+            if (geometry.head_width != steps_t::fused_head_width_k)
+                return expected<vram_tower>::fail(util::status_code_t::unsupported_k,
+                                                  "fused device products tile {}-wide heads, not {}",
+                                                  steps_t::fused_head_width_k, geometry.head_width);
         // The weights allocate and free on no stream, outliving the one their packs queue on
         vram_placer<entries_kit_type_> const placer {nk::allocator<b8_t> {policy, nullptr},
                                                      entries_kit_type_::raw(stream), &stream};
@@ -179,6 +238,11 @@ struct vram_tower {
         if (landed.failed()) return expected<vram_tower>::fail(landed.code, landed.note);
         vram_tower tower;
         tower.weights_ = std::move(weights);
+        if constexpr (steps_t::fused_k)
+            if (nk_status_t const loaded = block_products_kit_type_::load_products(tower.products_, stream);
+                loaded != nk_success_k)
+                return expected<vram_tower>::fail(tower_status_of(loaded), "fused product kernels failed to load: {}",
+                                                  nk_status_name(loaded));
         return expected<vram_tower> {std::move(tower)};
     }
 
@@ -196,7 +260,7 @@ struct vram_tower {
      */
     [[nodiscard]] expected_t encode(multimodal_batch_view_t batch, outputs_t outputs, bytes_span_t scratch,
                                     typename entries_kit_type_::stream_t& stream) const noexcept {
-        steps_t steps {&stream};
+        steps_t steps {&stream, &products_};
         return encode_steps(steps, weights_, batch, outputs, scratch);
     }
 
@@ -204,6 +268,7 @@ struct vram_tower {
 
   private:
     tower_weights_t weights_ {};
+    typename entries_kit_type_::products_t products_ {};
 };
 
 } // namespace unum::uform::encoder

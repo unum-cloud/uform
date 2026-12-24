@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <array>    // `std::array` — a tower's fused product functions
 #include <concepts> // `std::same_as` — the entries kit concept
 
 #include <numkong/attention.h> // `nk_attention_pack_*`, `nk_attention_packed_*`
@@ -29,7 +30,7 @@
 #include <numkong/memory.h>    // `nk_allocator_t`
 
 #include "uform/encoder/entries.hpp" // `highest_kit`, `segment_layout_t`, `scaled_rows_view`, `scaled_pack_view_t`
-#include "uform/utilities/types.hpp"       // `gpu_device_t`
+#include "uform/utilities/types.hpp" // `gpu_device_t`
 #include "uform/utilities/vram_device.hpp" // `cuda_executor_t`, `hip_executor_t`, `metal_executor_t`
 
 namespace unum::uform::encoder {
@@ -100,24 +101,45 @@ struct vram_nvidia_entries_kit_t {
     static nk_status_t rescale_tokens(f32r2_view_t products, f32r1_view_t token_scales, f32_t weight_descale,
                                       bf16r2_view_t residual, bf16r2_span_t values, stream_t& stream) noexcept;
 
-    /** The fused products' kernels on every device that loaded them: one table per owner, which
-     *  frees its modules with it, as no process-wide table holds a second bundle. */
-    using products_t = util::kernel_tables<util::cuda_module_t>;
+    /** One owner's fused product kernels: the products bundle loaded on one device, and the
+     *  function of each product, which the module frees with it. */
+    struct products_t {
+
+        /** Six BFloat16 kernels, training's stashing twins of the SwiGLU and the QK-norm and its
+         *  SwiGLU backward among them, and three E4M3 ones, over Ampere's tile and then over
+         *  datacenter Blackwell's tensor memory. */
+        static constexpr std::size_t count_k = 18;
+
+        util::cuda_module_t module {};
+        std::array<util::cuda_function_handle_t, count_k> functions {};
+
+        /** Threads of each product's block: the four warps of NumKong's Ampere tile, or the two
+         *  warpgroups of its Hopper one. */
+        unsigned threads = 0;
+    };
 
     /** Loads the products bundle into @p products on @p stream 's device, an Ampere or newer one,
-     *  ahead of any capture; the products load it themselves on their first launch otherwise. */
+     *  once and ahead of any capture, as every product launches from a loaded table. */
     static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+
+    /** Loads the Hopper twins of the six BFloat16 products into their places in @p products on
+     *  @p stream 's device, a Hopper one, from the bundle's @c 90a code. */
+    static nk_status_t load_hopper_products(products_t& products, stream_t const& stream) noexcept;
+
+    /** As @ref load_products , then the datacenter Blackwell kernels, which the products launch
+     *  from then on, refusing a code object without them. */
+    static nk_status_t load_blackwell_products(products_t& products, stream_t const& stream) noexcept;
 
     /** SwiGLU of @c a · Bᵀ over the gate and up rows @p packed holds interleaved: SiLU of each gate
      *  times its up into @p silu_up @b [tokens,ffn] , rounded once, and the Float32 gate then up
      *  products into @p gate_up ; the gate and up rows together fill whole tiles of 128. */
-    static nk_status_t swiglu_product_bf16(products_t& products, scaled_rows_view<nk_bf16_t> a,
+    static nk_status_t swiglu_product_bf16(products_t const& products, scaled_rows_view<nk_bf16_t> a,
                                            scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
                                            stream_t& stream) noexcept;
 
     /** @c a · Bᵀ plus @p residual into the Float32 @p output , whose columns fill whole tiles of
      *  128; @p output may not alias @p residual . */
-    static nk_status_t residual_product_bf16(products_t& products, scaled_rows_view<nk_bf16_t> a,
+    static nk_status_t residual_product_bf16(products_t const& products, scaled_rows_view<nk_bf16_t> a,
                                              scaled_pack_view_t packed, f32r2_view_t residual, f32r2_span_t output,
                                              stream_t& stream) noexcept;
 
@@ -126,7 +148,7 @@ struct vram_nvidia_entries_kit_t {
      *  @p epsilon and rotated by the M-RoPE angles of its token's @p coords , from the three grids
      *  of @ref rope_grids_t , before its one rounding, its inverse RMS into @p inverse_rms
      *  @b [tokens,2·heads] , and V rounded as it is. */
-    static nk_status_t qk_norm_rope_product_bf16(products_t& products, scaled_rows_view<nk_bf16_t> a,
+    static nk_status_t qk_norm_rope_product_bf16(products_t const& products, scaled_rows_view<nk_bf16_t> a,
                                                  scaled_pack_view_t packed, f32r2_view_t temporal_angles,
                                                  f32r2_view_t height_angles, f32r2_view_t width_angles,
                                                  i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv,
@@ -135,7 +157,7 @@ struct vram_nvidia_entries_kit_t {
     /** The SwiGLU backward over the gradient @c a · Bᵀ of its output, against the Float32 gate and
      *  up products @p gate_up the forward stashed: their gradients into @p gate_up_grad , rounded
      *  once, which may not alias @p a . */
-    static nk_status_t swiglu_backward_product_bf16(products_t& products, scaled_rows_view<nk_bf16_t> a,
+    static nk_status_t swiglu_backward_product_bf16(products_t const& products, scaled_rows_view<nk_bf16_t> a,
                                                     scaled_pack_view_t packed, f32r2_view_t gate_up,
                                                     bf16r2_span_t gate_up_grad, stream_t& stream) noexcept;
 
@@ -143,14 +165,14 @@ struct vram_nvidia_entries_kit_t {
      *  @p silu_up @b [tokens,ffn] , each Float32 sum first rescaled by its token's scale and the
      *  pack's descale, then rounded once; @p gate_up stays empty, as only training stashes its
      *  gate and up products. */
-    static nk_status_t swiglu_product_e4m3(products_t& products, scaled_rows_view<nk_e4m3_t> a,
+    static nk_status_t swiglu_product_e4m3(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
                                            scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
                                            stream_t& stream) noexcept;
 
     /** The E4M3 @c a · Bᵀ rescaled as @ref swiglu_product_e4m3 rescales it, plus the BFloat16
      *  @p residual , into the BFloat16 @p output , rounded once; @p output may not alias
      *  @p residual . */
-    static nk_status_t residual_product_e4m3(products_t& products, scaled_rows_view<nk_e4m3_t> a,
+    static nk_status_t residual_product_e4m3(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
                                              scaled_pack_view_t packed, bf16r2_view_t residual, bf16r2_span_t output,
                                              stream_t& stream) noexcept;
 
@@ -159,7 +181,7 @@ struct vram_nvidia_entries_kit_t {
      *  @ref swiglu_product_e4m3 rescales it: each Q and K head unit-RMS-normalized and rotated
      *  before one rounding to E4M3, and V rounded once to E4M3; @p inverse_rms stays empty, as
      *  only training stashes it. */
-    static nk_status_t qk_norm_rope_product_e4m3(products_t& products, scaled_rows_view<nk_e4m3_t> a,
+    static nk_status_t qk_norm_rope_product_e4m3(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
                                                  scaled_pack_view_t packed, f32r2_view_t temporal_angles,
                                                  f32r2_view_t height_angles, f32r2_view_t width_angles,
                                                  i16r2_view_t coords, f32_t epsilon, e4m3r2_span_t qkv,
@@ -199,6 +221,53 @@ struct vram_amd_entries_kit_t {
                                             stream_t& stream) noexcept;
     static nk_status_t rescale_tokens(f32r2_view_t products, f32r1_view_t token_scales, f32_t weight_descale,
                                       bf16r2_view_t residual, bf16r2_span_t values, stream_t& stream) noexcept;
+
+    /** One owner's fused product kernels, as @ref vram_nvidia_entries_kit_t::products_t holds
+     *  them, from the products bundle of the device's CDNA generation. */
+    struct products_t {
+
+        /** The three BFloat16 inference kernels and three E4M3 ones, which only CDNA4 and CDNA5
+         *  carry; training runs on NVIDIA alone. */
+        static constexpr std::size_t count_k = 6;
+
+        util::hip_module_t module {};
+        std::array<util::hip_function_handle_t, count_k> functions {};
+    };
+
+    static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+
+    /** As @ref load_products , refusing a code object without the E4M3 products as well. */
+    static nk_status_t load_products_e4m3(products_t& products, stream_t const& stream) noexcept;
+
+    /** As @ref vram_nvidia_entries_kit_t::swiglu_product_bf16 ; a stash in @p gate_up is refused,
+     *  as only NVIDIA trains. */
+    static nk_status_t swiglu_product_bf16(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                           scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                           stream_t& stream) noexcept;
+    static nk_status_t residual_product_bf16(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                             scaled_pack_view_t packed, f32r2_view_t residual, f32r2_span_t output,
+                                             stream_t& stream) noexcept;
+
+    /** As @ref vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16 ; a stash in @p inverse_rms
+     *  is refused, as only NVIDIA trains. */
+    static nk_status_t qk_norm_rope_product_bf16(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                                 scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                                 f32r2_view_t height_angles, f32r2_view_t width_angles,
+                                                 i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv,
+                                                 f32r2_span_t inverse_rms, stream_t& stream) noexcept;
+
+    /** As @ref vram_nvidia_entries_kit_t::swiglu_product_e4m3 , on CDNA4 and CDNA5. */
+    static nk_status_t swiglu_product_e4m3(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                           scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                           stream_t& stream) noexcept;
+    static nk_status_t residual_product_e4m3(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                             scaled_pack_view_t packed, bf16r2_view_t residual, bf16r2_span_t output,
+                                             stream_t& stream) noexcept;
+    static nk_status_t qk_norm_rope_product_e4m3(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                                 scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                                 f32r2_view_t height_angles, f32r2_view_t width_angles,
+                                                 i16r2_view_t coords, f32_t epsilon, e4m3r2_span_t qkv,
+                                                 f32r2_span_t inverse_rms, stream_t& stream) noexcept;
 };
 
 /**
@@ -247,6 +316,10 @@ struct vram_apple_entries_kit_t {
                                             stream_t& stream) noexcept;
     static nk_status_t quantize_tokens_e4m3(f32r2_view_t values, e4m3r2_span_t shadow, f32r1_span_t token_scales,
                                             stream_t& stream) noexcept;
+
+    /** One tower's fused product kernels, which this vendor's bundle does not carry yet. */
+    struct products_t {};
+
     static nk_status_t rescale_tokens(f32r2_view_t products, f32r1_view_t token_scales, f32_t weight_descale,
                                       bf16r2_view_t residual, bf16r2_span_t values, stream_t& stream) noexcept;
 };
@@ -270,16 +343,6 @@ concept an_entries_kit = requires(typename kit_type_::stream_t& stream, bf16r2_v
 };
 
 #pragma endregion Entries
-
-/** A products kit carrying UForm's fused products, which reuse the kit's own @c mma.sync mainloop:
- *  SwiGLU, the residual add and the QK-norm with M-RoPE folded into the product's epilogue. */
-template <typename kit_type_>
-concept a_fused_products_kit = requires {
-    kit_type_::load_products;
-    kit_type_::swiglu_product;
-    kit_type_::residual_product;
-    kit_type_::qk_norm_rope_product;
-};
 
 /** A products kit training runs on: the transposed packs of the data gradients, the depth-split
  *  workspace and the Gram products. */
@@ -370,6 +433,8 @@ using e4m3_ampere_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_AMPERE
 
 #if NUMKONG_TARGET_HOPPER
+
+/** Hopper's BFloat16 products, and UForm's fused ones over the same warpgroup-MMA mainloop. */
 struct bf16_hopper_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_hopper_k;
     using scalar_t = nk_bf16_t;
@@ -379,12 +444,20 @@ struct bf16_hopper_products_kit_t {
     static constexpr auto multiply = nk_dots_packed_bf16_hopper;
     static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_hopper;
     static constexpr auto symmetric = nk_dots_symmetric_bf16_hopper;
+    static constexpr auto load_products = vram_nvidia_entries_kit_t::load_hopper_products;
+    static constexpr auto swiglu_product = vram_nvidia_entries_kit_t::swiglu_product_bf16;
+    static constexpr auto residual_product = vram_nvidia_entries_kit_t::residual_product_bf16;
+    static constexpr auto qk_norm_rope_product = vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16;
+    static constexpr auto swiglu_backward_product = vram_nvidia_entries_kit_t::swiglu_backward_product_bf16;
 };
 #else
 using bf16_hopper_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_HOPPER
 
 #if NUMKONG_TARGET_BLACKWELL
+
+/** Datacenter Blackwell's BFloat16 products, and UForm's fused ones over the same @c tcgen05
+ *  mainloop, their sums drained from tensor memory. */
 struct bf16_blackwell_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     using scalar_t = nk_bf16_t;
@@ -394,18 +467,30 @@ struct bf16_blackwell_products_kit_t {
     static constexpr auto multiply = nk_dots_packed_bf16_blackwell;
     static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_blackwell;
     static constexpr auto symmetric = nk_dots_symmetric_bf16_blackwell;
+    static constexpr auto load_products = vram_nvidia_entries_kit_t::load_blackwell_products;
+    static constexpr auto swiglu_product = vram_nvidia_entries_kit_t::swiglu_product_bf16;
+    static constexpr auto residual_product = vram_nvidia_entries_kit_t::residual_product_bf16;
+    static constexpr auto qk_norm_rope_product = vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16;
+    static constexpr auto swiglu_backward_product = vram_nvidia_entries_kit_t::swiglu_backward_product_bf16;
 };
 #else
 using bf16_blackwell_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_BLACKWELL
 
 #if NUMKONG_TARGET_BLACKWELL
+
+/** Datacenter Blackwell's E4M3 products, and UForm's fused ones over the same FP8 @c tcgen05
+ *  mainloop. */
 struct e4m3_blackwell_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
     using scalar_t = nk_e4m3_t;
     static constexpr auto pack_size = nk_dots_pack_size_e4m3_blackwell;
     static constexpr auto pack = nk_dots_pack_e4m3_blackwell;
     static constexpr auto multiply = nk_dots_packed_e4m3_blackwell;
+    static constexpr auto load_products = vram_nvidia_entries_kit_t::load_blackwell_products;
+    static constexpr auto swiglu_product = vram_nvidia_entries_kit_t::swiglu_product_e4m3;
+    static constexpr auto residual_product = vram_nvidia_entries_kit_t::residual_product_e4m3;
+    static constexpr auto qk_norm_rope_product = vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3;
 };
 #else
 using e4m3_blackwell_products_kit_t = uncompiled_kit_t;
@@ -457,6 +542,8 @@ using e4m3_rocm_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_ROCM
 
 #if NUMKONG_TARGET_CDNA3
+
+/** CDNA3's BFloat16 products, and UForm's fused ones over the same MFMA mainloop. */
 struct bf16_cdna3_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna3_k;
     using scalar_t = nk_bf16_t;
@@ -466,6 +553,10 @@ struct bf16_cdna3_products_kit_t {
     static constexpr auto multiply = nk_dots_packed_bf16_cdna3;
     static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_cdna3;
     static constexpr auto symmetric = nk_dots_symmetric_bf16_cdna3;
+    static constexpr auto load_products = vram_amd_entries_kit_t::load_products;
+    static constexpr auto swiglu_product = vram_amd_entries_kit_t::swiglu_product_bf16;
+    static constexpr auto residual_product = vram_amd_entries_kit_t::residual_product_bf16;
+    static constexpr auto qk_norm_rope_product = vram_amd_entries_kit_t::qk_norm_rope_product_bf16;
 };
 #else
 using bf16_cdna3_products_kit_t = uncompiled_kit_t;
@@ -484,6 +575,8 @@ using e4m3_cdna3_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_CDNA3
 
 #if NUMKONG_TARGET_CDNA4
+
+/** CDNA4's BFloat16 products, and UForm's fused ones over the same MFMA mainloop. */
 struct bf16_cdna4_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
     using scalar_t = nk_bf16_t;
@@ -493,24 +586,36 @@ struct bf16_cdna4_products_kit_t {
     static constexpr auto multiply = nk_dots_packed_bf16_cdna4;
     static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_cdna4;
     static constexpr auto symmetric = nk_dots_symmetric_bf16_cdna4;
+    static constexpr auto load_products = vram_amd_entries_kit_t::load_products;
+    static constexpr auto swiglu_product = vram_amd_entries_kit_t::swiglu_product_bf16;
+    static constexpr auto residual_product = vram_amd_entries_kit_t::residual_product_bf16;
+    static constexpr auto qk_norm_rope_product = vram_amd_entries_kit_t::qk_norm_rope_product_bf16;
 };
 #else
 using bf16_cdna4_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_CDNA4
 
 #if NUMKONG_TARGET_CDNA4
+
+/** CDNA4's E4M3 products, and UForm's fused ones over the same MFMA mainloop. */
 struct e4m3_cdna4_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna4_k;
     using scalar_t = nk_e4m3_t;
     static constexpr auto pack_size = nk_dots_pack_size_e4m3_cdna4;
     static constexpr auto pack = nk_dots_pack_e4m3_cdna4;
     static constexpr auto multiply = nk_dots_packed_e4m3_cdna4;
+    static constexpr auto load_products = vram_amd_entries_kit_t::load_products_e4m3;
+    static constexpr auto swiglu_product = vram_amd_entries_kit_t::swiglu_product_e4m3;
+    static constexpr auto residual_product = vram_amd_entries_kit_t::residual_product_e4m3;
+    static constexpr auto qk_norm_rope_product = vram_amd_entries_kit_t::qk_norm_rope_product_e4m3;
 };
 #else
 using e4m3_cdna4_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_CDNA4
 
 #if NUMKONG_TARGET_CDNA5
+
+/** CDNA5's BFloat16 products, and UForm's fused ones over the same WMMA mainloop. */
 struct bf16_cdna5_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
     using scalar_t = nk_bf16_t;
@@ -520,18 +625,28 @@ struct bf16_cdna5_products_kit_t {
     static constexpr auto multiply = nk_dots_packed_bf16_cdna5;
     static constexpr auto multiply_workspace = nk_dots_packed_workspace_bf16_cdna5;
     static constexpr auto symmetric = nk_dots_symmetric_bf16_cdna5;
+    static constexpr auto load_products = vram_amd_entries_kit_t::load_products;
+    static constexpr auto swiglu_product = vram_amd_entries_kit_t::swiglu_product_bf16;
+    static constexpr auto residual_product = vram_amd_entries_kit_t::residual_product_bf16;
+    static constexpr auto qk_norm_rope_product = vram_amd_entries_kit_t::qk_norm_rope_product_bf16;
 };
 #else
 using bf16_cdna5_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_CDNA5
 
 #if NUMKONG_TARGET_CDNA5
+
+/** CDNA5's E4M3 products, and UForm's fused ones over the same WMMA mainloop. */
 struct e4m3_cdna5_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cdna5_k;
     using scalar_t = nk_e4m3_t;
     static constexpr auto pack_size = nk_dots_pack_size_e4m3_cdna5;
     static constexpr auto pack = nk_dots_pack_e4m3_cdna5;
     static constexpr auto multiply = nk_dots_packed_e4m3_cdna5;
+    static constexpr auto load_products = vram_amd_entries_kit_t::load_products_e4m3;
+    static constexpr auto swiglu_product = vram_amd_entries_kit_t::swiglu_product_e4m3;
+    static constexpr auto residual_product = vram_amd_entries_kit_t::residual_product_e4m3;
+    static constexpr auto qk_norm_rope_product = vram_amd_entries_kit_t::qk_norm_rope_product_e4m3;
 };
 #else
 using e4m3_cdna5_products_kit_t = uncompiled_kit_t;
@@ -540,7 +655,8 @@ using e4m3_cdna5_products_kit_t = uncompiled_kit_t;
 #if NUMKONG_TARGET_METAL
 
 /** The generic Metal BFloat16 products, from Apple7 on: NumKong's pack sizes, and the packs and
- *  tiles of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers. */
+ *  tiles of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers, and
+ *  UForm's fused products over the same tile. */
 struct bf16_metal_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_metal_k;
     using scalar_t = nk_bf16_t;
@@ -554,6 +670,20 @@ struct bf16_metal_products_kit_t {
     static nk_status_t symmetric(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth, nk_size_t stride,
                                  nk_f32_t* result, nk_size_t result_stride, nk_size_t rows_begin, nk_size_t rows_end,
                                  void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    using products_t = vram_apple_entries_kit_t::products_t;
+    using stream_t = vram_apple_entries_kit_t::stream_t;
+    static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+    static nk_status_t swiglu_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                      scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                      stream_t& stream) noexcept;
+    static nk_status_t residual_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                        scaled_pack_view_t packed, f32r2_view_t residual, f32r2_span_t output,
+                                        stream_t& stream) noexcept;
+    static nk_status_t qk_norm_rope_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                            scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                            f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
+                                            f32_t epsilon, bf16r2_span_t qkv, f32r2_span_t inverse_rms,
+                                            stream_t& stream) noexcept;
 };
 #else
 using bf16_metal_products_kit_t = uncompiled_kit_t;
@@ -562,7 +692,8 @@ using bf16_metal_products_kit_t = uncompiled_kit_t;
 #if NUMKONG_TARGET_METAL
 
 /** The generic Metal E4M3 products, from Apple7 on: NumKong's pack sizes, and the packs and tiles
- *  of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers. */
+ *  of its kernels that @c vram_entries_apple.cpp dispatches on UForm's own buffers, and UForm's
+ *  fused products over the same tile. */
 struct e4m3_metal_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_metal_k;
     using scalar_t = nk_e4m3_t;
@@ -572,6 +703,20 @@ struct e4m3_metal_products_kit_t {
     static nk_status_t multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
                                 nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
                                 void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    using products_t = vram_apple_entries_kit_t::products_t;
+    using stream_t = vram_apple_entries_kit_t::stream_t;
+    static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+    static nk_status_t swiglu_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                      scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                      stream_t& stream) noexcept;
+    static nk_status_t residual_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                        scaled_pack_view_t packed, bf16r2_view_t residual, bf16r2_span_t output,
+                                        stream_t& stream) noexcept;
+    static nk_status_t qk_norm_rope_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                            scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                            f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
+                                            f32_t epsilon, e4m3r2_span_t qkv, f32r2_span_t inverse_rms,
+                                            stream_t& stream) noexcept;
 };
 #else
 using e4m3_metal_products_kit_t = uncompiled_kit_t;
@@ -579,7 +724,8 @@ using e4m3_metal_products_kit_t = uncompiled_kit_t;
 
 #if NUMKONG_TARGET_APPLE9
 
-/** The Apple9 BFloat16 products of the M3 and M4 GPUs, dispatched as the generic Metal ones are. */
+/** The Apple9 BFloat16 products of the M3 and M4 GPUs, dispatched as the generic Metal ones are,
+ *  with UForm's fused products over the same tile. */
 struct bf16_apple9_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
     using scalar_t = nk_bf16_t;
@@ -593,6 +739,20 @@ struct bf16_apple9_products_kit_t {
     static nk_status_t symmetric(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth, nk_size_t stride,
                                  nk_f32_t* result, nk_size_t result_stride, nk_size_t rows_begin, nk_size_t rows_end,
                                  void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    using products_t = vram_apple_entries_kit_t::products_t;
+    using stream_t = vram_apple_entries_kit_t::stream_t;
+    static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+    static nk_status_t swiglu_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                      scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                      stream_t& stream) noexcept;
+    static nk_status_t residual_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                        scaled_pack_view_t packed, f32r2_view_t residual, f32r2_span_t output,
+                                        stream_t& stream) noexcept;
+    static nk_status_t qk_norm_rope_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                            scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                            f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
+                                            f32_t epsilon, bf16r2_span_t qkv, f32r2_span_t inverse_rms,
+                                            stream_t& stream) noexcept;
 };
 #else
 using bf16_apple9_products_kit_t = uncompiled_kit_t;
@@ -600,7 +760,8 @@ using bf16_apple9_products_kit_t = uncompiled_kit_t;
 
 #if NUMKONG_TARGET_APPLE9
 
-/** The Apple9 E4M3 products of the M3 and M4 GPUs, dispatched as the generic Metal ones are. */
+/** The Apple9 E4M3 products of the M3 and M4 GPUs, dispatched as the generic Metal ones are, with
+ *  UForm's fused products over the same tile. */
 struct e4m3_apple9_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple9_k;
     using scalar_t = nk_e4m3_t;
@@ -610,6 +771,20 @@ struct e4m3_apple9_products_kit_t {
     static nk_status_t multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
                                 nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
                                 void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    using products_t = vram_apple_entries_kit_t::products_t;
+    using stream_t = vram_apple_entries_kit_t::stream_t;
+    static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+    static nk_status_t swiglu_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                      scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                      stream_t& stream) noexcept;
+    static nk_status_t residual_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                        scaled_pack_view_t packed, bf16r2_view_t residual, bf16r2_span_t output,
+                                        stream_t& stream) noexcept;
+    static nk_status_t qk_norm_rope_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                            scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                            f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
+                                            f32_t epsilon, e4m3r2_span_t qkv, f32r2_span_t inverse_rms,
+                                            stream_t& stream) noexcept;
 };
 #else
 using e4m3_apple9_products_kit_t = uncompiled_kit_t;
@@ -618,7 +793,7 @@ using e4m3_apple9_products_kit_t = uncompiled_kit_t;
 #if NUMKONG_TARGET_APPLE10
 
 /** The Apple10 BFloat16 products of the M5 GPUs on Metal 4 tensors, dispatched as the generic ones
- *  are. */
+ *  are, with UForm's fused products over the same tile. */
 struct bf16_apple10_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
     using scalar_t = nk_bf16_t;
@@ -632,6 +807,20 @@ struct bf16_apple10_products_kit_t {
     static nk_status_t symmetric(nk_bf16_t const* vectors, nk_size_t vector_count, nk_size_t depth, nk_size_t stride,
                                  nk_f32_t* result, nk_size_t result_stride, nk_size_t rows_begin, nk_size_t rows_end,
                                  void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    using products_t = vram_apple_entries_kit_t::products_t;
+    using stream_t = vram_apple_entries_kit_t::stream_t;
+    static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+    static nk_status_t swiglu_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                      scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                      stream_t& stream) noexcept;
+    static nk_status_t residual_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                        scaled_pack_view_t packed, f32r2_view_t residual, f32r2_span_t output,
+                                        stream_t& stream) noexcept;
+    static nk_status_t qk_norm_rope_product(products_t const& products, scaled_rows_view<nk_bf16_t> a,
+                                            scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                            f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
+                                            f32_t epsilon, bf16r2_span_t qkv, f32r2_span_t inverse_rms,
+                                            stream_t& stream) noexcept;
 };
 #else
 using bf16_apple10_products_kit_t = uncompiled_kit_t;
@@ -640,7 +829,7 @@ using bf16_apple10_products_kit_t = uncompiled_kit_t;
 #if NUMKONG_TARGET_APPLE10
 
 /** The Apple10 E4M3 products of the M5 GPUs on Metal 4 tensors, dispatched as the generic ones
- *  are. */
+ *  are, with UForm's fused products over the same tile. */
 struct e4m3_apple10_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_apple10_k;
     using scalar_t = nk_e4m3_t;
@@ -650,6 +839,20 @@ struct e4m3_apple10_products_kit_t {
     static nk_status_t multiply(nk_e4m3_t const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
                                 nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
                                 void* workspace, nk_size_t workspace_bytes, nk_stream_t stream) noexcept;
+    using products_t = vram_apple_entries_kit_t::products_t;
+    using stream_t = vram_apple_entries_kit_t::stream_t;
+    static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+    static nk_status_t swiglu_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                      scaled_pack_view_t packed, bf16r2_span_t silu_up, f32r2_span_t gate_up,
+                                      stream_t& stream) noexcept;
+    static nk_status_t residual_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                        scaled_pack_view_t packed, bf16r2_view_t residual, bf16r2_span_t output,
+                                        stream_t& stream) noexcept;
+    static nk_status_t qk_norm_rope_product(products_t const& products, scaled_rows_view<nk_e4m3_t> a,
+                                            scaled_pack_view_t packed, f32r2_view_t temporal_angles,
+                                            f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
+                                            f32_t epsilon, e4m3r2_span_t qkv, f32r2_span_t inverse_rms,
+                                            stream_t& stream) noexcept;
 };
 #else
 using e4m3_apple10_products_kit_t = uncompiled_kit_t;
