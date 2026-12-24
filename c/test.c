@@ -731,8 +731,9 @@ static void test_model_load(uform_scalar_t quantization) {
 }
 
 /** Text in every output scalar: one embedding per item, one state per byte up to the context, and
- *  an item past the context cut there and counted; a scalar no output takes, and a batch past a RAM
- *  executor's scratch limit, are refused with every output left null. */
+ *  an item past the context cut there and counted; a batch of no items lands its one offset, zero;
+ *  a scalar no output takes, and a batch past a RAM executor's scratch limit, are refused with
+ *  every output left null. */
 static void test_text_shapes(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_arena_t const arena = create_arena(executor);
@@ -767,6 +768,31 @@ static void test_text_shapes(uform_scalar_t quantization) {
         expect_(stats.tokens == 1 + 5 + context);
         expect_(states.offsets[1] == 1 && states.offsets[2] == 6);
     }
+
+    // Embeddings fill the arena's first bytes, so an offset the empty batch never landed would show
+    uform_outcome_t filled_outcome = {0};
+    uform_rows_view_t filled_embeddings = {0};
+    uform_text_encode(&(uform_text_encode_t) {.model = model,
+                                              .executor = executor,
+                                              .outcome = &filled_outcome,
+                                              .count = texts.count,
+                                              .texts = tape_of(&texts),
+                                              .embeddings = &filled_embeddings,
+                                              .arena = arena,
+                                              .outputs_scalar = uform_scalar_f32_k});
+    expect_at(!filled_outcome.message, __FILE__, __LINE__, filled_outcome.message);
+    uform_outcome_t empty_outcome = {0};
+    uform_rows_tape_view_t empty_states = {0};
+    uform_text_encode(&(uform_text_encode_t) {.model = model,
+                                              .executor = executor,
+                                              .outcome = &empty_outcome,
+                                              .count = 0,
+                                              .texts = tape_of(&texts),
+                                              .states = &empty_states,
+                                              .arena = arena,
+                                              .outputs_scalar = uform_scalar_f32_k});
+    expect_at(!empty_outcome.message, __FILE__, __LINE__, empty_outcome.message);
+    expect_(empty_states.offsets != NULL && empty_states.offsets[0] == 0);
 
     uform_outcome_t outcome = {0};
     uform_rows_view_t embeddings = {0};

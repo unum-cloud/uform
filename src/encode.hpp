@@ -26,7 +26,7 @@
 
 #include <forkunion/locks.hpp> // `fu::spin_mutex_t` - the guard over a batch's results
 
-#include "uform/media/image.hpp" // `image_plan_t`, `image_extent_t`, `image_channels_k`
+#include "uform/media/image.hpp" // `image_extent_t`, `image_channels_k`
 
 #include "encoder_punned.hpp" // `encoder_verbs` - what a model's towers answer to
 
@@ -54,7 +54,7 @@ inline failure_t media_failure(util::status_t status, char const* note) noexcept
     }
 }
 
-/** What the plan of a call decides about one item before any slice packs it. */
+/** What one item's plan decides as its slice packs it. */
 struct item_plan_t {
 
     /** Tokens the item keeps after truncation; an empty item keeps none and pools to a zero row. */
@@ -66,10 +66,13 @@ struct item_plan_t {
     /** The factorization its coordinates read: an image's @c (rows,columns) , a clip's
      *  @c (groups,rows,columns) . */
     util::u16_t shape[3] = {};
-
-    /** An encoded image's format, decoded extent and DCT scale. */
-    um::image_plan_t image {};
 };
+
+/** Cells one item of @p modality may fill, its stride in the batch grid: the whole context for
+ *  text, else its media cells. */
+inline std::size_t item_cells(modality_t modality, util::u32_t columns) noexcept {
+    return modality == modality_t::text_k ? columns : ue::media_cells(modality, columns);
+}
 
 /** Bytes one value of an output @p scalar spans, zero for the scalars outputs never land as. */
 inline std::size_t output_bytes(uform_scalar_t scalar) noexcept {
@@ -175,7 +178,7 @@ struct ram_site_t {
         return reserved.failed() ? failure_of(reserved, "Failed to allocate the staging") : failure_t {};
     }
 
-    /** Reserves the tower's scratch for @p tokens live tokens in @p segments items, with
+    /** Reserves the tower's scratch for up to @p tokens tokens in @p segments items, with
      *  @p transfer_bytes of transfers beside it, and allocates the scratch. */
     failure_t reserve(std::size_t tokens, std::size_t segments, std::size_t, ue::outputs_t, std::size_t,
                       std::size_t transfer_bytes) noexcept {
@@ -198,7 +201,7 @@ struct ram_site_t {
     }
 
     failure_t encode(ue::multimodal_batch_view_t const& batch, util::bytes_view_t, std::span<std::size_t const>,
-                     ue::outputs_t outputs) noexcept {
+                     std::size_t, ue::outputs_t outputs) noexcept {
         util::expected_t encoded = verbs.encode(tower, batch, outputs, scratch, pool);
         return encoded ? failure_t {} : tower_failure(encoded.status_);
     }
@@ -265,7 +268,7 @@ struct vram_site {
         return reserved.failed() ? failure_of(reserved, "Failed to allocate the staging") : failure_t {};
     }
 
-    /** Reserves every shard's activations for @p tokens live tokens in @p segments items, and the
+    /** Reserves every shard's activations for up to @p tokens tokens in @p segments items, and the
      *  lead stream's @p transfer_bytes of pinned pages, then allocates each shard's regions. */
     failure_t reserve(std::size_t tokens, std::size_t segments, std::size_t bytes_per_cell, ue::outputs_t surfaces,
                       std::size_t masked_vocabulary, std::size_t transfer_bytes) noexcept {
@@ -330,10 +333,11 @@ struct vram_site {
         return {};
     }
 
-    /** Runs the items of @p batch , whose cells @p cells hold, on every shard, each taking a
-     *  contiguous run of about equal tokens, their outputs landing at the run's rows. */
+    /** Runs the items of @p batch , whose cells @p cells hold @p stride cells apart, on every
+     *  shard, each taking a contiguous run of items of about equal tokens by @p packed_offsets ,
+     *  their outputs landing at the run's rows. */
     failure_t encode(ue::multimodal_batch_view_t const& batch, util::bytes_view_t cells,
-                     std::span<std::size_t const> packed_offsets, ue::outputs_t outputs) noexcept {
+                     std::span<std::size_t const> packed_offsets, std::size_t stride, ue::outputs_t outputs) noexcept {
         std::size_t const segments = packed_offsets.size() - 1, origin = packed_offsets[0];
         std::size_t const tokens = packed_offsets[segments] - origin, count = shards.size();
         failure_t const moved {uform_status_device_k, "A device failed to copy a batch or its outputs"};
@@ -354,7 +358,9 @@ struct vram_site {
             auto const shard_items = nk::range(first, last);
             nk::tensor_span<util::u16_t, 2> const image_shapes = shard.image_shapes[nk::range(0, items), nk::slice];
             nk::tensor_span<util::u16_t, 2> const video_shapes = shard.video_shapes[nk::range(0, items), nk::slice];
-            std::size_t const run_first = begin * cell_bytes, run_bytes = (end - begin) * cell_bytes;
+            // The run ends at its last item's live cells, so a lone short item uploads no padding
+            std::size_t const run_first = first * stride * cell_bytes;
+            std::size_t const run_bytes = ((last - first - 1) * stride + batch.segment_lengths[last - 1]) * cell_bytes;
             if (!copied(shard.cells.subspan(run_first, run_bytes), cells.subspan(run_first, run_bytes)) ||
                 !copied(nk::as_writable_bytes(image_shapes).values().value,
                         nk::as_bytes(batch.image_shapes[shard_items, nk::slice]).values().value) ||
@@ -619,8 +625,8 @@ failure_t land_zero_rows(site_type_& site, ue::rows_span_t embeddings, slice_t s
 }
 
 /**
- *  @brief The body every encode verb shares once its arena is rewound: plan, size the outputs, pack
- *      and encode each slice on @p site , land the views and the stats.
+ *  @brief The body every encode verb shares once its arena is rewound: size the outputs, then plan,
+ *      pack and encode each slice on @p site in one dispatch, and land the views and the stats.
  *  @param[in] arena The call's arena, where the outputs land.
  *
  *  Each slice finishes before the next one packs, so the pinned pages a device still reads are
@@ -645,20 +651,19 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     std::size_t* const offsets_memory = staging.template allocate<std::size_t>(count + 1);
     if (!plans || !offsets_memory) return {{uform_status_out_of_memory_k, "Failed to allocate the plans"}};
     for (std::size_t item = 0; item != count; ++item) plans[item] = {};
-    failure_t const planned = for_items(site.pool, 0, count, [&](std::size_t item, std::size_t thread) noexcept {
-        return packer.plan(item, plans[item], geometry, thread);
-    });
-    if (planned.message) return {planned};
-
+    // Each item stages at its own stride of the grid, so its plan needs no dispatch of its own, and
+    // the outputs a token count sizes take the grid's bound
+    std::size_t const stride = item_cells(packer_type_::modality_k, geometry.columns);
+    if (util::wraps_on_multiply(count, stride))
+        return {{uform_status_out_of_memory_k, "The batch's grid overflows the address space"}};
+    std::size_t const bound = count * stride;
     std::size_t tokens = 0, truncated = 0;
-    for (std::size_t item = 0; item != count; ++item)
-        tokens += plans[item].tokens, truncated += plans[item].spanned > plans[item].tokens;
 
     requested_t const requested = requested_of(arguments);
     std::size_t const row_bytes = geometry.hidden * output_bytes(requested.scalar);
     std::size_t const token_row_bytes = geometry.token_width * output_bytes(requested.scalar);
     std::size_t const cell_bytes = packer.cell_bytes(geometry);
-    if (util::wraps_on_multiply(tokens, fu::max_of(fu::max_of(row_bytes, token_row_bytes), cell_bytes)) ||
+    if (util::wraps_on_multiply(bound, fu::max_of(fu::max_of(row_bytes, token_row_bytes), cell_bytes)) ||
         util::wraps_on_multiply(count, geometry.masked_vocabulary))
         return {{uform_status_out_of_memory_k, "The batch's outputs overflow the address space"}};
     bool const ragged = requested.states || requested.token_vectors;
@@ -670,8 +675,8 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     };
     std::size_t const output_bytes = (ragged ? chunked_arena_t::footprint<std::size_t>(count + 1) : 0) +
                                      (requested.embeddings ? output_footprint(count * row_bytes) : 0) +
-                                     (requested.states ? output_footprint(tokens * row_bytes) : 0) +
-                                     (requested.token_vectors ? output_footprint(tokens * token_row_bytes) : 0) +
+                                     (requested.states ? output_footprint(bound * row_bytes) : 0) +
+                                     (requested.token_vectors ? output_footprint(bound * token_row_bytes) : 0) +
                                      (a_choice_call<arguments_type_> ? choice_footprint(count, values) : 0);
     if (util::status_t const reserved = reserve_arena(arena, output_bytes); reserved.failed())
         return {failure_of(reserved, "Failed to allocate the outputs")};
@@ -680,8 +685,8 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
         return requested_view ? static_cast<util::b8_t*>(into.allocate(bytes ? bytes : 1)) : nullptr;
     };
     util::b8_t* const embeddings = output(requested.embeddings, memory, count * row_bytes);
-    util::b8_t* const states = output(requested.states, memory, tokens * row_bytes);
-    util::b8_t* const token_vectors = output(requested.token_vectors, memory, tokens * token_row_bytes);
+    util::b8_t* const states = output(requested.states, memory, bound * row_bytes);
+    util::b8_t* const token_vectors = output(requested.token_vectors, memory, bound * token_row_bytes);
     if (!offsets_memory || (ragged && !landed_offsets_memory) || (requested.embeddings && !embeddings) ||
         (requested.states && !states) || (requested.token_vectors && !token_vectors))
         return {{uform_status_out_of_memory_k, "Failed to allocate the outputs"}};
@@ -695,13 +700,12 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     std::span<std::size_t> const landed_offsets {landed_offsets_memory, ragged ? count + 1 : 0};
     nk_dtype_t const dtype = output_dtype(requested.scalar);
     ue::outputs_t surfaces {{nk::tensor_span<util::b8_t, 2> {embeddings, count, row_bytes}, dtype},
-                            {nk::tensor_span<util::b8_t, 2> {states, tokens, row_bytes}, dtype},
-                            {nk::tensor_span<util::b8_t, 2> {token_vectors, tokens, token_row_bytes}, dtype},
+                            {nk::tensor_span<util::b8_t, 2> {states, bound, row_bytes}, dtype},
+                            {nk::tensor_span<util::b8_t, 2> {token_vectors, bound, token_row_bytes}, dtype},
                             {}};
     offsets[0] = 0;
-    for (std::size_t item = 0; item != count; ++item) offsets[item + 1] = offsets[item] + plans[item].tokens;
-    // Final once planned, so they land before the device work a stream may finish
-    if (ragged)
+    // A batch of no items lands its one offset here, as no slice runs to land it
+    if (ragged && !count)
         if (failure_t const landed = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(offsets));
             landed.message)
             return {landed};
@@ -714,10 +718,12 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     bool const may_hand_off = !std::holds_alternative<std::monostate>(finishing);
     std::size_t widest_items = 0, widest_tokens = 0;
     for (slice_t const slice : ticks) {
-        std::size_t const items = slice.end - slice.begin, cells = offsets[slice.end] - offsets[slice.begin];
+        std::size_t const items = slice.end - slice.begin;
         widest_items = items > widest_items ? items : widest_items;
-        widest_tokens = cells > widest_tokens ? cells : widest_tokens;
     }
+    widest_tokens = widest_items * stride;
+    if (widest_tokens > (std::numeric_limits<util::u32_t>::max)())
+        return {{uform_status_out_of_memory_k, "A slice's grid overflows its 32-bit segment offsets"}};
     // The pinned pages every slice packs into, the logits a choice reads, and its probabilities
     std::size_t const masked_vocabulary = a_choice_call<arguments_type_> ? geometry.masked_vocabulary : 0;
     std::size_t const transfer_bytes =
@@ -759,25 +765,36 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     std::memset(zero_row.data(), 0, zero_row.size());
 
     for (slice_t const slice : ticks) {
-        std::size_t const items = slice.end - slice.begin, first_row = offsets[slice.begin];
-        std::size_t const slice_tokens = offsets[slice.end] - first_row;
+        std::size_t const items = slice.end - slice.begin;
+        failure_t const staged = for_items(
+            site.pool, slice.begin, slice.end, [&](std::size_t item, std::size_t thread) noexcept {
+                return packer.plan_and_stage(
+                    item, plans[item], cells.subspan((item - slice.begin) * stride * cell_bytes, stride * cell_bytes),
+                    geometry, thread);
+            });
+        if (staged.message) return {staged};
+        for (std::size_t item = slice.begin; item != slice.end; ++item) {
+            offsets[item + 1] = offsets[item] + plans[item].tokens;
+            tokens += plans[item].tokens, truncated += plans[item].spanned > plans[item].tokens;
+        }
+        // Final once staged, so they land before the device work a stream may finish
+        if (ragged)
+            if (failure_t const landed = site.land(
+                    std::as_writable_bytes(landed_offsets.subspan(slice.begin, items + 1)),
+                    std::as_bytes(offsets.subspan(slice.begin, items + 1)));
+                landed.message)
+                return {landed};
+        std::size_t const first_row = offsets[slice.begin], slice_tokens = offsets[slice.end] - first_row;
+        std::size_t const slice_cells = items * stride;
         for (std::size_t item = 0; item != items; ++item) {
             item_plan_t const& plan = plans[slice.begin + item];
-            segment_offsets[item] = static_cast<util::u32_t>(offsets[slice.begin + item] - first_row);
+            segment_offsets[item] = static_cast<util::u32_t>(item * stride);
             segment_lengths[item] = plan.tokens;
             segment_modality[item] = packer_type_::modality_k;
             for (std::size_t axis = 0; axis != 2; ++axis) image_shape_rows[item, axis] = plan.shape[axis];
             for (std::size_t axis = 0; axis != 3; ++axis) video_shape_rows[item, axis] = plan.shape[axis];
         }
-        segment_offsets[items] = static_cast<util::u32_t>(slice_tokens);
-        failure_t const staged = for_items(
-            site.pool, slice.begin, slice.end, [&](std::size_t item, std::size_t thread) noexcept {
-                return packer.stage(
-                    item, plans[item],
-                    cells.subspan((offsets[item] - first_row) * cell_bytes, plans[item].tokens * cell_bytes), geometry,
-                    thread);
-            });
-        if (staged.message) return {staged};
+        segment_offsets[items] = static_cast<util::u32_t>(slice_cells);
 
         if (slice_tokens) {
             std::size_t const side = geometry.image_patch_side, video_side = geometry.video_patch_side;
@@ -789,19 +806,19 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
             batch.video_shapes = {video_shapes, items, 3};
             void* const content = cells.data();
             switch (packer_type_::modality_k) {
-            case modality_t::text_k: batch.tokens = {static_cast<util::token_id_t*>(content), 1, slice_tokens}; break;
+            case modality_t::text_k: batch.tokens = {static_cast<util::token_id_t*>(content), 1, slice_cells}; break;
             case modality_t::image_k:
                 batch.images = {static_cast<util::pixel_t*>(content),
-                                {1, slice_tokens, side, side, geometry.image_channels}};
+                                {1, slice_cells, side, side, geometry.image_channels}};
                 break;
             case modality_t::video_k:
                 batch.videos = {
                     static_cast<util::pixel_t*>(content),
-                    {1, slice_tokens, geometry.video_tube_frames, video_side, video_side, geometry.video_channels}};
+                    {1, slice_cells, geometry.video_tube_frames, video_side, video_side, geometry.video_channels}};
                 break;
             case modality_t::audio_k:
                 batch.audio_samples = {static_cast<util::f32_t*>(content),
-                                       {1, slice_tokens, geometry.audio_chunk_samples}};
+                                       {1, slice_cells, geometry.audio_chunk_samples}};
                 break;
             }
             ue::outputs_t outputs {surfaces.embeddings.slice(slice.begin, items),
@@ -810,7 +827,8 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
                                    {}};
             if (masked_logits)
                 outputs.masked_logits = surfaces.masked_logits[nk::range(slice.begin, slice.end), nk::slice];
-            if (failure_t const encoded = site.encode(batch, cells, offsets.subspan(slice.begin, items + 1), outputs);
+            if (failure_t const encoded = site.encode(batch, cells, offsets.subspan(slice.begin, items + 1), stride,
+                                                      outputs);
                 encoded.message)
                 return {encoded};
         }

@@ -28,21 +28,17 @@ struct images_packer_t {
         return {};
     }
 
-    failure_t plan(std::size_t item, item_plan_t& plan, ue::geometry_t const& geometry, std::size_t) const noexcept {
+    failure_t plan_and_stage(std::size_t item, item_plan_t& plan, util::bytes_span_t cells,
+                             ue::geometry_t const& geometry, std::size_t) const noexcept {
         auto [image_plan, status] = um::plan_image(tape[item], geometry.image_patch_side, geometry.columns);
         if (!status) return media_failure(status.status_, "An image file could not be probed");
-        plan.image = image_plan;
         plan.tokens = static_cast<util::u32_t>(image_plan.grid.rows) * image_plan.grid.columns;
         plan.spanned = native_patches(image_plan.native, geometry.image_patch_side);
         plan.shape[0] = image_plan.grid.rows, plan.shape[1] = image_plan.grid.columns;
-        return {};
-    }
-
-    failure_t stage(std::size_t item, item_plan_t const& plan, util::bytes_span_t cells, ue::geometry_t const& geometry,
-                    std::size_t) const noexcept {
+        cells = cells.first(plan.tokens * cell_bytes(geometry));
         std::size_t const side = geometry.image_patch_side;
         util::expected_t const decoded = um::decode_image(
-            tape[item], plan.image,
+            tape[item], image_plan,
             nk::as_writable_values<util::pixel_t>(cells).reshape<5>({plan.shape[0], plan.shape[1], side, side, 4}));
         if (!decoded) return media_failure(decoded.status_, "An image file could not be decoded");
         return {};
@@ -75,7 +71,8 @@ struct videos_packer_t {
         return {};
     }
 
-    failure_t plan(std::size_t item, item_plan_t& plan, ue::geometry_t const& geometry, std::size_t) const noexcept {
+    failure_t plan_and_stage(std::size_t item, item_plan_t& plan, util::bytes_span_t cells,
+                             ue::geometry_t const& geometry, std::size_t) const noexcept {
         auto [clip, status] = um::demux_video(tape[item]);
         if (!status) return media_failure(status.status_, "A clip could not be demuxed");
         ue::video_batch_shape_t const shape = video_shape_of(geometry);
@@ -86,14 +83,7 @@ struct videos_packer_t {
         plan.spanned = util::divide_round_up(sampled, shape.tube_frames) *
                        native_patches(clip.extent, geometry.video_patch_side);
         plan.shape[0] = grid.temporal_groups, plan.shape[1] = grid.patch_rows, plan.shape[2] = grid.patch_columns;
-        return {};
-    }
-
-    failure_t stage(std::size_t item, item_plan_t const& plan, util::bytes_span_t cells, ue::geometry_t const& geometry,
-                    std::size_t) const noexcept {
-        auto [clip, status] = um::demux_video(tape[item]);
-        if (!status) return media_failure(status.status_, "A clip could not be demuxed");
-        ue::video_batch_shape_t const shape = video_shape_of(geometry);
+        cells = cells.first(plan.tokens * cell_bytes(geometry));
         std::size_t const side = geometry.video_patch_side;
         um::pixel_tubes_span_t const tubes = nk::as_writable_values<util::pixel_t>(cells).reshape<6>(
             {plan.shape[0], std::size_t {plan.shape[1]} * plan.shape[2], shape.tube_frames, side, side,
@@ -105,55 +95,33 @@ struct videos_packer_t {
     }
 };
 
-/** WAV, FLAC, MP3 or Opus files, decoded into the whole context once to find their length, then
- *  into their frames. */
+/** WAV, FLAC, MP3 or Opus files, decoded once into the whole context of their grid stride, where
+ *  their heard frames are counted. */
 struct recordings_packer_t {
     static constexpr modality_t modality_k = modality_t::audio_k;
     util::tape_view<util::b8_t const> tape;
-
-    /** @b [threads,samples] one context of samples per thread, which a plan decodes into. */
-    util::f32r2_span_t windows {};
 
     std::size_t cell_bytes(ue::geometry_t const& geometry) const noexcept {
         return std::size_t {geometry.audio_chunk_samples} * sizeof(util::f32_t);
     }
     failure_t validate(ue::geometry_t const& geometry) const noexcept { return validate_audio(geometry); }
-
     template <typename site_type_>
-    failure_t prepare(site_type_& site, std::size_t threads, ue::geometry_t const& geometry) noexcept {
-        std::size_t const samples = std::size_t {ue::media_cells(ue::modality_t::audio_k, geometry.columns)} *
-                                    geometry.audio_chunk_samples;
-        if (failure_t const reserved = site.reserve_staging(chunked_arena_t::footprint<util::f32_t>(samples * threads));
-            reserved.message)
-            return reserved;
-        util::f32_t* const rows = site.staging.template allocate<util::f32_t>(samples * threads);
-        if (!rows) return {uform_status_out_of_memory_k, "Failed to allocate the recording staging"};
-        windows = {rows, threads, samples};
+    failure_t prepare(site_type_&, std::size_t, ue::geometry_t const&) noexcept {
         return {};
     }
 
     /** The decoder pads a short clip with exact silence, so its frames end with the last nonzero
-     *  sample; a clip reaching the window's last frame counts as cut there. */
-    failure_t plan(std::size_t item, item_plan_t& plan, ue::geometry_t const& geometry,
-                   std::size_t thread) const noexcept {
-        std::size_t const window_samples = windows.extent(1);
-        util::f32_t* const samples = windows.row(thread).data();
-        util::expected_t const decoded = um::decode_audio(tape[item], geometry.audio_sample_rate,
-                                                          {samples, window_samples});
+     *  sample; a clip reaching the stride's last frame counts as cut there. */
+    failure_t plan_and_stage(std::size_t item, item_plan_t& plan, util::bytes_span_t cells,
+                             ue::geometry_t const& geometry, std::size_t) const noexcept {
+        auto const samples = nk::as_writable_values<util::f32_t>(cells);
+        util::expected_t const decoded = um::decode_audio(tape[item], geometry.audio_sample_rate, samples);
         if (!decoded) return media_failure(decoded.status_, "A recording could not be decoded");
-        std::size_t heard = window_samples;
+        std::size_t heard = samples.extent(0);
         while (heard && samples[heard - 1] == 0.0f) --heard;
         std::size_t const frames = util::divide_round_up(heard, geometry.audio_chunk_samples);
         plan.tokens = static_cast<util::u32_t>(frames ? frames : 1);
         plan.spanned = frames == ue::media_cells(ue::modality_t::audio_k, geometry.columns) ? frames + 1 : plan.tokens;
-        return {};
-    }
-
-    failure_t stage(std::size_t item, item_plan_t const&, util::bytes_span_t cells, ue::geometry_t const& geometry,
-                    std::size_t) const noexcept {
-        util::expected_t const decoded = um::decode_audio(tape[item], geometry.audio_sample_rate,
-                                                          nk::as_writable_values<util::f32_t>(cells));
-        if (!decoded) return media_failure(decoded.status_, "A recording could not be decoded");
         return {};
     }
 };

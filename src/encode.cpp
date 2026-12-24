@@ -6,9 +6,8 @@
  *      batch contract and run the model's tower over it. The verbs decoding files live
  *      in @c encode_media.cpp.
  *
- *  Every verb plans its items first, so the outputs are sized before anything is decoded, then
- *  packs the slices its progress handler asks for into one batch row of segments laid back to back,
- *  so short items cost no padding:
+ *  Every verb plans and packs each slice its progress handler asks for in one dispatch, each item
+ *  at its own stride of the batch grid, so its outputs and scratch are sized by the grid's bound:
  *
  *      Verb                  One token                       Planned from
  *      text                  one byte                        the tape alone
@@ -58,15 +57,11 @@ struct text_packer_t {
         return {};
     }
 
-    failure_t plan(std::size_t item, item_plan_t& plan, ue::geometry_t const& geometry, std::size_t) const noexcept {
-        plan.spanned = tape[item].size();
-        plan.tokens = static_cast<util::u32_t>(plan.spanned < geometry.columns ? plan.spanned : geometry.columns);
-        return {};
-    }
-
-    failure_t stage(std::size_t item, item_plan_t const& plan, util::bytes_span_t cells, ue::geometry_t const&,
-                    std::size_t) const noexcept {
+    failure_t plan_and_stage(std::size_t item, item_plan_t& plan, util::bytes_span_t cells,
+                             ue::geometry_t const& geometry, std::size_t) const noexcept {
         util::bytes_view_t const bytes = tape[item];
+        plan.spanned = bytes.size();
+        plan.tokens = static_cast<util::u32_t>(plan.spanned < geometry.columns ? plan.spanned : geometry.columns);
         nk::tensor_span<util::token_id_t, 1> const tokens = nk::as_writable_values<util::token_id_t>(cells);
         for (util::u32_t token = 0; token != plan.tokens; ++token)
             tokens[token] = static_cast<util::token_id_t>(bytes[token]);
@@ -87,15 +82,11 @@ struct choice_packer_t {
         return {};
     }
 
-    failure_t plan(std::size_t item, item_plan_t& plan, ue::geometry_t const& geometry, std::size_t) const noexcept {
-        plan.spanned = tape[item].size() + 1;
-        plan.tokens = static_cast<util::u32_t>(plan.spanned < geometry.columns ? plan.spanned : geometry.columns);
-        return {};
-    }
-
-    failure_t stage(std::size_t item, item_plan_t const& plan, util::bytes_span_t cells, ue::geometry_t const&,
-                    std::size_t) const noexcept {
+    failure_t plan_and_stage(std::size_t item, item_plan_t& plan, util::bytes_span_t cells,
+                             ue::geometry_t const& geometry, std::size_t) const noexcept {
         util::bytes_view_t const bytes = tape[item];
+        plan.spanned = bytes.size() + 1;
+        plan.tokens = static_cast<util::u32_t>(plan.spanned < geometry.columns ? plan.spanned : geometry.columns);
         nk::tensor_span<util::token_id_t, 1> const tokens = nk::as_writable_values<util::token_id_t>(cells);
         std::size_t const kept = plan.tokens - 1, skipped = bytes.size() - kept;
         for (std::size_t token = 0; token != kept; ++token)
@@ -149,7 +140,8 @@ struct pixels_packer_t {
         return {};
     }
 
-    failure_t plan(std::size_t item, item_plan_t& plan, ue::geometry_t const& geometry, std::size_t) const noexcept {
+    failure_t plan_and_stage(std::size_t item, item_plan_t& plan, util::bytes_span_t cells,
+                             ue::geometry_t const& geometry, std::size_t thread) const noexcept {
         um::image_extent_t const native {widths[item], heights[item]};
         if (!native.width || !native.height) return {};
         um::patch_grid_t const grid = um::image_patch_grid(ue::media_cells(ue::modality_t::image_k, geometry.columns),
@@ -157,12 +149,8 @@ struct pixels_packer_t {
         plan.tokens = static_cast<util::u32_t>(grid.rows) * grid.columns;
         plan.spanned = native_patches(native, geometry.image_patch_side);
         plan.shape[0] = grid.rows, plan.shape[1] = grid.columns;
-        return {};
-    }
-
-    failure_t stage(std::size_t item, item_plan_t const& plan, util::bytes_span_t cells, ue::geometry_t const& geometry,
-                    std::size_t thread) const noexcept {
         if (!plan.tokens) return {};
+        cells = cells.first(plan.tokens * cell_bytes(geometry));
         std::size_t const height = heights[item], width = widths[item], pixels = height * width;
         nk::tensor_view<util::b8_t, 2> const rgb {tape[item].data(), pixels, 3};
         util::pixel_t* const rgba = expanded.row(thread).data();
@@ -212,15 +200,11 @@ struct samples_packer_t {
         return util::divide_round_up(samples * geometry.audio_sample_rate, sample_rate);
     }
 
-    failure_t plan(std::size_t item, item_plan_t& plan, ue::geometry_t const& geometry, std::size_t) const noexcept {
+    failure_t plan_and_stage(std::size_t item, item_plan_t& plan, util::bytes_span_t cells,
+                             ue::geometry_t const& geometry, std::size_t) const noexcept {
         plan.spanned = util::divide_round_up(resampled(item, geometry), geometry.audio_chunk_samples);
-        util::u32_t const cells = ue::media_cells(ue::modality_t::audio_k, geometry.columns);
-        plan.tokens = static_cast<util::u32_t>(plan.spanned < cells ? plan.spanned : cells);
-        return {};
-    }
-
-    failure_t stage(std::size_t item, item_plan_t const& plan, util::bytes_span_t cells, ue::geometry_t const& geometry,
-                    std::size_t) const noexcept {
+        util::u32_t const most = ue::media_cells(ue::modality_t::audio_k, geometry.columns);
+        plan.tokens = static_cast<util::u32_t>(plan.spanned < most ? plan.spanned : most);
         util::f32_t* const frames = nk::as_writable_values<util::f32_t>(cells).data();
         std::size_t const capacity = std::size_t {plan.tokens} * geometry.audio_chunk_samples;
         std::size_t const total = resampled(item, geometry), kept = total < capacity ? total : capacity;
