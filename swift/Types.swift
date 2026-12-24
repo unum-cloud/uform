@@ -196,7 +196,7 @@ public struct CPUClass: Hashable, Sendable, CustomStringConvertible {
     public static let intelSapphire = CPUClass(raw: uform_cpu_class_intel_sapphire_k)
     /// Granite Rapids-class x86: the AMX-FP16 tiles.
     public static let intelGranite = CPUClass(raw: uform_cpu_class_intel_granite_k)
-    /// Diamond Rapids-class x86: AVX10.2's FP8 conversions.
+    /// Diamond Rapids-class x86: AVX10.2's FP8 conversions and the AMX-FP8 tiles.
     public static let intelDiamond = CPUClass(raw: uform_cpu_class_intel_diamond_k)
     /// Graviton2-class Arm: the bare NEON floor.
     public static let awsG2 = CPUClass(raw: uform_cpu_class_aws_g2_k)
@@ -216,6 +216,8 @@ public struct CPUClass: Hashable, Sendable, CustomStringConvertible {
     public static let wasm32V128 = CPUClass(raw: uform_cpu_class_wasm32_v128_k)
     /// WebAssembly with relaxed SIMD, threads and 64-bit addressing.
     public static let wasm64Extended = CPUClass(raw: uform_cpu_class_wasm64_extended_k)
+    /// Loongson 3A6000-class LoongArch: LSX and 256-bit LASX vectors.
+    public static let loongson3A6000 = CPUClass(raw: uform_cpu_class_loongson_3a6000_k)
     /// The one class of a monoversioned build, with every capability it compiled.
     public static let monoversioned = CPUClass(raw: uform_cpu_class_monoversioned_k)
 

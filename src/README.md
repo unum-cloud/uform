@@ -71,7 +71,7 @@ A CPU class is its parent plus a delta.
 
 - x86: `intel_diamond` → `intel_granite` → `intel_sapphire` → `amd_genoa` → `intel_icelake` → `intel_skylake` → `intel_sierra` → `intel_haswell`, with `intel_granite` compiled by no build until a kit takes its AMX-FP16 tiles.
 - Arm: `nvidia_vera` → `apple_m4` → `apple_m2` → `aws_g2`, with `aws_g5` over `apple_m2` beside them.
-- RISC-V: `alibaba_c930`, Power: `ibm_power10`, and WebAssembly: `wasm64_extended` → `wasm32_v128`.
+- RISC-V: `alibaba_c930`, LoongArch: `loongson_3a6000`, Power: `ibm_power10`, and WebAssembly: `wasm64_extended` → `wasm32_v128`.
 
 `nvidia_ladder_t` reads `nvidia_rubin` → `nvidia_blackwellrtx` → `nvidia_blackwell` → `nvidia_hopper` → `nvidia_ada` → `nvidia_ampere`, `amd_ladder_t` reads `amd_cdna5` → `amd_cdna4` → `amd_cdna3`, and `apple_ladder_t` reads `apple_metal10` → `apple_metal9` → `apple_metal7`.
 Each vendor's oldest class is its floor, and a device no class serves is listed as `unknown` and refuses work.

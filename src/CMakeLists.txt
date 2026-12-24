@@ -177,6 +177,8 @@ uform_cpu_class(
          SIERRA
          diamond
          DIAMOND
+         diamondamx
+         DIAMONDAMX
 )
 uform_cpu_class(aws_g2 AWS_G2 OVER serial neon NEON)
 uform_cpu_class(apple_m2 APPLE_M2 OVER aws_g2 neonsdot NEONSDOT neonbfdot NEONBFDOT neonfhm NEONFHM)
@@ -184,6 +186,7 @@ uform_cpu_class(apple_m4 APPLE_M4 OVER apple_m2 sme SME smebi32 SMEBI32)
 uform_cpu_class(aws_g5 AWS_G5 OVER apple_m2)
 uform_cpu_class(nvidia_vera NVIDIA_VERA OVER apple_m2 neonfp8 NEONFP8)
 uform_cpu_class(alibaba_c930 ALIBABA_C930 OVER serial rvv RVV rvvbb RVVBB)
+uform_cpu_class(loongson_3a6000 LOONGSON_3A6000 OVER serial loongsonasx LOONGSONASX)
 uform_cpu_class(
     ibm_power10 IBM_POWER10
     OVER serial powervsx POWERVSX powermma POWERMMA
@@ -733,11 +736,22 @@ endif ()
 # The host code opens each GPU vendor's driver and each codec at first use, linking none, and glibc before 2.34 keeps
 # `dlopen` in libdl.
 target_link_libraries(uform_static INTERFACE ${CMAKE_DL_LIBS})
-# The training verbs join both flavors with UFORM_BUILD_TRAIN, and the archive names the training stack to its
-# consumers.
+# The training verbs join both flavors with UFORM_BUILD_TRAIN, and the archive carries the training stack's objects
+# too, as an installed archive has no `uform::train` to link, naming the driver libraries those objects call. The
+# checkpoint format is the host's own object already, so the archive takes it once.
 if (TARGET uform_nvidia_train)
-    target_sources(uform_static PRIVATE $<TARGET_OBJECTS:uform_nvidia_train>)
-    target_link_libraries(uform_static INTERFACE $<BUILD_INTERFACE:uform::train>)
+    target_sources(
+        uform_static PRIVATE $<TARGET_OBJECTS:uform_nvidia_train>
+                             $<FILTER:$<TARGET_OBJECTS:uform_train>,EXCLUDE,safetensors_format>
+    )
+    target_link_libraries(uform_static INTERFACE CUDA::cuda_driver CUDA::nvml)
+    # An install names the InfiniBand libraries rather than this host's paths to them, so it moves between layouts
+    if (uform_infiniband_enabled_)
+        target_link_libraries(
+            uform_static INTERFACE $<BUILD_INTERFACE:${UFORM_IBVERBS_LIBRARY}> $<BUILD_INTERFACE:${UFORM_MLX5_LIBRARY}>
+                                   $<INSTALL_INTERFACE:ibverbs> $<INSTALL_INTERFACE:mlx5>
+        )
+    endif ()
 endif ()
 set_target_properties(
     ${uform_libraries_}

@@ -1843,4 +1843,18 @@ example(rejects = "message_release", message = "Release: v4.1.0\n",
         files = _release_files("4.1.0", {"c/uform/types.h": "#define UFORM_VERSION_MAJOR 4\n#define UFORM_VERSION_MINOR 0\n#define UFORM_VERSION_PATCH 0\n"}))
 example(rejects = "message_subject", message = "Make: Bump the version\n", files = _release_files("4.1.0"))
 
+# A build or test step that runs a shell script needs a POSIX shell and its tools on every host, which Windows and
+# minimal images lack; CMake already runs everywhere the build does, so such a step is a script run with `cmake -P`.
+check("build_steps_run_no_shell", paths = ["*CMakeLists.txt", "*.cmake"], view = "code",
+      patterns = {"shell": r"([A-Za-z0-9_}]\.sh([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_-])(ba|z)?sh\s+-c([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_${/-])bash([^A-Za-z0-9_-]|$))"},
+      message = "{path} runs a shell script in a build or test step; write it as a CMake script and run it with\n" +
+                "            `${{CMAKE_COMMAND}} -D NAME=value -P <script>.cmake`:")
+example(rejects = "build_steps_run_no_shell", path = "test/CMakeLists.txt", text = r"""add_test(NAME probe_bundles COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/bundles.sh ${PROJECT_BINARY_DIR})
+""")
+example(rejects = "build_steps_run_no_shell", path = "test/CMakeLists.txt", text = r"""add_test(NAME probe_units COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/units.py)
+""")
+example(accepts = "build_steps_run_no_shell", path = "test/CMakeLists.txt", text = r"""add_test(NAME probe_bundles COMMAND "${CMAKE_COMMAND}" -D "BUNDLES=${PROJECT_BINARY_DIR}" -P
+                                   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundles.cmake")
+""")
+
 # endregion UForm Rules

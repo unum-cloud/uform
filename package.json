@@ -39,7 +39,7 @@
     "build-native-stub": "cmake-js compile --out build_node_stub --CDUFORM_BUILD_STUB=ON --CDUFORM_BUILD_NODE=ON --target uform_node && node javascript/stage-prebuild.js build_node_stub",
     "build-wasm": "cmake --preset wasm32_emscripten -DUFORM_BUILD_NODE=ON && cmake --build --preset wasm32_emscripten --target uform_wasm && mkdir -p javascript/dist/wasm && cp build_wasm32_emscripten/javascript/uform.mjs build_wasm32_emscripten/javascript/uform.wasm javascript/dist/wasm/",
     "prebuild": "npm run build-native && node javascript/stage-prebuild.js build_node",
-    "test": "node --test ./javascript/uform.test.js"
+    "test": "node --js-explicit-resource-management --test ./javascript/uform.test.js"
   },
   "main": "javascript/dist/cjs/uform.js",
   "module": "javascript/dist/esm/uform.js",

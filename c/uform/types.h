@@ -565,7 +565,8 @@ typedef enum uform_cpu_class_t {
     /** Granite Rapids-class x86: the Sapphire Rapids bundle plus the AMX-FP16 tiles. */
     uform_cpu_class_intel_granite_k = 9,
 
-    /** Diamond Rapids-class x86: the Granite Rapids bundle plus AVX10.2's FP8 conversions. */
+    /** Diamond Rapids-class x86: the Granite Rapids bundle plus AVX10.2's FP8 conversions and the
+     *  AMX-FP8 tiles. */
     uform_cpu_class_intel_diamond_k = 10,
 
     // Arm
@@ -606,6 +607,11 @@ typedef enum uform_cpu_class_t {
     /** WebAssembly with relaxed SIMD, shared memory for real thread pools,
      *  and 64-bit addressing. */
     uform_cpu_class_wasm64_extended_k = 20,
+
+    // LoongArch
+
+    /** Loongson 3A6000 and other LA664 cores, with LSX and the 256-bit LASX. */
+    uform_cpu_class_loongson_3a6000_k = 21,
 } uform_cpu_class_t;
 
 /** The GPU families UForm ships tuned variants for, the device twin of @c uform_cpu_class_t:

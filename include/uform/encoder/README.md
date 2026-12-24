@@ -39,7 +39,7 @@ Inference runs the blocks in BFloat16 or in E4M3, fixed per model by the one `qu
 
 Entries, the attention pool and the projection head stay BFloat16 in both.
 `UFORM_ENCODER_DTYPES` lists the dtypes a build compiles, and [`cmake/README.md`](../../../cmake/README.md#library-contents) covers narrowing it.
-Each load packs its weights for one CPU or GPU class, the hardware's own or one the caller caps, from Haswell to Diamond Rapids on x86, Graviton 2 to Vera on Arm, POWER10, C930 on RISC-V, Ampere to Blackwell, CDNA3 to CDNA5 and Apple7 to Apple10.
+Each load packs its weights for one CPU or GPU class, the hardware's own or one the caller caps, from Haswell to Diamond Rapids on x86, Graviton 2 to Vera on Arm, POWER10, C930 on RISC-V, the 3A6000 on LoongArch, Ampere to Blackwell, CDNA3 to CDNA5 and Apple7 to Apple10.
 
 ## Omni Model
 

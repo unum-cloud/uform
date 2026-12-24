@@ -684,7 +684,8 @@ pub enum CPUClass {
     IntelSapphire = 8,
     /// Granite Rapids-class x86: the Sapphire Rapids bundle plus the AMX-FP16 tiles.
     IntelGranite = 9,
-    /// Diamond Rapids-class x86: the Granite Rapids bundle plus AVX10.2's FP8 conversions.
+    /// Diamond Rapids-class x86: the Granite Rapids bundle plus AVX10.2's FP8 conversions and the
+    /// AMX-FP8 tiles.
     IntelDiamond = 10,
     /// Graviton2-class Arm - Neoverse N1, the bare NEON floor; phones predating Armv8.6
     /// land here too.
@@ -707,6 +708,8 @@ pub enum CPUClass {
     Wasm32V128 = 19,
     /// WebAssembly with relaxed SIMD, shared memory for real thread pools, and 64-bit addressing.
     Wasm64Extended = 20,
+    /// Loongson 3A6000 and other LA664 cores, with LSX and the 256-bit LASX.
+    Loongson3A6000 = 21,
 }
 
 impl CPUClass {
@@ -731,6 +734,7 @@ impl CPUClass {
             18 => CPUClass::IBMPower10,
             19 => CPUClass::Wasm32V128,
             20 => CPUClass::Wasm64Extended,
+            21 => CPUClass::Loongson3A6000,
             _ => return None,
         };
         Some(cpu_class)
@@ -1990,6 +1994,7 @@ mod tests {
     fn classes_round_trip_through_the_library() {
         assert_eq!(CPUClass::IntelHaswell.to_string(), "intel-haswell");
         assert_eq!("wasm64-extended".parse(), Ok(CPUClass::Wasm64Extended));
+        assert_eq!("loongson-3a6000".parse(), Ok(CPUClass::Loongson3A6000));
         assert_eq!(GPUClass::NVIDIAHopper.to_string(), "nvidia-hopper");
         assert_eq!("apple-metal10".parse(), Ok(GPUClass::AppleMetal10));
         assert!("unknown".parse::<CPUClass>().is_err());

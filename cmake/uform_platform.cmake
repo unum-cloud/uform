@@ -59,6 +59,9 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set(uform_target_arch_flags_ -march=x86-64)
 elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64$")
     set(uform_target_arch_flags_ -march=rv64gc)
+elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(loongarch64|LOONGARCH64)$")
+    # LA64 v1.0 carries LSX, which the distributions' C libraries already need, and leaves LASX out.
+    set(uform_target_arch_flags_ -march=la64v1.0)
 elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|ppc64le|powerpc64|powerpc64le)$")
     # POWER8 is the floor of the little-endian ELFv2 ABI.
     set(uform_target_arch_flags_ -mcpu=power8)

@@ -18,14 +18,12 @@ if (UFORM_CUDA_ARCH OR UFORM_ROCM_ARCH)
     if (UFORM_CUDA_ARCH)
         find_program(uform_test_cuobjdump_ cuobjdump HINTS ${CUDAToolkit_BIN_DIR} REQUIRED)
     endif ()
-    if (UFORM_ROCM_ARCH)
-        find_program(uform_test_offload_bundler_ clang-offload-bundler HINTS /opt/rocm/llvm/bin REQUIRED)
-        find_program(uform_test_readelf_ llvm-readelf HINTS /opt/rocm/llvm/bin REQUIRED)
-    endif ()
+    # The ROCm Clang that compiled the AMD bundles names its own offload bundler and readelf
     add_test(
         NAME uform_test_gpu_bundles
-        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/bundles.sh ${PROJECT_BINARY_DIR}/src/bundles "${uform_test_cuobjdump_}"
-                "${uform_test_offload_bundler_}" "${uform_test_readelf_}" ${CMAKE_HIP_ARCHITECTURES}
+        COMMAND "${CMAKE_COMMAND}" -D "BUNDLES=${PROJECT_BINARY_DIR}/src/bundles"
+                -D "CUOBJDUMP=${uform_test_cuobjdump_}" -D "COMPILER=${CMAKE_HIP_COMPILER}"
+                -D "PROCESSORS=${CMAKE_HIP_ARCHITECTURES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gpu_bundles.cmake"
     )
     set_tests_properties(uform_test_gpu_bundles PROPERTIES LABELS host)
 endif ()

@@ -47,7 +47,7 @@ ctest --test-dir build_library
 - `library` builds the engine for the host alone, and `stub_library` the stand-in in `src_stub/`.
 - `cuda_rocm_library` adds both GPU residencies and the trainer, `linux_cuda_rocm` both residencies alone, the tree whose `readelf` check guards the vendor boundary, `darwin_metal` the Apple residency on Apple silicon, while `debug`, `check`, `relwithdebinfo` and `release` also build the trainer and its suites, `check` with warnings as errors.
 - `wasm32_emscripten`, `wasm64_emscripten` and `wasm32_wasi` build for WebAssembly, with Node or Wasmtime running the tests.
-- `linux_arm64`, `linux_riscv64` and `linux_ppc64le` cross-compile the C library for Linux on Arm, RISC-V and POWER, `android_arm64` builds it through the NDK, and `msvc2026_x64` and `msvc2026_arm64` with Visual Studio 2026.
+- `linux_arm64`, `linux_riscv64`, `linux_loongarch64` and `linux_ppc64le` cross-compile the C library for Linux on Arm, RISC-V, LoongArch and POWER, `android_arm64` builds it through the NDK, and `msvc2026_x64` and `msvc2026_arm64` with Visual Studio 2026.
 - `-D UFORM_BUILD_BENCH=ON` adds the benchmarks [`bench/README.md`](bench/README.md) describes.
 
 The cross-compiling presets build through `cmake/toolchain-<target>.cmake`, each opening with the commands that install or locate its compiler, SDK and runner.
@@ -804,7 +804,7 @@ Class values are shared by USearch, UStore, UCall and UForm, so one value names 
 |     7 | `amd-genoa`       | AVX-512 bf16 dot products                                      |
 |     8 | `intel-sapphire`  | AVX-512 FP16 and the AMX-BF16 and AMX-INT8 tiles               |
 |     9 | `intel-granite`   | The AMX-FP16 tiles                                             |
-|    10 | `intel-diamond`   | AVX10.2 FP8 conversions                                        |
+|    10 | `intel-diamond`   | AVX10.2 FP8 conversions and the AMX-FP8 tiles                  |
 |    12 | `aws-g2`          | The NEON floor                                                 |
 |    13 | `apple-m2`        | Armv8.6 dot products and bf16 and f16 multiplies               |
 |    14 | `apple-m4`        | The SME outer-product tiles                                    |
@@ -814,6 +814,7 @@ Class values are shared by USearch, UStore, UCall and UForm, so one value names 
 |    18 | `ibm-power10`     | VSX vectors and the MMA accumulators                           |
 |    19 | `wasm32-v128`     | The fixed-width `simd128` tier                                 |
 |    20 | `wasm64-extended` | Relaxed SIMD, shared memory and 64-bit addressing              |
+|    21 | `loongson-3a6000` | LSX and the 256-bit LASX vectors                               |
 
 | Value | GPU class             | What it adds                                    |
 | ----: | :-------------------- | :---------------------------------------------- |

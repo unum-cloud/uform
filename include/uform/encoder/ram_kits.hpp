@@ -289,6 +289,18 @@ struct e4m3_rvv_products_kit_t {
 using e4m3_rvv_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_RVV
 
+#if NUMKONG_TARGET_LOONGSONASX
+struct bf16_loongsonasx_products_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_loongsonasx_k;
+    using scalar_t = nk_bf16_t;
+    static constexpr auto pack_size = nk_dots_pack_size_bf16_loongsonasx;
+    static constexpr auto pack = nk_dots_pack_bf16_loongsonasx;
+    static constexpr auto multiply = nk_dots_packed_bf16_loongsonasx;
+};
+#else
+using bf16_loongsonasx_products_kit_t = uncompiled_kit_t;
+#endif // NUMKONG_TARGET_LOONGSONASX
+
 #if NUMKONG_TARGET_V128
 
 /** WebAssembly's fixed-width SIMD BFloat16 products, as NumKong's FP8 products need
@@ -375,8 +387,9 @@ struct products_ladder<nk_bf16_t, caps_> {
         typename highest_kit<caps_, serial_floor<caps_, bf16_serial_products_kit_t>, bf16_sapphireamx_products_kit_t,
                              bf16_genoa_products_kit_t, bf16_skylake_products_kit_t, bf16_haswell_products_kit_t,
                              bf16_sme_products_kit_t, bf16_neonbfdot_products_kit_t, bf16_neon_products_kit_t,
-                             bf16_rvv_products_kit_t, bf16_powermma_products_kit_t, bf16_powervsx_products_kit_t,
-                             bf16_v128relaxed_products_kit_t, bf16_v128_products_kit_t>::type;
+                             bf16_rvv_products_kit_t, bf16_loongsonasx_products_kit_t, bf16_powermma_products_kit_t,
+                             bf16_powervsx_products_kit_t, bf16_v128relaxed_products_kit_t,
+                             bf16_v128_products_kit_t>::type;
 };
 
 template <nk_capability_t caps_>
@@ -506,6 +519,18 @@ struct e4m3_sapphireamx_attention_kit_t {
 #else
 using e4m3_sapphireamx_attention_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_SAPPHIREAMX
+
+#if NUMKONG_TARGET_DIAMONDAMX
+struct e4m3_diamondamx_attention_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_diamondamx_k;
+    using scalar_t = nk_e4m3_t;
+    static constexpr auto pack_size = nk_attention_pack_size_e4m3_diamondamx;
+    static constexpr auto pack = nk_attention_pack_e4m3_diamondamx;
+    static constexpr auto attend = nk_attention_packed_e4m3_diamondamx;
+};
+#else
+using e4m3_diamondamx_attention_kit_t = uncompiled_kit_t;
+#endif // NUMKONG_TARGET_DIAMONDAMX
 
 #if NUMKONG_TARGET_NEON
 struct bf16_neon_attention_kit_t {
@@ -785,6 +810,14 @@ using bf16_powervsx_attention_kit_t = composed_bf16_attention<nk_cap_powervsx_k,
 using bf16_powervsx_attention_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_POWERVSX
 
+#if NUMKONG_TARGET_LOONGSONASX
+
+/** Loongson's LASX BFloat16 attention, which NumKong has no kernel for. */
+using bf16_loongsonasx_attention_kit_t = composed_bf16_attention<nk_cap_loongsonasx_k, nk_dot_bf16_loongsonasx>;
+#else
+using bf16_loongsonasx_attention_kit_t = uncompiled_kit_t;
+#endif // NUMKONG_TARGET_LOONGSONASX
+
 /** The attention kit for one scalar and one capability ceiling; a capability without attention over
  *  the scalar falls to an older rung, and a hardware mask with none to @ref uncompiled_kit_t . */
 template <typename scalar_type_, nk_capability_t caps_>
@@ -796,17 +829,18 @@ struct attention_ladder<nk_bf16_t, caps_> {
         typename highest_kit<caps_, serial_floor<caps_, bf16_serial_attention_kit_t>, bf16_sapphireamx_attention_kit_t,
                              bf16_genoa_attention_kit_t, bf16_skylake_attention_kit_t, bf16_haswell_attention_kit_t,
                              bf16_sme_attention_kit_t, bf16_neonbfdot_attention_kit_t, bf16_neon_attention_kit_t,
-                             bf16_rvv_attention_kit_t, bf16_powervsx_attention_kit_t, bf16_v128relaxed_attention_kit_t,
-                             bf16_v128_attention_kit_t>::type;
+                             bf16_rvv_attention_kit_t, bf16_loongsonasx_attention_kit_t, bf16_powervsx_attention_kit_t,
+                             bf16_v128relaxed_attention_kit_t, bf16_v128_attention_kit_t>::type;
 };
 
 template <nk_capability_t caps_>
 struct attention_ladder<nk_e4m3_t, caps_> {
     using kit_t =
-        typename highest_kit<caps_, serial_floor<caps_, e4m3_serial_attention_kit_t>, e4m3_sapphireamx_attention_kit_t,
-                             e4m3_genoa_attention_kit_t, e4m3_skylake_attention_kit_t, e4m3_haswell_attention_kit_t,
-                             e4m3_sme_attention_kit_t, e4m3_neonfhm_attention_kit_t, e4m3_neon_attention_kit_t,
-                             e4m3_rvv_attention_kit_t, e4m3_v128relaxed_attention_kit_t>::type;
+        typename highest_kit<caps_, serial_floor<caps_, e4m3_serial_attention_kit_t>, e4m3_diamondamx_attention_kit_t,
+                             e4m3_sapphireamx_attention_kit_t, e4m3_genoa_attention_kit_t, e4m3_skylake_attention_kit_t,
+                             e4m3_haswell_attention_kit_t, e4m3_sme_attention_kit_t, e4m3_neonfhm_attention_kit_t,
+                             e4m3_neon_attention_kit_t, e4m3_rvv_attention_kit_t,
+                             e4m3_v128relaxed_attention_kit_t>::type;
 };
 
 #pragma endregion Attention

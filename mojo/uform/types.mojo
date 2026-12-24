@@ -368,7 +368,7 @@ struct CPUClass(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     comptime INTEL_GRANITE = Self(9)
     """Granite Rapids-class x86: the Sapphire Rapids bundle plus the AMX-FP16 tiles."""
     comptime INTEL_DIAMOND = Self(10)
-    """Diamond Rapids-class x86: the Granite Rapids bundle plus AVX10.2's FP8 conversions."""
+    """Diamond Rapids-class x86: the Granite Rapids bundle plus AVX10.2's FP8 conversions and the AMX-FP8 tiles."""
     comptime AWS_G2 = Self(12)
     """Graviton2-class Arm, the bare NEON floor."""
     comptime APPLE_M2 = Self(13)
@@ -387,6 +387,8 @@ struct CPUClass(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     """WebAssembly every engine loads: 32-bit, single-threaded, simd128."""
     comptime WASM64_EXTENDED = Self(20)
     """WebAssembly with relaxed SIMD, shared memory, and 64-bit addressing."""
+    comptime LOONGSON_3A6000 = Self(21)
+    """Loongson 3A6000-class LoongArch with LSX and 256-bit LASX vectors."""
 
 
 @fieldwise_init

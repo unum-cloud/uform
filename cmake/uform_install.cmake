@@ -37,6 +37,16 @@ if (UFORM_INSTALL)
         )
     endif ()
 
+    # The package finds the GPU runtimes the archive's link interface names, for the vendors this build compiled, and
+    # only where it installs the archive.
+    set(uform_package_cuda_ FALSE)
+    set(uform_package_hip_ FALSE)
+    if (TARGET numkong_cuda_ AND uform_static IN_LIST uform_install_sdk_targets_)
+        set(uform_package_cuda_ TRUE)
+    endif ()
+    if (TARGET numkong_rocm_ AND uform_static IN_LIST uform_install_sdk_targets_)
+        set(uform_package_hip_ TRUE)
+    endif ()
     # A major version is the only break the C interface admits, so a consumer asking for one accepts its later minors.
     configure_package_config_file(
         "${PROJECT_SOURCE_DIR}/cmake/uformConfig.cmake.in" "${PROJECT_BINARY_DIR}/uformConfig.cmake"

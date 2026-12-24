@@ -631,7 +631,7 @@ const (
 	CPUClassIntelSapphire CPUClass = C.uform_cpu_class_intel_sapphire_k
 	// CPUClassIntelGranite is Granite Rapids-class x86: the AMX-FP16 tiles.
 	CPUClassIntelGranite CPUClass = C.uform_cpu_class_intel_granite_k
-	// CPUClassIntelDiamond is Diamond Rapids-class x86: AVX10.2's FP8 conversions.
+	// CPUClassIntelDiamond is Diamond Rapids-class x86: AVX10.2 FP8 conversions and AMX-FP8 tiles.
 	CPUClassIntelDiamond CPUClass = C.uform_cpu_class_intel_diamond_k
 	// CPUClassAWSG2 is Graviton2-class Arm: the bare NEON floor.
 	CPUClassAWSG2 CPUClass = C.uform_cpu_class_aws_g2_k
@@ -651,6 +651,8 @@ const (
 	CPUClassWasm32V128 CPUClass = C.uform_cpu_class_wasm32_v128_k
 	// CPUClassWasm64Extended is WebAssembly with relaxed SIMD, threads and 64-bit addressing.
 	CPUClassWasm64Extended CPUClass = C.uform_cpu_class_wasm64_extended_k
+	// CPUClassLoongson3A6000 is Loongson 3A6000-class LoongArch: LSX and 256-bit LASX vectors.
+	CPUClassLoongson3A6000 CPUClass = C.uform_cpu_class_loongson_3a6000_k
 )
 
 // String renders the class as the library spells it.

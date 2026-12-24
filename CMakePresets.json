@@ -380,8 +380,20 @@
         "library_options",
         "linux"
       ],
-      "displayName": "Linux RISC-V 64 - the C library through GCC",
-      "toolchainFile": "${sourceDir}/cmake/toolchain-riscv64-gnu.cmake",
+      "displayName": "Linux RISC-V 64 - the C library through Clang and LLD",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-riscv64-llvm.cmake",
+      "cacheVariables": {
+        "UFORM_WITH_CODECS": "OFF"
+      }
+    },
+    {
+      "name": "linux_loongarch64",
+      "inherits": [
+        "library_options",
+        "linux"
+      ],
+      "displayName": "Linux LoongArch 64 - the C library through GCC",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-loongarch64-gnu.cmake",
       "cacheVariables": {
         "UFORM_WITH_CODECS": "OFF"
       }
@@ -703,6 +715,10 @@
     {
       "name": "linux_riscv64",
       "configurePreset": "linux_riscv64"
+    },
+    {
+      "name": "linux_loongarch64",
+      "configurePreset": "linux_loongarch64"
     },
     {
       "name": "linux_ppc64le",

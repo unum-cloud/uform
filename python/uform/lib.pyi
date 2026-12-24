@@ -134,6 +134,7 @@ class CPUClass(IntEnum):
     IBM_POWER10 = 18
     WASM32_V128 = 19
     WASM64_EXTENDED = 20
+    LOONGSON_3A6000 = 21
 
 class GPUClass(IntEnum):
     """The GPU families dispatch picks from, valued as `uform_gpu_class_t`; a VRAM placement may cap at one."""

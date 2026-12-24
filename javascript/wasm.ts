@@ -198,7 +198,7 @@ const objectiveCodes = [0, 1, 2];
 const negativesCodes = [0, 1];
 
 /** The C CPU class codes past `unknown`, as `uform_cpu_class_t` numbers them. */
-const cpuClassCodes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+const cpuClassCodes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
 
 /** The heap blocks one call allocates, freed together once its outputs are copied out. */
 class Frame {

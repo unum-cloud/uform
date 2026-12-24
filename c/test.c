@@ -442,6 +442,7 @@ static void test_library_probes(void) {
                                                      : status == uform_status_success_k && read == code);
     }
     expect_(strcmp(uform_cpu_class_name(uform_cpu_class_ibm_power10_k), "ibm-power10") == 0);
+    expect_(strcmp(uform_cpu_class_name(uform_cpu_class_loongson_3a6000_k), "loongson-3a6000") == 0);
     expect_(strcmp(uform_cpu_class_name(uform_cpu_class_intel_haswell_k), "intel-haswell") == 0);
     uform_cpu_class_t untouched_cpu_class = uform_cpu_class_intel_haswell_k;
     expect_(uform_cpu_class_from_name(view_of("intel-haswel"), &untouched_cpu_class) ==
@@ -649,7 +650,16 @@ static void test_model_load(uform_scalar_t quantization) {
                                                     .path = view_of(checkpoint_path),
                                                     .cpu_class_ceiling = foreign_class,
                                                     .quantization = quantization});
-    if (monoversioned) {
+    // A foreign ceiling leaves only the serial floor, so the build takes it exactly where it takes
+    // a serial one: a monoversioned class above that floor refuses both.
+    uform_outcome_t serial_outcome = {0};
+    uform_executor_t serial_executor = NULL;
+    uform_executor_for_ram(&(uform_executor_for_ram_t) {.executor = &serial_executor,
+                                                        .outcome = &serial_outcome,
+                                                        .cpu_class_ceiling = uform_cpu_class_serial_k,
+                                                        .threads = 1});
+    uform_executor_free(serial_executor);
+    if (serial_outcome.status == uform_status_unsupported_k) {
         expect_(pin_outcome.status == uform_status_unsupported_k);
         expect_(foreign == NULL);
     }
@@ -660,7 +670,7 @@ static void test_model_load(uform_scalar_t quantization) {
                                                         .executor = executor,
                                                         .outcome = &pin_outcome,
                                                         .description = &foreign_description});
-        expect_(foreign_description.cpu_class == uform_cpu_class_serial_k);
+        expect_(foreign_description.cpu_class == capped_class);
         uform_model_free(foreign);
     }
 

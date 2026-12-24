@@ -76,6 +76,7 @@ def test_classes_are_spelled_by_the_library():
     assert uform.CPUClass.IBM_POWER10 == 18
     assert uform.CPUClass.INTEL_HASWELL == 3
     assert uform.CPUClass.WASM64_EXTENDED == 20
+    assert uform.CPUClass.LOONGSON_3A6000 == 21
     assert uform.GPUClass.NVIDIA_HOPPER == 3
     assert uform.GPUClass.APPLE_METAL10 == 12
     assert "UNKNOWN" not in uform.CPUClass.__members__

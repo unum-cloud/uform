@@ -260,6 +260,7 @@ static constexpr cpu_class_spelling_t cpu_class_spellings_k[] = {
     {uform_cpu_class_ibm_power10_k, "uform_cpu_class_ibm_power10_k"},
     {uform_cpu_class_wasm32_v128_k, "uform_cpu_class_wasm32_v128_k"},
     {uform_cpu_class_wasm64_extended_k, "uform_cpu_class_wasm64_extended_k"},
+    {uform_cpu_class_loongson_3a6000_k, "uform_cpu_class_loongson_3a6000_k"},
 };
 
 static char const* cpu_class_spelling(uform_cpu_class_t value) {
