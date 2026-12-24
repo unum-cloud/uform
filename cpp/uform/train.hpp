@@ -103,9 +103,29 @@ class trainer {
     using deferrable = uform::deferrable<value_type_, completion_k>;
     receiver_type_ receiver_;
 
+    /** The executor the run was made on, the only one its verbs may name, as C leaves any other
+     *  undefined. */
+    uform_executor_t made_on_ = nullptr;
+
     template <typename>
     friend class trainer;
-    explicit trainer(receiver_type_ receiver) noexcept : receiver_(std::move(receiver)) {}
+    explicit trainer(receiver_type_ receiver, uform_executor_t made_on) noexcept
+        : receiver_(std::move(receiver)), made_on_(made_on) {}
+
+    /** The executor a call runs on: the receiver's, or for the trainer itself the one it was made
+     *  on, a VRAM one, as every trainer's is. */
+    uform_executor_t executor_() const noexcept { return receiver_.executor() ? receiver_.executor() : made_on_; }
+
+    /** Refuses the executor and @p arena of a call where C leaves the pairing undefined. */
+    status_t serves_(arena_t const* arena) const noexcept {
+        if (!receiver_.handle()) return {}; // the library refuses a trainer never made
+        if (receiver_.executor() && receiver_.executor() != made_on_)
+            return {status_code_t::invalid_argument_k, "The trainer runs on its own executor"};
+        uform_executor_t const vram_executor = receiver_.executor() ? receiver_.vram_executor() : made_on_;
+        if (arena && arena->vram_executor() != vram_executor)
+            return {status_code_t::device_k, "The arena serves another executor's calls"};
+        return {};
+    }
 
   public:
     trainer() noexcept
@@ -124,20 +144,22 @@ class trainer {
     /** The same handle, whose verbs block on @p executor. */
     trainer<caller_owned<uform_trainer_t, uform_completion_blocking_k>> on(executor_t const& executor) const noexcept {
         return trainer<caller_owned<uform_trainer_t, uform_completion_blocking_k>>(
-            {receiver_.handle(), executor.handle()});
+            {receiver_.handle(), executor.handle(), executor.vram_handle()}, made_on_);
     }
 
     /** The same handle, whose verbs submit to @p executor, each answering a @c deferred call. */
     trainer<caller_owned<uform_trainer_t, uform_completion_deferred_k>> deferred(
         executor_t const& executor) const noexcept {
         return trainer<caller_owned<uform_trainer_t, uform_completion_deferred_k>>(
-            {receiver_.handle(), executor.handle()});
+            {receiver_.handle(), executor.handle(), executor.vram_handle()}, made_on_);
     }
 
     /** Applies one optimizer step over this process's items, tagged by @p modalities, and every
      *  peer's, answering the pooled embeddings the loss scored when @p config names an arena. */
     deferrable<written_rows_t> step(std::span<uform_modality_t const> modalities, tape_view<std::uint8_t> contents,
                                     trainer_step_config_t const& config = {}) const noexcept {
+        if (status_t const refusal = serves_(config.arena); refusal.failed())
+            return answered_<deferrable<written_rows_t>>(refusal);
         if (status_t const refusal = contents.check(); refusal.failed())
             return answered_<deferrable<written_rows_t>>(refusal);
         std::size_t const count = contents.count();
@@ -163,7 +185,7 @@ class trainer {
             [&](uform_outcome_t* outcome, outputs<written_rows_t>* written) noexcept {
                 uform_trainer_step_t arguments {
                     .trainer = receiver_.handle(),
-                    .executor = receiver_.executor(),
+                    .executor = executor_(),
                     .outcome = outcome,
                     .completion = completion_k,
                     .count = count,
@@ -190,9 +212,10 @@ class trainer {
     /** Writes the weights and the step to a safetensors checkpoint at @p path, which only the
      *  process of index zero writes. */
     deferrable<> save(uform_bytes_view_t path, progress_t progress = {}) const noexcept {
+        if (status_t const refusal = serves_(nullptr); refusal.failed()) return answered_<deferrable<>>(refusal);
         return answered_<deferrable<>>([&](uform_outcome_t* outcome, outputs<void>*) noexcept {
-            uform_trainer_save_t arguments {receiver_.handle(), receiver_.executor(), outcome, completion_k, path,
-                                            progress.raw()};
+            uform_trainer_save_t arguments {receiver_.handle(), executor_(), outcome,
+                                            completion_k,       path,        progress.raw()};
             uform_trainer_save(&arguments);
         });
     }
@@ -203,7 +226,10 @@ class trainer {
         requires an_owning_receiver<receiver_type_>
     {
         arguments.completion = uform_completion_blocking_k;
-        return opened_<trainer>(uform_trainer_init_vram, arguments, &uform_trainer_init_vram_t::trainer);
+        auto [opened, status] = opened_<trainer>(uform_trainer_init_vram, arguments,
+                                                 &uform_trainer_init_vram_t::trainer);
+        if (status.succeeded()) opened.made_on_ = arguments.executor;
+        return {std::move(opened), status};
     }
 };
 

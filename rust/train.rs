@@ -987,6 +987,7 @@ impl<Location> Accepts<TrainerSaveConfig<'static, Location>> for Deferring where
 #[derive(Debug)]
 pub struct Mesh<'executor> {
     handle: uform_mesh_t,
+    made_on: uform_executor_t,
     executor: PhantomData<&'executor ()>,
 }
 
@@ -1008,7 +1009,7 @@ impl<'executor> Mesh<'executor> {
     ///
     /// Calls `uform_mesh_bootstrap`.
     pub fn bootstrap(executor: &'executor Executor, options: &MeshOptions) -> Result<Self> {
-        let mut mesh = Mesh { handle: ptr::null_mut(), executor: PhantomData };
+        let mut mesh = Mesh { handle: ptr::null_mut(), made_on: executor.handle, executor: PhantomData };
         let mut outcome = uform_outcome_t::default();
         unsafe {
             uform_mesh_bootstrap(&mut uform_mesh_bootstrap_t {
@@ -1088,6 +1089,7 @@ impl<'executor> Mesh<'executor> {
 #[derive(Debug)]
 pub struct Trainer<'mesh> {
     handle: uform_trainer_t,
+    executor: uform_executor_t,
     mesh: PhantomData<&'mesh Mesh<'mesh>>,
 }
 
@@ -1111,8 +1113,11 @@ impl<'mesh> Trainer<'mesh> {
         config: impl Into<TrainerInitVramConfig<'config, 'mesh>>,
     ) -> Result<Self> {
         let config = config.into();
+        if config.mesh.is_some_and(|mesh| mesh.made_on != executor.handle) {
+            return Err(fail(Status::InvalidArgument, "the mesh was made over another executor"));
+        }
         let progress = lower_progress(&config.progress, config.progress_steps);
-        let mut trainer = Trainer { handle: ptr::null_mut(), mesh: PhantomData };
+        let mut trainer = Trainer { handle: ptr::null_mut(), executor: executor.handle, mesh: PhantomData };
         let mut outcome = uform_outcome_t::default();
         unsafe {
             uform_trainer_init_vram(&mut uform_trainer_init_vram_t {
@@ -1225,7 +1230,12 @@ impl<'trainer, Completion: crate::types::Completion> TrainVerbs<'trainer> for On
     type Completion = Completion;
 
     fn handles(&self) -> Handles {
-        Handles { handle: self.handle.handle, executor: self.executor.handle }
+        Handles {
+            handle: self.handle.handle,
+            executor: self.executor.handle,
+            vram_executor: self.executor.vram_handle(),
+            made_on: self.handle.executor,
+        }
     }
 }
 
@@ -1260,6 +1270,7 @@ impl<
     type Inputs = (Modalities, Contents, TrainerStepConfig<'config, 'arena, 'executor, Stats>);
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
+        self.handles.owned()?;
         let batch = self.contents.tape(&mut self.gathered)?;
         let count = batch.count;
         let modalities = self.modalities.as_ref();
@@ -1307,7 +1318,10 @@ impl<
                 Some(_) => ptr::from_mut(&mut self.embeddings.0),
                 None => ptr::null_mut(),
             },
-            arena: config.arena.as_deref().map_or(ptr::null_mut(), |arena| arena.handle),
+            arena: match config.arena.as_deref() {
+                Some(arena) => arena.serving(&self.handles)?,
+                None => ptr::null_mut(),
+            },
             outputs_scalar: config.outputs_scalar as uform_scalar_t,
             stats: output_slot(&mut config.stats),
         })
@@ -1340,6 +1354,7 @@ impl<'config, Location: AsRef<Path>> Calling for TrainerSave<'config, Location> 
     type Inputs = TrainerSaveConfig<'config, Location>;
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
+        self.handles.owned()?;
         let path = path_view(self.config.path.as_ref())?;
         let progress = lower_progress(&self.config.progress, self.config.progress_steps);
         Ok(uform_trainer_save_t {
@@ -1372,7 +1387,7 @@ mod tests {
 
     /// A trainer whose handle is null, which every verb refuses past the binding's own checks.
     fn null_trainer() -> Trainer<'static> {
-        Trainer { handle: ptr::null_mut(), mesh: PhantomData }
+        Trainer { handle: ptr::null_mut(), executor: ptr::null_mut(), mesh: PhantomData }
     }
 
     fn status_of<Value>(result: Result<Value>) -> Option<Status> {
@@ -1494,6 +1509,14 @@ mod tests {
             trainer.deferred(&executor).step(vec![Modality::Text], vec!["a"], TrainerStepConfig::default()).unwrap();
         assert_eq!(status_of(deferred.wait()), refused);
         assert_eq!(status_of(receiver.save("/tmp/uform-rust.safetensors")), refused);
+
+        // A trainer named with another executor is refused here, as C leaves it undefined
+        let elsewhere = Trainer { executor: executor.handle, ..null_trainer() };
+        let other = testing::executor();
+        let foreign = elsewhere.on(&other);
+        let step = foreign.step(modalities, contents, TrainerStepConfig::default());
+        assert_eq!(status_of(step), Some(Status::InvalidArgument));
+        assert_eq!(status_of(foreign.save("/tmp/uform-rust.safetensors")), Some(Status::InvalidArgument));
     }
 }
 

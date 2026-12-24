@@ -404,7 +404,7 @@ struct Model(ModelVerbs, Movable):
             A receiver pointing at both, which may outlive neither.
         """
         comptime combined = ImmOrigin(origin_of(self, executor))
-        return ModelOn[combined](Pointer[Model, combined](to=self), executor.address)
+        return ModelOn[combined](Pointer[Model, combined](to=self), executor.address, executor.vram_address())
 
     def deferred(ref self, ref executor: Executor) -> ModelDeferredOn[ImmOrigin(origin_of(self, executor))]:
         """The same verbs, each submitted to `executor` and answering a `Deferred` at once. Binding-only.
@@ -413,11 +413,11 @@ struct Model(ModelVerbs, Movable):
             A receiver pointing at both, which neither it nor any `Deferred` it answers may outlive.
         """
         comptime combined = ImmOrigin(origin_of(self, executor))
-        return ModelDeferredOn[combined](Pointer[Model, combined](to=self), executor.address)
+        return ModelDeferredOn[combined](Pointer[Model, combined](to=self), executor.address, executor.vram_address())
 
     def _route[C: Call](self, var call: C) raises Error -> C.Result:
         """Runs `call` on the calling thread."""
-        return _block(self.library, call^, self.address, NULL_ADDRESS)
+        return _block(self.library, call^, self.address, NULL_ADDRESS, NULL_ADDRESS)
 
 
 # endregion Model
@@ -609,15 +609,18 @@ struct ModelOn[origin: ImmOrigin](ImplicitlyCopyable, ModelVerbs):
     """The model every verb addresses."""
     var executor: Address
     """The `uform_executor_t` every verb runs on."""
+    var vram_executor: Address
+    """The same executor where it computes on GPUs, else `NULL_ADDRESS`, which an arena's own must equal."""
 
-    def __init__(out self, model: Pointer[Model, Self.origin], executor: Address):
+    def __init__(out self, model: Pointer[Model, Self.origin], executor: Address, vram_executor: Address):
         """Binds a model to an executor."""
         self.model = model
         self.executor = executor
+        self.vram_executor = vram_executor
 
     def _route[C: Call](self, var call: C) raises Error -> C.Result:
         """Runs `call` on the bound executor, raising `CONTENDED` while another call holds it."""
-        return _block(self.model[].library, call^, self.model[].address, self.executor)
+        return _block(self.model[].library, call^, self.model[].address, self.executor, self.vram_executor)
 
 
 struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
@@ -634,15 +637,18 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
     """The model every verb addresses."""
     var executor: Address
     """The `uform_executor_t` every verb is submitted to."""
+    var vram_executor: Address
+    """The same executor where it computes on GPUs, else `NULL_ADDRESS`, which an arena's own must equal."""
 
-    def __init__(out self, model: Pointer[Model, Self.origin], executor: Address):
+    def __init__(out self, model: Pointer[Model, Self.origin], executor: Address, vram_executor: Address):
         """Binds a model to an executor."""
         self.model = model
         self.executor = executor
+        self.vram_executor = vram_executor
 
     def describe(self) -> Deferred[_ModelDescribeCall, Self.origin]:
         """Submits `ModelVerbs.describe`. Calls `uform_model_describe`."""
-        return {self.model[].library, _ModelDescribeCall(), self.model[].address, self.executor}
+        return {self.model[].library, _ModelDescribeCall(), self.model[].address, self.executor, self.vram_executor}
 
     def text_encode[
         texts_origin: ImmOrigin, stats_origin: MutOrigin, //
@@ -664,6 +670,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.model[].address,
             self.executor,
+            self.vram_executor,
         }
 
     def text_choose[
@@ -693,6 +700,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.model[].address,
             self.executor,
+            self.vram_executor,
         }
 
     def image_encode[
@@ -715,6 +723,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.model[].address,
             self.executor,
+            self.vram_executor,
         }
 
     def image_encode_pixels[
@@ -746,6 +755,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.model[].address,
             self.executor,
+            self.vram_executor,
         }
 
     def video_encode[
@@ -768,6 +778,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.model[].address,
             self.executor,
+            self.vram_executor,
         }
 
     def audio_encode[
@@ -790,6 +801,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.model[].address,
             self.executor,
+            self.vram_executor,
         }
 
     def audio_encode_samples[
@@ -813,6 +825,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.model[].address,
             self.executor,
+            self.vram_executor,
         }
 
 

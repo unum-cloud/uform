@@ -39,7 +39,7 @@ UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&ser
   It lowers the named handles' counts last, so a close waiting on one returns once the outcome is final.
 - A call without an executor runs alone: `run_alone` enters the named handles' counts, holds its arena, serves it, lets go of the arena, stores the status, then lets go of the counts.
 - Only the claim holder joins or parks the pool: the router joins the slice the last call's first thread may still be leaving after it holds the arena, and `uform_executor_drain`, `uform_executor_free` and the last arena's free of a closed executor take the claim through `take_idle_claim`, which joins it too.
-- `rewind_arena` refuses a null arena, one of another residency or executor, and inputs inside it, then rewinds it for the call's outputs.
+- `rewind_arena` refuses a null arena and inputs inside it, then rewinds it for the call's outputs; an arena of another residency or executor is the caller's undefined behavior.
 
 A verb runs the variant its model picked at load through that variant's table, and never asks which residency or vendor the model holds.
 The tables are where the dispatch unit and the class units meet:

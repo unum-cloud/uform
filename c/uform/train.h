@@ -526,7 +526,7 @@ UFORM_EXPORT uform_status_t uform_late_interaction_side_from_name(uform_bytes_vi
 /** A training run: the tower replicas, gradients, optimizer moments, heads, temperatures and the
  *  collectives sized by them, queued on the streams of the executor it was made with. It must not
  *  outlive that executor: free every trainer before it. Every call naming the trainer names that
- *  executor too, and one naming another is refused with @c uform_status_invalid_argument_k . */
+ *  executor too, and one naming another is undefined behavior, which nothing here detects. */
 typedef struct uform_trainer_handle_t* uform_trainer_t;
 
 /** The arguments of @c uform_trainer_init_vram. */
@@ -579,7 +579,8 @@ typedef struct uform_trainer_init_vram_t {
     uform_schedule_t schedule;
 
     /** The @b optional mesh, made over this same executor, which must stay allocated until the
-     *  trainer is freed; @c NULL runs this process alone. */
+     *  trainer is freed; @c NULL runs this process alone. A mesh over another executor is
+     *  undefined behavior, which nothing here detects. */
     uform_mesh_t mesh;
 
     /** The base of every keyed draw: initialization, corruption and the shuffle. */
@@ -671,7 +672,7 @@ typedef struct uform_trainer_step_t {
     /** The run to advance. */
     uform_trainer_t trainer;
 
-    /** The executor the trainer was created on. */
+    /** The executor the trainer was created on; any other is undefined. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -745,7 +746,7 @@ typedef struct uform_trainer_save_t {
     /** The run to save. */
     uform_trainer_t trainer;
 
-    /** The executor the trainer was created on. */
+    /** The executor the trainer was created on; any other is undefined. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */

@@ -555,6 +555,8 @@ func (call *call) progress(progress ProgressCallback, steps uint) C.uform_progre
 // StatusContended, and nothing queues.
 type Executor struct {
 	handle C.uform_executor_t
+	// vram is whether the executor computes on GPUs, whose arenas serve only its own calls.
+	vram bool
 }
 
 // Residency is where an arena's outputs live, as the executor that made it decided.
@@ -834,7 +836,11 @@ func ExecutorForVram(
 		threads:           C.size_t(threads),
 	}
 	C.uform_executor_for_vram(arguments)
-	return executorOf(block(&call, nil))
+	executor, err := executorOf(block(&call, nil))
+	if executor != nil {
+		executor.vram = true
+	}
+	return executor, err
 }
 
 // executorOf wraps the handle an executor factory wrote.
@@ -1164,8 +1170,21 @@ func (receiver receiver[Handle]) lowerInto(arena *Arena) (Handle, C.uform_execut
 	if err != nil {
 		return handle, executor, nil, err
 	}
+	// A GPU arena serves only its own executor's calls and host pages none on a GPU; C leaves any
+	// other pairing undefined
+	if arena != nil && arena.executor.onGPU() != receiver.executor.onGPU() {
+		return handle, executor, nil, fail(StatusDevice, "the arena serves another executor's calls")
+	}
 	outputs, err := arena.lower()
 	return handle, executor, outputs, err
+}
+
+// onGPU is the executor when it computes on GPUs, else nil, as arenas and calls compare it.
+func (executor *Executor) onGPU() *Executor {
+	if executor != nil && executor.vram {
+		return executor
+	}
+	return nil
 }
 
 // lower reports the handle a verb hands across: nil for the null executor, and a refusal for a

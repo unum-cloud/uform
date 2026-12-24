@@ -7,13 +7,29 @@
 
 use core::ffi::c_void;
 
-use crate::types::{Element, Result, uform_completion_t, uform_executor_t, uform_outcome_t, uform_tape_view_t};
+use crate::types::{
+    Element, Result, Status, fail, uform_completion_t, uform_executor_t, uform_outcome_t, uform_tape_view_t,
+};
 
 /// The handles every call names: the model or trainer it reaches and the executor it runs on.
 #[derive(Debug)]
 pub struct Handles {
     pub handle: *mut c_void,
     pub executor: uform_executor_t,
+    /// The executor when it computes on GPUs, else null, which an arena's own must equal.
+    pub vram_executor: uform_executor_t,
+    /// The executor a trainer was made on, which the call's must be; null for a model.
+    pub made_on: uform_executor_t,
+}
+
+impl Handles {
+    /// Refuses a trainer named with another executor than its own, which C leaves undefined.
+    pub fn owned(&self) -> Result<()> {
+        match self.made_on.is_null() || self.made_on == self.executor {
+            true => Ok(()),
+            false => Err(fail(Status::InvalidArgument, "the trainer runs on its own executor")),
+        }
+    }
 }
 
 // Safety: a model is shared across threads, and an executor goes with the calls submitted to it.

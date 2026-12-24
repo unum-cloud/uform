@@ -608,9 +608,12 @@ extension Deferred {
 public final class Executor: @unchecked Sendable {
     /// The native handle, released by `deinit`.
     let raw: uform_executor_t
+    /// Where it computes: on GPUs, whose arenas serve only its own calls, or on the host.
+    let residency: Residency
 
-    private init(raw: uform_executor_t) {
+    private init(raw: uform_executor_t, residency: Residency) {
         self.raw = raw
+        self.residency = residency
     }
 
     /// Creates an executor of host threads for RAM-resident models, interleaved across the compute
@@ -637,7 +640,7 @@ public final class Executor: @unchecked Sendable {
             scratch_limit: scratchLimit
         )
         uform_executor_for_ram(&arguments)
-        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor)) }
+        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor), residency: .ram) }
     }
 
     /// Opens one submission stream on every named device, or adopts the caller's `streams`, one
@@ -678,7 +681,7 @@ public final class Executor: @unchecked Sendable {
             threads: threads
         )
         uform_executor_for_vram(&arguments)
-        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor)) }
+        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor), residency: .vram) }
     }
 
     /// Every arena, mesh and trainer made with it holds it, so ARC frees it after them.
@@ -768,6 +771,16 @@ public final class Arena {
     /// Where the outputs live, as the executor that made it decided once. Read from
     /// `uform_arena_describe`.
     public let placement: ArenaDescription
+
+    /// Throws `.device` where C leaves the pairing undefined: a GPU arena serves only the calls of
+    /// the executor that made it, and host pages none on a GPU.
+    func serves(_ caller: Executor?) throws(UFormError) {
+        let own = placement.residency == .vram ? executor : nil
+        let call = caller?.residency == .vram ? caller : nil
+        guard own === call else {
+            throw UFormError(status: .device, message: "the arena serves another executor's calls")
+        }
+    }
 
     /// Makes an arena where `executor` computes, host pages or its GPU's memory, decided once; nil
     /// makes host pages for calls on the calling thread. Calls `uform_arena_init`.

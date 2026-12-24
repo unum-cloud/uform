@@ -243,6 +243,22 @@ static void test_refusals(fixture_t& fixture) {
     auto [unpaired, unpaired_status] =
         fixture.model.on(fixture.executor).text_choose({joined, joined_offsets}, {choices, choice_offsets}, {}, arena);
     expect_true(unpaired_status == uf::status_code_t::shape_mismatch_k);
+
+    // C leaves foreign pairings undefined: a GPU arena serves its executor, host pages no GPU call
+    std::int32_t const device = 0;
+    auto [gpu, gpu_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
+    auto [second, second_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
+    if (gpu_status.failed() || second_status.failed()) return; // a build or machine without a GPU makes none
+    auto [gpu_arena, gpu_arena_status] = uf::arena_t::make({.executor = gpu.handle()});
+    expect_true(!gpu_arena_status.failed());
+    auto const foreign = [&](auto const& receiver, uf::arena_t& pairing) {
+        auto [encoded, status] = receiver.text_encode({joined, joined_offsets}, uf::encode_outputs_t::embeddings_k,
+                                                      uform_scalar_f32_k, pairing);
+        return status == uf::status_code_t::device_k && encoded.embeddings.written == 0;
+    };
+    expect_true(foreign(fixture.model, gpu_arena));
+    expect_true(foreign(fixture.model.on(second), gpu_arena));
+    expect_true(foreign(fixture.model.on(gpu), arena));
 }
 
 static void test_text_choose(fixture_t& fixture) {
@@ -381,6 +397,27 @@ static void test_training_refusals(fixture_t& fixture) {
     expect_true(trainer.on(fixture.executor).save(uf::bytes_view("checkpoint.safetensors")) ==
                 uf::status_code_t::uninitialized_k);
     expect_true(mesh.describe().status == uf::status_code_t::uninitialized_k);
+
+    // A run takes only its own executor and none of host pages, and the trainer itself runs on it
+    std::int32_t const device = 0;
+    auto [gpu, gpu_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
+    auto [second, second_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
+    if (!uf::training_compiled() || gpu_status.failed() || second_status.failed()) return;
+    auto [run, run_status] = uf::trainer_t::init_vram(
+        {.executor = gpu.handle(),
+         .depth = 2,
+         .hidden = 128,
+         .batch = {.max_rows_per_device = 4, .max_segments_per_device = 8, .max_columns_per_row = 64},
+         .objective = uform_objective_masked_k,
+         .schedule = {.steps = 10}});
+    expect_true(!run_status.failed());
+    if (run_status.failed()) return;
+    auto [host_arena, host_arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
+    expect_true(!host_arena_status.failed());
+    expect_true(run.on(second).step(modalities, {contents, offsets}).status == uf::status_code_t::invalid_argument_k);
+    expect_true(run.step(modalities, {contents, offsets}, {.arena = &host_arena}).status ==
+                uf::status_code_t::device_k);
+    expect_true(!run.step(modalities, {contents, offsets}).status.failed());
 }
 
 int main(int argc, char* argv[]) {

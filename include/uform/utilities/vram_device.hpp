@@ -35,13 +35,9 @@ namespace unum::uform::utilities {
 
 #pragma region Kernels
 
-/** How far one device got loading one vendor's bundle; whichever thread leaves @c unloaded_k
- *  loads it. */
-enum class module_stage_t : u8_t {
-    unloaded_k,
-    loading_k,
-    loaded_k,
-};
+/** How far one device got loading one vendor's bundle, as bits: the thread whose @c fetch_or
+ *  first sets @c module_loading_k loads it, and @c module_loaded_k keeps that bit set. */
+inline constexpr u8_t module_unloaded_k = 0, module_loading_k = 1, module_loaded_k = 3;
 
 /** Kernels one bundle exports at most, so a device's table needs no heap. */
 inline constexpr std::size_t bundle_kernels_capacity_k = 16;
@@ -59,7 +55,7 @@ struct kernel_tables {
 
     /** One device's load: its stage, its outcome, the module and every kernel's function. */
     struct device_t {
-        module_stage_t stage = module_stage_t::unloaded_k;
+        u8_t stage = module_unloaded_k;
         status_t status {status_code_t::uninitialized_k, "The bundle never loaded"};
         module_type_ module;
         function_t functions[bundle_kernels_capacity_k] = {};
@@ -78,14 +74,15 @@ struct kernel_tables {
     status_t on(std::size_t ordinal, load_type_ const& load, std::span<function_t const>& into) noexcept {
         if (ordinal >= gpu_devices_capacity_k) return {status_code_t::device_k, "No such device"};
         device_t& device = devices[ordinal];
-        fu::standard_atomic_ref<module_stage_t> const stage {device.stage};
-        module_stage_t unloaded = module_stage_t::unloaded_k;
-        if (stage.compare_exchange_strong(unloaded, module_stage_t::loading_k, std::memory_order_acquire)) {
+        fu::standard_atomic_ref<u8_t> const stage {device.stage};
+        // A loaded device's launch reads the stage alone, so no launch writes its cache line
+        if (stage.load(std::memory_order_acquire) != module_loaded_k &&
+            stage.fetch_or(module_loading_k, std::memory_order_acquire) == module_unloaded_k) {
             device.status = load(device.module, std::span<function_t> {device.functions});
-            stage.store(module_stage_t::loaded_k, std::memory_order_release);
+            stage.store(module_loaded_k, std::memory_order_release);
         }
-        while (stage.load(std::memory_order_acquire) != module_stage_t::loaded_k)
-            fu::standard_yield_t {}(&device.stage, module_stage_t::loading_k, std::size_t {0}, fu::wait_capped_k);
+        while (stage.load(std::memory_order_acquire) != module_loaded_k)
+            fu::standard_yield_t {}(&device.stage, module_loading_k, std::size_t {0}, fu::wait_capped_k);
         if (device.status.failed()) return device.status;
         into = device.functions;
         return {};

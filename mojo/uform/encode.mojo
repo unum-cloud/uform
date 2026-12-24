@@ -371,6 +371,11 @@ struct _EncodeCall[origin: MutOrigin, inputs_origin: ImmOrigin, stats_origin: Mu
     def served(self) -> Int:
         return _served(self.arena)
 
+    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
+        if self.arena[]._vram_executor != vram_executor:
+            return Status.DEVICE
+        return None
+
     def conclude(deinit self, outputs: EncodedArguments, generation: Int) -> Self.Result:
         return Self.Result(self.arena, generation, self.kept, outputs, self.inputs.count)
 
@@ -430,6 +435,11 @@ struct _ImageEncodePixelsCall[
     def served(self) -> Int:
         return _served(self.arena)
 
+    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
+        if self.arena[]._vram_executor != vram_executor:
+            return Status.DEVICE
+        return None
+
     def conclude(deinit self, outputs: EncodedArguments, generation: Int) -> Self.Result:
         return Self.Result(self.arena, generation, self.kept, outputs, self.pixels.count)
 
@@ -478,6 +488,11 @@ struct _AudioEncodeSamplesCall[origin: MutOrigin, samples_origin: ImmOrigin, sta
 
     def served(self) -> Int:
         return _served(self.arena)
+
+    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
+        if self.arena[]._vram_executor != vram_executor:
+            return Status.DEVICE
+        return None
 
     def conclude(deinit self, outputs: EncodedArguments, generation: Int) -> Self.Result:
         return Self.Result(self.arena, generation, self.kept, outputs, self.samples.count)
@@ -533,6 +548,11 @@ struct _TextChooseCall[
 
     def served(self) -> Int:
         return _served(self.arena)
+
+    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
+        if self.arena[]._vram_executor != vram_executor:
+            return Status.DEVICE
+        return None
 
     def conclude(deinit self, outputs: TapeViewArguments, generation: Int) -> Self.Result:
         return Self.Result(self.arena, generation, outputs, self.texts.count)

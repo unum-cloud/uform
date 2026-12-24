@@ -69,6 +69,7 @@ static napi_value uform_js_mesh_bootstrap(napi_env env, napi_callback_info info)
         return NULL;
     }
     mesh->handle = mesh->owned = handle;
+    mesh->executor = bootstrap.executor;
     return instance;
 }
 
@@ -292,6 +293,10 @@ static napi_value uform_js_trainer_init_vram(napi_env env, napi_callback_info in
             uform_js_throw(env, uform_status_uninitialized_k, "The Mesh was already freed");
             return NULL;
         }
+        if (mesh->executor != init.executor) {
+            uform_js_throw(env, uform_status_invalid_argument_k, "The Mesh was made over another executor");
+            return NULL;
+        }
         init.mesh = mesh->handle;
     }
     napi_value const config = arguments[2];
@@ -343,6 +348,7 @@ static napi_value uform_js_trainer_init_vram(napi_env env, napi_callback_info in
         return NULL;
     }
     trainer->handle = handle;
+    trainer->executor = init.executor;
     return instance;
 }
 
@@ -461,6 +467,11 @@ static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
     uform_js_trainer_call_t* const call = (uform_js_trainer_call_t*)uform_js_call_open_on(
         env, arguments, &local.header, sizeof(local), &step.executor, &step.completion);
     if (!call) return NULL;
+    if (step.executor != trainer->executor) {
+        uform_js_call_abandon(&call->header, &local.header);
+        uform_js_throw(env, uform_status_invalid_argument_k, "The trainer runs on its own executor");
+        return NULL;
+    }
     void* modalities = NULL;
     size_t modalities_count = 0;
     napi_value const ignore[3] = {arguments[18], arguments[19], NULL};
@@ -526,6 +537,11 @@ static napi_value uform_js_trainer_save(napi_env env, napi_callback_info info) {
     uform_js_call_t* const call = uform_js_call_open_on(env, arguments, &local, sizeof(local), &save.executor,
                                                         &save.completion);
     if (!call) return NULL;
+    if (save.executor != trainer->executor) {
+        uform_js_call_abandon(call, &local);
+        uform_js_throw(env, uform_status_invalid_argument_k, "The trainer runs on its own executor");
+        return NULL;
+    }
     if (!(call->owned[0] = uform_js_string_from_value(env, arguments[2], "path", &save.path))) {
         uform_js_call_abandon(call, &local);
         return NULL;

@@ -362,7 +362,9 @@ def test_training_verbs_refuse_a_host_executor() raises:
         _ = Trainer.init_vram(executor, TrainerInitVramConfig())
     except error:
         statuses.append(error.status)
-    var trainer = Trainer[ImmUntrackedOrigin](library=library, address=NULL_ADDRESS, mesh=None)
+    var trainer = Trainer[ImmUntrackedOrigin](
+        library=library, address=NULL_ADDRESS, mesh=None, executor=executor.address
+    )
     var modalities: List[Modality] = [Modality.TEXT]
     var contents = "a".as_bytes()
     var offsets: List[UInt] = [0, 1]
@@ -394,7 +396,7 @@ def test_training_verbs_refuse_a_host_executor() raises:
             assert_true(statuses[position] == Status.UNINITIALIZED, "a null trainer is refused before its executor")
     var refused = Status.SUCCESS
     try:
-        _ = Mesh(library=library, address=NULL_ADDRESS).describe()
+        _ = Mesh(library=library, address=NULL_ADDRESS, executor=NULL_ADDRESS).describe()
     except error:
         refused = error.status
     assert_true(refused == Status.UNINITIALIZED, "a null mesh is refused before the build's own refusal")
@@ -486,6 +488,51 @@ def test_texts_land_one_embedding_per_item_and_one_state_per_byte() raises:
     var states = encoded.states().value()
     assert_equal(Int(states.offsets()[2]), Int(stats.tokens))
     assert_false(Bool(encoded.token_vectors()))
+
+
+def test_arenas_serve_only_their_executors_calls() raises:
+    """A GPU arena serves only its own executor's calls and host pages none on a GPU, which C leaves undefined."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var path = _checkpoint()
+    if path.byte_length() == 0:
+        _skipped(checkpoint_missing_k)
+        return
+    var library = Library()
+    var listed = List[GPUDevice]()
+    if not _keeps(library, ScalarKind.BF16) or library.gpu_devices(listed) == 0:
+        _skipped("needs bf16 and a GPU")
+        return
+    var host = Executor.for_ram(library, threads=2)
+    var gpu = Executor.for_vram(library)
+    var second = Executor.for_vram(library)
+    var model = Model.load_ram(host, path)
+    var texts = "a cat".as_bytes()
+    var offsets: List[UInt] = [0, 5]
+    var host_arena = Arena(host)
+    var gpu_arena = Arena(gpu)
+    var statuses = List[Status]()
+    try:
+        _ = model.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, gpu_arena)
+    except error:
+        statuses.append(error.status)
+    try:
+        _ = model.on(second).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, gpu_arena)
+    except error:
+        statuses.append(error.status)
+    try:
+        _ = model.on(gpu).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, host_arena)
+    except error:
+        statuses.append(error.status)
+    var call = model.deferred(gpu).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, host_arena)
+    try:
+        _ = call.wait()
+    except error:
+        statuses.append(error.status)
+    assert_equal(len(statuses), 4, "every foreign pairing must be refused")
+    for position in range(len(statuses)):
+        assert_true(statuses[position] == Status.DEVICE, "a foreign pairing is refused as DEVICE")
 
 
 def test_a_later_call_retires_earlier_rows() raises:
@@ -915,6 +962,7 @@ def test_readme_quickstart() raises:
 def main() raises:
     var suite = TestSuite()
     suite.test[test_outputs_combine_as_flags]()
+    suite.test[test_arenas_serve_only_their_executors_calls]()
     suite.test[test_scalar_kinds_follow_their_element_types]()
     suite.test[test_empty_buffers_preserve_pointer_contracts]()
     suite.test[test_tapes_refuse_offsets_past_their_elements]()

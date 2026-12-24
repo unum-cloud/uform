@@ -684,6 +684,9 @@ public final class Trainer: @unchecked Sendable {
         progress: Progress? = nil,
         progressSteps: Int = 0
     ) throws(UFormError) -> Trainer {
+        if let mesh, mesh.executor !== executor {
+            throw UFormError(status: .invalidArgument, message: "the mesh was made over another executor")
+        }
         let landing = Landing()
         let trainer = landing.slots(uform_trainer_t?.none)
         var arguments = uform_trainer_init_vram_t()
@@ -986,6 +989,14 @@ struct TrainerCall {
     /// Where the call's outcome, inputs and slots live until it is final.
     let landing: Landing
 
+    /// Throws `.invalidArgument` for an executor other than the trainer's own, which C leaves
+    /// undefined.
+    private func owned() throws(UFormError) {
+        guard executor === trainer.executor else {
+            throw UFormError(status: .invalidArgument, message: "the trainer runs on its own executor")
+        }
+    }
+
     /// Lowers a step whose `tapes`, the contents, choices and choice targets, stay readable until
     /// the call is final.
     func step(
@@ -1000,6 +1011,8 @@ struct TrainerCall {
     ) throws(UFormError) -> Submission<TrainerStep> {
         let count = modalities.count
         let stats = landing.slots(uform_trainer_step_stats_t())
+        try owned()
+        try arena?.serves(executor)
         let embeddings = arena.map { _ in landing.slots(uform_rows_view_t()) }
         let write = arena.map { landing.write($0) }
         func edgesView(_ edges: Edges?) -> uform_edges_view_t {
@@ -1042,6 +1055,7 @@ struct TrainerCall {
     }
 
     func save(path: String, progress: Progress?, progressSteps: Int) throws(UFormError) -> Submission<Void> {
+        try owned()
         var arguments = uform_trainer_save_t(
             trainer: trainer.raw,
             executor: executor.raw,

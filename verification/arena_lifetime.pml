@@ -5,7 +5,7 @@
  *  @brief Spin model of an arena's lifetime in every engine: calls taking it, a binding reading its
  *      outputs under an export, an exporter, and the frees of the arena and of its executor.
  *
- *  A call takes the arena's claim, a holder word that names the call, re-reads the export count,
+ *  A call takes the arena's claim, a holder word it exchanges to held, re-reads the export count,
  *  takes the executor's claim, advances the arena's generation once, and writes outputs tagged with
  *  that generation. An export raises the count, then reads the holder. The binding stamps a result
  *  with the generation it read before submitting plus one, and copies it under an export only while
@@ -42,7 +42,7 @@
 
 /** The words: the arena's holder, export count, generation and outputs, the count of calls naming
  *  it, the executor's claim, and the word standing in for every sequentially consistent pair. A
- *  holder of zero is free, and any other value names the call holding it. */
+ *  holder of zero is free, and one is held. */
 #define holder 0
 #define exports 1
 #define generation 2
@@ -169,8 +169,8 @@ inline export_close(t, seen) {
 /** Submits @p call: the arena's holder taken, the export count read, the executor's claim taken,
  *  the generation advanced and the call counted, or a refusal that let go of what it took. */
 inline submit(t, call, outcome, seen, taken) {
-    seen = 0;
-    compare_exchange(t, holder, order_acq_rel, seen, call + 1, taken);
+    read_modify_write(t, holder, order_acq_rel, seen, 1);
+    taken = (seen == 0);
     if
     :: !taken -> assert(advances[call] == 0); outcome = refused
     :: else ->
@@ -245,9 +245,9 @@ inline release_executor(t, seen, taken) {
 /** A submitted call's body: re-holds its own arena, which advances nothing, writes its outputs, and
  *  ends. */
 inline body(t, call, seen, taken) {
-    seen = 0;
-    compare_exchange(t, holder, order_acq_rel, seen, call + 1, taken);
-    assert(!taken && seen == call + 1);
+    read_modify_write(t, holder, order_acq_rel, seen, 1);
+    taken = (seen == 0);
+    assert(!taken && seen == 1);
     if
     :: bump_on_retake -> advance(t, call, seen)
     :: else

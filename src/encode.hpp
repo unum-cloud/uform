@@ -879,8 +879,7 @@ prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uf
     clear_outputs(arguments);
     if (failure_t const refused = validate_call(arguments, tape, element); refused.message) return {refused};
     if (failure_t const refused = packer.validate(arguments.model->geometry); refused.message) return {refused};
-    if (failure_t const refused = rewind_arena(arguments.arena, arguments.executor, inputs); refused.message)
-        return {refused};
+    if (failure_t const refused = rewind_arena(arguments.arena, inputs); refused.message) return {refused};
     uform_arena_t const arena = arguments.arena;
     uform_executor_t const executor = arguments.executor;
     uform_model_handle_t const& model = *arguments.model;

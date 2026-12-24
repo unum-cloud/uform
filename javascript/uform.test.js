@@ -156,6 +156,23 @@ test("loads in a dtype UFORM_ENCODER_DTYPES leaves out throw unsupported", { ski
   }
 });
 
+test(
+  "a GPU arena serves only its own executor's calls, and host pages no call on a GPU",
+  { skip: needsBf16 || (uform.gpuDevices().length === 0 && "needs a GPU") },
+  () => {
+    using model = Model.loadRam(checkpointPath);
+    using gpu = Executor.forVram({ devices: [0] });
+    using second = Executor.forVram({ devices: [0] });
+    using host = Executor.forRam({ threads: 2 });
+    const pairs = [
+      [model, new Arena(gpu)],
+      [model.on(second), new Arena(gpu)],
+      [model.on(gpu), new Arena(host)],
+    ];
+    for (const [receiver, arena] of pairs) throwsStatus(() => receiver.textEncode(["a"], arena), Status.Device);
+  },
+);
+
 test("text lands embeddings and states with Arrow offsets and stats", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();

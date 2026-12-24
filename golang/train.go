@@ -605,7 +605,7 @@ func trainerOf(executor *Executor, mesh *Mesh, handle C.uform_trainer_t, err err
 	}
 	held := &trainerHandle{handle: handle, executor: executor, mesh: mesh}
 	runtime.SetFinalizer(held, func(held *trainerHandle) { C.uform_trainer_free(held.handle) })
-	return &Trainer{TrainerOn{trainerReceiver{receiver[C.uform_trainer_t]{handle: &held.handle}}}, held}, nil
+	return &Trainer{TrainerOn{trainerReceiver{receiver[C.uform_trainer_t]{handle: &held.handle}, executor}}, held}, nil
 }
 
 // TrainerInitVram builds one replica per device of executor and starts or resumes the run; every
@@ -620,6 +620,9 @@ func TrainerInitVram(executor *Executor, config *TrainerInitVramConfig) (*Traine
 	}
 	var mesh C.uform_mesh_t
 	if options.Mesh != nil {
+		if options.Mesh.executor != executor {
+			return nil, fail(StatusInvalidArgument, "the mesh was made over another executor")
+		}
 		mesh = options.Mesh.handle
 	}
 	var call callWithResult[C.uform_trainer_t]
@@ -676,6 +679,17 @@ func (trainer *Trainer) Close() error {
 // trainerReceiver is a trainer and the executor its verbs run on.
 type trainerReceiver struct {
 	receiver[C.uform_trainer_t]
+	// madeOn is the executor the trainer was made on, the only one its verbs may name, as C
+	// leaves any other undefined.
+	madeOn *Executor
+}
+
+// owned refuses a trainer named with another executor than its own.
+func (receiver trainerReceiver) owned() error {
+	if receiver.executor != receiver.madeOn {
+		return fail(StatusInvalidArgument, "the trainer runs on its own executor")
+	}
+	return nil
 }
 
 // TrainerOn is the receiver whose verbs block until their call is final. Binding-only.
@@ -742,6 +756,9 @@ func (receiver trainerReceiver) step(call *callWithResult[Rows], completion C.uf
 	contents Tape, config *TrainerStepConfig) error {
 	options := configOf(config)
 	trainer, executor, outputsArena, err := receiver.lowerReadableInto(options.Arena)
+	if err == nil {
+		err = receiver.owned()
+	}
 	if err != nil {
 		return err
 	}
@@ -800,6 +817,9 @@ func (receiver trainerReceiver) save(call *callWithResult[struct{}], completion 
 	config *TrainerSaveConfig) error {
 	options := configOf(config)
 	trainer, executor, err := receiver.lower()
+	if err == nil {
+		err = receiver.owned()
+	}
 	if err != nil {
 		return err
 	}

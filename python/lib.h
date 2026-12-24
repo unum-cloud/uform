@@ -156,6 +156,9 @@ typedef struct Executor {
     /** The library's executor, closed by @c close and freed as this object dies, which no verb,
      *  arena or result can race, as each holds the object. */
     uform_executor_t handle;
+
+    /** Whether the executor computes on GPUs, whose arenas serve only its own calls. */
+    int vram;
 } Executor;
 
 struct dlpack_export_t;
@@ -327,6 +330,9 @@ typedef struct uform_py_receiver_t {
 
     /** The executor the call runs on; NULL runs it on the calling thread. */
     uform_executor_t executor;
+
+    /** The same executor when it computes on GPUs, else NULL, which an arena's own must equal. */
+    uform_executor_t vram_executor;
 
     /** Blocking for a model, a trainer or an @c On, deferred for a @c DeferredOn. */
     uform_completion_t completion;
@@ -523,6 +529,9 @@ int uform_py_path_from_object(PyObject* object, char const* field, uform_bytes_v
  *  @return 0 on success, -1 with an exception set otherwise.
  */
 int uform_py_executor_from_object(PyObject* object, uform_executor_t* executor);
+
+/** Points @p receiver at the @c Executor @p executor ; returns 0 or -1 with a @c TypeError set. */
+int uform_py_receiver_runs_on(uform_py_receiver_t* receiver, PyObject* executor);
 
 /** Reads an optional `executor`: NULL or @c None runs on the calling thread. Returns 0 or -1 with an exception
  *  set. */

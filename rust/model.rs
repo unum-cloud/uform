@@ -524,7 +524,12 @@ impl<'model> ModelVerbs<'model> for &'model Model {
     type Completion = Blocking;
 
     fn handles(&self) -> Handles {
-        Handles { handle: self.handle, executor: ptr::null_mut() }
+        Handles {
+            handle: self.handle,
+            executor: ptr::null_mut(),
+            vram_executor: ptr::null_mut(),
+            made_on: ptr::null_mut(),
+        }
     }
 }
 
@@ -532,7 +537,12 @@ impl<'model, Completion: crate::types::Completion> ModelVerbs<'model> for On<'mo
     type Completion = Completion;
 
     fn handles(&self) -> Handles {
-        Handles { handle: self.handle.handle, executor: self.executor.handle }
+        Handles {
+            handle: self.handle.handle,
+            executor: self.executor.handle,
+            vram_executor: self.executor.vram_handle(),
+            made_on: ptr::null_mut(),
+        }
     }
 }
 

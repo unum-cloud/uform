@@ -1046,8 +1046,8 @@ UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments);
  *    @c uform_status_invalid_argument_k.
  *  - An arena serves one call at a time; a second call naming it finishes @c uform_status_contended_k, and a
  *    deferred one does so at submission.
- *  - A call on another residency or device than the arena's, or a call naming a GPU arena with another
- *    executor than the one that made it, @c NULL included, reports @c uform_status_device_k.
+ *  - A call on another residency, device or executor than the arena's, @c NULL included, is
+ *    undefined behavior, which nothing here detects; the SDKs keep each arena with its executor.
  *  - A blocking call uses the caller's arena until it returns, and a deferred one until it is
  *    final.
  *  - A call that fails or is cancelled leaves its outputs @c NULL.

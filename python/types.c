@@ -810,6 +810,7 @@ int uform_py_receiver_from_object(PyObject* self, PyTypeObject* type, uform_py_r
     receiver->origin = self;
     receiver->target = self;
     receiver->executor = NULL;
+    receiver->vram_executor = NULL;
     receiver->completion = deferred ? uform_completion_deferred_k : uform_completion_blocking_k;
     if (deferred || Py_IS_TYPE(self, OnType)) receiver->target = ((On*)self)->target;
     if (!Py_IS_TYPE(receiver->target, type)) {
@@ -821,7 +822,13 @@ int uform_py_receiver_from_object(PyObject* self, PyTypeObject* type, uform_py_r
         return -1;
     }
     if (receiver->target == self) return 0;
-    return uform_py_executor_from_object(((On*)self)->executor, &receiver->executor);
+    return uform_py_receiver_runs_on(receiver, ((On*)self)->executor);
+}
+
+int uform_py_receiver_runs_on(uform_py_receiver_t* receiver, PyObject* executor) {
+    if (uform_py_executor_from_object(executor, &receiver->executor) != 0) return -1;
+    receiver->vram_executor = ((Executor*)executor)->vram ? receiver->executor : NULL;
+    return 0;
 }
 
 PyObject* uform_py_on_new(PyTypeObject* type, PyObject* target, PyObject* executor) {
@@ -1118,13 +1125,14 @@ static char const doc_Executor[] =                                              
 
 /** Wraps a fresh handle, or frees it when the wrapper cannot be allocated; a new
  *  reference, or NULL. */
-static PyObject* executor_adopt(PyTypeObject* type, uform_executor_t handle) {
+static PyObject* executor_adopt(PyTypeObject* type, uform_executor_t handle, int vram) {
     Executor* const executor = (Executor*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!executor) {
         uform_executor_free(handle);
         return NULL;
     }
     executor->handle = handle;
+    executor->vram = vram;
     return (PyObject*)executor;
 }
 
@@ -1237,7 +1245,7 @@ static PyObject* Executor_for_ram(PyTypeObject* type, PyObject* const* args, Py_
     PyMem_Free(memory_domains);
 
     if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
-    return executor_adopt(type, handle);
+    return executor_adopt(type, handle, 0);
 }
 
 static char const doc_Executor_for_vram[] =                                                        //
@@ -1314,7 +1322,7 @@ static PyObject* Executor_for_vram(PyTypeObject* type, PyObject* const* args, Py
     PyMem_Free(memory_domains);
 
     if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
-    return executor_adopt(type, handle);
+    return executor_adopt(type, handle, 1);
 }
 
 static char const doc_Executor_drain[] =                                                  //
@@ -1430,6 +1438,13 @@ static int arena_device(PyObject* arena, DLDevice* device) {
     if (description.residency != uform_residency_vram_k) return 0;
     *device = uform_py_dlpack_device(&description);
     return 1;
+}
+
+/** The GPU executor whose calls alone @p arena serves, or NULL for host pages, which serve every
+ *  call on the host; C leaves any other pairing undefined. */
+static uform_executor_t vram_executor(Arena const* arena) {
+    Executor const* const executor = (Executor const*)arena->executor;
+    return executor && executor->vram ? executor->handle : NULL;
 }
 
 /** The executor @p arena serves, which it holds, or NULL for an arena of the calling thread. */
@@ -1810,6 +1825,8 @@ int uform_py_call_hold_arena(uform_py_call_t* call, uform_py_receiver_t const* r
         PyErr_Format(PyExc_TypeError, "the 'arena' argument must be an Arena, got %S", Py_TYPE(object));
         return -1;
     }
+    if (vram_executor((Arena*)object) != receiver->vram_executor)
+        return uform_py_raise(uform_status_device_k, "the arena serves another executor's calls");
     // Dropped exports still open wait for their consumers' kernels, which may still read the memory
     uform_status_t const followed = arena_follow_unfollowed((Arena*)object);
     if (followed != uform_status_success_k)

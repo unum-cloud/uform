@@ -441,9 +441,6 @@ static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, uform_outco
     uform_executor_t const executor = arguments->executor;
     if (!drives_vram(executor))
         return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
-    if (arguments->mesh && arguments->mesh->executor != executor)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The mesh was made over another executor"),
-               void();
     // Training drives the executor's streams, so a second call on it answers contended
     auto [claim, claim_status] = std::get<util::cuda_executor_t>(executor->device).claim();
     if (claim_status.failed())
@@ -503,9 +500,6 @@ static void trainer_step_(uform_trainer_step_t* arguments, uform_outcome_t* outc
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
     trainer_contents_t* const held = arguments->trainer->contents.get();
-    if (held->mesh->executor != arguments->executor)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The trainer runs on its own executor"),
-               void();
     // Training drives the executor's streams, so a second call on it answers contended
     auto [claim, claim_status] = std::get<util::cuda_executor_t>(arguments->executor->device).claim();
     if (claim_status.failed())
@@ -565,7 +559,7 @@ static void trainer_step_(uform_trainer_step_t* arguments, uform_outcome_t* outc
     uform_relations_view_t const& relations = arguments->relations;
     if (requested)
         if (uform_outcome_t const refused = rewind_arena(
-                requested, arguments->executor,
+                requested,
                 {contents.data, contents.offsets, arguments->modalities, arguments->bags, arguments->temperature_groups,
                  choices.data, choices.offsets, targets.data, targets.offsets, relations.attract.offsets,
                  relations.attract.ids, relations.attract.weights, relations.repel.offsets, relations.repel.ids,
@@ -616,9 +610,8 @@ static void trainer_save_(uform_trainer_save_t* arguments, uform_outcome_t* outc
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
     trainer_contents_t* const held = arguments->trainer->contents.get();
-    if (held->mesh->executor != arguments->executor || !arguments->path.length)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The trainer, its executor and a path"),
-               void();
+    if (!arguments->path.length)
+        return propagate_error(uform_status_invalid_argument_k, outcome, "The trainer saves to a path"), void();
     if (holds_nul(arguments->path))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The path holds a NUL byte"), void();
     // Training drives the executor's streams, so a second call on it answers contended

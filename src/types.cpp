@@ -24,15 +24,14 @@ using namespace unum::uform;
 
 #pragma region Executor Calls
 
-uform_outcome_t uf::hold_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept {
+uform_outcome_t uf::hold_arena(uform_arena_t arena) noexcept {
     if (!arena) return {uform_status_success_k, nullptr};
-    uform_outcome_t const* holder = nullptr;
     // Sequentially consistent, as an export opening re-reads the holder after its own count
-    if (!fu::standard_atomic_ref<uform_outcome_t const*> {arena->holder}.compare_exchange_strong(holder, call))
+    if (fu::standard_atomic_ref<call_claim_t> {arena->holder}.exchange(call_claim_t::held_k) == call_claim_t::held_k)
         return {uform_status_contended_k, "The arena serves another call"};
     // An export opened since the router's check sees the hold and backs out, or this load sees it
-    if (fu::standard_atomic_ref<util::u32_t> {arena->exports}.load())
-        return release_arena(arena, call),
+    if (fu::standard_atomic_ref<util::u64_t> {arena->exports}.load())
+        return release_arena(arena),
                uform_outcome_t {uform_status_contended_k, "An export of the arena's outputs is open"};
     // Relaxed, as the arena hold's release and the export handshake order it for readers
     fu::standard_atomic_ref<util::u64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
@@ -40,13 +39,12 @@ uform_outcome_t uf::hold_arena(uform_arena_t arena, uform_outcome_t const* call)
 }
 
 bool uf::exported(uform_arena_t arena) noexcept {
-    return arena && fu::standard_atomic_ref<util::u32_t> {arena->exports}.load() != 0;
+    return arena && fu::standard_atomic_ref<util::u64_t> {arena->exports}.load() != 0;
 }
 
-void uf::release_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept {
+void uf::release_arena(uform_arena_t arena) noexcept {
     if (arena)
-        fu::standard_atomic_ref<uform_outcome_t const*> {arena->holder}.compare_exchange_strong(
-            call, nullptr, std::memory_order_release);
+        fu::standard_atomic_ref<call_claim_t> {arena->holder}.store(call_claim_t::free_k, std::memory_order_release);
 }
 
 bool uf::take_call_claim(uform_executor_handle_t& executor) noexcept {
@@ -63,7 +61,7 @@ void uf::end_call(uform_executor_handle_t& executor) noexcept {
     uform_outcome_t* const outcome = call.outcome;
     uform_outcome_t const recorded = call.recorded;
     call.device_claim = std::monostate {};
-    release_arena(std::exchange(call.arena, nullptr), outcome);
+    release_arena(std::exchange(call.arena, nullptr));
     std::array<fu::lifetime_t*, 4> const named = std::exchange(call.named_calls, {});
     fu::standard_atomic_ref<util::u64_t>(call.body_thread).store(0, std::memory_order_relaxed);
     call.delegated_arguments.emplace<std::monostate>();
@@ -155,14 +153,8 @@ host_verbs_t const& uf::host_verbs() noexcept {
     return *picked;
 }
 
-uform_outcome_t uf::rewind_arena(uform_arena_t arena, uform_executor_t executor,
-                                 std::initializer_list<void const*> inputs) noexcept {
+uform_outcome_t uf::rewind_arena(uform_arena_t arena, std::initializer_list<void const*> inputs) noexcept {
     if (!arena) return {uform_status_uninitialized_k, "The arena must not be null"};
-    bool const arena_on_device = arena->executor && !std::holds_alternative<std::monostate>(arena->executor->device);
-    if (arena_on_device && arena->executor != executor)
-        return {uform_status_device_k, "A device arena serves calls on the executor that made it"};
-    if (!arena_on_device && executor && !std::holds_alternative<std::monostate>(executor->device))
-        return {uform_status_device_k, "Host pages serve no call computing on a GPU"};
     for (void const* input : inputs)
         if (input && arena->chunks.contains(input))
             return {uform_status_invalid_argument_k, "An input lies inside the arena it rewinds"};
@@ -736,23 +728,20 @@ UFORM_EXPORT void uform_arena_free(uform_arena_t arena) {
 
 UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena) {
     if (!arena || closed(arena->lifetime)) return uform_status_uninitialized_k;
-    fu::standard_atomic_ref<util::u32_t> exports {arena->exports};
-    util::u32_t open = exports.load();
-    do
-        if (open == (std::numeric_limits<util::u32_t>::max)()) return uform_status_overflow_k;
-    while (!exports.compare_exchange_weak(open, open + 1));
+    fu::standard_atomic_ref<util::u64_t> exports {arena->exports};
+    // Counted wider than the limit, so the add backed out past it never wraps to zero
+    if (exports.fetch_add(1) >= (std::numeric_limits<util::u32_t>::max)())
+        return exports.fetch_sub(1), uform_status_overflow_k;
     // A call holding the arena may rewind it at any moment, so the count backs out
-    if (fu::standard_atomic_ref<uform_outcome_t const*> {arena->holder}.load())
+    if (fu::standard_atomic_ref<call_claim_t> {arena->holder}.load() == call_claim_t::held_k)
         return exports.fetch_sub(1), uform_status_contended_k;
     return uform_status_success_k;
 }
 
 UFORM_EXPORT void uform_arena_export_close(uform_arena_t arena) {
     if (!arena) return;
-    fu::standard_atomic_ref<util::u32_t> exports {arena->exports};
-    util::u32_t open = exports.load(std::memory_order_relaxed);
-    while (open &&
-           !exports.compare_exchange_weak(open, open - 1, std::memory_order_release, std::memory_order_relaxed));
+    fu::standard_atomic_ref<util::u64_t> exports {arena->exports};
+    exports.fetch_sub_if_at_least(1, 0, std::memory_order_release);
 }
 
 UFORM_EXPORT uint64_t uform_arena_generation(uform_arena_t arena) {

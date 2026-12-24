@@ -1348,6 +1348,7 @@ impl fmt::Display for HostAccess {
 #[derive(Debug)]
 pub struct Executor {
     pub(crate) handle: uform_executor_t,
+    vram: bool,
 }
 
 // Safety: nothing in an executor is tied to the thread that created it, so it may move to another;
@@ -1356,14 +1357,22 @@ unsafe impl Send for Executor {}
 
 impl Default for Executor {
     fn default() -> Self {
-        Executor::adopt(ptr::null_mut())
+        Executor::adopt(ptr::null_mut(), false)
     }
 }
 
 impl Executor {
     /// Owns the handle a constructor filled, which is null for the executor that owns nothing.
-    fn adopt(handle: uform_executor_t) -> Self {
-        Executor { handle }
+    fn adopt(handle: uform_executor_t, vram: bool) -> Self {
+        Executor { handle, vram }
+    }
+
+    /// The handle when this executor computes on GPUs, else null, as arenas and calls compare it.
+    pub(crate) fn vram_handle(&self) -> uform_executor_t {
+        match self.vram {
+            true => self.handle,
+            false => ptr::null_mut(),
+        }
     }
 
     /// Creates an executor of host threads for RAM-resident models, interleaved across the compute
@@ -1393,7 +1402,7 @@ impl Executor {
                 scratch_limit,
             })
         };
-        let executor = Executor::adopt(handle);
+        let executor = Executor::adopt(handle, false);
         check(outcome).map(|()| executor)
     }
 
@@ -1444,7 +1453,7 @@ impl Executor {
                 scratch_limit,
                 threads,
             });
-            let executor = Executor::adopt(handle);
+            let executor = Executor::adopt(handle, true);
             check(outcome).map(|()| executor)
         }
     }
@@ -1495,6 +1504,7 @@ impl Drop for Executor {
 #[derive(Debug)]
 pub struct Arena<'executor> {
     pub(crate) handle: uform_arena_t,
+    vram_executor: uform_executor_t,
     executor: PhantomData<&'executor ()>,
 }
 
@@ -1508,7 +1518,7 @@ impl Arena<'static> {
     ///
     /// Calls `uform_arena_init`.
     pub fn new() -> Result<Self> {
-        Arena::made_by(ptr::null_mut())
+        Arena::made_by(ptr::null_mut(), ptr::null_mut())
     }
 }
 
@@ -1518,12 +1528,12 @@ impl<'executor> Arena<'executor> {
     ///
     /// Calls `uform_arena_init`.
     pub fn new_in(executor: &'executor Executor) -> Result<Self> {
-        Arena::made_by(executor.handle)
+        Arena::made_by(executor.handle, executor.vram_handle())
     }
 
     /// The arena `executor` places, where null places it for the calling thread.
-    fn made_by(executor: uform_executor_t) -> Result<Self> {
-        let mut arena = Arena { handle: ptr::null_mut(), executor: PhantomData };
+    fn made_by(executor: uform_executor_t, vram_executor: uform_executor_t) -> Result<Self> {
+        let mut arena = Arena { handle: ptr::null_mut(), vram_executor, executor: PhantomData };
         let mut outcome = uform_outcome_t::default();
         unsafe {
             uform_arena_init(&mut uform_arena_init_t { arena: &mut arena.handle, executor, outcome: &mut outcome })
@@ -1571,6 +1581,17 @@ pub struct ArenaDescription {
     pub vendor_ordinal: Option<u32>,
     /// Whether the host accessors of the outputs may read them.
     pub host_access: HostAccess,
+}
+
+impl Arena<'_> {
+    /// The handle for a call of `handles`, refusing one C leaves undefined with [`Status::Device`]:
+    /// a GPU arena serves only its own executor's calls, and host pages none computing on a GPU.
+    pub(crate) fn serving(&self, handles: &Handles) -> Result<uform_arena_t> {
+        match self.vram_executor == handles.vram_executor {
+            true => Ok(self.handle),
+            false => Err(fail(Status::Device, "the arena serves another executor's calls")),
+        }
+    }
 }
 
 impl ArenaDescription {
@@ -1978,9 +1999,22 @@ mod tests {
         let Ok(gpu) = (unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }) else {
             return testing::skipped("no GPU device");
         };
-        let described = Arena::new_in(&gpu).unwrap().describe().unwrap();
+        let device_arena = Arena::new_in(&gpu).unwrap();
+        let described = device_arena.describe().unwrap();
         assert_eq!((described.residency, described.device), (Residency::Vram, Some(0)));
         assert!(described.vendor != GPUVendor::Unknown && described.vendor_ordinal.is_some(), "{described:?}");
+
+        let call_on = |executor: &Executor| Handles {
+            handle: ptr::null_mut(),
+            executor: executor.handle,
+            vram_executor: executor.vram_handle(),
+            made_on: ptr::null_mut(),
+        };
+        let second = unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }.unwrap();
+        assert!(placed.serving(&call_on(&executor)).is_ok() && device_arena.serving(&call_on(&gpu)).is_ok());
+        for (arena, other) in [(&placed, &gpu), (&device_arena, &executor), (&device_arena, &second)] {
+            assert_eq!(arena.serving(&call_on(other)).unwrap_err().status, Status::Device, "C leaves it undefined");
+        }
     }
 
     /// Streams that do not pair with the devices are refused.

@@ -1288,16 +1288,15 @@ struct holding_call_t {
     alignas(sizeof(util::u64_t)) util::u64_t body_thread = 0;
 };
 
-/** Lets go of @p arena when the call whose published outcome is @p call holds it. */
-void release_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept;
+/** Lets go of @p arena , which the calling call holds. */
+void release_arena(uform_arena_t arena) noexcept;
 
 /** Whether an export of @p arena 's outputs is open; a null arena has none. */
 bool exported(uform_arena_t arena) noexcept;
 
-/** Holds @p arena for the call whose published outcome is @p call , advancing it once, or refuses
- *  one another call holds or an export opened since the router's check; a null arena holds
- *  nothing, left for the verb to refuse. */
-uform_outcome_t hold_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept;
+/** Holds @p arena for the calling call and advances it once, or refuses it while another call
+ *  holds it or an export opened since the router's check; the verb refuses a null arena. */
+uform_outcome_t hold_arena(uform_arena_t arena) noexcept;
 
 /** A call inside a handle's lifetime from its construction to the end of its scope; refused once
  *  the handle is closed. */
@@ -1361,15 +1360,13 @@ bool runs_holding_call(uform_executor_handle_t& executor) noexcept;
 void take_idle_claim(uform_executor_handle_t& executor) noexcept;
 
 /**
- *  @brief Checks that @p arena , which the router holds, may serve a call on @p executor reading
- *      @p inputs , and rewinds it, freeing the previous call's outputs.
+ *  @brief Checks that @p arena , which the router holds, holds none of @p inputs , and rewinds it,
+ *      freeing the previous call's outputs.
  *
- *  Refuses a null arena as @c uform_status_uninitialized_k , and host pages named by a VRAM
- *  executor, device memory named by another executor than the one that made it, and an input of
- *  @p inputs still inside it.
+ *  Refuses a null arena as @c uform_status_uninitialized_k , and an input of @p inputs still inside
+ *  it; an arena of another residency or executor than the call's is undefined behavior.
  */
-uform_outcome_t rewind_arena(uform_arena_t arena, uform_executor_t executor,
-                             std::initializer_list<void const*> inputs) noexcept;
+uform_outcome_t rewind_arena(uform_arena_t arena, std::initializer_list<void const*> inputs) noexcept;
 
 /**
  *  @brief Makes room in @p arena for allocations of @p bytes , as their footprints sum: host
@@ -1449,13 +1446,13 @@ void run_alone(call_type_* call) noexcept {
         uform_outcome_t const answered = serve_(refused).outcome;
         return propagate_error(answered.status, outcome, answered.message), void();
     }
-    if (uform_outcome_t const refused = hold_arena(arena, outcome); refused.status != uform_status_success_k) {
+    if (uform_outcome_t const refused = hold_arena(arena); refused.status != uform_status_success_k) {
         lower_named_calls(named);
         return propagate_error(refused.status, outcome, refused.message), void();
     }
     publish_deferred(outcome);
     uform_outcome_t const served = serve_(*call).outcome;
-    release_arena(arena, outcome);
+    release_arena(arena);
     propagate_error(served.status, outcome, served.message);
     lower_named_calls(named);
 }
@@ -1506,7 +1503,7 @@ void route(call_type_* call) noexcept {
         fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
         return propagate_error(answered.status, outcome, answered.message), void();
     }
-    if (uform_outcome_t const refused = hold_arena(arena, outcome); refused.status != uform_status_success_k) {
+    if (uform_outcome_t const refused = hold_arena(arena); refused.status != uform_status_success_k) {
         lower_named_calls(std::exchange(holding.named_calls, {}));
         fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
         return propagate_error(refused.status, outcome, refused.message), void();
@@ -1614,16 +1611,16 @@ struct uform_arena_handle_t {
      *  the first stream of a VRAM one and serves only its calls; host pages serve any host call. */
     uform_executor_t executor = nullptr;
 
-    /** The published outcome of the call holding the arena, from its claim until just before its
-     *  final store, read through the standard reference since a call may end on a pool thread. */
-    uform_outcome_t const* holder = nullptr;
+    /** Whether a call holds the arena, from its claim until just before its final store, read
+     *  through the standard reference since a call may end on a pool thread. */
+    uf::call_claim_t holder = uf::call_claim_t::free_k;
 
     /** Counts the executor calls naming the arena, which its free waits out. */
     uf::fu::lifetime_t lifetime;
 
     /** Open exports of the outputs, which refuse every call naming the arena and its free; set
      *  through the standard reference, as a consumer closes one from any thread. */
-    util::u32_t exports = 0;
+    util::u64_t exports = 0;
 
     /** Calls that took the arena and found no export open, each advancing it once before it
      *  writes, through the standard reference; @c uform_arena_generation reads it. */

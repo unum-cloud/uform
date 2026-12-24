@@ -716,6 +716,10 @@ static PyObject* Trainer_init_vram(PyTypeObject* type, PyObject* const* args, Py
         PyErr_Format(PyExc_TypeError, "the 'mesh' option must be a Mesh or None, got %S", Py_TYPE(mesh_object));
         goto release;
     }
+    if (mesh_object && mesh_object != Py_None && ((Mesh*)mesh_object)->executor != executor_object) {
+        uform_py_raise(uform_status_invalid_argument_k, "the mesh was made over another executor");
+        goto release;
+    }
     if (contrastive_object && contrastive_object != Py_None &&
         widths_from_object(uform_py_fields_value(contrastive_object, contrastive_matryoshka_k), "matryoshka_dimensions",
                            &matryoshka, &init.contrastive.matryoshka_dimensions_count) != 0)
@@ -756,12 +760,15 @@ release:
     return result;
 }
 
-/** Reads the receiver of a trainer verb: the trainer itself blocks on the executor it
- *  was created on. */
+/** Reads the receiver of a trainer verb: the trainer itself blocks on the executor it was
+ *  created on, and an @c On must name that executor, as C leaves any other undefined. */
 static int trainer_receiver(PyObject* self, uform_py_receiver_t* receiver) {
     if (uform_py_receiver_from_object(self, TrainerType, receiver) != 0) return -1;
-    if (receiver->target != self) return 0;
-    return uform_py_executor_from_object(((Trainer*)self)->executor, &receiver->executor);
+    Trainer const* const trainer = (Trainer const*)receiver->target;
+    if (receiver->target == self) return uform_py_receiver_runs_on(receiver, trainer->executor);
+    if (receiver->executor != ((Executor*)trainer->executor)->handle)
+        return uform_py_raise(uform_status_invalid_argument_k, "the trainer runs on its own executor");
+    return 0;
 }
 
 static PyObject* Trainer_on(PyObject* self, PyObject* executor) { return uform_py_on_new(OnType, self, executor); }

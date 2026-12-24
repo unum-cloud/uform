@@ -397,6 +397,7 @@ extension ModelCall {
         let states = outputs.contains(.states) ? landing.slots(uform_rows_tape_view_t()) : nil
         let tokenVectors = outputs.contains(.tokenVectors) ? landing.slots(uform_rows_tape_view_t()) : nil
         let stats = landing.slots(Arguments.Stats())
+        try arena.serves(executor)
         let write = landing.write(arena)
         arguments.model = model.raw
         arguments.executor = executor?.raw
@@ -435,6 +436,7 @@ extension ModelCall {
         }
         let probabilities = landing.slots(uform_tape_view_t())
         let stats = landing.slots(uform_text_encode_stats_t())
+        try arena.serves(executor)
         let write = landing.write(arena)
         var arguments = uform_text_choose_t()
         arguments.model = model.raw

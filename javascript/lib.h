@@ -107,6 +107,9 @@ typedef struct uform_js_executor_t {
      *  holding the wrapper was. */
     uform_executor_t owned;
 
+    /** Where it computes: on GPUs, whose arenas serve only its own calls, or on the host. */
+    uform_residency_t residency;
+
 } uform_js_executor_t;
 
 /** Memory every output whose length scales with a call lands in, and the views handed
@@ -119,6 +122,10 @@ typedef struct uform_js_arena_t {
     /** The strong reference keeping its executor's wrapper alive until the arena is freed, as the
      *  engine refuses to free an executor under its arena; @c NULL when made without one. */
     napi_ref executor_reference;
+
+    /** The GPU executor whose calls alone the arena serves, or @c NULL for host pages, which serve
+     *  every call on the host; C leaves any other pairing undefined. */
+    uform_executor_t vram_executor;
 
     /** The last call the library took naming it, compared and never read; @c NULL once freed. */
     struct uform_js_call_t const* holder;
@@ -152,6 +159,9 @@ typedef struct uform_js_mesh_t {
     /** The strong reference keeping its executor's wrapper alive until the mesh is collected, as
      *  the executor must outlive it. */
     napi_ref executor_reference;
+
+    /** The executor it was made over, which a trainer over it must be made on too. */
+    uform_executor_t executor;
 } uform_js_mesh_t;
 
 /** An owned trainer handle, one per @c CompiledTrainer instance. */
@@ -167,6 +177,10 @@ typedef struct uform_js_trainer_t {
     /** The strong reference keeping its executor's wrapper alive until the trainer is freed, as
      *  the executor must outlive it. */
     napi_ref executor_reference;
+
+    /** The executor it was made on, the only one its verbs may name, as C leaves any other
+     *  undefined. */
+    uform_executor_t executor;
 } uform_js_trainer_t;
 
 /** Builds a verb's answer from a successful call's outputs, viewing them inside @p arena;
@@ -220,6 +234,10 @@ typedef struct uform_js_call_t {
 
     /** The arena the call lands its outputs in; @c NULL for none. */
     uform_js_arena_t* arena;
+
+    /** The executor the call runs on when it computes on GPUs, else @c NULL, which an arena's own
+     *  must equal. */
+    uform_executor_t vram_executor;
 
     /** The environment a progress handler is called in, set only beside @c progress. */
     napi_env env;

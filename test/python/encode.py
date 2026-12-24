@@ -585,6 +585,19 @@ def test_dlpack_stream_argument_is_checked(model: uform.Model, arena: uform.Aren
         embeddings.__dlpack__(dl_device=(2, 0))
 
 
+@pytest.mark.skipif(not uform.gpu_devices(), reason="needs a drivable GPU")
+def test_arenas_serve_only_their_executors_calls(model: uform.Model, executor: uform.Executor):
+    """A GPU arena serves its own executor alone and host pages no GPU call, which C leaves undefined."""
+    with uform.Executor.for_vram([0]) as gpu, uform.Executor.for_vram([0]) as second:
+        for receiver, arena in [
+            (model, uform.Arena(gpu)),
+            (model.on(second), uform.Arena(gpu)),
+            (model.on(gpu), uform.Arena(executor)),
+        ]:
+            with pytest.raises(uform.DeviceError):
+                receiver.text_encode(TEXTS, arena)
+
+
 def test_device_memory_is_refused_on_host_arenas(model: uform.Model, arena: uform.Arena):
     """A DLPack tensor in CUDA memory cannot feed a call on host pages, which would read it on the host."""
     tensor = DLManagedTensorVersioned()

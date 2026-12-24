@@ -310,6 +310,7 @@ struct owning {
     owner<handle_type_, free_> owner_;
     handle_type_ handle() const noexcept { return owner_.handle(); }
     uform_executor_t executor() const noexcept { return nullptr; }
+    uform_executor_t vram_executor() const noexcept { return nullptr; }
     handle_type_* handle_field() noexcept { return owner_.handle_field(); }
 };
 
@@ -320,8 +321,12 @@ struct caller_owned {
     static constexpr uform_completion_t completion = completion_;
     handle_type_ handle_ = nullptr;
     uform_executor_t executor_ = nullptr;
+
+    /** The executor when it computes on GPUs, else @c nullptr , which an arena's own must equal. */
+    uform_executor_t vram_executor_ = nullptr;
     handle_type_ handle() const noexcept { return handle_; }
     uform_executor_t executor() const noexcept { return executor_; }
+    uform_executor_t vram_executor() const noexcept { return vram_executor_; }
 };
 
 /** Only an owning receiver opens, loads and hands out cursors. */
@@ -554,15 +559,25 @@ class progress_t {
  *  trainer it made, so declare it before them and they are destroyed first. */
 class executor_t {
     owner<uform_executor_t, uform_executor_free> owner_;
+    uform_residency_t residency_ = uform_residency_unknown_k;
 
   public:
     uform_executor_t handle() const noexcept { return owner_.handle(); }
     uform_executor_t* handle_field() noexcept { return owner_.handle_field(); }
 
+    /** The handle when the executor computes on GPUs, else @c nullptr , as arenas and calls compare
+     *  it. */
+    uform_executor_t vram_handle() const noexcept {
+        return residency_ == uform_residency_vram_k ? owner_.handle() : nullptr;
+    }
+
     /** Creates an executor of host threads for RAM-resident models, near the one memory domain
      *  @p arguments names, or interleaved across the machine for none or several. */
     static expected<executor_t> for_ram(uform_executor_for_ram_t arguments = {}) noexcept {
-        return opened_<executor_t>(uform_executor_for_ram, arguments, &uform_executor_for_ram_t::executor);
+        auto [executor, status] = opened_<executor_t>(uform_executor_for_ram, arguments,
+                                                      &uform_executor_for_ram_t::executor);
+        executor.residency_ = uform_residency_ram_k;
+        return {std::move(executor), status};
     }
 
     /** Opens one submission stream on every device @p arguments names, or adopts the caller's
@@ -570,7 +585,10 @@ class executor_t {
      *  it; a Metal queue is retained, the executor releasing its own reference while the caller
      *  keeps and releases theirs. */
     static expected<executor_t> for_vram(uform_executor_for_vram_t arguments = {}) noexcept {
-        return opened_<executor_t>(uform_executor_for_vram, arguments, &uform_executor_for_vram_t::executor);
+        auto [executor, status] = opened_<executor_t>(uform_executor_for_vram, arguments,
+                                                      &uform_executor_for_vram_t::executor);
+        executor.residency_ = uform_residency_vram_k;
+        return {std::move(executor), status};
     }
 
     /** Waits until no call holds the executor, then sets its threads' idle @p mood. */
@@ -588,6 +606,7 @@ class executor_t {
  *  before it is destroyed. */
 class arena_t {
     owner<uform_arena_t, uform_arena_free> owner_;
+    uform_executor_t vram_executor_ = nullptr;
 
   public:
     /** The C handle, for @c uform_arena_export_open among others; close every export opened
@@ -595,9 +614,18 @@ class arena_t {
     uform_arena_t handle() const noexcept { return owner_.handle(); }
     uform_arena_t* handle_field() noexcept { return owner_.handle_field(); }
 
+    /** The GPU executor whose calls alone the arena serves, or @c nullptr for host pages, which
+     *  serve every call on the host; C leaves any other pairing undefined. */
+    uform_executor_t vram_executor() const noexcept { return vram_executor_; }
+
     /** Creates an empty arena where the executor @p arguments names computes. */
     static expected<arena_t> make(uform_arena_init_t arguments = {}) noexcept {
-        return opened_<arena_t>(uform_arena_init, arguments, &uform_arena_init_t::arena);
+        auto [arena, status] = opened_<arena_t>(uform_arena_init, arguments, &uform_arena_init_t::arena);
+        if (status.failed()) return {std::move(arena), status};
+        auto [description, describe_status] = arena.describe();
+        if (describe_status.failed()) return {{}, describe_status};
+        if (description.residency == uform_residency_vram_k) arena.vram_executor_ = arguments.executor;
+        return {std::move(arena), status};
     }
 
     /** Reports where the arena's outputs live, which decides whether host code may read them. */
