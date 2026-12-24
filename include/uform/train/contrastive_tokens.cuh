@@ -54,7 +54,7 @@
 #include "uform/encoder/multimodal_batch.hpp"         // `multimodal_batch_view_t`
 #include "uform/utilities/vram_nvidia_schedule.cuh"   // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/types.hpp"                  // `expected_t`, `status_t`, `late_interaction_side_t`
-#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
+#include "uform/train/numerics.cuh"                   // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;

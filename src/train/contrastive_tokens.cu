@@ -535,10 +535,10 @@ util::expected<contrastive_tokens_t> contrastive_tokens_t::make(util::gpu_arena_
     auto [band_bytes, measure_band_bytes_status] = ut::pack_bytes_bf16(band, width, loss.numerics_);
     if (!measure_band_bytes_status) return result_t::fail(std::move(measure_band_bytes_status));
     auto [band_transposed_bytes, measure_band_transposed_bytes_status] = ut::pack_bytes_bf16(width, band,
-                                                                                               loss.numerics_);
+                                                                                             loss.numerics_);
     if (!measure_band_transposed_bytes_status) return result_t::fail(std::move(measure_band_transposed_bytes_status));
     auto [queries_transposed_bytes, measure_queries_transposed_bytes_status] = ut::pack_bytes_bf16(width, queries,
-                                                                                                     loss.numerics_);
+                                                                                                   loss.numerics_);
     if (!measure_queries_transposed_bytes_status)
         return result_t::fail(std::move(measure_queries_transposed_bytes_status));
     loss.band_pack_bytes_ = band_bytes;
@@ -583,7 +583,7 @@ util::expected_t contrastive_tokens_t::stage(util::bf16r2_view_t token_vectors, 
     for (std::size_t band_index = 0, first = 0; staged && band_index != bands_(); ++band_index, first += band) {
         util::bf16r2_view_t const band_tile = document_tile_[nk::range(first, first + band), nk::slice];
         staged = ut::pack_bf16(band_tile, packed_band_(packed_documents_, band_pack_bytes_, band_index), numerics_,
-                                 stream);
+                               stream);
         if (staged)
             staged = ut::pack_transposed_bf16(
                 band_tile, packed_band_(packed_documents_transposed_, band_pack_transposed_bytes_, band_index),
@@ -613,7 +613,7 @@ util::expected_t contrastive_tokens_t::score(std::size_t subgraph_index, gpu_que
     if (staged) staged = util::zero_async(raw_scores, stream);
     for (std::size_t band_index = 0; staged && band_index != bands_(); ++band_index) {
         staged = ut::multiply_bf16(query_vectors, packed_band_(packed_documents_, band_pack_bytes_, band_index),
-                                     band_products_.span(), util::b8r1_span_t {}, numerics_, stream);
+                                   band_products_.span(), util::b8r1_span_t {}, numerics_, stream);
         if (staged)
             staged = util::launch_kernel(&contrastive_tokens_band_max_kernel_, row_warps_grid, block_shape, stream,
                                          band_products_.view(), subgraph.query_segments, document_of_row_.view(),
@@ -639,12 +639,11 @@ util::expected_t contrastive_tokens_t::force(std::size_t subgraph_index, gpu_que
     util::bf16r2_span_t const query_vectors = query_tile_staged_.span();
     util::expected_t staged = util::copy_device_to_device(subgraph.query_vectors.flatten<1>(),
                                                           query_vectors.flatten<1>(), stream);
-    if (staged)
-        staged = ut::pack_transposed_bf16(query_vectors, packed_queries_transposed_.span(), numerics_, stream);
+    if (staged) staged = ut::pack_transposed_bf16(query_vectors, packed_queries_transposed_.span(), numerics_, stream);
     if (staged) staged = util::zero_async(query_grad, stream);
     for (std::size_t band_index = 0; staged && band_index != bands_(); ++band_index) {
         staged = ut::multiply_bf16(query_vectors, packed_band_(packed_documents_, band_pack_bytes_, band_index),
-                                     band_products_.span(), util::b8r1_span_t {}, numerics_, stream);
+                                   band_products_.span(), util::b8r1_span_t {}, numerics_, stream);
         if (staged)
             staged = util::launch_kernel(&contrastive_tokens_band_grad_kernel_, row_warps_grid, block_shape, stream,
                                          band_products_.view(), subgraph.query_segments, subgraph.query_offsets,
@@ -662,7 +661,7 @@ util::expected_t contrastive_tokens_t::force(std::size_t subgraph_index, gpu_que
         if (staged) staged = util::transpose_bf16(band_grad_.view(), band_grad_transposed_.span(), stream);
         if (staged)
             staged = ut::multiply_bf16(band_grad_transposed_.view(), packed_queries_transposed_.view(),
-                                         document_grad_products_.span(), util::b8r1_span_t {}, numerics_, stream);
+                                       document_grad_products_.span(), util::b8r1_span_t {}, numerics_, stream);
         if (staged) {
             util::f32_t* const band_force = document_grad_.data() + band_index * band * width;
             staged = util::numkong_result(numerics_.sum_f32(band_force, document_grad_products_.data(), band * width,

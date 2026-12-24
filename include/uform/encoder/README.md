@@ -59,7 +59,7 @@ Image, video and audio pairs with text land in one pooled space, which is where 
 
 A tower names no class and no capability: the class unit instantiating it hands it its kits and its atomic reference.
 A kit names NumKong's per-capability kernels directly, never a dispatcher, so a class unit compiles each call once for its class, and `capability_k` is the union of every bit the kit calls.
-A ladder lists a family's kits newest first, admitting a kit only on a mask holding all its bits, and a kit this build's NumKong left out keeps its name with `compiled_k` false, so every ladder stays one list.
+A ladder lists a family's kits newest first, admitting a kit only on a mask holding all its bits, and a kit this build's NumKong left out keeps its name as an alias of `uncompiled_kit_t`, so every ladder stays one list.
 [`src/README.md`](../../../src/README.md#classes-and-ladders) shows how the dispatch picks a rung.
 
 ## Limits

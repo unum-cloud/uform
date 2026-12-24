@@ -93,7 +93,7 @@ using swiglu_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& prod
                                               encoder::scaled_rows_view<scalar_> a, encoder::scaled_pack_view_t packed,
                                               nk::tensor_span<nk_bf16_t, 2> silu_up, f32r2_span_t gate_up,
                                               executor_stream_t& stream);
-template <typename precision_>
+template <encoder::a_block_precision precision_>
 using residual_product_kernel = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
                                                 encoder::scaled_rows_view<typename precision_::scalar_t> a,
                                                 encoder::scaled_pack_view_t packed,
@@ -117,7 +117,7 @@ using swiglu_backward_product_kernel = nk_status_t (*)(kernel_tables<cuda_module
 /** The products and attention kernels one block precision runs, each its GPU class's own kit's,
  *  null where that kit lacks them: the training-only ones in a precision nothing trains, and the
  *  fused products in a kit without them, so its blocks take the split path. */
-template <typename precision_>
+template <encoder::a_block_precision precision_>
 struct precision_numerics {
     using scalar_t = typename precision_::scalar_t;
 
@@ -154,11 +154,11 @@ struct gpu_numerics_t {
     each_swiglu_bf16_kernel_t swiglu_bf16 = nullptr;
     block_precisions_t precisions {};
 
-    template <typename precision_>
+    template <encoder::a_block_precision precision_>
     constexpr precision_numerics<precision_>& of() noexcept {
         return precisions.template of<precision_>();
     }
-    template <typename precision_>
+    template <encoder::a_block_precision precision_>
     constexpr precision_numerics<precision_> const& of() const noexcept {
         return precisions.template of<precision_>();
     }

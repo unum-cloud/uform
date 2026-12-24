@@ -14,6 +14,7 @@ Each file or folder holds one part of the path from an exported verb to a tower:
 - `encode.hpp` and `encode.cpp`: the verbs of `encode.h` over decoded inputs, and the body every one runs once its packer is chosen.
 - `encode_media.cpp`: the verbs over encoded files, decoded on the host by `media/`, replaced by `encode_media_absent.cpp` in builds without the codecs.
 - `train.cpp`: the verbs of `train.h` over the mesh and the trainer, replaced by `train_absent.cpp` in builds without CUDA.
+- `encoder_kits.hpp`: the kits each CPU and GPU class picks per scalar, named once for the class units and the tests.
 - `encoder_punned.hpp` and `encoder_specializations.hpp`: the variant tables the [Call Path](#call-path) describes.
 - `encoder/`: one unit per class, `geometry.cpp`, each GPU vendor's entries in `vram_entries_<vendor>.cpp`, and `vram_kernels_nvidia.cu` and `vram_kernels_amd.hip`, compiled device-only into one bundle per vendor that the entries launch by name.
 - `media/`, `utilities/`, `loaders/` and `train/`: the compiled bodies of the families of the same names, with `loaders/` described in [its own guide](loaders/README.md).
@@ -46,11 +47,11 @@ The tables are where the dispatch unit and the class units meet:
 - `encoder_punned.hpp` declares the ladder walks and `encoder_class_tables<residency, class>::find(quantization)` without including a tower.
   The selected `encoder_verbs<residency>` holds the `create`, `destroy`, `scratch_bytes` and `encode` pointers for that precision over a tower passed as `void*`.
 - `encoder_specializations.hpp` is the one place variants are enumerated, and only class units include it.
-  `ram_tower_of` picks each kit from its family's ladder under the class's NumKong mask, the BFloat16 products and attention for the entries, pool and heads beside the block precision's, and `vram_tower_of` does the same per GPU generation beside the vendor's entries kit.
+  `class_kits` gathers a class's five picks from `encoder_kits.hpp`, the BFloat16 products and attention for the entries, pool and heads beside the block precision's, and `ram_tower_of` and `vram_tower_of` build their towers from it, the device tower beside the vendor's entries kit.
   Only the serial CPU class picks serial products and attention kits.
-  A host class missing a kit refuses the precision, while a device reports missing kernels through their status.
+  A class whose ladder picks `uncompiled_kit_t` for a products or attention kit refuses the precision.
   `ram_bodies` and `vram_bodies` hold the static members each table entry points at.
-  If a tower matches its nearest compiled ancestor's in one precision, `class_advances` leaves that entry out and the ladder continues.
+  If a class picks the same five kits as its nearest compiled ancestor in one precision, `variant_advances` leaves that entry out and the ladder continues.
   A precision omitted from `UFORM_ENCODER_DTYPES` also has no entry.
   A compiled class whose kits, waiter and atomic reference all match its parent's fails to compile, as `host_class_tables::find` asserts it advances.
 - Each class unit instantiates `encoder_class_tables` once for all block precisions.

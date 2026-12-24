@@ -68,12 +68,13 @@ struct ram_placer_t {
  *  through the kits a CPU class picked; a step's first failure latches through
  *  @p atomic_ref_template_ . The host entries are @c inline @c static templates over the
  *  element-wise kit, so no two class units share a copy. */
-template <typename products_kit_type_, typename attention_kit_type_, typename block_products_kit_type_,
-          typename block_attention_kit_type_, typename elementwise_kit_type_,
-          template <typename> class atomic_ref_template_, typename pool_type_>
-    requires an_encoder_kit_pair<products_kit_type_, attention_kit_type_> &&
-             std::same_as<typename products_kit_type_::scalar_t, nk_bf16_t> &&
-             an_encoder_kit_pair<block_products_kit_type_, block_attention_kit_type_>
+template <a_products_kit products_kit_type_, an_attention_kit attention_kit_type_,
+          a_products_kit block_products_kit_type_, an_attention_kit block_attention_kit_type_,
+          a_host_elementwise_kit elementwise_kit_type_, template <typename> class atomic_ref_template_,
+          typename pool_type_>
+    requires std::same_as<typename products_kit_type_::scalar_t, nk_bf16_t> &&
+             std::same_as<typename attention_kit_type_::scalar_t, nk_bf16_t> &&
+             std::same_as<typename block_products_kit_type_::scalar_t, typename block_attention_kit_type_::scalar_t>
 struct ram_steps {
     using products_kit_t = products_kit_type_;
     using attention_kit_t = attention_kit_type_;
@@ -203,10 +204,18 @@ struct ram_steps {
 /** The forward-only encoder on host memory, its entries, pool and heads on the BFloat16 products
  *  and attention kits it is handed, its blocks on the block precision's, its element-wise steps on
  *  @p elementwise_kit_type_ , and its shared words through @p atomic_ref_template_ . */
-template <typename products_kit_type_, typename attention_kit_type_, typename block_products_kit_type_,
-          typename block_attention_kit_type_, typename elementwise_kit_type_,
-          template <typename> class atomic_ref_template_>
+template <a_products_kit products_kit_type_, an_attention_kit attention_kit_type_,
+          a_products_kit block_products_kit_type_, an_attention_kit block_attention_kit_type_,
+          a_host_elementwise_kit elementwise_kit_type_, template <typename> class atomic_ref_template_>
+    requires std::same_as<typename products_kit_type_::scalar_t, nk_bf16_t> &&
+             std::same_as<typename attention_kit_type_::scalar_t, nk_bf16_t> &&
+             std::same_as<typename block_products_kit_type_::scalar_t, typename block_attention_kit_type_::scalar_t>
 struct ram_tower {
+
+    /** The steps one call runs on the threads of a @p pool_type_ . */
+    template <typename pool_type_>
+    using steps = ram_steps<products_kit_type_, attention_kit_type_, block_products_kit_type_,
+                            block_attention_kit_type_, elementwise_kit_type_, atomic_ref_template_, pool_type_>;
 
     /**
      *  @brief Pack every weight of @p checkpoint into NumKong's aligned heap, the block products in
@@ -247,13 +256,11 @@ struct ram_tower {
     [[nodiscard]] expected_t encode(multimodal_batch_view_t batch, outputs_t outputs, bytes_span_t scratch,
                                     pool_type_& pool) const noexcept {
         scratch_cursor_t cursor {scratch};
-        ram_steps<products_kit_type_, attention_kit_type_, block_products_kit_type_, block_attention_kit_type_,
-                  elementwise_kit_type_, atomic_ref_template_, pool_type_>
-            steps {pool, reserve_entries(cursor, weights_.geometry, pool.threads_count())};
+        steps<pool_type_> pooled {pool, reserve_entries(cursor, weights_.geometry, pool.threads_count())};
         if (scratch.size() < cursor.used)
             return expected_t::fail(util::status_code_t::out_of_memory_k,
                                     "the scratch holds {} bytes, the entries need {}", scratch.size(), cursor.used);
-        return encode_steps(steps, weights_, batch, outputs, scratch.subspan(cursor.used));
+        return encode_steps(pooled, weights_, batch, outputs, scratch.subspan(cursor.used));
     }
 
     [[nodiscard]] tower_weights_t const& weights() const noexcept { return weights_; }

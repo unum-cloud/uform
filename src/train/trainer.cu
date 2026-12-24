@@ -60,7 +60,7 @@ namespace ut = unum::uform::train;
  *  @p capabilities_ , each its ladder's pick: the training-only ones only where that kit carries
  *  them, and the fused ones only where it does and the products bundle keeps the precision, which
  *  it always does for BFloat16. */
-template <typename precision_, nk_capability_t capabilities_>
+template <ue::a_block_precision precision_, nk_capability_t capabilities_>
 static ut::precision_numerics<precision_> precision_numerics_of() noexcept {
     using scalar_t = typename precision_::scalar_t;
     using products_kit_t = typename ue::vram_products_ladder<scalar_t, capabilities_>::kit_t;
@@ -107,7 +107,7 @@ static ut::gpu_numerics_t gpu_numerics_of() noexcept {
     numerics.rmscast_bf16 = elementwise_kit_t::rmscast_bf16;
     numerics.swiglu_f32 = elementwise_kit_t::swiglu_f32;
     numerics.swiglu_bf16 = elementwise_kit_t::swiglu_bf16;
-    ut::block_precisions_t::for_each([&]<typename precision_>() noexcept {
+    ut::block_precisions_t::for_each([&]<ue::a_block_precision precision_>() noexcept {
         numerics.of<precision_>() = precision_numerics_of<precision_, capabilities_k>();
     });
     return numerics;

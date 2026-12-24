@@ -409,8 +409,8 @@ static util::expected_t project_media_weight_grads(
 
     auto weight_gradient = [&](util::bf16r2_view_t patches, util::bf16r2_span_t projection_grad) noexcept {
         return ut::weight_gradient_bf16(entry_grad, patches, projection_grad, scratch.transposed_grad.span(),
-                                          scratch.packed_input.span(), scratch.weight_grad_products.span(),
-                                          scratch.product_workspace.span(), numerics, stream);
+                                        scratch.packed_input.span(), scratch.weight_grad_products.span(),
+                                        scratch.product_workspace.span(), numerics, stream);
     };
     // One pixel modality's weight grad: re-stage its cells, then fold the whole entry
     // gradient against them.
@@ -927,7 +927,7 @@ util::expected<tower_token_head_t> tower_token_head_t::make(util::gpu_arena_t& a
     if (!allocate_pack_status) return result_t::fail(std::move(allocate_pack_status));
     head.packed_projection_ = std::move(pack);
     auto [pack_transposed, allocate_pack_transposed_status] = ut::allocate_pack_bf16(hidden, width, head.numerics_,
-                                                                                       arena);
+                                                                                     arena);
     if (!allocate_pack_transposed_status) return result_t::fail(std::move(allocate_pack_transposed_status));
     head.packed_projection_transposed_ = std::move(pack_transposed);
     return result_t {std::move(head)};
@@ -948,7 +948,7 @@ util::expected_t tower_token_head_t::forward(util::bf16r2_view_t states, multimo
                                      norm_scale_.view(), normalized_.span(), inverse_rms_.span(), epsilon_);
     if (staged)
         staged = ut::multiply_bf16(normalized_.view(), packed_projection_.view(), projected_.span(),
-                                     util::b8r1_span_t {}, numerics_, stream);
+                                   util::b8r1_span_t {}, numerics_, stream);
     if (staged)
         staged = util::launch_kernel(&tower_token_normalize_kernel_, row_grid, block_shape, stream, projected_.view(),
                                      inverse_norms_.span(), vectors_.span(), epsilon_);
@@ -973,12 +973,12 @@ util::expected_t tower_token_head_t::backward(util::bf16r2_view_t vectors_grad, 
                                                   projected_grad_.span());
     if (staged)
         staged = ut::weight_gradient_bf16(projected_grad_.view(), normalized_.view(), projection_grad_.span(),
-                                            scratch.transposed_grad.span(), scratch.packed_input.span(),
-                                            scratch.weight_grad_products.span(), scratch.product_workspace.span(),
-                                            numerics_, stream);
+                                          scratch.transposed_grad.span(), scratch.packed_input.span(),
+                                          scratch.weight_grad_products.span(), scratch.product_workspace.span(),
+                                          numerics_, stream);
     if (staged)
         staged = ut::multiply_bf16(projected_grad_.view(), packed_projection_transposed_.view(), products,
-                                     scratch.product_workspace.span(), numerics_, stream);
+                                   scratch.product_workspace.span(), numerics_, stream);
     // The normalized stash is dead once the projection's weight gradient read it, so it holds the
     // narrowed data gradient into the norm's backward.
     if (staged)
@@ -1015,7 +1015,7 @@ util::expected_t tower_token_head_t::fill(st::basic_vector<util::differentiable_
 
 util::expected_t tower_token_head_t::pack_weights(util::executor_stream_t& stream) noexcept {
     return ut::pack_weight_bf16(projection_.view(), packed_projection_.span(), packed_projection_transposed_.span(),
-                                  numerics_, stream);
+                                numerics_, stream);
 }
 
 util::expected<tower_token_head_t> tower_token_head_t::snapshot(util::gpu_arena_t& arena,
@@ -1028,8 +1028,7 @@ util::expected<tower_token_head_t> tower_token_head_t::snapshot(util::gpu_arena_
     if (copied)
         copied = util::copy_device_to_device(projection_.view().flatten<1>(), copy.projection_.span().flatten<1>(),
                                              stream);
-    if (copied)
-        copied = ut::pack_bf16(copy.projection_.view(), copy.packed_projection_.span(), copy.numerics_, stream);
+    if (copied) copied = ut::pack_bf16(copy.projection_.view(), copy.packed_projection_.span(), copy.numerics_, stream);
     if (!copied) return result_t::fail(std::move(copied));
     return result_t {std::move(copy)};
 }
@@ -1241,13 +1240,13 @@ util::expected_t encoder_tower_bf16_t::backward(util::bf16r2_view_t vertices_gra
         auto weight_gradient = [&](util::bf16r2_view_t product_grad, util::bf16r2_view_t product_input,
                                    util::bf16r2_span_t weight_grad) noexcept {
             return ut::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
-                                              scratch.packed_input.span(), scratch.weight_grad_products.span(),
-                                              scratch.product_workspace.span(), numerics_, stream);
+                                            scratch.packed_input.span(), scratch.weight_grad_products.span(),
+                                            scratch.product_workspace.span(), numerics_, stream);
         };
         auto data_gradient = [&](util::bf16r2_view_t product_grad,
                                  util::b8r1_tensor_arena_t const& packed_transposed) noexcept {
             util::expected_t multiplied = ut::multiply_bf16(product_grad, packed_transposed.view(), head_products,
-                                                              scratch.product_workspace.span(), numerics_, stream);
+                                                            scratch.product_workspace.span(), numerics_, stream);
             if (multiplied)
                 multiplied = util::numkong_result(numerics_.cast(head_products.data(), nk_f32_k, segment_grad_a_.data(),
                                                                  nk_bf16_k, head_cells, util::numkong_stream(stream)),
@@ -1389,10 +1388,10 @@ util::expected_t encoder_tower_bf16_t::pack_weights(util::executor_stream_t& str
     for (transformer_block_bf16_t& layer : blocks_)
         if (util::expected_t packed = layer.pack_weights(stream); !packed) return packed;
     util::expected_t packed = ut::pack_weight_bf16(head_fc1_.view(), packed_head_fc1_.span(),
-                                                     packed_head_fc1_transposed_.span(), numerics_, stream);
+                                                   packed_head_fc1_transposed_.span(), numerics_, stream);
     if (packed)
         packed = ut::pack_weight_bf16(head_fc2_.view(), packed_head_fc2_.span(), packed_head_fc2_transposed_.span(),
-                                        numerics_, stream);
+                                      numerics_, stream);
     util::bf16r2_tensor_arena_t const* const projections[] = {&image_projection_, &video_projection_,
                                                               &audio_projection_};
     util::b8r1_tensor_arena_t* const packs[] = {&packed_image_projection_, &packed_video_projection_,
@@ -1563,7 +1562,7 @@ util::expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(util
         if (!snapshot_snapshot_status) return util::expected_t::fail(std::move(snapshot_snapshot_status));
         copy = std::move(snapshot);
         auto [pack, allocate_status] = ut::allocate_pack_bf16(weight.extent(0), weight.extent(1), twin.numerics_,
-                                                                arena);
+                                                              arena);
         if (!allocate_status) return util::expected_t::fail(std::move(allocate_status));
         packed = std::move(pack);
         return ut::pack_bf16(copy.view(), packed.span(), twin.numerics_, stream);

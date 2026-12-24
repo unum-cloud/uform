@@ -854,24 +854,7 @@ UFORM_EXPORT uform_status_t uform_cpu_class_from_name(uform_bytes_view_t name, u
     return read_name<uform_cpu_class_t>(name, cpu_classes_k, uform_cpu_class_name, cpu_class);
 }
 
-UFORM_EXPORT char const* uform_gpu_class_name(uform_gpu_class_t gpu_class) {
-    switch (util::stored_enum_value(gpu_class)) {
-    case uform_gpu_class_unknown_k: return "unknown";
-    case uform_gpu_class_nvidia_ampere_k: return "nvidia-ampere";
-    case uform_gpu_class_nvidia_ada_k: return "nvidia-ada";
-    case uform_gpu_class_nvidia_hopper_k: return "nvidia-hopper";
-    case uform_gpu_class_nvidia_blackwell_k: return "nvidia-blackwell";
-    case uform_gpu_class_nvidia_blackwellrtx_k: return "nvidia-blackwellrtx";
-    case uform_gpu_class_nvidia_rubin_k: return "nvidia-rubin";
-    case uform_gpu_class_amd_cdna3_k: return "amd-cdna3";
-    case uform_gpu_class_amd_cdna4_k: return "amd-cdna4";
-    case uform_gpu_class_amd_cdna5_k: return "amd-cdna5";
-    case uform_gpu_class_apple_metal7_k: return "apple-metal7";
-    case uform_gpu_class_apple_metal9_k: return "apple-metal9";
-    case uform_gpu_class_apple_metal10_k: return "apple-metal10";
-    }
-    return "unrecognized";
-}
+UFORM_EXPORT char const* uform_gpu_class_name(uform_gpu_class_t gpu_class) { return gpu_class_name(gpu_class); }
 
 UFORM_EXPORT uform_status_t uform_gpu_class_from_name(uform_bytes_view_t name, uform_gpu_class_t* gpu_class) {
     if (gpu_class && named(name, uform_gpu_class_name(uform_gpu_class_unknown_k)))

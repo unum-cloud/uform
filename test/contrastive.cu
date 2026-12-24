@@ -1450,8 +1450,7 @@ static case_result_t test_pool_parity() {
     // rows under per-token scales, the E4M3 sums exact, so each output sits one rounding off its
     // oracle. Tokens 0 and 1 carry heads whose squares leave Float32 either way under a zero
     // epsilon, the tokens end inside a row tile, and the temporal positions pass 1024.
-    ut::precision_numerics<ue::e4m3_block_precision_t> const& e4m3_kernels =
-        numerics.of<ue::e4m3_block_precision_t>();
+    ut::precision_numerics<ue::e4m3_block_precision_t> const& e4m3_kernels = numerics.of<ue::e4m3_block_precision_t>();
     if (!e4m3_kernels.swiglu_product || !e4m3_kernels.residual_product || !e4m3_kernels.qk_norm_rope_product) return {};
     constexpr std::size_t fused_tokens_k = 192, ffn_k = 2 * hidden_k, qkv_columns_k = 3 * hidden_k;
     constexpr util::u32_t first_position_k = 1024;

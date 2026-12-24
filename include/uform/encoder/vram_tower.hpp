@@ -16,13 +16,14 @@
 
 #include <span> // `std::span` — the scratch a call writes, owned by its caller
 
-#include "uform/encoder/tower.hpp" // `tower_weights_t`, `pack_weights`, `encode_steps`
+#include "uform/encoder/tower.hpp"     // `tower_weights_t`, `pack_weights`, `encode_steps`
+#include "uform/encoder/vram_kits.hpp" // `an_entries_kit`
 
 namespace unum::uform::encoder {
 
 /** Places a tower's arrays in one device's memory, copying on its stream through the
  *  vendor's entries kit. */
-template <typename entries_kit_type_>
+template <an_entries_kit entries_kit_type_>
 struct vram_placer {
     using stream_t = typename entries_kit_type_::stream_t;
 
@@ -49,11 +50,12 @@ struct vram_placer {
 
 /** The steps of @c encode_steps over one device's memory, each queued once on its stream through
  *  the kits a GPU class picked and its vendor's entries kit. */
-template <typename products_kit_type_, typename attention_kit_type_, typename block_products_kit_type_,
-          typename block_attention_kit_type_, typename elementwise_kit_type_, typename entries_kit_type_>
-    requires an_encoder_kit_pair<products_kit_type_, attention_kit_type_> &&
-             std::same_as<typename products_kit_type_::scalar_t, nk_bf16_t> &&
-             an_encoder_kit_pair<block_products_kit_type_, block_attention_kit_type_>
+template <a_products_kit products_kit_type_, an_attention_kit attention_kit_type_,
+          a_products_kit block_products_kit_type_, an_attention_kit block_attention_kit_type_,
+          an_elementwise_kit elementwise_kit_type_, an_entries_kit entries_kit_type_>
+    requires std::same_as<typename products_kit_type_::scalar_t, nk_bf16_t> &&
+             std::same_as<typename attention_kit_type_::scalar_t, nk_bf16_t> &&
+             std::same_as<typename block_products_kit_type_::scalar_t, typename block_attention_kit_type_::scalar_t>
 struct vram_steps {
     using products_kit_t = products_kit_type_;
     using attention_kit_t = attention_kit_type_;
@@ -140,9 +142,13 @@ struct vram_steps {
  *  attention kits it is handed, its blocks on the block precision's, its element-wise steps on
  *  @p elementwise_kit_type_ , its own steps from its vendor's entries kit, and its load's host
  *  staging through @p staging_kit_type_ , the element-wise kit of its unit's CPU class. */
-template <typename products_kit_type_, typename attention_kit_type_, typename block_products_kit_type_,
-          typename block_attention_kit_type_, typename elementwise_kit_type_, typename entries_kit_type_,
-          typename staging_kit_type_>
+template <a_products_kit products_kit_type_, an_attention_kit attention_kit_type_,
+          a_products_kit block_products_kit_type_, an_attention_kit block_attention_kit_type_,
+          an_elementwise_kit elementwise_kit_type_, an_entries_kit entries_kit_type_,
+          a_host_elementwise_kit staging_kit_type_>
+    requires std::same_as<typename products_kit_type_::scalar_t, nk_bf16_t> &&
+             std::same_as<typename attention_kit_type_::scalar_t, nk_bf16_t> &&
+             std::same_as<typename block_products_kit_type_::scalar_t, typename block_attention_kit_type_::scalar_t>
 struct vram_tower {
     using steps_t = vram_steps<products_kit_type_, attention_kit_type_, block_products_kit_type_,
                                block_attention_kit_type_, elementwise_kit_type_, entries_kit_type_>;

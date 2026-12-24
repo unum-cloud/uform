@@ -12,7 +12,6 @@
 #pragma once
 
 #include <span>        // `std::span` — the scratch a call writes, owned by its caller
-#include <type_traits> // `std::conditional_t`
 #include <utility>     // `std::move`
 
 #include "uform/encoder/vram_kits.hpp" // `vram_nvidia_entries_kit_t`, `vram_amd_entries_kit_t`, `vram_apple_entries_kit_t`
@@ -48,7 +47,7 @@ struct encoder_verbs {
 };
 
 /** The variants one class unit compiles. A precision left out of the build or shared with the
- *  parent answers null. A host class missing a kit refuses the precision with its own note. */
+ *  parent answers null. A class missing a kit refuses the precision with its own note. */
 template <vendored_residency_t residency_, auto class_>
 struct encoder_class_tables {
     static util::expected<encoder_verbs<residency_> const*> find(uform_scalar_t quantization) noexcept;
@@ -64,13 +63,25 @@ constexpr nk_capability_t vendor_of(vendored_residency_t residency) noexcept {
 }
 
 /** The entries kit of a device residency's vendor: the steps and copies every class of the vendor
- *  shares, defined only in a build compiling the vendor, so a caller first asks
- *  @ref gpu_vendor_compiled . */
+ *  shares, declared in every build and defined only in one compiling the vendor, so a caller first
+ *  asks @ref gpu_vendor_compiled . */
 template <vendored_residency_t residency_>
-using entries_kit_of =
-    std::conditional_t<residency_ == vendored_residency_t::vram_amd_k, encoder::vram_amd_entries_kit_t,
-                       std::conditional_t<residency_ == vendored_residency_t::vram_apple_k,
-                                          encoder::vram_apple_entries_kit_t, encoder::vram_nvidia_entries_kit_t>>;
+struct vendored_entries;
+template <>
+struct vendored_entries<vendored_residency_t::vram_nvidia_k> {
+    using type = encoder::vram_nvidia_entries_kit_t;
+};
+template <>
+struct vendored_entries<vendored_residency_t::vram_amd_k> {
+    using type = encoder::vram_amd_entries_kit_t;
+};
+template <>
+struct vendored_entries<vendored_residency_t::vram_apple_k> {
+    using type = encoder::vram_apple_entries_kit_t;
+};
+
+template <vendored_residency_t residency_>
+using entries_kit_of = typename vendored_entries<residency_>::type;
 
 /** The vendor executor whose streams the device verbs of @p residency_ queue on. */
 template <vendored_residency_t residency_>

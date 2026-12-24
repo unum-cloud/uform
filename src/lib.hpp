@@ -161,7 +161,7 @@ inline constexpr uform_scalar_t scalars_k[] {
 };
 
 /** The quantization a load names to run its blocks in @p precision_ . */
-template <typename precision_>
+template <encoder::a_block_precision precision_>
 inline constexpr uform_scalar_t quantization_of = uform_scalar_unknown_k;
 template <>
 inline constexpr uform_scalar_t quantization_of<encoder::bf16_block_precision_t> = uform_scalar_bf16_k;
@@ -213,6 +213,26 @@ constexpr char const* cpu_class_name(uform_cpu_class_t cpu_class) noexcept {
     case uform_cpu_class_wasm32_v128_k: return "wasm32-v128";
     case uform_cpu_class_wasm64_extended_k: return "wasm64-extended";
     case uform_cpu_class_monoversioned_k: return "monoversioned";
+    }
+    return "unrecognized";
+}
+
+/** The spelling @c uform_gpu_class_name answers for @p gpu_class , like @c nvidia-ampere . */
+constexpr char const* gpu_class_name(uform_gpu_class_t gpu_class) noexcept {
+    switch (util::stored_enum_value(gpu_class)) {
+    case uform_gpu_class_unknown_k: return "unknown";
+    case uform_gpu_class_nvidia_ampere_k: return "nvidia-ampere";
+    case uform_gpu_class_nvidia_ada_k: return "nvidia-ada";
+    case uform_gpu_class_nvidia_hopper_k: return "nvidia-hopper";
+    case uform_gpu_class_nvidia_blackwell_k: return "nvidia-blackwell";
+    case uform_gpu_class_nvidia_blackwellrtx_k: return "nvidia-blackwellrtx";
+    case uform_gpu_class_nvidia_rubin_k: return "nvidia-rubin";
+    case uform_gpu_class_amd_cdna3_k: return "amd-cdna3";
+    case uform_gpu_class_amd_cdna4_k: return "amd-cdna4";
+    case uform_gpu_class_amd_cdna5_k: return "amd-cdna5";
+    case uform_gpu_class_apple_metal7_k: return "apple-metal7";
+    case uform_gpu_class_apple_metal9_k: return "apple-metal9";
+    case uform_gpu_class_apple_metal10_k: return "apple-metal10";
     }
     return "unrecognized";
 }
@@ -1127,7 +1147,7 @@ inline std::span<gpu_class_mask_t const> gpu_classes_loaded() noexcept {
 }
 
 /** The position in @ref gpu_devices of the device @p stream of an @p executor_type_ queues on. */
-template <typename executor_type_>
+template <util::a_gpu_executor executor_type_>
 [[nodiscard]] util::i32_t listed_ordinal_of(typename executor_type_::stream_t const& stream) noexcept {
     return listed_ordinal(executor_type_::vendor_k, stream.ordinal);
 }

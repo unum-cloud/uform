@@ -63,6 +63,22 @@ using namespace unum::uform;
 using namespace unum::uform::encoder;
 using namespace unum::uform::test;
 
+static_assert(a_products_kit<bf16_serial_products_kit_t> && an_attention_kit<bf16_serial_attention_kit_t> &&
+                  a_host_elementwise_kit<serial_elementwise_kit_t>,
+              "Every serial kit fills its role, so the serial class's tower compiles in every build");
+static_assert(!an_attention_kit<bf16_serial_products_kit_t> && !a_products_kit<bf16_serial_attention_kit_t> &&
+                  !a_products_kit<serial_elementwise_kit_t>,
+              "No kit passes for another role, so swapped kits fail where they are passed");
+static_assert(an_entries_kit<vram_nvidia_entries_kit_t> && an_entries_kit<vram_amd_entries_kit_t> &&
+                  an_entries_kit<vram_apple_entries_kit_t>,
+              "Every vendor's entries kit is declared in every build, so each residency names its own");
+static_assert(!a_products_kit<uncompiled_kit_t> && !an_attention_kit<uncompiled_kit_t> &&
+                  !an_elementwise_kit<uncompiled_kit_t> && !an_entries_kit<uncompiled_kit_t>,
+              "A rung the build left out fills no role, so no tower takes it");
+static_assert(a_block_precision<bf16_block_precision_t> && a_block_precision<e4m3_block_precision_t> &&
+                  !a_block_precision<nk_bf16_t> && !a_block_precision<uncompiled_kit_t>,
+              "Only a precision naming its scalar and residual types runs a block");
+
 static char const* const texts_k[] = {"Hello, world!", "UForm encodes bytes.", "a"};
 static constexpr std::size_t items_k = 3;
 
@@ -566,8 +582,7 @@ static case_result_t test_checkup(char const* path, char const* expected_cpu_cla
         uform_arena_free(host.arena);
         uform_model_free(host.model);
     }
-    if (expected_cpu_class)
-        expect_true(matched, "CPU class: expected {}, got {}", expected_cpu_class, picked);
+    if (expected_cpu_class) expect_true(matched, "CPU class: expected {}, got {}", expected_cpu_class, picked);
     return checked || expected_cpu_class ? case_result_t {} : case_result_t::skipped(refused ? refused : left_out_k);
 }
 

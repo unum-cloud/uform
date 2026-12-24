@@ -27,7 +27,7 @@
 #pragma once
 
 #include <span>        // `std::span` — the angles a tower copies
-#include <type_traits> // `std::type_identity`, `std::is_same_v` — the precision records
+#include <type_traits> // `std::conditional_t`, `std::type_identity`, `std::is_same_v`
 
 #include <numkong/capabilities.h> // `nk_capability_t`, `nk_stream_t`
 #include <numkong/types.h>        // `nk_bf16_t`, `nk_e4m3_t`
@@ -128,6 +128,72 @@ inline constexpr unsigned entries_block_threads_k = 256;
  *  cap at @c kernel_grid_cap_k instead. */
 inline constexpr std::size_t entries_grid_blocks_max_k = 1024;
 
+/** The rung a build leaves out, and the pick of a ladder whose hardware mask holds none of its
+ *  rungs: no capability, so @ref highest_kit passes over it and no tower runs it. */
+struct uncompiled_kit_t {
+    static constexpr nk_capability_t capability_k = 0;
+};
+
+/** The first of @p kits_ whose every capability bit @p caps_ holds and whose kernels this build
+ *  compiled, else @p floor_ . Reading order is the priority order. */
+template <nk_capability_t caps_, typename floor_, typename... kits_>
+struct highest_kit {
+    using type = floor_;
+};
+
+template <nk_capability_t caps_, typename floor_, typename head_, typename... tail_>
+struct highest_kit<caps_, floor_, head_, tail_...> {
+    using type = std::conditional_t<head_::capability_k != 0 && (caps_ & head_::capability_k) == head_::capability_k,
+                                    head_, typename highest_kit<caps_, floor_, tail_...>::type>;
+};
+
+/** The floor of a products or attention ladder: @p serial_kit_ on the serial class's mask alone,
+ *  so no hardware class runs a @c _serial kernel in place of a missing rung. */
+template <nk_capability_t caps_, typename serial_kit_>
+using serial_floor = std::conditional_t<caps_ == nk_cap_serial_k, serial_kit_, uncompiled_kit_t>;
+
+/** A kit of packed products: NumKong's pack size, pack and multiply for one scalar. */
+template <typename kit_type_>
+concept a_products_kit = requires {
+    typename kit_type_::scalar_t;
+    kit_type_::pack_size;
+    kit_type_::pack;
+    kit_type_::multiply;
+};
+
+/** A kit of packed attention: NumKong's pack size, pack and attend for one scalar. */
+template <typename kit_type_>
+concept an_attention_kit = requires {
+    typename kit_type_::scalar_t;
+    kit_type_::pack_size;
+    kit_type_::pack;
+    kit_type_::attend;
+};
+
+/** The element-wise kernels a device tower's steps call. */
+template <typename kit_type_>
+concept an_elementwise_kit = requires {
+    kit_type_::cast;
+    kit_type_::sum_f32;
+    kit_type_::rmscast_bf16;
+    kit_type_::rmsnorm_bf16;
+    kit_type_::swiglu_f32;
+    kit_type_::swiglu_bf16;
+};
+
+/** The element-wise kernels a host tower's steps and a device load's staging call: the device set
+ *  plus the scaling, blending, reduction and trigonometry that device towers run inside their
+ *  entries kits instead. */
+template <typename kit_type_>
+concept a_host_elementwise_kit = an_elementwise_kit<kit_type_> && requires {
+    kit_type_::scale_f32;
+    kit_type_::blend_f32;
+    kit_type_::fma_f32;
+    kit_type_::reduce_f32;
+    kit_type_::sine_f32;
+    kit_type_::cosine_f32;
+};
+
 /** Rows of @p scalar_ values beside the per-row @c scales they were quantized with, which stay
  *  empty where the rows carry their own range, as BFloat16 ones do. */
 template <typename scalar_>
@@ -151,9 +217,17 @@ struct block_precision {
     using residual_t = residual_;
 };
 
+/** A block precision: the scalar its products and attention multiply and the residual its stream
+ *  keeps between blocks. */
+template <typename precision_type_>
+concept a_block_precision = requires {
+    typename precision_type_::scalar_t;
+    typename precision_type_::residual_t;
+};
+
 /** One @p record_ per precision of @p precisions_ , in their order, each read through @c of by its
  *  precision, and @c for_each visiting the precisions in that order. */
-template <template <typename> typename record_, typename... precisions_>
+template <template <a_block_precision> typename record_, a_block_precision... precisions_>
 struct precision_records {
     template <typename visitor_type_>
     static constexpr void for_each(visitor_type_&& visitor) noexcept {
@@ -161,7 +235,7 @@ struct precision_records {
     }
 };
 
-template <template <typename> typename record_, typename precision_, typename... rest_>
+template <template <a_block_precision> typename record_, a_block_precision precision_, a_block_precision... rest_>
 struct precision_records<record_, precision_, rest_...> {
     record_<precision_> first {};
     [[no_unique_address]] precision_records<record_, rest_...> rest {};
@@ -172,13 +246,13 @@ struct precision_records<record_, precision_, rest_...> {
         precision_records<record_, rest_...>::for_each(visitor);
     }
 
-    template <typename wanted_>
+    template <a_block_precision wanted_>
     [[nodiscard]] constexpr record_<wanted_>& of() noexcept {
         if constexpr (std::is_same_v<wanted_, precision_>) return first;
         else return rest.template of<wanted_>();
     }
 
-    template <typename wanted_>
+    template <a_block_precision wanted_>
     [[nodiscard]] constexpr record_<wanted_> const& of() const noexcept {
         if constexpr (std::is_same_v<wanted_, precision_>) return first;
         else return rest.template of<wanted_>();
@@ -193,7 +267,7 @@ using e4m3_block_precision_t = block_precision<nk_e4m3_t, nk_bf16_t>;
 
 /** Every block precision, one @p record_ each, in the order every dispatch folds over them; the
  *  default record holds nothing, for a fold over the precisions alone. */
-template <template <typename> typename record_ = std::type_identity>
+template <template <a_block_precision> typename record_ = std::type_identity>
 using block_precisions = precision_records<record_, bf16_block_precision_t, e4m3_block_precision_t>;
 
 } // namespace unum::uform::encoder

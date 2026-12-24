@@ -51,15 +51,20 @@ using util::bytes_span_t;
 using util::expected_t;
 using util::u8_t;
 
-template <typename products_, typename attention_>
-concept an_encoder_kit_pair = std::same_as<typename products_::scalar_t, typename attention_::scalar_t> && requires {
-    products_::pack_size;
-    products_::pack;
-    products_::multiply;
-    attention_::pack_size;
-    attention_::pack;
-    attention_::attend;
-};
+/** The steps @ref encode_steps runs a tower through, on a host or a device. */
+template <typename steps_type_>
+concept a_tower_steps =
+    requires {
+        typename steps_type_::products_kit_t;
+        typename steps_type_::attention_kit_t;
+        typename steps_type_::block_products_kit_t;
+        typename steps_type_::block_attention_kit_t;
+        typename steps_type_::elementwise_kit_t;
+    } && a_products_kit<typename steps_type_::products_kit_t> &&
+    an_attention_kit<typename steps_type_::attention_kit_t> &&
+    a_products_kit<typename steps_type_::block_products_kit_t> &&
+    an_attention_kit<typename steps_type_::block_attention_kit_t> &&
+    an_elementwise_kit<typename steps_type_::elementwise_kit_t>;
 
 /** Rows of any scalar NumKong casts, as the bytes they span, @b [rows,row_bytes] , each row packed
  *  with @c dtype values. */
@@ -297,7 +302,7 @@ struct activations_t {
 
 /** The K/V pack bytes the widest of the block attention, through @p block_attention_kit_type_ ,
  *  and the pool, through @p attention_kit_type_ , needs. */
-template <typename attention_kit_type_, typename block_attention_kit_type_>
+template <an_attention_kit attention_kit_type_, an_attention_kit block_attention_kit_type_>
 [[nodiscard]] static expected<std::size_t> keys_values_bytes(geometry_t const& geometry, std::size_t tokens,
                                                              std::size_t segments) noexcept {
     nk_size_t block_bytes = 0, pool_bytes = 0;
@@ -314,7 +319,7 @@ template <typename attention_kit_type_, typename block_attention_kit_type_>
 }
 
 /** The scratch bytes one call over @p tokens live tokens in @p segments items needs. */
-template <typename attention_kit_type_, typename block_attention_kit_type_>
+template <an_attention_kit attention_kit_type_, an_attention_kit block_attention_kit_type_>
 [[nodiscard]] static expected<std::size_t> scratch_bytes_of(tower_weights_t const& weights, std::size_t tokens,
                                                             std::size_t segments) noexcept {
     auto [keys_values, status] = keys_values_bytes<attention_kit_type_, block_attention_kit_type_>(weights.geometry,
@@ -349,7 +354,7 @@ template <typename attention_kit_type_, typename block_attention_kit_type_>
 
 /** Widen the checkpoint gain @p name of @p width scalars on the host through @p staging_kit_type_
  *  and place it into @p gain . */
-template <typename staging_kit_type_, typename placer_type_>
+template <a_host_elementwise_kit staging_kit_type_, typename placer_type_>
 [[nodiscard]] static expected_t widen_gain(util::checkpoint_to_load_t const& checkpoint, sz::string_view_t name,
                                            std::size_t width, placer_type_ const& placer,
                                            placed_array<f32_t>& gain) noexcept {
@@ -367,7 +372,7 @@ template <typename staging_kit_type_, typename placer_type_>
 /** Pack @p weight into @p packed in the scalar of @p products_kit_type_ — E4M3 first divides by its
  *  own @c max_abs/240 descale on the host, through @p staging_kit_type_ . The operand is placed
  *  beside the pack first, as a device pack reads device memory. */
-template <typename products_kit_type_, typename staging_kit_type_, typename placer_type_>
+template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_type_, typename placer_type_>
 [[nodiscard]] static expected_t pack_product(bf16r2_view_t weight, placer_type_ const& placer,
                                              packed_weight_t& packed) noexcept {
     using scalar_t = typename products_kit_type_::scalar_t;
@@ -404,7 +409,7 @@ template <typename products_kit_type_, typename staging_kit_type_, typename plac
 }
 
 /** Look up @p name as @b [rows,columns] and pack it. */
-template <typename products_kit_type_, typename staging_kit_type_, typename placer_type_>
+template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_type_, typename placer_type_>
 [[nodiscard]] static expected_t load_product(util::checkpoint_to_load_t const& checkpoint, sz::string_view_t name,
                                              std::size_t rows, std::size_t columns, placer_type_ const& placer,
                                              packed_weight_t& packed) noexcept {
@@ -422,8 +427,8 @@ template <typename products_kit_type_, typename staging_kit_type_, typename plac
  *  @par Statuses:
  *  - @c status_code_t::invalid_argument_k A tensor is missing or misshapen.
  */
-template <typename products_kit_type_, typename block_products_kit_type_, typename staging_kit_type_,
-          typename placer_type_>
+template <a_products_kit products_kit_type_, a_products_kit block_products_kit_type_,
+          a_host_elementwise_kit staging_kit_type_, typename placer_type_>
 [[nodiscard]] static expected<tower_weights_t> pack_weights(util::checkpoint_to_load_t const& checkpoint,
                                                             geometry_t const& geometry,
                                                             placer_type_ const& placer) noexcept {
@@ -549,7 +554,7 @@ template <typename products_kit_type_, typename block_products_kit_type_, typena
  *  @c zero , @c copy , @c fill_layout , @c fill_coords , @c gather_bytes , @c stage_patches ,
  *  @c stage_frames , @c mrope , @c quantize and @c rescale .
  */
-template <typename steps_type_>
+template <a_tower_steps steps_type_>
 [[nodiscard]] static expected_t encode_steps(steps_type_& steps, tower_weights_t const& weights,
                                              multimodal_batch_view_t batch, outputs_t outputs,
                                              bytes_span_t scratch) noexcept {

@@ -37,7 +37,7 @@
 #include "uform/utilities/infiniband_collectives.cuh" // `colocated_domain_t`, `infiniband_all_reduce`
 #include "uform/utilities/multimem_collectives.cuh"   // `multimem_domain_t`, `multimem_window_t`
 #include "uform/utilities/vram_nvidia_schedule.cuh"   // `differentiable_weights_t`
-#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
+#include "uform/train/numerics.cuh"                   // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;

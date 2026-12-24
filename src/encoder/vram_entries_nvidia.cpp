@@ -322,8 +322,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::load_products(products_t& products, s
     return product_functions_(products, stream, functions);
 }
 
-nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_bf16(products_t& products,
-                                                               ue::scaled_rows_view<nk_bf16_t> a,
+nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_bf16(products_t& products, ue::scaled_rows_view<nk_bf16_t> a,
                                                                ue::scaled_pack_view_t packed, bf16r2_span_t silu_up,
                                                                f32r2_span_t gate_up, stream_t& stream) noexcept {
     std::size_t const tokens = a.values.extent(0), features = silu_up.extent(1);
@@ -386,8 +385,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_backward_product_bf16(
                            packed.bytes, gate_up, gate_up_grad);
 }
 
-nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t& products,
-                                                               ue::scaled_rows_view<nk_e4m3_t> a,
+nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t& products, ue::scaled_rows_view<nk_e4m3_t> a,
                                                                ue::scaled_pack_view_t packed, bf16r2_span_t silu_up,
                                                                f32r2_span_t gate_up, stream_t& stream) noexcept {
     if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
@@ -404,9 +402,8 @@ nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t& produ
 
 nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_e4m3(products_t& products,
                                                                  ue::scaled_rows_view<nk_e4m3_t> a,
-                                                                 ue::scaled_pack_view_t packed,
-                                                                 bf16r2_view_t residual, bf16r2_span_t output,
-                                                                 stream_t& stream) noexcept {
+                                                                 ue::scaled_pack_view_t packed, bf16r2_view_t residual,
+                                                                 bf16r2_span_t output, stream_t& stream) noexcept {
     if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     std::size_t const tokens = a.values.extent(0), columns = output.extent(1);
     if (output.extent(0) != tokens || residual.extent(0) != tokens || residual.extent(1) != columns ||

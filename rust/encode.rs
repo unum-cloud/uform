@@ -1542,7 +1542,8 @@ mod tests {
         let mut texts_arena = Arena::new_in(&executor)?;
         let mut images_arena = Arena::new_in(&executor)?;
         let Some(model) = model() else {
-            return Ok(testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES"));
+            testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
+            return Ok(());
         };
 
         let captions = ["a cat on a mat", "a sunrise over the bay"];

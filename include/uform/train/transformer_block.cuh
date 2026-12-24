@@ -49,7 +49,7 @@
 #include "uform/encoder/tower_kernels.cuh" // the rotary and E4M3 scaling bodies, `e4m3_range_k`
 #include "uform/utilities/types.hpp"       // `expected`, `expected_t`, `status_t`, the integer aliases
 #include "uform/utilities/vram_device.hpp" // `kernel_tables` - the fused products' module
-#include "uform/train/numerics.cuh" // `gpu_numerics_t`, the NumKong products
+#include "uform/train/numerics.cuh"        // `gpu_numerics_t`, the NumKong products
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;

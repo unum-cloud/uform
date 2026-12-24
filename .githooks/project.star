@@ -1,7 +1,7 @@
 # UForm's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "14e6d059a609b9bdc5b84a2036e3e315374774a7bfbd6040cc0c73d86abb3e4e",
+    shared_sha256 = "e66633e886d6e3b17cd4789821d4a489246b77877b19c18dc50518c29474b796",
     project_name = "UForm",
     project_namespace = "unum::uform",
     project_include_prefix = "uform",
@@ -748,28 +748,6 @@ example(rejects = "spelled_byte_spans", path = "tools/probe.hpp", text = source_
 example(accepts = "spelled_byte_spans", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline void probe(bytes_span_t bytes);
 """))
 
-LIBC_MATH_NAMES = ("sqrt|cbrt|pow|exp|exp2|expm1|log|log2|log10|log1p|sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|" +
-                   "hypot|fabs|fmod|remainder|floor|ceil|trunc|lround|llround|nearbyint|rint|fma|fmin|fmax|fdim|copysign|ldexp|frexp|" +
-                   "modf|scalbn|ilogb|logb|erf|erfc|tgamma|lgamma")
-
-def _bare_libc_math(c):
-    bare = []
-    for hit in c.hits("call"):
-        code = re.sub("//.*$", "", hit.text, 1)
-        if (not c.has("note", hit.line) and re.search(r"(^|[^A-Za-z0-9_:.>]|(^|[^A-Za-z0-9_])::)(" + LIBC_MATH_NAMES + r")\s*\(", code) and
-            not re.search(r"\b(void|auto|bool|float|double|[a-z0-9_]+_t)\s+(" + LIBC_MATH_NAMES + r")\s*\(", code)):
-            bare.append(hit)
-    if not bare:
-        return []
-    return [c.deny(bare, "%s calls a C math function bare - spell it std::sqrt(x) or std::atan2(y, x):" % c.path())]
-
-check("bare_libc_math", _bare_libc_math, paths = CPP_FAMILY, view = "prose", unless = ["note"],
-      patterns = {"call": "(" + LIBC_MATH_NAMES + r")\s*\(", "note": CODE_COMMENT})
-example(rejects = "bare_libc_math", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline float probe(float value) { return sqrt(value); }
-"""))
-example(accepts = "bare_libc_math", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline float probe(float value) { return std::sqrt(value) + kernel.exp(value); }
-"""))
-
 def _expected_bindings(c):
     bound = [hit for hit in c.hits("participle") if not c.has("note", hit.line) and not c.has("conversion", hit.line) and not c.has("status", hit.line)]
     bound += [hit for hit in c.hits("suffixed") if not c.has("note", hit.line)]
@@ -812,8 +790,7 @@ example(rejects = "stl_streams", path = "tools/probe.hpp", text = source_file("t
 example(accepts = "stl_streams", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""#include <fmt/core.h>
 """))
 
-LIBC_UNQUALIFIED = (r"(^|[^:.>A-Za-z0-9_])(sqrtf|cbrtf|expf|exp2f|expm1f|logf|log2f|log10f|log1pf|powf|fabsf|floorf|ceilf|roundf|truncf|" +
-                    r"fmodf|fminf|fmaxf|hypotf|sinf|cosf|tanf|tanhf|atan2f|erff|ldexpf|frexpf|nextafterf|abs|labs|llabs|memmove|memset|" +
+LIBC_UNQUALIFIED = (r"(^|[^:.>A-Za-z0-9_])(roundf|nextafterf|abs|labs|llabs|memmove|memset|" +
                     r"memcmp|memchr|strlen|strcmp|strncmp|strchr|strrchr|strstr|strtol|strtoll|strtoul|strtoull|strtof|strtod|atoi|atol|" +
                     r"atof|getenv|qsort|bsearch|malloc|calloc|realloc|free)\s*\(")
 

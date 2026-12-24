@@ -517,7 +517,7 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
         std::size_t const weight_inputs = fixed ? weight_shapes[shape][1] : entry_inputs[shape - fixed_shapes];
         if (outputs == 0 || weight_inputs == 0) continue;
         auto [shape_bytes, measure_status] = ut::multiply_workspace_bytes_bf16(outputs, weight_inputs, deepest,
-                                                                                 numerics, stream);
+                                                                               numerics, stream);
         if (!measure_status) return result_t::fail(std::move(measure_status));
         workspace_bytes = fu::max_of(workspace_bytes, shape_bytes);
     }
@@ -631,7 +631,7 @@ util::expected<transformer_block_bf16_t> transformer_block_bf16_t::make(util::gp
         if (!allocate_pack_status)
             return util::expected<transformer_block_bf16_t>::fail(std::move(allocate_pack_status));
         auto [pack_transposed, allocate_pack_transposed_status] = ut::allocate_pack_bf16(inputs, outputs,
-                                                                                           block.numerics_, arena);
+                                                                                         block.numerics_, arena);
         if (!allocate_pack_transposed_status)
             return util::expected<transformer_block_bf16_t>::fail(std::move(allocate_pack_transposed_status));
         block.packed_weights_[product] = std::move(pack);
@@ -769,7 +769,7 @@ util::expected_t transformer_block_bf16_t::project_residual_(util::bf16r2_view_t
                 {.bytes = packed_weights_[product].view()}, residual, output, stream),
             "residual product");
     util::expected_t staged = ut::multiply_bf16(a, packed_weights_[product].view(), output,
-                                                  scratch_->product_workspace.span(), numerics_, stream);
+                                                scratch_->product_workspace.span(), numerics_, stream);
     if (staged)
         staged = util::numkong_result(
             numerics_.sum_f32(output.data(), residual.data(), output.extent(0) * output.extent(1), output.data(),
@@ -824,8 +824,8 @@ util::expected_t transformer_block_bf16_t::project_qkv_(rope_angles_view_t angle
     std::size_t const qkv_stride = 3 * hidden * sizeof(util::f32_t),
                       qkv_narrow_stride = 3 * hidden * sizeof(util::bf16_t);
     util::expected_t staged = ut::multiply_bf16(scratch_->normalized.view(), packed_weights_[product_qkv_k].view(),
-                                                  scratch_->qkv_products.span(), scratch_->product_workspace.span(),
-                                                  numerics_, stream);
+                                                scratch_->qkv_products.span(), scratch_->product_workspace.span(),
+                                                numerics_, stream);
     // `nk_cast` has no row stride, so narrowing V narrows whole rows; the QK-norm then overwrites
     // the Q|K slices.
     if (staged)
@@ -860,7 +860,7 @@ util::expected_t transformer_block_bf16_t::swiglu_backward_(util::bf16r2_view_t 
             "SwiGLU backward product");
     util::f32r2_span_t const silu_up_grad {scratch_->products.data(), tokens, ffn};
     util::expected_t staged = ut::multiply_bf16(output_grad, packed_weights_transposed_[product_down_k].view(),
-                                                  silu_up_grad, scratch_->product_workspace.span(), numerics_, stream);
+                                                silu_up_grad, scratch_->product_workspace.span(), numerics_, stream);
     if (staged)
         staged = util::launch_kernel(
             &transformer_swiglu_backward_kernel_, dim3 {static_cast<util::u32_t>(tokens), 1u, 1u},
@@ -935,8 +935,8 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     auto weight_gradient = [&](util::bf16r2_view_t product_grad, util::bf16r2_view_t product_input,
                                util::bf16r2_span_t weight_grad) noexcept {
         return ut::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
-                                          scratch.packed_input.span(), scratch.weight_grad_products.span(),
-                                          scratch.product_workspace.span(), numerics_, stream);
+                                        scratch.packed_input.span(), scratch.weight_grad_products.span(),
+                                        scratch.product_workspace.span(), numerics_, stream);
     };
 
     // MLP backward: the output gradient narrows into the A operand of both down-projection
@@ -949,8 +949,8 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     if (staged) staged = weight_gradient(output_grad_narrowed, scratch_->silu_up.view(), down_weight_grad_.span());
     if (staged) staged = swiglu_backward_(output_grad_narrowed, stream);
     if (staged)
-        staged = ut::multiply_bf16(gate_up_grad, packed_weights_transposed_[product_gate_up_k].view(),
-                                     hidden_products, scratch.product_workspace.span(), numerics_, stream);
+        staged = ut::multiply_bf16(gate_up_grad, packed_weights_transposed_[product_gate_up_k].view(), hidden_products,
+                                   scratch.product_workspace.span(), numerics_, stream);
     if (staged) staged = weight_gradient(gate_up_grad, scratch_->mlp_normalized.view(), gate_up_weight_grad_.span());
 
     // Post-attention norm backward: the residual-stream gradient adds the output gradient.
@@ -970,7 +970,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
                                       "residual gradient narrowing");
     if (staged)
         staged = ut::multiply_bf16(hidden_narrowed, packed_weights_transposed_[product_out_k].view(), hidden_products,
-                                     scratch.product_workspace.span(), numerics_, stream);
+                                   scratch.product_workspace.span(), numerics_, stream);
     if (staged) staged = weight_gradient(hidden_narrowed, scratch_->attn_output.view(), out_weight_grad_.span());
 
     // Attention backward into the zeroed Float32 dQ|dK|dV rows, narrowed into the packed gradient,
@@ -1005,7 +1005,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     // the residual-stream gradient.
     if (staged)
         staged = ut::multiply_bf16(scratch.packed_qkv.view(), packed_weights_transposed_[product_qkv_k].view(),
-                                     hidden_products, scratch.product_workspace.span(), numerics_, stream);
+                                   hidden_products, scratch.product_workspace.span(), numerics_, stream);
     if (staged)
         staged = weight_gradient(scratch.packed_qkv.view(), scratch_->normalized.view(), qkv_weight_grad_.span());
     if (staged)
@@ -1027,7 +1027,7 @@ util::expected_t transformer_block_bf16_t::pack_weights(util::executor_stream_t&
     for (std::size_t product = 0; product != 4; ++product) {
         util::bf16r2_view_t const weight = weights[product]->view();
         util::expected_t staged = ut::pack_transposed_bf16(weight, packed_weights_transposed_[product].span(),
-                                                             numerics_, stream);
+                                                           numerics_, stream);
         // Interleaved in the weight gradients' product scratch, which the backward alone reads.
         util::bf16r2_span_t const interleaved {
             nk::as_writable_values<util::bf16_t>(nk::as_writable_bytes(scratch_->weight_grad_products.span())).data(),
@@ -1039,7 +1039,7 @@ util::expected_t transformer_block_bf16_t::pack_weights(util::executor_stream_t&
                                          interleaved_rows[product]);
         if (staged)
             staged = ut::pack_bf16(interleaved_rows[product] ? util::bf16r2_view_t {interleaved} : weight,
-                                     packed_weights_[product].span(), numerics_, stream);
+                                   packed_weights_[product].span(), numerics_, stream);
         if (!staged) return staged;
     }
     return {};

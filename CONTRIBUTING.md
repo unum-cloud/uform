@@ -847,7 +847,7 @@ A VRAM executor runs every named device as the best class all of them load at or
 An engine here is a CPU or GPU class: a rung of a ladder that runs the encoder tower on kits picked for its instructions.
 [`src/README.md`](src/README.md) walks the dispatch end to end, and a new class touches the places every existing one does:
 
-1. Kits: where NumKong compiles kernels no existing kit calls, add a `<capability>_products_kit_t`, `_attention_kit_t` or `_elementwise_kit_t` to `include/uform/encoder/ram_kits.hpp`, or to `vram_kits.hpp` for a GPU, under `#if NUMKONG_TARGET_<CAPABILITY>` beside a twin whose `compiled_k` is false, and list it in its family's ladder in priority order.
+1. Kits: where NumKong compiles kernels no existing kit calls, add a `<capability>_products_kit_t`, `_attention_kit_t` or `_elementwise_kit_t` to `include/uform/encoder/ram_kits.hpp`, or to `vram_kits.hpp` for a GPU, under `#if NUMKONG_TARGET_<CAPABILITY>` with an `#else` that names it an alias of `uncompiled_kit_t`, and list it in its family's ladder in priority order.
 2. The C enum: give the class the next free value of the registry USearch, UStore, UCall and UForm share, after the highest any of them uses, in `uform_cpu_class_t` or `uform_gpu_class_t` in `c/uform/types.h`, under its family's comment, spell it in the name tables of `src/types.cpp` and `src_stub/types.cpp`, and list it in `cpu_classes_k` or `gpu_classes_k` in `src/lib.hpp`.
 3. The class: in `src/lib.hpp`, add its `cpu_class_t` or `gpu_class_t` enumerator, its row of `numkong_capabilities_of` as its parent's mask plus a delta, its `parent_class_of`, and its place newest first in `cpu_ladder_t`, `nvidia_ladder_t`, `amd_ladder_t` or `apple_ladder_t`.
 4. Its primitives: a CPU class adds its cases to `forkunion_capabilities_of` and `cpu_class_compiled`, and specializes `waiter_for_cpu_class` and `atomic_ref_for_cpu_class` when it pairs a ForkUnion primitive its parent lacks; a GPU class adds its case to `gpu_vendor_of`.
@@ -855,7 +855,7 @@ An engine here is a CPU or GPU class: a rung of a ladder that runs the encoder t
 6. The class unit: `src/encoder/ram_variants_<class>.cpp` instantiates `encoder_class_tables` for `vendored_residency_t::ram_k` and `host_class_tables` for the class, while `src/encoder/vram_variants_<vendor>_<class>.cpp` instantiates `encoder_class_tables` for its vendor's residency.
 
 A class whose kits match its parent's answers no table, so the ladder falls through to the parent, and a CPU row whose delta NumKong did not compile builds no unit at all.
-A new GPU vendor also adds an `vendored_residency_t`, an entries kit declared in `vram_kits.hpp` and defined in `src/encoder/vram_entries_<vendor>.cpp` beside the device-only bundle of its `vram_kernels_<vendor>` unit, and its arms of `vendor_of`, `entries_kit_of` and `visit_vram_residency`, so the C verbs never name it.
+A new GPU vendor also adds an `vendored_residency_t`, an entries kit declared in `vram_kits.hpp` and defined in `src/encoder/vram_entries_<vendor>.cpp` beside the device-only bundle of its `vram_kernels_<vendor>` unit, a specialization of `vendored_entries`, and its arms of `vendor_of` and `visit_vram_residency`, so the C verbs never name it.
 `uform_test_inference` encodes through every compiled CPU class, loaded through the C interface under a `cpu_class_ceiling` naming it, against the serial floor in both precisions, and through the newest class each device `UFORM_DEVICES` selects admits, so a new class is checked as soon as its unit compiles.
 
 ## Implementing a New Language Binding

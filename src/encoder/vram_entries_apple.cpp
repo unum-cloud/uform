@@ -1377,8 +1377,8 @@ static constexpr std::size_t elementwise_threads_k = 256;
 
 #if NUMKONG_TARGET_METAL
 
-nk_status_t ue::metal_elementwise_kit_t::cast( // vendor-boundary: NumKong's C signature, which declares no noexcept
-    void const* from, nk_dtype_t from_dtype, void* to, nk_dtype_t to_dtype, nk_size_t count, nk_stream_t stream) {
+nk_status_t ue::metal_elementwise_kit_t::cast(void const* from, nk_dtype_t from_dtype, void* to, nk_dtype_t to_dtype,
+                                              nk_size_t count, nk_stream_t stream) noexcept {
     // UForm's surfaces hold no block-scaled type, whose casts take NumKong's two-pass kernels
     if (nk_dtype_is_block_scaled(from_dtype) || nk_dtype_is_block_scaled(to_dtype)) return nk_device_code_mismatch_k;
     auto const alignment = [](nk_dtype_t dtype) noexcept {
@@ -1403,11 +1403,10 @@ nk_status_t ue::metal_elementwise_kit_t::cast( // vendor-boundary: NumKong's C s
     return call.submit({groups}, {elementwise_threads_k});
 }
 
-nk_status_t ue::metal_elementwise_kit_t::sum_f32( // vendor-boundary: NumKong's C signature, which declares no noexcept
-    nk_f32_t const* a, nk_f32_t const* b,
-    nk_size_t n,      // vendor-boundary: NumKong's C signature
-    nk_f32_t* result, // vendor-boundary: NumKong's C signature
-    nk_stream_t stream) {
+nk_status_t ue::metal_elementwise_kit_t::sum_f32(nk_f32_t const* a, nk_f32_t const* b,
+                                                 nk_size_t n,      // vendor-boundary: NumKong's C signature
+                                                 nk_f32_t* result, // vendor-boundary: NumKong's C signature
+                                                 nk_stream_t stream) noexcept {
     if ((reinterpret_cast<std::size_t>(a) | reinterpret_cast<std::size_t>(b) | reinterpret_cast<std::size_t>(result)) &
         (sizeof(f32_t) - 1))
         return nk_misaligned_k;
@@ -1426,55 +1425,55 @@ nk_status_t ue::metal_elementwise_kit_t::sum_f32( // vendor-boundary: NumKong's 
     return call.submit({divide_round_up(chunks, elementwise_threads_k)}, {elementwise_threads_k});
 }
 
-nk_status_t
-ue::metal_elementwise_kit_t::rmscast_bf16( // vendor-boundary: NumKong's C signature, which declares no noexcept
-    nk_f32_t const* x, nk_f32_t const* gamma, nk_bf16_t* y, nk_size_t rows, // vendor-boundary: NumKong's C signature
-    nk_size_t groups,                                                       // vendor-boundary: NumKong's C signature
-    nk_size_t columns,                                                      // vendor-boundary: NumKong's C signature
-    nk_size_t x_stride, nk_size_t y_stride, nk_f32_t epsilon, nk_stream_t stream) {
+nk_status_t ue::metal_elementwise_kit_t::rmscast_bf16(nk_f32_t const* x, nk_f32_t const* gamma, nk_bf16_t* y,
+                                                      nk_size_t rows,    // vendor-boundary: NumKong's C signature
+                                                      nk_size_t groups,  // vendor-boundary: NumKong's C signature
+                                                      nk_size_t columns, // vendor-boundary: NumKong's C signature
+                                                      nk_size_t x_stride, nk_size_t y_stride, nk_f32_t epsilon,
+                                                      nk_stream_t stream) noexcept {
     return rmsnorm_("nk_each_rmscast_bf16_scaled_metal_kernel_", "nk_each_rmscast_bf16_unscaled_metal_kernel_",
                     sizeof(f32_t), sizeof(nk_bf16_t), x, gamma, y, rows, groups, columns, x_stride, y_stride, epsilon,
                     stream);
 }
 
-nk_status_t
-ue::metal_elementwise_kit_t::rmsnorm_bf16( // vendor-boundary: NumKong's C signature, which declares no noexcept
-    nk_bf16_t const* x, nk_f32_t const* gamma, nk_bf16_t* y, nk_size_t rows, // vendor-boundary: NumKong's C signature
-    nk_size_t groups,                                                        // vendor-boundary: NumKong's C signature
-    nk_size_t columns,                                                       // vendor-boundary: NumKong's C signature
-    nk_size_t x_stride, nk_size_t y_stride, nk_f32_t epsilon, nk_stream_t stream) {
+nk_status_t ue::metal_elementwise_kit_t::rmsnorm_bf16(nk_bf16_t const* x, nk_f32_t const* gamma, nk_bf16_t* y,
+                                                      nk_size_t rows,    // vendor-boundary: NumKong's C signature
+                                                      nk_size_t groups,  // vendor-boundary: NumKong's C signature
+                                                      nk_size_t columns, // vendor-boundary: NumKong's C signature
+                                                      nk_size_t x_stride, nk_size_t y_stride, nk_f32_t epsilon,
+                                                      nk_stream_t stream) noexcept {
     return rmsnorm_("nk_each_rmsnorm_bf16_scaled_metal_kernel_", "nk_each_rmsnorm_bf16_unscaled_metal_kernel_",
                     sizeof(nk_bf16_t), sizeof(nk_bf16_t), x, gamma, y, rows, groups, columns, x_stride, y_stride,
                     epsilon, stream);
 }
 
-nk_status_t
-ue::metal_elementwise_kit_t::swiglu_f32( // vendor-boundary: NumKong's C signature, which declares no noexcept
-    nk_f32_t const* gate, nk_f32_t const* up, nk_f32_t* y, nk_size_t rows, // vendor-boundary: NumKong's C signature
-    nk_size_t columns,                                                     // vendor-boundary: NumKong's C signature
-    nk_size_t gate_stride,                                                 // vendor-boundary: NumKong's C signature
-    nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale, nk_f32_t output_scale, nk_stream_t stream) {
+nk_status_t ue::metal_elementwise_kit_t::swiglu_f32(nk_f32_t const* gate, nk_f32_t const* up, nk_f32_t* y,
+                                                    nk_size_t rows,        // vendor-boundary: NumKong's C signature
+                                                    nk_size_t columns,     // vendor-boundary: NumKong's C signature
+                                                    nk_size_t gate_stride, // vendor-boundary: NumKong's C signature
+                                                    nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale,
+                                                    nk_f32_t output_scale, nk_stream_t stream) noexcept {
     return swiglu_("nk_each_swiglu_f32_gated_metal_kernel_", "nk_each_swiglu_f32_ungated_metal_kernel_", sizeof(f32_t),
                    gate, up, y, rows, columns, gate_stride, up_stride, y_stride, gate_scale, output_scale, stream);
 }
 
-nk_status_t
-ue::metal_elementwise_kit_t::swiglu_bf16( // vendor-boundary: NumKong's C signature, which declares no noexcept
-    nk_bf16_t const* gate, nk_bf16_t const* up, nk_bf16_t* y, nk_size_t rows, // vendor-boundary: NumKong's C signature
-    nk_size_t columns,                                                        // vendor-boundary: NumKong's C signature
-    nk_size_t gate_stride,                                                    // vendor-boundary: NumKong's C signature
-    nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale, nk_f32_t output_scale, nk_stream_t stream) {
+nk_status_t ue::metal_elementwise_kit_t::swiglu_bf16(nk_bf16_t const* gate, nk_bf16_t const* up, nk_bf16_t* y,
+                                                     nk_size_t rows,        // vendor-boundary: NumKong's C signature
+                                                     nk_size_t columns,     // vendor-boundary: NumKong's C signature
+                                                     nk_size_t gate_stride, // vendor-boundary: NumKong's C signature
+                                                     nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale,
+                                                     nk_f32_t output_scale, nk_stream_t stream) noexcept {
     return swiglu_("nk_each_swiglu_bf16_gated_metal_kernel_", "nk_each_swiglu_bf16_ungated_metal_kernel_",
                    sizeof(nk_bf16_t), gate, up, y, rows, columns, gate_stride, up_stride, y_stride, gate_scale,
                    output_scale, stream);
 }
 
-nk_status_t
-ue::metal_elementwise_kit_t::rope_bf16( // vendor-boundary: NumKong's C signature, which declares no noexcept
-    nk_bf16_t const* x, nk_f32_t const* cos, nk_f32_t const* sin, nk_bf16_t* y,
-    nk_size_t rows,       // vendor-boundary: NumKong's C signature
-    nk_size_t head_count, // vendor-boundary: NumKong's C signature
-    nk_size_t depth, nk_size_t x_stride, nk_size_t y_stride, nk_stream_t stream) {
+nk_status_t ue::metal_elementwise_kit_t::rope_bf16(nk_bf16_t const* x, nk_f32_t const* cos, nk_f32_t const* sin,
+                                                   nk_bf16_t* y,
+                                                   nk_size_t rows,       // vendor-boundary: NumKong's C signature
+                                                   nk_size_t head_count, // vendor-boundary: NumKong's C signature
+                                                   nk_size_t depth, nk_size_t x_stride, nk_size_t y_stride,
+                                                   nk_stream_t stream) noexcept {
     if (depth % 2) return nk_unexpected_dimensions_k;
     if (((reinterpret_cast<std::size_t>(x) | x_stride | reinterpret_cast<std::size_t>(y) | y_stride) &
          (sizeof(nk_bf16_t) - 1)) ||

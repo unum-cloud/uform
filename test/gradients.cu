@@ -1338,7 +1338,7 @@ static void test_block_host_replay(device_t& device) {
     std::size_t const depth = ffn;
     util::f64_t const row_term = std::ldexp(1.0, 64), weight_term = std::ldexp(1.0, 63), sum = std::ldexp(1.0, 127);
     auto [split_bytes, split_status] = ut::multiply_workspace_bytes_bf16(tokens, hidden, depth, device.numerics,
-                                                                           device.stream);
+                                                                         device.stream);
     if (!expect_true(split_status && split_bytes != 0 && split_bytes <= scratch.product_workspace.size(),
                      "the [{}x{}x{}] product splits within the block's workspace", tokens, hidden, depth))
         return;
@@ -1368,11 +1368,11 @@ static void test_block_host_replay(device_t& device) {
                      "extreme operands staging failed"))
         return;
     util::expected_t multiplied = ut::pack_bf16(util::bf16r2_view_t {device_weights, hidden, depth},
-                                                  packed_weights.span(), device.numerics, device.stream);
+                                                packed_weights.span(), device.numerics, device.stream);
     if (multiplied)
         multiplied = ut::multiply_bf16(util::bf16r2_view_t {device_rows, tokens, depth}, packed_weights.view(),
-                                         util::f32r2_span_t {device_products, tokens, hidden},
-                                         scratch.product_workspace.span(), device.numerics, device.stream);
+                                       util::f32r2_span_t {device_products, tokens, hidden},
+                                       scratch.product_workspace.span(), device.numerics, device.stream);
     if (!expect_true(multiplied, "extreme product: {}", multiplied.description_)) return;
     cuStreamSynchronize(util::native_stream(device.stream));
     cuMemcpyDtoH(extreme_products.data(), util::device_address(device_products),
@@ -1389,8 +1389,7 @@ static void test_block_host_replay(device_t& device) {
     // gates, a negative gate under a large gradient and up, and a row whose Float32 accumulation
     // overflows though its true sum is finite.
     ut::gpu_numerics_t const& numerics = device.numerics;
-    ut::precision_numerics<ue::bf16_block_precision_t> const& bf16_kernels =
-        numerics.of<ue::bf16_block_precision_t>();
+    ut::precision_numerics<ue::bf16_block_precision_t> const& bf16_kernels = numerics.of<ue::bf16_block_precision_t>();
     if (!bf16_kernels.qk_norm_rope_product || !bf16_kernels.swiglu_product || !bf16_kernels.swiglu_backward_product ||
         !bf16_kernels.residual_product)
         return;
@@ -1453,7 +1452,7 @@ static void test_block_host_replay(device_t& device) {
         fused_uploaded = fused_pack_status &&
                          upload_narrowed_(interleaved, staging, device_fused_weights, device.stream) &&
                          ut::pack_bf16(util::bf16r2_view_t {device_fused_weights, columns, hidden}, pack.span(),
-                                         numerics, device.stream);
+                                       numerics, device.stream);
         cuStreamSynchronize(util::native_stream(device.stream));
         fused_packs[product] = std::move(pack);
     }
