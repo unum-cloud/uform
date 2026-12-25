@@ -48,6 +48,10 @@ def _anchor[origin: Origin]() -> ref[origin] NoneType:
     return Pointer[NoneType, origin](unsafe_from_address=NULL_ADDRESS)[]
 
 
+comptime _UnionOrigin[first: ImmOrigin, second: ImmOrigin] = ImmOrigin(origin_of(_anchor[first](), _anchor[second]()))
+"""Both origins at once, for a value that borrows from each."""
+
+
 # endregion Pointers
 
 # region Errors
@@ -492,14 +496,18 @@ def _progress[
 
 
 @fieldwise_init
-struct Progress(Defaultable, ImplicitlyCopyable):
+struct Progress[origin: MutOrigin = MutUntrackedOrigin](Defaultable, ImplicitlyCopyable):
     """How a long call reports its advance, `uform_progress_t`: a handler, its state, and how many reports
-    it hears. The handler is never invoked concurrently, nor after its call is final."""
+    it hears. The handler is never invoked concurrently, nor after its call is final.
+
+    Parameters:
+        origin: The handler's state, kept alive for as long as a call may report to it.
+    """
 
     var callback: Address
     """The handler's C entry point; `NULL_ADDRESS` skips every report."""
     var state: Address
-    """Forwarded into every report; it must outlive the call."""
+    """Forwarded into every report."""
     var steps: c_size_t
     """Reports a call makes at most, the last at completion; zero derives to ten."""
 
@@ -509,21 +517,25 @@ struct Progress(Defaultable, ImplicitlyCopyable):
 
     @staticmethod
     def of[
-        T: AnyType, origin: MutOrigin, //, handler: def(Int, Int, Pointer[T, MutAnyOrigin]) thin -> Continuation
-    ](state: Pointer[T, origin], steps: Int = 0) -> Self:
+        T: AnyType, state_origin: MutOrigin, //, handler: def(Int, Int, Pointer[T, MutAnyOrigin]) thin -> Continuation
+    ](state: Pointer[T, state_origin], steps: Int = 0) -> Progress[state_origin]:
         """Reports to `handler` with `state`, which returns `Continuation.CANCEL` to stop the call.
 
         Parameters:
             T: What `state` points at, inferred from it.
-            origin: The state's origin, inferred with it.
+            state_origin: The state's origin, inferred with it.
             handler: Called with the units completed, the units in total, and `state`.
 
         Args:
-            state: Forwarded into every report; it must outlive the call.
+            state: Forwarded into every report.
             steps: Reports the call makes at most; zero derives to ten.
         """
         var callback = _progress[T, handler]
-        return Self(Pointer(to=callback).unsafe_bitcast[Int]()[], Int(state), c_size_t(steps))
+        return {Pointer(to=callback).unsafe_bitcast[Int]()[], Int(state), c_size_t(steps)}
+
+    def arguments(self) -> Progress[MutUntrackedOrigin]:
+        """The handler as it crosses into C, whose call holds the origin instead."""
+        return {self.callback, self.state, self.steps}
 
 
 # endregion Execution
@@ -677,7 +689,7 @@ struct TapeView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Size
         data: Span[Scalar[dtype], data_origin],
         offsets: Span[c_size_t, offsets_origin],
         scalar: ScalarKind = ScalarKind.of[dtype](),
-    ) raises Error -> TapeView[ImmOrigin(origin_of(_anchor[data_origin](), _anchor[offsets_origin]()))]:
+    ) raises Error -> TapeView[_UnionOrigin[data_origin, offsets_origin]]:
         """Reads host elements and their offsets as a tape, refusing offsets that end past the elements.
 
         Raises:
@@ -687,7 +699,7 @@ struct TapeView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Size
             raise Error(Status.SHAPE_MISMATCH, "TapeView.of")
         # An empty run is never read, so the offsets' address stands in for its possibly null base.
         if len(data) == 0:
-            comptime combined = ImmOrigin(origin_of(_anchor[data_origin](), _anchor[offsets_origin]()))
+            comptime combined = _UnionOrigin[data_origin, offsets_origin]
             return TapeView[combined](
                 offsets.unsafe_ptr().unsafe_bitcast[NoneType](), offsets.unsafe_ptr(), len(offsets) - 1, scalar
             )
@@ -700,14 +712,14 @@ struct TapeView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Size
         data: Pointer[Scalar[dtype], data_origin],
         offsets: Span[c_size_t, offsets_origin],
         scalar: ScalarKind = ScalarKind.of[dtype](),
-    ) raises Error -> TapeView[ImmOrigin(origin_of(_anchor[data_origin](), _anchor[offsets_origin]()))]:
+    ) raises Error -> TapeView[_UnionOrigin[data_origin, offsets_origin]]:
         """Reads elements behind a host or device pointer, such as `buffer.unsafe_ptr()` of a MAX
         `DeviceBuffer`, with their offsets in host memory.
 
         Raises:
             `Error` with `SHAPE_MISMATCH` when no offset is given.
         """
-        comptime combined = ImmOrigin(origin_of(_anchor[data_origin](), _anchor[offsets_origin]()))
+        comptime combined = _UnionOrigin[data_origin, offsets_origin]
         if len(offsets) == 0:
             raise Error(Status.SHAPE_MISMATCH, "TapeView.of")
         return TapeView[combined](
@@ -754,11 +766,11 @@ struct RowsTapeViewArguments(Defaultable, ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct Rows[origin: MutOrigin](ImplicitlyCopyable, Sized):
+struct Rows[origin: ImmOrigin](ImplicitlyCopyable, Sized):
     """Rows a call wrote into the caller's arena, one per item, packed, `uform_rows_view_t` read in place.
 
     Parameters:
-        origin: The arena the rows live in, which the caller owns and this result keeps alive.
+        origin: The arena the rows live in and its executor, both kept alive by this result.
     """
 
     var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
@@ -786,7 +798,7 @@ struct Rows[origin: MutOrigin](ImplicitlyCopyable, Sized):
         """The scalar type the rows hold."""
         return self.view.scalar
 
-    def row[dtype: DType](ref self, row: Int) raises Error -> Span[Scalar[dtype], origin_of(self)]:
+    def row[dtype: DType](ref self, row: Int) raises Error -> Span[Scalar[dtype], Self.origin]:
         """One row's values, or its packed bytes for a sub-byte kind, read in place from the arena.
 
         Raises:
@@ -797,11 +809,11 @@ struct Rows[origin: MutOrigin](ImplicitlyCopyable, Sized):
         if not self.view.scalar.stores[dtype]():
             raise Error(Status.INVALID_ARGUMENT, "Rows.row")
         var row_bytes = (Int(self.view.columns) * self.view.scalar.bits_per_scalar() + 7) // 8
-        return _in_arena[Scalar[dtype], origin_of(self)](
+        return _in_arena[Scalar[dtype], Self.origin](
             self.view.data + row * Int(self.view.stride), row_bytes // size_of[dtype]()
         )
 
-    def values[dtype: DType](ref self) raises Error -> Span[Scalar[dtype], origin_of(self)]:
+    def values[dtype: DType](ref self) raises Error -> Span[Scalar[dtype], Self.origin]:
         """Every row's values end to end, refused for padded rows.
 
         Raises:
@@ -814,16 +826,16 @@ struct Rows[origin: MutOrigin](ImplicitlyCopyable, Sized):
         var row_bytes = (Int(self.view.columns) * self.view.scalar.bits_per_scalar() + 7) // 8
         if row_bytes != Int(self.view.stride):
             raise Error(Status.UNSUPPORTED_LAYOUT, "Rows.values")
-        return _in_arena[Scalar[dtype], origin_of(self)](self.view.data, self.count * row_bytes // size_of[dtype]())
+        return _in_arena[Scalar[dtype], Self.origin](self.view.data, self.count * row_bytes // size_of[dtype]())
 
 
 @fieldwise_init
-struct RowsTape[origin: MutOrigin](ImplicitlyCopyable, Sized):
+struct RowsTape[origin: ImmOrigin](ImplicitlyCopyable, Sized):
     """A ragged run of rows a call wrote into the caller's arena, as many per item as the item had
     tokens left after truncation, `uform_rows_tape_view_t` read in place.
 
     Parameters:
-        origin: The arena the rows live in, which the caller owns and this result keeps alive.
+        origin: The arena the rows live in and its executor, both kept alive by this result.
     """
 
     var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
@@ -841,14 +853,14 @@ struct RowsTape[origin: MutOrigin](ImplicitlyCopyable, Sized):
 
     def offsets(
         ref self,
-    ) raises Error -> Span[c_size_t, origin_of(self)]:
+    ) raises Error -> Span[c_size_t, Self.origin]:
         """The items' boundaries in rows, one more of them than items.
 
         Raises:
             `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
         """
         _readable(self.arena, self.generation, "RowsTape.offsets")
-        return _in_arena[c_size_t, origin_of(self)](_address_of(self.view.offsets), self.count + 1)
+        return _in_arena[c_size_t, Self.origin](_address_of(self.view.offsets), self.count + 1)
 
     def rows(self) raises Error -> Rows[Self.origin]:
         """Every item's rows end to end, as one run.
@@ -879,11 +891,11 @@ struct RowsTape[origin: MutOrigin](ImplicitlyCopyable, Sized):
 
 
 @fieldwise_init
-struct Tape[origin: MutOrigin](ImplicitlyCopyable, Sized):
+struct Tape[origin: ImmOrigin](ImplicitlyCopyable, Sized):
     """A ragged run of values a call wrote into the caller's arena, `uform_tape_view_t` read in place.
 
     Parameters:
-        origin: The arena the values live in, which the caller owns and this result keeps alive.
+        origin: The arena the values live in and its executor, both kept alive by this result.
     """
 
     var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
@@ -905,16 +917,16 @@ struct Tape[origin: MutOrigin](ImplicitlyCopyable, Sized):
 
     def offsets(
         ref self,
-    ) raises Error -> Span[c_size_t, origin_of(self)]:
+    ) raises Error -> Span[c_size_t, Self.origin]:
         """The items' boundaries in values, one more of them than items.
 
         Raises:
             `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
         """
         _readable(self.arena, self.generation, "Tape.offsets")
-        return _in_arena[c_size_t, origin_of(self)](_address_of(self.view.offsets), self.count + 1)
+        return _in_arena[c_size_t, Self.origin](_address_of(self.view.offsets), self.count + 1)
 
-    def item[dtype: DType](ref self, item: Int) raises Error -> Span[Scalar[dtype], origin_of(self)]:
+    def item[dtype: DType](ref self, item: Int) raises Error -> Span[Scalar[dtype], Self.origin]:
         """One item's values.
 
         Raises:
@@ -928,7 +940,7 @@ struct Tape[origin: MutOrigin](ImplicitlyCopyable, Sized):
         var first = Int(offsets[item])
         var count = Int(offsets[item + 1]) - first
         _close_read(self.arena)
-        return _in_arena[Scalar[dtype], origin_of(self)](self.view.data + first * size_of[dtype](), count)
+        return _in_arena[Scalar[dtype], Self.origin](self.view.data + first * size_of[dtype](), count)
 
 
 def _address_of[T: AnyType, origin: Origin, //](pointer: Optional[Pointer[T, origin]]) -> Address:
@@ -1374,10 +1386,11 @@ struct Arena[origin: ImmOrigin]:
         self._library.symbols().arena_free(self._address)
         _ = self._library^
 
-    def _pointer(ref self) -> Pointer[Arena[ImmUntrackedOrigin], origin_of(self)]:
-        """This arena as every call and result holds it, whichever executor made it; its own origin
-        already keeps that executor alive."""
-        return Pointer(to=self).unsafe_bitcast[Arena[ImmUntrackedOrigin]]()
+    def _pointer(ref self) -> Pointer[Arena[ImmUntrackedOrigin], _UnionOrigin[origin_of(self), Self.origin]]:
+        """This arena as every call and result holds it, whose origin names the executor too: a loop keeps
+        what a value's own origin names, but not what the arena's type names."""
+        comptime combined = _UnionOrigin[origin_of(self), Self.origin]
+        return Pointer[Self, combined](to=self).unsafe_bitcast[Arena[ImmUntrackedOrigin]]()
 
     def describe(self) raises Error -> ArenaDescription:
         """Where its outputs live, as the executor that made it decided. Calls `uform_arena_describe`."""
@@ -1399,14 +1412,14 @@ struct Arena[origin: ImmOrigin]:
         return description.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
 
 
-def _served[origin: MutOrigin](arena: Pointer[Arena[ImmUntrackedOrigin], origin]) -> Int:
+def _served[origin: ImmOrigin](arena: Pointer[Arena[ImmUntrackedOrigin], origin]) -> Int:
     """The engine's generation of the arena, which every call that took it advanced once, so a result
     stamped with it reads current until a later call takes the arena."""
     return Int(arena[]._library.symbols().arena_generation(arena[]._address))
 
 
 def _open_read[
-    origin: MutOrigin
+    origin: ImmOrigin
 ](arena: Pointer[Arena[ImmUntrackedOrigin], origin], generation: Int, detail: StaticString) raises Error:
     """Opens an export on the arena, so no call takes it until `_close_read`, after refusing a read of a result
     over memory the host may not read. An arena a later call rewound, like one a call holds, reads as `CONTENDED`."""
@@ -1421,13 +1434,13 @@ def _open_read[
         raise error
 
 
-def _close_read[origin: MutOrigin](arena: Pointer[Arena[ImmUntrackedOrigin], origin]):
+def _close_read[origin: ImmOrigin](arena: Pointer[Arena[ImmUntrackedOrigin], origin]):
     """Closes the export `_open_read` opened."""
     arena[]._library.symbols().arena_export_close(arena[]._address)
 
 
 def _readable[
-    origin: MutOrigin
+    origin: ImmOrigin
 ](arena: Pointer[Arena[ImmUntrackedOrigin], origin], generation: Int, detail: StaticString) raises Error:
     """Refuses a read as `_open_read` does, for an accessor that copies nothing out of the arena."""
     _open_read(arena, generation, detail)

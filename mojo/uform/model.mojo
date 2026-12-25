@@ -49,6 +49,7 @@ from uform.types import (
     Verb,
     VramOptions,
     VramOptionsArguments,
+    _UnionOrigin,
     _anchor,
     _block,
     _cross,
@@ -100,7 +101,7 @@ struct ModelLoadRamArguments(ImplicitlyCopyable):
     var ram: RamOptionsArguments
     var cpu_class_ceiling: CPUClass
     var quantization: ScalarKind
-    var progress: Progress
+    var progress: Progress[MutUntrackedOrigin]
 
 
 @fieldwise_init
@@ -115,7 +116,7 @@ struct ModelLoadVramArguments(ImplicitlyCopyable):
     var vram: VramOptionsArguments
     var gpu_class_ceiling: GPUClass
     var quantization: ScalarKind
-    var progress: Progress
+    var progress: Progress[MutUntrackedOrigin]
 
 
 @fieldwise_init
@@ -193,14 +194,14 @@ struct Model(ModelVerbs, Movable):
 
     @staticmethod
     def load_ram[
-        path_origin: ImmOrigin, ram_origin: ImmOrigin, //
+        path_origin: ImmOrigin, ram_origin: ImmOrigin, progress_origin: MutOrigin, //
     ](
         executor: Executor,
         path: StringSpan[path_origin],
         ram: RamOptions[ram_origin] = RamOptions(),
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
-        progress: Progress = Progress(),
+        progress: Progress[progress_origin] = Progress(),
     ) raises Error -> Self:
         """Copies a checkpoint file into host memory and packs its products for the CPU.
         Calls `uform_model_load_ram`.
@@ -225,20 +226,20 @@ struct Model(ModelVerbs, Movable):
             ram,
             cpu_class_ceiling,
             quantization,
-            progress,
+            progress.arguments(),
             "uform_model_load_ram",
         )
 
     @staticmethod
     def load_ram_buffer[
-        buffer_origin: ImmOrigin, ram_origin: ImmOrigin, //
+        buffer_origin: ImmOrigin, ram_origin: ImmOrigin, progress_origin: MutOrigin, //
     ](
         executor: Executor,
         buffer: Span[UInt8, buffer_origin],
         ram: RamOptions[ram_origin] = RamOptions(),
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
-        progress: Progress = Progress(),
+        progress: Progress[progress_origin] = Progress(),
     ) raises Error -> Self:
         """Copies a checkpoint held in memory into host memory and packs its products for the CPU.
         Calls `uform_model_load_ram_buffer`.
@@ -254,7 +255,7 @@ struct Model(ModelVerbs, Movable):
             ram,
             cpu_class_ceiling,
             quantization,
-            progress,
+            progress.arguments(),
             "uform_model_load_ram_buffer",
         )
 
@@ -269,7 +270,7 @@ struct Model(ModelVerbs, Movable):
         ram: RamOptions[ram_origin],
         cpu_class_ceiling: CPUClass,
         quantization: ScalarKind,
-        progress: Progress,
+        progress: Progress[MutUntrackedOrigin],
         detail: StaticString,
     ) raises Error -> Self:
         """The path and buffer forms share one argument layout, differing only in the verb."""
@@ -296,14 +297,14 @@ struct Model(ModelVerbs, Movable):
 
     @staticmethod
     def load_vram[
-        path_origin: ImmOrigin, vram_origin: ImmOrigin, //
+        path_origin: ImmOrigin, vram_origin: ImmOrigin, progress_origin: MutOrigin, //
     ](
         executor: Executor,
         path: StringSpan[path_origin],
         vram: VramOptions[vram_origin] = VramOptions(),
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
-        progress: Progress = Progress(),
+        progress: Progress[progress_origin] = Progress(),
     ) raises Error -> Self:
         """Copies a checkpoint file onto the named GPUs, replicated on each, and packs its products there,
         all of them as the best class they load at or under `gpu_class_ceiling`. Calls `uform_model_load_vram`.
@@ -319,20 +320,20 @@ struct Model(ModelVerbs, Movable):
             vram,
             gpu_class_ceiling,
             quantization,
-            progress,
+            progress.arguments(),
             "uform_model_load_vram",
         )
 
     @staticmethod
     def load_vram_buffer[
-        buffer_origin: ImmOrigin, vram_origin: ImmOrigin, //
+        buffer_origin: ImmOrigin, vram_origin: ImmOrigin, progress_origin: MutOrigin, //
     ](
         executor: Executor,
         buffer: Span[UInt8, buffer_origin],
         vram: VramOptions[vram_origin] = VramOptions(),
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
-        progress: Progress = Progress(),
+        progress: Progress[progress_origin] = Progress(),
     ) raises Error -> Self:
         """Copies a checkpoint held in host or device memory onto the named GPUs and packs its products
         there. Calls `uform_model_load_vram_buffer`.
@@ -348,7 +349,7 @@ struct Model(ModelVerbs, Movable):
             vram,
             gpu_class_ceiling,
             quantization,
-            progress,
+            progress.arguments(),
             "uform_model_load_vram_buffer",
         )
 
@@ -363,7 +364,7 @@ struct Model(ModelVerbs, Movable):
         vram: VramOptions[vram_origin],
         gpu_class_ceiling: GPUClass,
         quantization: ScalarKind,
-        progress: Progress,
+        progress: Progress[MutUntrackedOrigin],
         detail: StaticString,
     ) raises Error -> Self:
         """The path and buffer forms share one argument layout, differing only in the verb."""
@@ -438,14 +439,14 @@ trait ModelVerbs:
         return self._route(_ModelDescribeCall())
 
     def text_encode[
-        texts_origin: ImmOrigin, stats_origin: MutOrigin, //
+        texts_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         texts: TapeView[texts_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[origin_of(arena)]:
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
+    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
         """Encodes UTF-8 texts through one forward, a token per byte, keeping the surfaces `outputs` names.
         Calls `uform_text_encode`.
 
@@ -459,20 +460,29 @@ trait ModelVerbs:
             `Error` if the shapes disagree or the model lacks a kept surface.
         """
         return self._route(
-            _EncodeCall[origin_of(arena), texts_origin, stats_origin, "uform_text_encode"](
-                texts, outputs, arena._pointer(), config
-            )
+            _EncodeCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                texts_origin,
+                stats_origin,
+                progress_origin,
+                "uform_text_encode",
+            ](texts, outputs, arena._pointer(), config)
         )
 
     def text_choose[
-        texts_origin: ImmOrigin, choices_origin: ImmOrigin, groups_origin: ImmOrigin, stats_origin: MutOrigin, //
+        texts_origin: ImmOrigin,
+        choices_origin: ImmOrigin,
+        groups_origin: ImmOrigin,
+        stats_origin: MutOrigin,
+        progress_origin: MutOrigin,
+        //,
     ](
         self,
         texts: TapeView[texts_origin],
         choices: TapeView[choices_origin],
         mut arena: Arena,
-        config: TextChooseConfig[groups_origin, stats_origin] = TextChooseConfig(),
-    ) raises Error -> Tape[origin_of(arena)]:
+        config: TextChooseConfig[groups_origin, stats_origin, progress_origin] = TextChooseConfig(),
+    ) raises Error -> Tape[_UnionOrigin[origin_of(arena), arena.origin]]:
         """Scores each item's legal choices through one forward, a softmax over them alone at the item's
         group's calibrated inverse temperature, answering one `F32` probability per choice.
         Calls `uform_text_choose`.
@@ -487,33 +497,47 @@ trait ModelVerbs:
             `Error` with `UNSUPPORTED` for a model without the byte decoder.
         """
         return self._route(
-            _TextChooseCall[origin_of(arena), texts_origin, choices_origin, groups_origin, stats_origin](
-                texts, choices, arena._pointer(), config
-            )
+            _TextChooseCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                texts_origin,
+                choices_origin,
+                groups_origin,
+                stats_origin,
+                progress_origin,
+            ](texts, choices, arena._pointer(), config)
         )
 
     def image_encode[
-        images_origin: ImmOrigin, stats_origin: MutOrigin, //
+        images_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         images: TapeView[images_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[origin_of(arena)]:
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
+    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
         """Decodes and encodes JPEG, PNG or WebP files, one item per entry. Calls `uform_image_encode`.
 
         Raises:
             `Error` with `MALFORMED` for an undecodable file.
         """
         return self._route(
-            _EncodeCall[origin_of(arena), images_origin, stats_origin, "uform_image_encode"](
-                images, outputs, arena._pointer(), config
-            )
+            _EncodeCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                images_origin,
+                stats_origin,
+                progress_origin,
+                "uform_image_encode",
+            ](images, outputs, arena._pointer(), config)
         )
 
     def image_encode_pixels[
-        pixels_origin: ImmOrigin, heights_origin: ImmOrigin, widths_origin: ImmOrigin, stats_origin: MutOrigin, //
+        pixels_origin: ImmOrigin,
+        heights_origin: ImmOrigin,
+        widths_origin: ImmOrigin,
+        stats_origin: MutOrigin,
+        progress_origin: MutOrigin,
+        //,
     ](
         self,
         pixels: TapeView[pixels_origin],
@@ -521,8 +545,8 @@ trait ModelVerbs:
         widths: Span[UInt32, widths_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[origin_of(arena)]:
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
+    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
         """Encodes decoded interleaved 8-bit RGB images, resizing on the executor's side.
         Calls `uform_image_encode_pixels`.
 
@@ -530,61 +554,74 @@ trait ModelVerbs:
             `Error` with `SHAPE_MISMATCH` when an entry is not `heights[i] × widths[i] × 3` bytes.
         """
         return self._route(
-            _ImageEncodePixelsCall[origin_of(arena), pixels_origin, heights_origin, widths_origin, stats_origin](
-                pixels, heights, widths, outputs, arena._pointer(), config
-            )
+            _ImageEncodePixelsCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                pixels_origin,
+                heights_origin,
+                widths_origin,
+                stats_origin,
+                progress_origin,
+            ](pixels, heights, widths, outputs, arena._pointer(), config)
         )
 
     def video_encode[
-        videos_origin: ImmOrigin, stats_origin: MutOrigin, //
+        videos_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         videos: TapeView[videos_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[origin_of(arena)]:
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
+    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
         """Decodes and encodes MP4 or WebM clips, one item per entry. Calls `uform_video_encode`.
 
         Raises:
             `Error` with `MALFORMED` for an undecodable clip.
         """
         return self._route(
-            _EncodeCall[origin_of(arena), videos_origin, stats_origin, "uform_video_encode"](
-                videos, outputs, arena._pointer(), config
-            )
+            _EncodeCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                videos_origin,
+                stats_origin,
+                progress_origin,
+                "uform_video_encode",
+            ](videos, outputs, arena._pointer(), config)
         )
 
     def audio_encode[
-        recordings_origin: ImmOrigin, stats_origin: MutOrigin, //
+        recordings_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         recordings: TapeView[recordings_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[origin_of(arena)]:
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
+    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
         """Decodes and encodes WAV, FLAC, MP3 or Opus recordings, one item per entry. Calls `uform_audio_encode`.
 
         Raises:
             `Error` with `MALFORMED` for an undecodable recording.
         """
         return self._route(
-            _EncodeCall[origin_of(arena), recordings_origin, stats_origin, "uform_audio_encode"](
-                recordings, outputs, arena._pointer(), config
-            )
+            _EncodeCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                recordings_origin,
+                stats_origin,
+                progress_origin,
+                "uform_audio_encode",
+            ](recordings, outputs, arena._pointer(), config)
         )
 
     def audio_encode_samples[
-        samples_origin: ImmOrigin, stats_origin: MutOrigin, //
+        samples_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         samples: TapeView[samples_origin],
         sample_rate: Int,
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[origin_of(arena)]:
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
+    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
         """Encodes decoded mono `F32` recordings sharing one `sample_rate`, resampled to the model's.
         Calls `uform_audio_encode_samples`.
 
@@ -592,9 +629,9 @@ trait ModelVerbs:
             `Error` if the shapes disagree.
         """
         return self._route(
-            _AudioEncodeSamplesCall[origin_of(arena), samples_origin, stats_origin](
-                samples, sample_rate, outputs, arena._pointer(), config
-            )
+            _AudioEncodeSamplesCall[
+                _UnionOrigin[origin_of(arena), arena.origin], samples_origin, stats_origin, progress_origin
+            ](samples, sample_rate, outputs, arena._pointer(), config)
         )
 
 
@@ -651,38 +688,60 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         return {self.model[].library, _ModelDescribeCall(), self.model[].address, self.executor, self.vram_executor}
 
     def text_encode[
-        texts_origin: ImmOrigin, stats_origin: MutOrigin, //
+        texts_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         texts: TapeView[texts_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
-        _EncodeCall[origin_of(arena), texts_origin, stats_origin, "uform_text_encode"],
-        ImmOrigin(origin_of(_anchor[Self.origin](), _anchor[texts_origin]())),
+        _EncodeCall[
+            _UnionOrigin[origin_of(arena), arena.origin],
+            texts_origin,
+            stats_origin,
+            progress_origin,
+            "uform_text_encode",
+        ],
+        _UnionOrigin[Self.origin, texts_origin],
     ]:
         """Submits `ModelVerbs.text_encode`. Calls `uform_text_encode`."""
         return {
             self.model[].library,
-            _EncodeCall[origin_of(arena), texts_origin, stats_origin, "uform_text_encode"](
-                texts, outputs, arena._pointer(), config
-            ),
+            _EncodeCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                texts_origin,
+                stats_origin,
+                progress_origin,
+                "uform_text_encode",
+            ](texts, outputs, arena._pointer(), config),
             self.model[].address,
             self.executor,
             self.vram_executor,
         }
 
     def text_choose[
-        texts_origin: ImmOrigin, choices_origin: ImmOrigin, groups_origin: ImmOrigin, stats_origin: MutOrigin, //
+        texts_origin: ImmOrigin,
+        choices_origin: ImmOrigin,
+        groups_origin: ImmOrigin,
+        stats_origin: MutOrigin,
+        progress_origin: MutOrigin,
+        //,
     ](
         self,
         texts: TapeView[texts_origin],
         choices: TapeView[choices_origin],
         mut arena: Arena,
-        config: TextChooseConfig[groups_origin, stats_origin] = TextChooseConfig(),
+        config: TextChooseConfig[groups_origin, stats_origin, progress_origin] = TextChooseConfig(),
     ) -> Deferred[
-        _TextChooseCall[origin_of(arena), texts_origin, choices_origin, groups_origin, stats_origin],
+        _TextChooseCall[
+            _UnionOrigin[origin_of(arena), arena.origin],
+            texts_origin,
+            choices_origin,
+            groups_origin,
+            stats_origin,
+            progress_origin,
+        ],
         ImmOrigin(
             origin_of(
                 _anchor[Self.origin](),
@@ -695,39 +754,59 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         """Submits `ModelVerbs.text_choose`. Calls `uform_text_choose`."""
         return {
             self.model[].library,
-            _TextChooseCall[origin_of(arena), texts_origin, choices_origin, groups_origin, stats_origin](
-                texts, choices, arena._pointer(), config
-            ),
+            _TextChooseCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                texts_origin,
+                choices_origin,
+                groups_origin,
+                stats_origin,
+                progress_origin,
+            ](texts, choices, arena._pointer(), config),
             self.model[].address,
             self.executor,
             self.vram_executor,
         }
 
     def image_encode[
-        images_origin: ImmOrigin, stats_origin: MutOrigin, //
+        images_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         images: TapeView[images_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
-        _EncodeCall[origin_of(arena), images_origin, stats_origin, "uform_image_encode"],
-        ImmOrigin(origin_of(_anchor[Self.origin](), _anchor[images_origin]())),
+        _EncodeCall[
+            _UnionOrigin[origin_of(arena), arena.origin],
+            images_origin,
+            stats_origin,
+            progress_origin,
+            "uform_image_encode",
+        ],
+        _UnionOrigin[Self.origin, images_origin],
     ]:
         """Submits `ModelVerbs.image_encode`. Calls `uform_image_encode`."""
         return {
             self.model[].library,
-            _EncodeCall[origin_of(arena), images_origin, stats_origin, "uform_image_encode"](
-                images, outputs, arena._pointer(), config
-            ),
+            _EncodeCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                images_origin,
+                stats_origin,
+                progress_origin,
+                "uform_image_encode",
+            ](images, outputs, arena._pointer(), config),
             self.model[].address,
             self.executor,
             self.vram_executor,
         }
 
     def image_encode_pixels[
-        pixels_origin: ImmOrigin, heights_origin: ImmOrigin, widths_origin: ImmOrigin, stats_origin: MutOrigin, //
+        pixels_origin: ImmOrigin,
+        heights_origin: ImmOrigin,
+        widths_origin: ImmOrigin,
+        stats_origin: MutOrigin,
+        progress_origin: MutOrigin,
+        //,
     ](
         self,
         pixels: TapeView[pixels_origin],
@@ -735,9 +814,16 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         widths: Span[UInt32, widths_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
-        _ImageEncodePixelsCall[origin_of(arena), pixels_origin, heights_origin, widths_origin, stats_origin],
+        _ImageEncodePixelsCall[
+            _UnionOrigin[origin_of(arena), arena.origin],
+            pixels_origin,
+            heights_origin,
+            widths_origin,
+            stats_origin,
+            progress_origin,
+        ],
         ImmOrigin(
             origin_of(
                 _anchor[Self.origin](),
@@ -750,79 +836,106 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         """Submits `ModelVerbs.image_encode_pixels`. Calls `uform_image_encode_pixels`."""
         return {
             self.model[].library,
-            _ImageEncodePixelsCall[origin_of(arena), pixels_origin, heights_origin, widths_origin, stats_origin](
-                pixels, heights, widths, outputs, arena._pointer(), config
-            ),
+            _ImageEncodePixelsCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                pixels_origin,
+                heights_origin,
+                widths_origin,
+                stats_origin,
+                progress_origin,
+            ](pixels, heights, widths, outputs, arena._pointer(), config),
             self.model[].address,
             self.executor,
             self.vram_executor,
         }
 
     def video_encode[
-        videos_origin: ImmOrigin, stats_origin: MutOrigin, //
+        videos_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         videos: TapeView[videos_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
-        _EncodeCall[origin_of(arena), videos_origin, stats_origin, "uform_video_encode"],
-        ImmOrigin(origin_of(_anchor[Self.origin](), _anchor[videos_origin]())),
+        _EncodeCall[
+            _UnionOrigin[origin_of(arena), arena.origin],
+            videos_origin,
+            stats_origin,
+            progress_origin,
+            "uform_video_encode",
+        ],
+        _UnionOrigin[Self.origin, videos_origin],
     ]:
         """Submits `ModelVerbs.video_encode`. Calls `uform_video_encode`."""
         return {
             self.model[].library,
-            _EncodeCall[origin_of(arena), videos_origin, stats_origin, "uform_video_encode"](
-                videos, outputs, arena._pointer(), config
-            ),
+            _EncodeCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                videos_origin,
+                stats_origin,
+                progress_origin,
+                "uform_video_encode",
+            ](videos, outputs, arena._pointer(), config),
             self.model[].address,
             self.executor,
             self.vram_executor,
         }
 
     def audio_encode[
-        recordings_origin: ImmOrigin, stats_origin: MutOrigin, //
+        recordings_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         recordings: TapeView[recordings_origin],
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
-        _EncodeCall[origin_of(arena), recordings_origin, stats_origin, "uform_audio_encode"],
-        ImmOrigin(origin_of(_anchor[Self.origin](), _anchor[recordings_origin]())),
+        _EncodeCall[
+            _UnionOrigin[origin_of(arena), arena.origin],
+            recordings_origin,
+            stats_origin,
+            progress_origin,
+            "uform_audio_encode",
+        ],
+        _UnionOrigin[Self.origin, recordings_origin],
     ]:
         """Submits `ModelVerbs.audio_encode`. Calls `uform_audio_encode`."""
         return {
             self.model[].library,
-            _EncodeCall[origin_of(arena), recordings_origin, stats_origin, "uform_audio_encode"](
-                recordings, outputs, arena._pointer(), config
-            ),
+            _EncodeCall[
+                _UnionOrigin[origin_of(arena), arena.origin],
+                recordings_origin,
+                stats_origin,
+                progress_origin,
+                "uform_audio_encode",
+            ](recordings, outputs, arena._pointer(), config),
             self.model[].address,
             self.executor,
             self.vram_executor,
         }
 
     def audio_encode_samples[
-        samples_origin: ImmOrigin, stats_origin: MutOrigin, //
+        samples_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
     ](
         self,
         samples: TapeView[samples_origin],
         sample_rate: Int,
         outputs: Outputs,
         mut arena: Arena,
-        config: EncodeConfig[stats_origin] = EncodeConfig(),
+        config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
-        _AudioEncodeSamplesCall[origin_of(arena), samples_origin, stats_origin],
-        ImmOrigin(origin_of(_anchor[Self.origin](), _anchor[samples_origin]())),
+        _AudioEncodeSamplesCall[
+            _UnionOrigin[origin_of(arena), arena.origin], samples_origin, stats_origin, progress_origin
+        ],
+        _UnionOrigin[Self.origin, samples_origin],
     ]:
         """Submits `ModelVerbs.audio_encode_samples`. Calls `uform_audio_encode_samples`."""
         return {
             self.model[].library,
-            _AudioEncodeSamplesCall[origin_of(arena), samples_origin, stats_origin](
-                samples, sample_rate, outputs, arena._pointer(), config
-            ),
+            _AudioEncodeSamplesCall[
+                _UnionOrigin[origin_of(arena), arena.origin], samples_origin, stats_origin, progress_origin
+            ](samples, sample_rate, outputs, arena._pointer(), config),
             self.model[].address,
             self.executor,
             self.vram_executor,

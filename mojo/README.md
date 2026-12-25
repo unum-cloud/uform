@@ -113,10 +113,10 @@ Items arrive as a tape of contents tagged with their `Modality`, and `Relations`
 ```mojo
 var executor = Executor.for_vram(library, VramOptions.on(devices))
 var mesh = Mesh.bootstrap(executor, options)
-var config = TrainerInitVramConfig[origin_of(mesh)]()
+var config = TrainerInitVramConfig[origin_of(mesh, executor)]()
 config.depth = 12
 config.hidden = 768
-config.mesh = Pointer(to=mesh)
+config.mesh = mesh.pointer()
 var trainer = Trainer.init_vram(executor, config)
 var stats = TrainerStepStats()
 trainer.on(executor).step(modalities, contents, TrainerStepConfig(relations=relations, stats=Pointer(to=stats)))
@@ -173,7 +173,7 @@ The rules every binding shares, such as contention and when the library reads in
 
 ### Progress
 
-Every verb with a `progress` slot takes a `Progress`, made from a handler that is a compile-time parameter, since a capturing closure cannot cross into C; its state crosses beside it as a pointer that must outlive the call:
+Every verb with a `progress` slot takes a `Progress`, made from a handler that is a compile-time parameter, since a capturing closure cannot cross into C; its state crosses beside it as a pointer, whose origin the config carries, so Mojo keeps the state alive until the call is final:
 
 ```mojo
 def stop_halfway(completed: Int, total: Int, seen: Pointer[Int, MutAnyOrigin]) -> Continuation:

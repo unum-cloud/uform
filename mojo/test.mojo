@@ -52,6 +52,8 @@ from uform import (
     TextChooseConfig,
     Trainer,
     TrainerInitVramConfig,
+    TrainerStepConfig,
+    TrainerStepStats,
     VramOptions,
 )
 from uform.types import NULL_ADDRESS
@@ -358,13 +360,14 @@ def test_training_verbs_refuse_a_host_executor() raises:
         _ = Mesh.bootstrap(executor)
     except error:
         statuses.append(error.status)
+    var mesh = Mesh[ImmOrigin(origin_of(executor))](library=library, address=NULL_ADDRESS, executor=executor.address)
+    var config = TrainerInitVramConfig[origin_of(mesh, executor)]()
+    config.mesh = mesh.pointer()
     try:
-        _ = Trainer.init_vram(executor, TrainerInitVramConfig())
+        _ = Trainer.init_vram(executor, config)
     except error:
         statuses.append(error.status)
-    var trainer = Trainer[ImmUntrackedOrigin](
-        library=library, address=NULL_ADDRESS, mesh=None, executor=executor.address
-    )
+    var trainer = Trainer[ImmUntrackedOrigin](library=library, address=NULL_ADDRESS, executor=executor.address)
     var modalities: List[Modality] = [Modality.TEXT]
     var contents = "a".as_bytes()
     var offsets: List[UInt] = [0, 1]
@@ -387,8 +390,18 @@ def test_training_verbs_refuse_a_host_executor() raises:
             _ = call.wait()
         except error:
             statuses.append(error.status)
+    var step = trainer.deferred(executor).step(modalities, TapeView.of(contents, offsets))
+    try:
+        _ = step.wait()
+    except error:
+        statuses.append(error.status)
+    var embedding_step = trainer.deferred(executor).step(modalities, TapeView.of(contents, offsets), arena)
+    try:
+        _ = embedding_step.wait()
+    except error:
+        statuses.append(error.status)
     var training_refusal = Status.DEVICE if library.training_compiled() else Status.UNSUPPORTED
-    assert_equal(len(statuses), 7, "every training verb must be refused")
+    assert_equal(len(statuses), 9, "every training verb must be refused")
     for position in range(len(statuses)):
         if position < 2:
             assert_true(statuses[position] == training_refusal, "a training constructor refuses a RAM executor")
@@ -396,7 +409,7 @@ def test_training_verbs_refuse_a_host_executor() raises:
             assert_true(statuses[position] == Status.UNINITIALIZED, "a null trainer is refused before its executor")
     var refused = Status.SUCCESS
     try:
-        _ = Mesh(library=library, address=NULL_ADDRESS, executor=NULL_ADDRESS).describe()
+        _ = mesh.describe()
     except error:
         refused = error.status
     assert_true(refused == Status.UNINITIALIZED, "a null mesh is refused before the build's own refusal")
@@ -606,8 +619,6 @@ def test_deferred_encoding_matches_the_blocking_one() raises:
         var waited = call.wait().embeddings().value()
         for position in range(expected.columns()):
             assert_equal(waited.row[DType.float32](0)[position], expected.row[DType.float32](0)[position])
-    _ = blocking_arena^  # the rows read their arenas, which Mojo would free at their last use
-    _ = deferred_arena^
 
 
 async def _encode_both[
@@ -718,6 +729,39 @@ def test_arenas_free_before_their_executor() raises:
         assert_equal(len(encoded.embeddings().value()), 2, "the arena serves calls after its executor's last use")
 
 
+def test_rows_a_loop_reads_keep_their_arena() raises:
+    """Rows and a span that only a loop still reads keep their arena and its executor open."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var path = _checkpoint()
+    if path.byte_length() == 0:
+        _skipped(checkpoint_missing_k)
+        return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
+    var library = Library()
+    var model = Model.load_ram(Executor(library), path)
+    var executor = Executor.for_ram(library, threads=2)
+    var arena = Arena(executor)
+    var texts = "onetwo".as_bytes()
+    var offsets: List[UInt] = [0, 3, 6]
+    var rows = model.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, arena).embeddings().value()
+    var expected = List[Float32]()
+    for item in range(len(rows)):
+        expected.extend(rows.row[DType.float32](item))
+
+    var values = rows.values[DType.float32]()
+    # A second arena would take the pages of a closed one
+    var other_arena = Arena(library)
+    _ = model.text_encode(TapeView.of("twoone".as_bytes(), offsets), Outputs.EMBEDDINGS, other_arena)
+    var position = 0
+    for value in values:
+        assert_equal(value, expected[position])
+        position += 1
+
+
 @fieldwise_init
 struct _Reentry(Movable):
     """The model and executor a handler calls again on, and how its calls ended."""
@@ -805,6 +849,52 @@ def test_a_stopping_handler_cancels_the_call() raises:
         refused = error.status
     assert_true(refused == Status.CANCELLED, "a cancelling handler must stop the call")
     assert_equal(reports, 1)
+
+
+struct _WatchedState:
+    """A handler's state that records when Mojo frees it."""
+
+    var reports: Int
+    var freed: Pointer[Bool, MutUntrackedOrigin]
+
+    def __init__(out self, mut freed: Bool):
+        self.reports = 0
+        self.freed = Pointer(to=freed).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def __deinit__(deinit self):
+        self.freed[] = True
+
+
+def _count_reports(completed: Int, total: Int, state: Pointer[_WatchedState, MutAnyOrigin]) -> Continuation:
+    """A progress handler that only counts its reports."""
+    state[].reports += 1
+    return Continuation.CONTINUE
+
+
+def test_a_deferred_call_keeps_its_handlers_state() raises:
+    """The state a deferred call was given lives until the call is dropped, though the caller names it no more."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var library = Library()
+    var executor = Executor.for_ram(library, threads=1)
+    var model = Model(library=library, address=NULL_ADDRESS)
+    var texts = "onetwo".as_bytes()
+    var offsets: List[UInt] = [0, 3, 6]
+    var arena = Arena(executor)
+    var freed = False
+    var state = _WatchedState(freed)
+    var call = model.deferred(executor).text_encode(
+        TapeView.of(texts, offsets),
+        Outputs.EMBEDDINGS,
+        arena,
+        EncodeConfig(progress=Progress.of[_count_reports](Pointer(to=state))),
+    )
+    assert_true(not freed, "Mojo must keep the state for as long as its call")
+    try:
+        _ = call.wait()
+    except:
+        pass
 
 
 def test_choices_sum_to_one_or_are_refused() raises:
@@ -999,7 +1089,9 @@ def main() raises:
     suite.test[test_awaited_fan_out_answers_both_models]()
     suite.test[test_awaited_failures_raise]()
     suite.test[test_arenas_free_before_their_executor]()
+    suite.test[test_rows_a_loop_reads_keep_their_arena]()
     suite.test[test_a_stopping_handler_cancels_the_call]()
+    suite.test[test_a_deferred_call_keeps_its_handlers_state]()
     suite.test[test_a_held_executor_refuses_other_calls]()
     suite.test[test_choices_sum_to_one_or_are_refused]()
     suite.test[test_pixels_and_samples_encode_without_codecs]()

@@ -95,11 +95,11 @@ struct EncodedArguments(Defaultable, ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct Encoded[origin: MutOrigin](Movable):
+struct Encoded[origin: ImmOrigin](Movable):
     """What an encode verb wrote into the caller's arena: the surfaces its `Outputs` named. Binding-only.
 
     Parameters:
-        origin: The arena the surfaces live in, which the caller owns and this result keeps alive.
+        origin: The arena the surfaces live in and its executor, both kept alive by this result.
     """
 
     var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
@@ -138,16 +138,19 @@ struct Encoded[origin: MutOrigin](Movable):
 # region Configs
 
 
-struct EncodeConfig[stats_origin: MutOrigin = MutUntrackedOrigin](ImplicitlyCopyable):
+struct EncodeConfig[stats_origin: MutOrigin = MutUntrackedOrigin, progress_origin: MutOrigin = MutUntrackedOrigin](
+    ImplicitlyCopyable
+):
     """The knobs every encode verb shares, the verbs over texts, images, clips and recordings alike.
 
     Parameters:
         stats_origin: The origin of the caller's report slot, inferred where one is given.
+        progress_origin: The origin of the progress handler's state, inferred where one is given.
     """
 
     var outputs_scalar: ScalarKind
     """The scalar type every output lands as."""
-    var progress: Progress
+    var progress: Progress[Self.progress_origin]
     """Reports the items encoded, and stops the call where it says to."""
     var stats: Optional[Pointer[EncodeStats, Self.stats_origin]]
     """Receives the truncation report, overwritten by the call; absent skips it."""
@@ -156,7 +159,7 @@ struct EncodeConfig[stats_origin: MutOrigin = MutUntrackedOrigin](ImplicitlyCopy
         out self,
         *,
         outputs_scalar: ScalarKind = ScalarKind.F32,
-        progress: Progress = Progress(),
+        progress: Progress[Self.progress_origin] = Progress[Self.progress_origin](),
         stats: Optional[Pointer[EncodeStats, Self.stats_origin]] = Optional[Pointer[EncodeStats, Self.stats_origin]](),
     ):
         """Names only the knobs that differ from the defaults."""
@@ -165,20 +168,23 @@ struct EncodeConfig[stats_origin: MutOrigin = MutUntrackedOrigin](ImplicitlyCopy
         self.stats = stats
 
 
-struct TextChooseConfig[groups_origin: ImmOrigin = ImmUntrackedOrigin, stats_origin: MutOrigin = MutUntrackedOrigin](
-    ImplicitlyCopyable
-):
+struct TextChooseConfig[
+    groups_origin: ImmOrigin = ImmUntrackedOrigin,
+    stats_origin: MutOrigin = MutUntrackedOrigin,
+    progress_origin: MutOrigin = MutUntrackedOrigin,
+](ImplicitlyCopyable):
     """The question types, the progress handler and the report slot of `text_choose`.
 
     Parameters:
         groups_origin: The origin of the caller's question types, inferred where some are given.
         stats_origin: The origin of the caller's report slot, inferred where one is given.
+        progress_origin: The origin of the progress handler's state, inferred where one is given.
     """
 
     var temperature_groups: Span[UInt32, Self.groups_origin]
     """The question type of each item, below the model's `choice_temperature_groups`; empty puts every
     item in group zero."""
-    var progress: Progress
+    var progress: Progress[Self.progress_origin]
     """Reports the items scored, and stops the call where it says to."""
     var stats: Optional[Pointer[EncodeStats, Self.stats_origin]]
     """Receives the truncation report, overwritten by the call; absent skips it."""
@@ -187,7 +193,7 @@ struct TextChooseConfig[groups_origin: ImmOrigin = ImmUntrackedOrigin, stats_ori
         out self,
         *,
         temperature_groups: Span[UInt32, Self.groups_origin] = Span[UInt32, Self.groups_origin](),
-        progress: Progress = Progress(),
+        progress: Progress[Self.progress_origin] = Progress[Self.progress_origin](),
         stats: Optional[Pointer[EncodeStats, Self.stats_origin]] = Optional[Pointer[EncodeStats, Self.stats_origin]](),
     ):
         """Names only the knobs that differ from the defaults."""
@@ -217,7 +223,7 @@ struct EncodeArguments(ImplicitlyCopyable):
     var token_vectors: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var arena: Address
     var outputs_scalar: ScalarKind
-    var progress: Progress
+    var progress: Progress[MutUntrackedOrigin]
     var stats: Optional[Pointer[EncodeStats, MutUntrackedOrigin]]
 
 
@@ -238,7 +244,7 @@ struct ImageEncodePixelsArguments(ImplicitlyCopyable):
     var token_vectors: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var arena: Address
     var outputs_scalar: ScalarKind
-    var progress: Progress
+    var progress: Progress[MutUntrackedOrigin]
     var stats: Optional[Pointer[EncodeStats, MutUntrackedOrigin]]
 
 
@@ -258,7 +264,7 @@ struct AudioEncodeSamplesArguments(ImplicitlyCopyable):
     var token_vectors: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var arena: Address
     var outputs_scalar: ScalarKind
-    var progress: Progress
+    var progress: Progress[MutUntrackedOrigin]
     var stats: Optional[Pointer[EncodeStats, MutUntrackedOrigin]]
 
 
@@ -276,7 +282,7 @@ struct TextChooseArguments(ImplicitlyCopyable):
     var temperature_groups: Optional[Pointer[UInt32, ImmUntrackedOrigin]]
     var probabilities: Optional[Pointer[TapeViewArguments, MutUntrackedOrigin]]
     var arena: Address
-    var progress: Progress
+    var progress: Progress[MutUntrackedOrigin]
     var stats: Optional[Pointer[EncodeStats, MutUntrackedOrigin]]
 
 
@@ -319,7 +325,9 @@ def _kept_tape(
 
 
 @fieldwise_init
-struct _EncodeCall[origin: MutOrigin, inputs_origin: ImmOrigin, stats_origin: MutOrigin, name: StaticString](Call):
+struct _EncodeCall[
+    origin: ImmOrigin, inputs_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, name: StaticString
+](Call):
     """The crossing of `uform_text_encode`, `uform_image_encode`, `uform_video_encode` or
     `uform_audio_encode`, which share one layout and write their surfaces into the caller's arena."""
 
@@ -329,7 +337,7 @@ struct _EncodeCall[origin: MutOrigin, inputs_origin: ImmOrigin, stats_origin: Mu
     var inputs: TapeView[Self.inputs_origin]
     var kept: Outputs
     var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
-    var config: EncodeConfig[Self.stats_origin]
+    var config: EncodeConfig[Self.stats_origin, Self.progress_origin]
 
     def submit(
         mut self,
@@ -362,7 +370,7 @@ struct _EncodeCall[origin: MutOrigin, inputs_origin: ImmOrigin, stats_origin: Mu
                 _kept_tape(self.kept.contains(Outputs.TOKEN_VECTORS), Pointer(to=outputs[].token_vectors)),
                 self.arena[]._address,
                 self.config.outputs_scalar,
-                self.config.progress,
+                self.config.progress.arguments(),
                 _slot(self.config.stats),
             ),
             verb,
@@ -382,11 +390,12 @@ struct _EncodeCall[origin: MutOrigin, inputs_origin: ImmOrigin, stats_origin: Mu
 
 @fieldwise_init
 struct _ImageEncodePixelsCall[
-    origin: MutOrigin,
+    origin: ImmOrigin,
     pixels_origin: ImmOrigin,
     heights_origin: ImmOrigin,
     widths_origin: ImmOrigin,
     stats_origin: MutOrigin,
+    progress_origin: MutOrigin,
 ](Call):
     """The crossing of `uform_image_encode_pixels`, which writes its surfaces into the caller's arena."""
 
@@ -398,7 +407,7 @@ struct _ImageEncodePixelsCall[
     var widths: Span[UInt32, Self.widths_origin]
     var kept: Outputs
     var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
-    var config: EncodeConfig[Self.stats_origin]
+    var config: EncodeConfig[Self.stats_origin, Self.progress_origin]
 
     def submit(
         mut self,
@@ -426,7 +435,7 @@ struct _ImageEncodePixelsCall[
                 _kept_tape(self.kept.contains(Outputs.TOKEN_VECTORS), Pointer(to=outputs[].token_vectors)),
                 self.arena[]._address,
                 self.config.outputs_scalar,
-                self.config.progress,
+                self.config.progress.arguments(),
                 _slot(self.config.stats),
             ),
             library.symbols().image_encode_pixels,
@@ -445,7 +454,9 @@ struct _ImageEncodePixelsCall[
 
 
 @fieldwise_init
-struct _AudioEncodeSamplesCall[origin: MutOrigin, samples_origin: ImmOrigin, stats_origin: MutOrigin](Call):
+struct _AudioEncodeSamplesCall[
+    origin: ImmOrigin, samples_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin
+](Call):
     """The crossing of `uform_audio_encode_samples`, which writes its surfaces into the caller's arena."""
 
     comptime Outputs = EncodedArguments
@@ -455,7 +466,7 @@ struct _AudioEncodeSamplesCall[origin: MutOrigin, samples_origin: ImmOrigin, sta
     var sample_rate: Int
     var kept: Outputs
     var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
-    var config: EncodeConfig[Self.stats_origin]
+    var config: EncodeConfig[Self.stats_origin, Self.progress_origin]
 
     def submit(
         mut self,
@@ -480,7 +491,7 @@ struct _AudioEncodeSamplesCall[origin: MutOrigin, samples_origin: ImmOrigin, sta
                 _kept_tape(self.kept.contains(Outputs.TOKEN_VECTORS), Pointer(to=outputs[].token_vectors)),
                 self.arena[]._address,
                 self.config.outputs_scalar,
-                self.config.progress,
+                self.config.progress.arguments(),
                 _slot(self.config.stats),
             ),
             library.symbols().audio_encode_samples,
@@ -500,11 +511,12 @@ struct _AudioEncodeSamplesCall[origin: MutOrigin, samples_origin: ImmOrigin, sta
 
 @fieldwise_init
 struct _TextChooseCall[
-    origin: MutOrigin,
+    origin: ImmOrigin,
     texts_origin: ImmOrigin,
     choices_origin: ImmOrigin,
     groups_origin: ImmOrigin,
     stats_origin: MutOrigin,
+    progress_origin: MutOrigin,
 ](Call):
     """The crossing of `uform_text_choose`, which writes its probabilities into the caller's arena."""
 
@@ -514,7 +526,7 @@ struct _TextChooseCall[
     var texts: TapeView[Self.texts_origin]
     var choices: TapeView[Self.choices_origin]
     var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
-    var config: TextChooseConfig[Self.groups_origin, Self.stats_origin]
+    var config: TextChooseConfig[Self.groups_origin, Self.stats_origin, Self.progress_origin]
 
     def submit(
         mut self,
@@ -540,7 +552,7 @@ struct _TextChooseCall[
                 _array(self.config.temperature_groups),
                 outputs,
                 self.arena[]._address,
-                self.config.progress,
+                self.config.progress.arguments(),
                 _slot(self.config.stats),
             ),
             library.symbols().text_choose,
