@@ -219,11 +219,21 @@ def test_a_loaded_model_describes_itself_on_every_receiver(checkpoint: Path):
 
 
 def test_a_ceiling_loads_the_best_class_under_it(checkpoint: Path):
-    """A serial ceiling packs for serial, and one of a family this CPU does not run falls to serial."""
-    serial = uform.Model.load_ram(checkpoint, cpu_class_ceiling=uform.CPUClass.SERIAL)
-    assert serial.describe().cpu_class is uform.CPUClass.SERIAL
-    foreign = uform.Model.load_ram(checkpoint, cpu_class_ceiling=uform.CPUClass.WASM64_EXTENDED)
-    assert foreign.describe().cpu_class is uform.CPUClass.SERIAL
+    """Serial and foreign ceilings load what a serial cap runs, or refuse where it is refused."""
+    ceilings = (uform.CPUClass.SERIAL, uform.CPUClass.WASM64_EXTENDED)
+    is_monoversioned = uform.Model.load_ram(checkpoint).describe().cpu_class is uform.CPUClass.MONOVERSIONED
+    try:
+        capped = uform.Executor.for_ram(threads=1, cpu_class_ceiling=uform.CPUClass.SERIAL)
+    except uform.UnsupportedError:
+        assert is_monoversioned, "only a build of one class lacks the serial floor"
+        for ceiling in ceilings:
+            with pytest.raises(uform.UnsupportedError):
+                uform.Model.load_ram(checkpoint, cpu_class_ceiling=ceiling)
+    else:
+        floor = uform.Model.load_ram(checkpoint, executor=capped).describe().cpu_class
+        assert floor is (uform.CPUClass.MONOVERSIONED if is_monoversioned else uform.CPUClass.SERIAL)
+        for ceiling in ceilings:
+            assert uform.Model.load_ram(checkpoint, cpu_class_ceiling=ceiling).describe().cpu_class is floor
     with pytest.raises(uform.InvalidArgumentError):
         uform.Model.load_ram(checkpoint, cpu_class_ceiling=max(uform.CPUClass) + 1)
 

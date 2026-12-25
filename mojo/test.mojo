@@ -436,7 +436,7 @@ def test_a_loaded_model_describes_itself_on_every_receiver() raises:
 
 
 def test_a_ceiling_loads_the_best_class_under_it() raises:
-    """A serial ceiling loads serial, and a ceiling of a family this CPU does not run falls to serial."""
+    """Serial and foreign ceilings load what a serial cap runs, or refuse where it is refused."""
     if not _library_is_present():
         _skipped(library_missing_k)
         return
@@ -449,9 +449,23 @@ def test_a_ceiling_loads_the_best_class_under_it() raises:
         return
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
+    var is_monoversioned = Model.load_ram(executor, path).describe().cpu_class == CPUClass.MONOVERSIONED
+    var floor = CPUClass.UNKNOWN  # stays unknown where the build refuses a serial ceiling
+    var capped_class = CPUClass.UNKNOWN
+    try:
+        var capped = Executor.for_ram(library, cpu_class_ceiling=CPUClass.SERIAL, threads=1)
+        floor = CPUClass.MONOVERSIONED if is_monoversioned else CPUClass.SERIAL
+        capped_class = Model.load_ram(capped, path).describe().cpu_class
+    except error:
+        assert_true(is_monoversioned and error.status == Status.UNSUPPORTED)
+    assert_true(capped_class == floor)
     for ceiling in [CPUClass.SERIAL, CPUClass.WASM64_EXTENDED]:
-        var model = Model.load_ram(executor, path, cpu_class_ceiling=ceiling)
-        assert_true(model.describe().cpu_class == CPUClass.SERIAL)
+        var loaded = CPUClass.UNKNOWN
+        try:
+            loaded = Model.load_ram(executor, path, cpu_class_ceiling=ceiling).describe().cpu_class
+        except error:
+            assert_true(error.status == Status.UNSUPPORTED)
+        assert_true(loaded == floor)
 
 
 def test_texts_land_one_embedding_per_item_and_one_state_per_byte() raises:

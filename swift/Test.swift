@@ -222,13 +222,25 @@ struct ModelTests {
         closed.close()
     }
 
-    /// Serial is every build's floor, so a serial ceiling loads it, a ceiling of a family this CPU
-    /// does not run falls to it, and a RAM model names no GPU class.
+    /// Serial and a family this CPU does not run cap a load at serial; a build of one class loads
+    /// it or refuses both. A RAM model names no GPU class.
     @Test func aCeilingLoadsTheBestClassUnderIt() throws {
         let path = try checkpoint()
-        for ceiling in [CPUClass.serial, .wasm64Extended] {
+        let ceilings = [CPUClass.serial, .wasm64Extended]
+        let isMonoversioned = try Model.loadRam(path: path).describe().cpuClass == .monoversioned
+        if failureStatus(of: try Executor.forRam(cpuClassCeiling: .serial, threads: 1)) == .unsupported {
+            #expect(isMonoversioned)
+            for ceiling in ceilings {
+                #expect(failureStatus(of: try Model.loadRam(path: path, cpuClassCeiling: ceiling)) == .unsupported)
+            }
+            return
+        }
+        let capped = try Executor.forRam(cpuClassCeiling: .serial, threads: 1)
+        let floor = try Model.loadRam(path: path, executor: capped).describe().cpuClass
+        #expect(floor == (isMonoversioned ? .monoversioned : .serial))
+        for ceiling in ceilings {
             let description = try Model.loadRam(path: path, cpuClassCeiling: ceiling).describe()
-            #expect(description.cpuClass == .serial && description.gpuClass == nil)
+            #expect(description.cpuClass == floor && description.gpuClass == nil)
         }
     }
 

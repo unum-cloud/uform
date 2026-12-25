@@ -626,21 +626,33 @@ mod tests {
         assert_eq!(model.deferred(&executor).describe().unwrap().wait().unwrap(), local);
     }
 
-    /// Every machine runs the serial class, so a serial ceiling loads it, and a ceiling of a family
-    /// this CPU does not run falls to serial; the description reports the class picked.
+    /// Serial and a family this CPU does not run cap a load at serial; a build of one class loads
+    /// it or refuses both.
     #[test]
     fn a_ceiling_loads_the_best_class_under_it() {
         if !testing::keeps(Scalar::BF16) {
             return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
         }
         let checkpoint = testing::checkpoint();
+        let class_under = |executor: Option<&Executor>, cpu_class_ceiling: Option<CPUClass>| {
+            let defaults = ModelLoadRamBufferConfig::from(&checkpoint);
+            let config = ModelLoadRamBufferConfig { executor, cpu_class_ceiling, ..defaults };
+            let description = Model::load_ram_buffer(config).and_then(|model| model.describe());
+            description.map(|description| (description.cpu_class, description.gpu_class)).map_err(|error| error.status)
+        };
+        let is_monoversioned = class_under(None, None) == Ok((Some(CPUClass::Monoversioned), None));
+        let floor = Executor::for_ram(&[], Some(CPUClass::Serial), 1, 0)
+            .map_err(|error| error.status)
+            .map(|capped| class_under(Some(&capped), None).unwrap());
+        match floor {
+            Err(status) => assert!(is_monoversioned && status == Status::Unsupported, "{status}"),
+            Ok(classes) => {
+                let expected = if is_monoversioned { CPUClass::Monoversioned } else { CPUClass::Serial };
+                assert_eq!(classes, (Some(expected), None));
+            }
+        }
         for ceiling in [CPUClass::Serial, CPUClass::Wasm64Extended] {
-            let config = ModelLoadRamBufferConfig {
-                cpu_class_ceiling: Some(ceiling),
-                ..ModelLoadRamBufferConfig::from(&checkpoint)
-            };
-            let description = Model::load_ram_buffer(config).unwrap().describe().unwrap();
-            assert_eq!((description.cpu_class, description.gpu_class), (Some(CPUClass::Serial), None));
+            assert_eq!(class_under(None, Some(ceiling)), floor);
         }
     }
 

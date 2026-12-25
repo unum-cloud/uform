@@ -344,16 +344,29 @@ test("progress runs on the calling thread, and stops or reports its throw uncaug
 
 test("class ceilings take their C names and fall to the best class under them, and the GPU listing answers", { skip: needsBf16 }, () => {
   for (const device of uform.gpuDevices()) assert.strictEqual(typeof device.gpuClass, "string");
-  using model = Model.loadRam(checkpointPath, { cpuClassCeiling: "serial" });
-  const description = model.describe();
-  assert.strictEqual(description.cpuClass, "serial");
-  assert.strictEqual(description.gpuClass, null);
+  const classesOf = (options) => {
+    using model = Model.loadRam(checkpointPath, options);
+    const { cpuClass, gpuClass } = model.describe();
+    return { cpuClass, gpuClass };
+  };
+  const isMonoversioned = classesOf().cpuClass === "monoversioned";
   // A ceiling of another family shares only the serial floor with this CPU.
-  const foreignCeiling = process.arch === "x64" ? "apple-m2" : "intel-haswell";
-  using foreign = Model.loadRam(checkpointPath, { cpuClassCeiling: foreignCeiling });
-  assert.strictEqual(foreign.describe().cpuClass, "serial");
+  const ceilings = ["serial", process.arch === "x64" ? "apple-m2" : "intel-haswell"];
+  let capped = null;
+  try {
+    capped = Executor.forRam({ cpuClassCeiling: "serial" });
+  } catch (error) {
+    assert.ok(isMonoversioned && error.code === Status.Unsupported, error);
+  }
+  if (capped) {
+    const floor = { cpuClass: isMonoversioned ? "monoversioned" : "serial", gpuClass: null };
+    assert.deepStrictEqual(classesOf({ executor: capped }), floor);
+    for (const cpuClassCeiling of ceilings) assert.deepStrictEqual(classesOf({ cpuClassCeiling }), floor);
+    capped.free();
+  } else
+    for (const cpuClassCeiling of ceilings)
+      throwsStatus(() => Model.loadRam(checkpointPath, { cpuClassCeiling }), Status.Unsupported);
   throwsStatus(() => Model.loadRam(checkpointPath, { cpuClassCeiling: "intel-pentium" }), Status.InvalidArgument);
-  Executor.forRam({ cpuClassCeiling: "serial" }).free();
 });
 
 test("token vectors are unit rows beside the states, or unsupported without a token head", { skip: needsBf16 }, () => {
