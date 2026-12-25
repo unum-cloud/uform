@@ -231,6 +231,14 @@
 extern "C" {
 #endif
 
+/** The address @p bytes past @p address , which every C file here steps through by bytes. */
+static inline void* uform_advance_bytes_(void* address, size_t bytes) { return (uint8_t*)address + bytes; }
+
+/** The same as @c uform_advance_bytes_ over memory the caller only reads. */
+static inline void const* uform_advance_bytes_const_(void const* address, size_t bytes) {
+    return (uint8_t const*)address + bytes;
+}
+
 /** The library's version, which the release tooling rewrites in place. */
 #define UFORM_VERSION_MAJOR 4
 #define UFORM_VERSION_MINOR 0

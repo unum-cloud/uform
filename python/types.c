@@ -438,7 +438,8 @@ PyObject* uform_py_struct_sequence_steal(PyTypeObject* type, PyObject** fields, 
 }
 
 PyObject* uform_py_size_getter(PyObject* self, void* closure) {
-    return PyLong_FromSize_t(*(size_t const*)(void const*)((char const*)self + (size_t)closure));
+    size_t const* const value = uform_advance_bytes_const_(self, (size_t)closure);
+    return PyLong_FromSize_t(*value);
 }
 
 #pragma endregion Arguments
@@ -610,14 +611,14 @@ int uform_py_fields_write(PyObject* object, char const* field, uform_py_fields_t
     for (size_t index = 0; index != fields->count; ++index) {
         uform_py_field_t const* const described = &fields->fields[index];
         PyObject* const value = ((Fields*)object)->values[index];
-        char* const at = (char*)target + described->offset;
+        void* const at = uform_advance_bytes_(target, described->offset);
         switch (described->kind) {
         case uform_py_field_size_k:
-            if (uform_py_size_from_object(value, described->name, (size_t*)(void*)at) != 0) return -1;
+            if (uform_py_size_from_object(value, described->name, at) != 0) return -1;
             break;
-        case uform_py_field_float_k: *(float*)(void*)at = (float)PyFloat_AsDouble(value); break;
-        case uform_py_field_double_k: *(double*)(void*)at = PyFloat_AsDouble(value); break;
-        case uform_py_field_enum_k: *(int*)(void*)at = (int)PyLong_AsLong(value); break;
+        case uform_py_field_float_k: *(float*)at = (float)PyFloat_AsDouble(value); break;
+        case uform_py_field_double_k: *(double*)at = PyFloat_AsDouble(value); break;
+        case uform_py_field_enum_k: *(int*)at = (int)PyLong_AsLong(value); break;
         case uform_py_field_struct_k:
             if (uform_py_fields_write(value, described->name, (uform_py_fields_t const*)described->detail, at) != 0)
                 return -1;
@@ -1651,7 +1652,7 @@ static int dlpack_acquire(PyObject* object, PyObject* arena, Py_buffer* view) {
     }
     for (int axis = 0; axis != tensor->ndim; ++axis) extents[axis] = (Py_ssize_t)tensor->shape[axis];
     Py_ssize_t const item_bytes = tensor->dtype.bits / 8;
-    *view = (Py_buffer) {.buf = (char*)tensor->data + tensor->byte_offset,
+    *view = (Py_buffer) {.buf = uform_advance_bytes_(tensor->data, tensor->byte_offset),
                          .obj = capsule,
                          .len = items * item_bytes,
                          .itemsize = item_bytes,
@@ -2014,6 +2015,7 @@ typedef struct dlpack_export_t {
 /** Pushes the exports @p first through @p last onto the @c unfollowed stack of @p arena. */
 static void arena_push_unfollowed(Arena* arena, dlpack_export_t* first, dlpack_export_t* last) {
     last->next = atomic_load(&arena->unfollowed);
+    // A plain exchange would publish the chain before its last link points at what was below.
     while (!atomic_compare_exchange_weak(&arena->unfollowed, &last->next, first)) {}
 }
 
@@ -3015,7 +3017,7 @@ static int tape_gather(PyObject* sequence, char const* field, uform_py_element_t
     if (!failed) {
         size_t* const offsets = (size_t*)tape->gathered;
         uint32_t* const extents = extents_count ? (uint32_t*)(offsets + count + 1) : NULL;
-        char* const data = (char*)tape->gathered + head;
+        char* const data = uform_advance_bytes_(tape->gathered, head);
         size_t written = 0;
         offsets[0] = 0;
         for (Py_ssize_t position = 0; position != count; ++position) {
@@ -3141,14 +3143,15 @@ static int arrow_tape_gather(arrow_chunk_t const* chunks, size_t count, uform_py
     size_t const head = (entries + 1) * sizeof(size_t);
     if (!(tape->gathered = PyMem_Malloc(head + elements * bytes))) return PyErr_NoMemory(), -1;
     size_t* const offsets = (size_t*)tape->gathered;
-    char* const data = (char*)tape->gathered + head;
+    char* const data = uform_advance_bytes_(tape->gathered, head);
     size_t entry = 0, written = 0;
     offsets[0] = 0;
     for (size_t chunk = 0; chunk != count; ++chunk) {
         if (!chunks[chunk].count) continue;
         size_t const first = arrow_chunk_offset(&chunks[chunk], 0);
         size_t const last = arrow_chunk_offset(&chunks[chunk], chunks[chunk].count);
-        memcpy(data + written * bytes, (char const*)chunks[chunk].data + first * bytes, (last - first) * bytes);
+        memcpy(data + written * bytes, uform_advance_bytes_const_(chunks[chunk].data, first * bytes),
+               (last - first) * bytes);
         for (size_t position = 1; position <= chunks[chunk].count; ++position)
             offsets[++entry] = written + arrow_chunk_offset(&chunks[chunk], position) - first;
         written += last - first;

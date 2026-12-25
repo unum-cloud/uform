@@ -1,7 +1,7 @@
 # UForm's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "e66633e886d6e3b17cd4789821d4a489246b77877b19c18dc50518c29474b796",
+    shared_sha256 = "e9313aeb7767c7a0a2aa59158c09b40233966212be837ca761eb79980a15c3f7",
     project_name = "UForm",
     project_namespace = "unum::uform",
     project_include_prefix = "uform",
@@ -43,6 +43,8 @@ settings(
     platform_predefines_refused = [],
     # The helpers that replace `std::min` and `std::max`, which spell no name `<windows.h>` takes as a macro.
     minmax_helpers = "fu::min_of or fu::max_of from types.hpp",
+    # The C helper that steps an address forward by bytes, beside its `const_` twin.
+    project_advance_bytes = "uform_advance_bytes_",
     # The one header whose helpers may call the device bit intrinsics, empty where the project has no device code.
     device_bit_helpers_path = "include/uform/utilities/vram_nvidia_schedule.cuh",
     # The libraries this one builds on, as an alternation of their macro prefixes, whose `_ARCH_` flags and GPU

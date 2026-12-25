@@ -4948,8 +4948,10 @@ check("header_aliases_scoped", _header_aliases_scoped, paths = ["*.h", "*.hpp", 
 example(rejects = "header_aliases_scoped", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""namespace util = unum::usearch::utilities;
 namespace us = unum::usearch;
 """))
+example(rejects = "header_aliases_scoped", path = "src/probe.hpp", text = source_file("src/probe.hpp", r"""namespace util = unum::usearch::utilities;
+"""), settings = {"library_directories": ["src"]})
 example(accepts = "header_aliases_scoped", path = "src/probe.hpp", text = source_file("src/probe.hpp", r"""namespace util = unum::usearch::utilities;
-"""))
+"""), settings = {"library_directories": []})
 example(accepts = "header_aliases_scoped", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""namespace @project_namespace@ {
 
 namespace st = ashvardanian::smashtable;
@@ -5025,7 +5027,7 @@ example(rejects = "cpp_headers_declare_in_namespace", path = "include/@project_i
 constexpr std::string_view @project_include_prefix@_dense_verb_name(@project_include_prefix@_dense_verb_t verb) noexcept { return "insert"; }
 """))
 example(accepts = "cpp_headers_declare_in_namespace", path = "src/probe.hpp", text = source_file("src/probe.hpp", r"""inline int @project_include_prefix@_scalar_of(int dtype) noexcept { return dtype; }
-"""))
+"""), settings = {"library_directories": []})
 example(accepts = "cpp_headers_declare_in_namespace", path = "include/probe.hpp", text = source_file("include/probe.hpp", r"""inline int _probe_helper() noexcept { return 0; }
 """), settings = {"project_include_prefix": ""})
 example(accepts = "cpp_headers_declare_in_namespace", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""namespace @project_namespace@ {
@@ -11033,7 +11035,7 @@ def _handle_records_carry_no_tags(c):
     return [c.deny(offenders, "%s gives a record a member that validates its caller; C trusts the pointer it is given,\n" % c.path() +
                              "            and the SDK's types keep handles apart, so drop the tag and say in the docs what misuse is undefined:")]
 
-check("handle_records_carry_no_tags", _handle_records_carry_no_tags, paths = ["c/*.h", "include/*.h", "include/*.hpp", "include/*.cuh", "src/*.h", "src/*.hpp"], view = "code")
+check("handle_records_carry_no_tags", _handle_records_carry_no_tags, paths = ["c/*.h", "include/*.h", "include/*.hpp", "include/*.cuh", "src/*.h", "src/*.hpp", "src/*.cuh"], view = "code")
 example(rejects = "handle_records_carry_no_tags", path = "include/@project_include_prefix@/probe.h", text = source_file("include/@project_include_prefix@/probe.h", r"""/** A queue of tasks. */
 struct probe_queue_handle_t {
 
@@ -11108,7 +11110,7 @@ struct probe_queue_t_ {
 
 # Pointer conversions a change adds outside the helpers that own them: a `reinterpret_cast`, or a C cast to a pointer type.
 # A view as bytes, `void`, `char`, `unsigned char` or `std::byte`, aliases anything, so neither warns about it.
-REINTERPRET_CAST = r"reinterpret_cast\s*<([^<>]*)>"
+REINTERPRET_CAST = r"reinterpret_cast\s*<((?:[^<>]|<[^<>]*>)*)>"
 C_POINTER_CAST = (r"(?:^|[^A-Za-z0-9_\s]|[^A-Za-z0-9_](?:return|case))\s*\(\s*((?:const\s+|volatile\s+|struct\s+|unsigned\s+|signed\s+)*" +
                   r"[A-Za-z_][A-Za-z0-9_:]*(?:\s+const)?(?:\s*\*+\s*(?:const\s*)?)+)\)\s*[A-Za-z_(&*]")
 BYTE_POINTER = r"^\s*(const\s+|volatile\s+)*(unsigned\s+|signed\s+)?(void|char|std::byte)(\s+const|\s+volatile)*\s*\*\s*(const\s*)?$"
@@ -11142,6 +11144,8 @@ example(warns = "pointer_casts_through_views", path = "include/@project_include_
 """))
 example(warns = "pointer_casts_through_views", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline unsigned probe_first(void const *bytes) noexcept { return *reinterpret_cast<unsigned const *>(bytes); }
 """))
+example(warns = "pointer_casts_through_views", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline std::span<int> *probe_first(std::byte *bytes) noexcept { return reinterpret_cast<std::span<int> *>(bytes); }
+"""))
 example(accepts = "pointer_casts_through_views", path = "include/@project_include_prefix@/probe.h", text = source_file("include/@project_include_prefix@/probe.h", r"""/** The record behind a queue handle. */
 static struct probe_queue_t_ *probe_queue_record_(probe_queue_t queue) {
     return (struct probe_queue_t_ *)queue;
@@ -11152,6 +11156,125 @@ static unsigned long probe_tasks(probe_queue_t queue) { return probe_queue_recor
 example(accepts = "pointer_casts_through_views", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void const *probe_address(unsigned const *values) noexcept { return reinterpret_cast<void const *>(values); }
 
 inline void *probe_scratch(unsigned *values) noexcept { return (void *)values; }
+"""))
+
+def _reason_above(c, line, words):
+    """Whether a comment on the four lines above `line` says one of `words`, as a statement may wrap."""
+    above = c.lines()[max(0, line - 5):line - 1]
+    return [True for text in above if re.match(r"\s*(//|# |/\*|\* )", text) and re.search(words, text)] != []
+
+# A pointer cast to bytes, stepped forward by a sum and cast back, as C or C++ spells the casts. A step backwards, as
+# from a member to the record around it, subtracts and passes.
+BYTE_POINTEE = r"(?:(?:const|unsigned|device|threadgroup|constant)\s+)*(?:\w+::)*\w*(?:char|byte|byte_t|[ub]8_t|uint8_t)(?:\s+const)?"
+BYTE_CAST = r"(?:\(|(?:reinterpret|static)_cast\s*<)\s*(?:" + BYTE_POINTEE + r"\s*\*\s*(?:const\s*)?|sz_c?ptr_t\s*)[>)]"
+BYTE_ADDRESS = BYTE_CAST + r"(?:[^;()?-]|->|\((?:[^()]|\([^()]*\))*\))*"
+BYTE_STEP = (r"(?:\*\s*(?:const\s*)?\)|_cast\s*<[^;()]*\*\s*(?:const\s*)?>)\s*\(\s*" +
+             r"(?:" + BYTE_ADDRESS + r"|\(\s*" + BYTE_ADDRESS + r"\)\s*)\+")
+
+def _byte_steps_through_helper(c):
+    """Denies a byte step spelled as two casts, unless a comment above says that its stride may be negative."""
+    steps = [hit for hit in c.hits("step") if not _reason_above(c, hit.line, r"(^|[^A-Za-z-])[Nn]egative\b")]
+    if not steps:
+        return []
+    helper = c.setting("project_advance_bytes")
+    fix = "%s or %sconst_, or a typed view in C++" % (helper, helper) if helper else "a typed view"
+    return [c.deny(steps, "%s casts a pointer to bytes, adds and casts back; step it through %s,\n" % (c.path(), fix) +
+                          "            or say in a comment directly above that the stride may be negative:")]
+
+check("byte_steps_through_helper", _byte_steps_through_helper, paths = C_SOURCES, view = "code", patterns = {"step": BYTE_STEP})
+example(rejects = "byte_steps_through_helper", path = "python/probe.c", text = source_file("python/probe.c", r"""static float *probe_row(float *rows, size_t row, size_t stride) {
+    return (float *)((char *)rows + row * stride);
+}
+"""))
+example(rejects = "byte_steps_through_helper", path = "python/probe.c", text = source_file("python/probe.c", r"""static float *probe_row(float *rows, size_t row, size_t stride) {
+    return (float *)(((char *)rows) + row * stride);
+}
+"""))
+example(accepts = "byte_steps_through_helper", path = "python/probe.c", text = source_file("python/probe.c", r"""static float *probe_next(float *rows, float *spare, size_t row) {
+    return (float *)((char *)rows != NULL ? rows : spare + row);
+}
+"""))
+example(accepts = "byte_steps_through_helper", path = "python/probe.c", text = source_file("python/probe.c", r"""static float *probe_next(char *rows, size_t row) { return (float *)((char *)rows) + row; }
+"""))
+example(rejects = "byte_steps_through_helper", path = "test/probe.cpp", text = source_file("test/probe.cpp", r"""inline float const *probe_row(void const *rows, std::size_t row, std::size_t stride) noexcept {
+    return reinterpret_cast<float const *>(static_cast<std::byte const *>(rows) + row * stride);
+}
+"""))
+example(accepts = "byte_steps_through_helper", path = "python/probe.c", text = source_file("python/probe.c", r"""static float *probe_row(float *rows, size_t row, size_t stride) {
+    return (float *)@project_advance_bytes@(rows, row * stride);
+}
+"""))
+example(accepts = "byte_steps_through_helper", path = "python/probe.c", text = source_file("python/probe.c", r"""static float *probe_row(float *rows, ptrdiff_t row, ptrdiff_t stride) {
+    // NumPy's strides may be negative
+    return (float *)((char *)rows + row * stride);
+}
+"""))
+example(accepts = "byte_steps_through_helper", path = "python/probe.c", text = source_file("python/probe.c", r"""static probe_task_t *probe_task_of(void *call) {
+    return (probe_task_t *)((char *)call - offsetof(probe_task_t, call));
+}
+"""))
+
+# A compare-exchange in any language, as `compare_exchange_weak`, `compareAndSet`, `CompareExchange`, `cmpxchgWeak` or
+# `atomicCAS`, and the single read-modify-writes a comment names to say why none of them does.
+COMPARE_EXCHANGE = r"(?i)(?:compare_?(?:exchange|and_?(?:exchange|swap|set))\w*|cmpxchg\w*|atomic_?cas)\s*(?:<[^<>()]*>\s*)?\("
+READ_MODIFY_WRITE = r"(^|[^A-Za-z_-])([Ee]xchange|[Ss]wap|fetch_[a-z]+|atomic[A-Z][a-z]+|read-modify-write)\b"
+
+def _compare_exchanges_say_why(c):
+    """Denies a compare-exchange unless a comment above names the single read-modify-write that can't replace it."""
+    unexplained = [hit for hit in c.hits("exchange") if not c.has("comment", hit.line) and
+                   re.search(COMPARE_EXCHANGE, re.sub(r'"[^"]*"|//.*|# .*', "", c.lines()[hit.line - 1])) and
+                   not _reason_above(c, hit.line, READ_MODIFY_WRITE)]
+    if not unexplained:
+        return []
+    return [c.deny(unexplained, "%s adds a compare-exchange, which retries under contention; let the old value that one exchange,\n" % c.path() +
+                                "            fetch_add or fetch_or returns pick the winner, or say in a comment directly above why it can't, as\n" +
+                                "            `// A plain exchange would publish the chain before its last link points at what was below.`:")]
+
+# Tests race a word on purpose, and a model repeats a library line that already says why.
+check("compare_exchanges_say_why", _compare_exchanges_say_why, paths = C_SOURCES + BINDING_SOURCES + ["*.java", "*.cs"],
+      exclude = ["*[Tt]est*", "verification/*"], view = "code", unless = ["comment"],
+      patterns = {"exchange": COMPARE_EXCHANGE, "comment": r"^\s*(//|/\*|\*\s|# )"})
+example(rejects = "compare_exchanges_say_why", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""bool probe_claim(fu::standard_atomic_ref<unsigned> claimed) noexcept {
+    // Only one caller may grow the table
+    unsigned idle = 0;
+    return claimed.compare_exchange_strong(idle, 1, std::memory_order_acquire, std::memory_order_relaxed);
+}
+"""))
+example(rejects = "compare_exchanges_say_why", path = "rust/probe.rs", text = source_file("rust/probe.rs", r"""fn probe_claim(claimed: &AtomicU32) -> bool {
+    claimed.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+}
+"""))
+example(rejects = "compare_exchanges_say_why", path = "golang/probe.go", text = source_file("golang/probe.go", r"""func probeClaim(claimed *atomic.Uint32) bool { return claimed.CompareAndSwap(0, 1) }
+"""))
+example(rejects = "compare_exchanges_say_why", path = "swift/Probe.swift", text = source_file("swift/Probe.swift", r"""func probeClaim(_ claimed: Atomic<UInt32>) -> Bool {
+    claimed.compareExchange(expected: 0, desired: 1, ordering: .acquiring).exchanged
+}
+"""))
+example(accepts = "compare_exchanges_say_why", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""void probe_push(fu::standard_atomic_ref<record_t *> top, record_t &newest, record_t &oldest) noexcept {
+    record_t *observed = top.load(std::memory_order_relaxed);
+    // A plain exchange would publish the chain before its last link points at what was below
+    do oldest.next = observed;
+    while (!top.compare_exchange_weak(observed, &newest, std::memory_order_release, std::memory_order_relaxed));
+}
+"""))
+example(rejects = "compare_exchanges_say_why", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""void probe_raise(fu::standard_atomic_ref<unsigned> word, unsigned bits) noexcept {
+    unsigned observed = word.load(std::memory_order_relaxed), desired;
+    do desired = observed | bits;
+    while (!word.compare_exchange_weak(observed, desired));
+}
+"""))
+example(accepts = "compare_exchanges_say_why", path = "rust/probe.rs", text = source_file("rust/probe.rs", r"""fn probe_count(count: &AtomicU32) -> u32 {
+    count.fetch_add(1, Ordering::Relaxed) // Unlike compare_exchange(), never retries
+}
+"""))
+example(accepts = "compare_exchanges_say_why", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""bool probe_exchange(fu::standard_atomic_ref<unsigned> word, unsigned &expected, unsigned desired) noexcept {
+    /* The caller picked this over a plain exchange */
+    return word.compare_exchange_strong(expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+"""))
+example(accepts = "compare_exchanges_say_why", path = "test/probe.cpp", text = source_file("test/probe.cpp", r"""bool probe_claim(fu::standard_atomic_ref<unsigned> claimed, unsigned idle) noexcept {
+    return claimed.compare_exchange_strong(idle, 1, std::memory_order_acquire, std::memory_order_relaxed);
+}
 """))
 
 # The public C surface a commit adds or changes, which its message names symbol by symbol, so review sees each one.
@@ -11195,16 +11318,27 @@ def _public_declarations(text):
             name = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", normalized)
             if name:
                 found[normalized] = name.group(1)
-        if re.search(r"\benum\b[^;]*\{$", normalized):
+        inline = re.search(r"\benum\b[^{;]*\{([^}]*)\}\s*([A-Za-z_][A-Za-z0-9_]*)?\s*;$", normalized)
+        if inline:
+            if inline.group(2):
+                found[normalized] = inline.group(2)
+            for entry in inline.group(1).split(","):
+                constant = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(=.*)?$", entry)
+                if constant:
+                    found["enum " + " ".join(entry.split())] = constant.group(1)
+        elif re.search(r"\benum\b[^;]*\{$", normalized):
             in_enum = True
     return found
 
 def _message_names(message):
-    """The message with each brace list a name family spells, as `probe_{count,clear}_serial`, written out name by name;
-    a list may wrap after its commas."""
-    for family in re.findall(r"([A-Za-z0-9_]*)\{([A-Za-z0-9_,\s]+)\}([A-Za-z0-9_]*)", message):
-        members = [member.strip() for member in family[1].split(",") if member.strip()]
-        message += "\n" + " ".join([family[0] + member + family[2] for member in members])
+    """The message with each name family its brace lists spell, as `probe_{count,clear}_{serial,parallel}`, written out
+    name by name; a list may wrap after its commas."""
+    for family in re.findall(r"[A-Za-z0-9_]*(?:\{[A-Za-z0-9_,\s]+\}[A-Za-z0-9_]*)+", message):
+        names = [""]
+        for members, literal in re.findall(r"\{([A-Za-z0-9_,\s]+)\}|([A-Za-z0-9_]+)", family):
+            options = [member.strip() for member in members.split(",") if member.strip()] if members else [literal]
+            names = [name + option for name in names for option in options]
+        message += "\n" + " ".join(names)
     return message
 
 def _message_names_public_surface(c):
@@ -11287,6 +11421,28 @@ PROBE_API int probe_clear_parallel(probe_queue_t queue);
     // after
     PROBE_API int probe_clear_{serial,
                                parallel}(probe_queue_t queue);
+""")
+example(accepts = "message_names_public_surface", path = "c/@project_include_prefix@/probe.h",
+        head = source_file("c/@project_include_prefix@/probe.h", PUBLIC_SEED),
+        text = source_file("c/@project_include_prefix@/probe.h", PUBLIC_SEED + r"""
+/** Clears a queue on the serial tier. */
+PROBE_API int probe_clear_serial(probe_queue_t queue);
+
+/** Drains a queue on the parallel tier. */
+PROBE_API int probe_drain_parallel(probe_queue_t queue);
+"""), message = r"""Add: Clear & drain a queue on every tier
+
+    // after
+    PROBE_API int probe_{clear, drain}_{serial, parallel}(probe_queue_t queue);
+""")
+example(rejects = "message_names_public_surface", path = "c/@project_include_prefix@/probe.h",
+        head = source_file("c/@project_include_prefix@/probe.h", PUBLIC_SEED),
+        text = source_file("c/@project_include_prefix@/probe.h", PUBLIC_SEED + r"""
+/** The most tasks a queue holds. */
+enum { probe_limit_k = 8 };
+"""), message = r"""Add: Cap a queue's tasks
+
+Queues now hold at most a fixed number of tasks.
 """)
 example(accepts = "message_names_public_surface", path = "c/@project_include_prefix@/probe.h",
         head = source_file("c/@project_include_prefix@/probe.h", PUBLIC_SEED),

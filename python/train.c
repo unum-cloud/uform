@@ -803,7 +803,8 @@ static void TrainerStepStats_dealloc(TrainerStepStats* self) {
 
 /** Reads the @c float at the byte offset @p closure names inside the report. */
 static PyObject* TrainerStepStats_get_float(PyObject* self, void* closure) {
-    return PyFloat_FromDouble(*(float const*)(void const*)((char const*)self + (size_t)closure));
+    float const* const value = uform_advance_bytes_const_(self, (size_t)closure);
+    return PyFloat_FromDouble(*value);
 }
 
 static PyGetSetDef TrainerStepStats_getset[] = {

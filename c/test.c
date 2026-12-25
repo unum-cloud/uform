@@ -859,8 +859,8 @@ static void test_heads(uform_scalar_t quantization) {
         expect_(token_vectors.rows.columns == description.token_width);
         for (size_t item = 0; item <= texts.count; ++item) expect_(token_vectors.offsets[item] == states.offsets[item]);
         for (size_t row = 0; row != token_vectors.offsets[texts.count]; ++row) {
-            float const* const vector = (float const*)((char const*)token_vectors.rows.data +
-                                                       row * token_vectors.rows.stride);
+            float const* const vector = uform_advance_bytes_const_(token_vectors.rows.data,
+                                                                   row * token_vectors.rows.stride);
             float squares = 0;
             for (size_t column = 0; column != description.token_width; ++column)
                 squares += vector[column] * vector[column];
@@ -1887,17 +1887,17 @@ static void test_vram_encodes(uform_scalar_t quantization) {
         if (!expect_(memcmp(host.states.offsets, device.states.offsets, (texts.count + 1) * sizeof(size_t)) == 0))
             break;
         for (size_t row = 0; row != host.states.offsets[texts.count]; ++row) {
-            float const* const expected = (float const*)((uint8_t const*)host.states.rows.data +
-                                                         row * host.states.rows.stride);
-            float const* const landed = (float const*)((uint8_t const*)device.states.rows.data +
-                                                       row * device.states.rows.stride);
+            float const* const expected = uform_advance_bytes_const_(host.states.rows.data,
+                                                                     row * host.states.rows.stride);
+            float const* const landed = uform_advance_bytes_const_(device.states.rows.data,
+                                                                   row * device.states.rows.stride);
             expect_(row_relative_error(landed, expected, description.dimensions) <= tolerance);
         }
         for (size_t item = 0; item != texts.count; ++item) {
-            float const* const expected = (float const*)((uint8_t const*)host.embeddings.data +
-                                                         item * host.embeddings.stride);
-            float const* const landed = (float const*)((uint8_t const*)device.embeddings.data +
-                                                       item * device.embeddings.stride);
+            float const* const expected = uform_advance_bytes_const_(host.embeddings.data,
+                                                                     item * host.embeddings.stride);
+            float const* const landed = uform_advance_bytes_const_(device.embeddings.data,
+                                                                   item * device.embeddings.stride);
             expect_(row_relative_error(landed, expected, description.dimensions) <= tolerance);
         }
     }
@@ -1934,7 +1934,7 @@ static char const* write_scratch_checkpoint(void) {
 
 /** The cosine of row @p i of @p texts and the one row of @p images, which come unnormalized. */
 static float quickstart_cosine(uform_rows_view_t texts, size_t i, uform_rows_view_t images) {
-    float const* text = (float const*)((char const*)texts.data + i * texts.stride);
+    float const* text = uform_advance_bytes_const_(texts.data, i * texts.stride);
     float const* image = (float const*)images.data;
     float dot = 0, texts_norm = 0, images_norm = 0;
     for (size_t k = 0; k != texts.columns; ++k)
