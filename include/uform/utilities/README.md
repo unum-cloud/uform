@@ -57,7 +57,7 @@ util::cuda_api_t const cuda = util::cuda_api_t::load(); // opens the driver, res
 if (!cuda) return 0;                                    // no driver: the empty table, so no NVIDIA devices
 ```
 
-NVIDIA devices list first, then AMD, then Apple, and a device's position in that listing is the ordinal every executor names it by.
+NVIDIA devices list first, then AMD, then Apple, and every executor names a device by its position in that listing.
 The regions marked Shared VRAM are text every sibling engine carries word for word, which `selftest --siblings` compares.
 
 ## NVLink Collectives

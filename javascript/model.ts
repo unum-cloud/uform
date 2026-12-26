@@ -55,7 +55,7 @@ export interface ModelLoadVramConfig {
   /** The executor the upload runs on, one stream per device; absent uploads on
    *  the calling thread. */
   executor?: Executor;
-  /** Device ordinals, positions in `gpuDevices()`, to replicate the weights on; absent takes
+  /** Positions in `gpuDevices()` to replicate the weights on; absent takes
    *  every device of the executor. */
   devices?: number[];
   /** The newest GPU class every replica runs as, spelled like "nvidia-hopper"; absent sets no

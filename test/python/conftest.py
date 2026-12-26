@@ -131,7 +131,13 @@ def model(checkpoint: Path) -> uform.Model:
     return uform.Model.load_ram(checkpoint)
 
 
+@pytest.fixture(params=uform.Residency)
+def residency(request: pytest.FixtureRequest) -> uform.Residency:
+    """Where a GPU's outputs land, so a test of its calls runs once with `RAM` and once with `VRAM`."""
+    return request.param
+
+
 @pytest.fixture
 def arena(executor: uform.Executor) -> uform.Arena:
     """An arena made where `executor` computes."""
-    return uform.Arena(executor)
+    return uform.Arena(executor, residency=uform.Residency.RAM)

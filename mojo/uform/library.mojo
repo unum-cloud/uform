@@ -48,8 +48,9 @@ from uform.train import (
     TrainerStep,
 )
 from uform.types import (
-    ArenaDescribe,
+    ArenaExportDevice,
     ArenaGeneration,
+    ArenaResidency,
     ArenaInit,
     BytesView,
     CPUClass,
@@ -64,7 +65,6 @@ from uform.types import (
     GPUDevices,
     GPUDevicesArguments,
     GPUVendor,
-    HostAccess,
     Mood,
     NameOf,
     Outcome,
@@ -176,10 +176,10 @@ struct Symbols:
     """`uform_gpu_class_from_name`."""
     var gpu_vendor_name: NameOf
     """`uform_gpu_vendor_name`."""
-    var host_access_name: NameOf
-    """`uform_host_access_name`."""
     var gpu_devices: GPUDevices
     """`uform_gpu_devices`."""
+    var device_from_name: FromName
+    """`uform_device_from_name`."""
 
     var executor_for_ram: ExecutorForRam
     """`uform_executor_for_ram`."""
@@ -191,8 +191,10 @@ struct Symbols:
     """`uform_executor_free`."""
     var arena_init: ArenaInit
     """`uform_arena_init`."""
-    var arena_describe: ArenaDescribe
-    """`uform_arena_describe`."""
+    var arena_residency: ArenaResidency
+    """`uform_arena_residency`."""
+    var arena_export_device: ArenaExportDevice
+    """`uform_arena_export_device`."""
     var arena_free: Release
     """`uform_arena_free`."""
     var arena_export_open: StatusRelease
@@ -298,15 +300,16 @@ struct Symbols:
         self.gpu_class_name = _resolve[NameOf](handle, "uform_gpu_class_name")
         self.gpu_class_from_name = _resolve[FromName](handle, "uform_gpu_class_from_name")
         self.gpu_vendor_name = _resolve[NameOf](handle, "uform_gpu_vendor_name")
-        self.host_access_name = _resolve[NameOf](handle, "uform_host_access_name")
         self.gpu_devices = _resolve[GPUDevices](handle, "uform_gpu_devices")
+        self.device_from_name = _resolve[FromName](handle, "uform_device_from_name")
 
         self.executor_for_ram = _resolve[ExecutorForRam](handle, "uform_executor_for_ram")
         self.executor_for_vram = _resolve[ExecutorForVram](handle, "uform_executor_for_vram")
         self.executor_drain = _resolve[ExecutorDrain](handle, "uform_executor_drain")
         self.executor_free = _resolve[Release](handle, "uform_executor_free")
         self.arena_init = _resolve[ArenaInit](handle, "uform_arena_init")
-        self.arena_describe = _resolve[ArenaDescribe](handle, "uform_arena_describe")
+        self.arena_residency = _resolve[ArenaResidency](handle, "uform_arena_residency")
+        self.arena_export_device = _resolve[ArenaExportDevice](handle, "uform_arena_export_device")
         self.arena_free = _resolve[Release](handle, "uform_arena_free")
         self.arena_export_open = _resolve[StatusRelease](handle, "uform_arena_export_open")
         self.arena_export_close = _resolve[Release](handle, "uform_arena_export_close")
@@ -426,8 +429,10 @@ struct Library(ImplicitlyCopyable):
         return text_at(self.symbols().capabilities_available())
 
     def gpu_devices[devices_origin: MutOrigin, //](self, devices: Span[GPUDevice, devices_origin]) raises Error -> Int:
-        """Fills `devices` with every GPU this process can drive, in the ordinal order every VRAM call
-        names them by. Calls `uform_gpu_devices`.
+        """Fills `devices` with every GPU this process can drive, in the order whose positions every
+        VRAM call names them by. Filling in the list opens every GPU in it, while naming one, such as
+        `cuda:1`, through `device_from_name` and making an executor for it opens that one alone. Calls
+        `uform_gpu_devices`.
 
         Args:
             devices: Where the listing lands, as many entries as fit; may be empty to only count.
@@ -456,6 +461,12 @@ struct Library(ImplicitlyCopyable):
         )
         self._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_gpu_devices")
         return Int(count.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0])
+
+    def device_from_name(self, name: StringSpan) raises Error -> Int32:
+        """The position in `gpu_devices` of the GPU its vendor's runtime names: `cuda:N`, `rocm:N` or `metal:N`,
+        where `N` is its ordinal there. Another spelling raises `INVALID_ARGUMENT`, and a device this process
+        cannot drive `DEVICE`. Calls `uform_device_from_name`."""
+        return self._from_name(self.symbols().device_from_name, name, "uform_device_from_name")
 
     def status_name(self, status: Status) -> String:
         """The engine's spelling of a status, "unrecognized" for a code it does not name. Calls `uform_status_name`."""
@@ -502,10 +513,6 @@ struct Library(ImplicitlyCopyable):
     def gpu_vendor_name(self, vendor: GPUVendor) -> String:
         """The engine's spelling of a GPU vendor, as `NVIDIA` spells "nvidia". Calls `uform_gpu_vendor_name`."""
         return text_at(self.symbols().gpu_vendor_name(vendor.code))
-
-    def host_access_name(self, host_access: HostAccess) -> String:
-        """The engine's spelling of a host access, as `READABLE` spells "readable". Calls `uform_host_access_name`."""
-        return text_at(self.symbols().host_access_name(host_access.code))
 
     def modality_name(self, modality: Modality) -> String:
         """The engine's spelling of a modality, as `TEXT` spells "text". Calls `uform_modality_name`."""

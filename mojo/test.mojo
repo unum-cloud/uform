@@ -17,7 +17,6 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from uform import (
     Arena,
-    ArenaDescription,
     BytesView,
     Continuation,
     Contrastive,
@@ -30,7 +29,6 @@ from uform import (
     GPUClass,
     GPUDevice,
     GPUVendor,
-    HostAccess,
     LateInteractionSide,
     Library,
     Mesh,
@@ -213,8 +211,6 @@ def test_names_round_trip_through_the_library_and_refuse_strangers() raises:
     assert_equal(library.pair_loss_form_name(PairLossForm.SIGMOID), "sigmoid")
     assert_equal(library.late_interaction_side_name(LateInteractionSide.QUERY_AND_DOCUMENT), "query-and-document")
     assert_equal(library.gpu_vendor_name(GPUVendor.NVIDIA), "nvidia")
-    assert_equal(library.host_access_name(HostAccess.REFUSED), "refused")
-    assert_equal(library.host_access_name(HostAccess.READABLE), "readable")
     assert_equal(library.status_name(Status.UNINITIALIZED), "uninitialized")
     var refused = Status.SUCCESS
     try:
@@ -237,6 +233,13 @@ def test_gpu_devices_count_what_the_process_drives() raises:
     assert_true(count >= 0)
     for position in range(min(count, len(devices))):
         assert_true(devices[position].memory_bytes > 0 and devices[position].name().byte_length() > 0)
+    var refusals = List[Status]()
+    for name in ["cuda", "cuda:4096"]:
+        try:
+            _ = library.device_from_name(name)
+        except error:
+            refusals.append(error.status)
+    assert_true(refusals == [Status.INVALID_ARGUMENT, Status.DEVICE])
 
 
 def test_executors_and_arenas_open_and_drain() raises:
@@ -249,26 +252,14 @@ def test_executors_and_arenas_open_and_drain() raises:
     executor.drain(Mood.SPINNING)
     executor.drain()
     var inline_arena = Arena(library)
-    var pooled_arena = Arena(executor)
-    assert_true(inline_arena.describe().residency == Residency.RAM and pooled_arena.describe().device == -1)
-    var description = pooled_arena.describe()
-    assert_true(description.vendor == GPUVendor.UNKNOWN and description.vendor_ordinal == -1)
-    assert_true(description.host_access == HostAccess.READABLE)
-    description.host("a host arena")
-
-
-def test_host_reads_follow_host_access() raises:
-    """The stub makes only host arenas, so device descriptions are built by hand: host reads key on
-    `host_access` alone, never on the residency."""
-    var shared = ArenaDescription(Residency.VRAM, Int32(0), GPUVendor.APPLE, Int32(0), HostAccess.READABLE)
-    shared.host("Apple's shared memory")
-    var device = ArenaDescription(Residency.VRAM, Int32(0), GPUVendor.NVIDIA, Int32(0), HostAccess.REFUSED)
+    var pooled_arena = Arena(executor, Residency.RAM)
+    assert_true(inline_arena.residency() == Residency.RAM and pooled_arena.residency() == Residency.RAM)
     var refused = Status.SUCCESS
     try:
-        device.host("device memory")
+        _ = Arena(executor, Residency.VRAM)
     except error:
         refused = error.status
-    assert_true(refused == Status.DEVICE, "device memory must never read as a host span")
+    assert_true(refused == Status.DEVICE, "device memory needs a GPU executor")
 
 
 def _keeps(library: Library, scalar: ScalarKind) -> Bool:
@@ -371,7 +362,7 @@ def test_training_verbs_refuse_a_host_executor() raises:
     var modalities: List[Modality] = [Modality.TEXT]
     var contents = "a".as_bytes()
     var offsets: List[UInt] = [0, 1]
-    var arena = Arena(executor)
+    var arena = Arena(executor, Residency.RAM)
     try:
         trainer.on(executor).step(modalities, TapeView.of(contents, offsets))
     except error:
@@ -499,7 +490,7 @@ def test_texts_land_one_embedding_per_item_and_one_state_per_byte() raises:
     var dimensions = Int(model.describe().dimensions)
     var texts = "a caturban dog".as_bytes()
     var offsets: List[UInt] = [0, 5, 14]
-    var arena = Arena(executor)
+    var arena = Arena(executor, Residency.RAM)
     var stats = EncodeStats()
     var encoded = model.on(executor).text_encode(
         TapeView.of(texts, offsets),
@@ -518,7 +509,7 @@ def test_texts_land_one_embedding_per_item_and_one_state_per_byte() raises:
 
 
 def test_arenas_serve_only_their_executors_calls() raises:
-    """A GPU arena serves only its own executor's calls and host pages none on a GPU, which C leaves undefined."""
+    """A GPU arena serves only its own executor's calls, and host pages none on a GPU."""
     if not _library_is_present():
         _skipped(library_missing_k)
         return
@@ -537,17 +528,18 @@ def test_arenas_serve_only_their_executors_calls() raises:
     var model = Model.load_ram(host, path)
     var texts = "a cat".as_bytes()
     var offsets: List[UInt] = [0, 5]
-    var host_arena = Arena(host)
-    var gpu_arena = Arena(gpu)
+    var host_arena = Arena(host, Residency.RAM)
     var statuses = List[Status]()
-    try:
-        _ = model.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, gpu_arena)
-    except error:
-        statuses.append(error.status)
-    try:
-        _ = model.on(second).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, gpu_arena)
-    except error:
-        statuses.append(error.status)
+    for residency in [Residency.RAM, Residency.VRAM]:
+        var gpu_arena = Arena(gpu, residency)
+        try:
+            _ = model.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, gpu_arena)
+        except error:
+            statuses.append(error.status)
+        try:
+            _ = model.on(second).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, gpu_arena)
+        except error:
+            statuses.append(error.status)
     try:
         _ = model.on(gpu).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, host_arena)
     except error:
@@ -557,9 +549,59 @@ def test_arenas_serve_only_their_executors_calls() raises:
         _ = call.wait()
     except error:
         statuses.append(error.status)
-    assert_equal(len(statuses), 4, "every foreign pairing must be refused")
+    assert_equal(len(statuses), 6, "every foreign pairing must be refused")
     for position in range(len(statuses)):
         assert_true(statuses[position] == Status.DEVICE, "a foreign pairing is refused as DEVICE")
+
+
+def test_a_gpu_writes_where_its_arena_is() raises:
+    """A GPU's rows match the host's in an arena in RAM, and refuse the host in one in VRAM, but on Apple."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var path = _checkpoint()
+    if path.byte_length() == 0:
+        _skipped(checkpoint_missing_k)
+        return
+    var library = Library()
+    var listed: List[GPUDevice] = [GPUDevice()]
+    if not _keeps(library, ScalarKind.BF16) or library.gpu_devices(listed) == 0:
+        _skipped("needs bf16 and a GPU")
+        return
+    var host = Executor.for_ram(library, threads=2)
+    var positions: List[Int32] = [0]
+    var gpu = Executor.for_vram(library, VramOptions.on(positions))
+    var texts = "a caturban dog".as_bytes()
+    var offsets: List[UInt] = [0, 5, 14]
+    var host_arena = Arena(host, Residency.RAM)
+    var host_model = Model.load_ram(host, path)
+    var encoded = host_model.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, host_arena)
+    var expected = encoded.embeddings().value()
+    var model = Model.load_vram(gpu, path)
+
+    var ram_arena = Arena(gpu, Residency.RAM)
+    var in_ram = model.on(gpu).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, ram_arena)
+    var landed = in_ram.embeddings().value()
+    for item in range(2):
+        var difference = Float32(0)
+        var norm = Float32(0)
+        var landed_row = landed.row[DType.float32](item)
+        var row = expected.row[DType.float32](item)
+        for column in range(len(row)):
+            difference += (landed_row[column] - row[column]) ** 2
+            norm += row[column] ** 2
+        assert_true(sqrt(difference / norm) <= 0.05, "the GPU and the host agree")
+
+    var vram_arena = Arena(gpu, Residency.VRAM)
+    var in_vram = model.on(gpu).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, vram_arena)
+    assert_true(vram_arena.residency() == Residency.VRAM)
+    assert_equal(len(in_vram.embeddings().value()), 2)
+    var status = Status.SUCCESS
+    try:
+        _ = in_vram.embeddings().value().values[DType.float32]()
+    except error:
+        status = error.status
+    assert_true(status == (Status.SUCCESS if listed[0].vendor == GPUVendor.APPLE else Status.DEVICE))
 
 
 def test_a_later_call_retires_earlier_rows() raises:
@@ -606,8 +648,8 @@ def test_deferred_encoding_matches_the_blocking_one() raises:
     var model = Model.load_ram(executor, path)
     var texts = "a deferred caption".as_bytes()
     var offsets: List[UInt] = [0, UInt(len(texts))]
-    var blocking_arena = Arena(executor)
-    var deferred_arena = Arena(executor)
+    var blocking_arena = Arena(executor, Residency.RAM)
+    var deferred_arena = Arena(executor, Residency.RAM)
     var blocking = model.on(executor).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, blocking_arena)
     var deferred = model.deferred(executor)
     _ = deferred.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, deferred_arena)
@@ -627,8 +669,8 @@ async def _encode_both[
     first: Model, second: Model, first_executor: Executor, second_executor: Executor, texts: TapeView[texts_origin]
 ) raises -> Int:
     """Encodes the same texts on two models at once, each on its own executor and arena, and counts the rows."""
-    var first_arena = Arena(first_executor)
-    var second_arena = Arena(second_executor)
+    var first_arena = Arena(first_executor, Residency.RAM)
+    var second_arena = Arena(second_executor, Residency.RAM)
     var first_call = first.deferred(first_executor).text_encode(texts, Outputs.EMBEDDINGS, first_arena)
     var second_call = second.deferred(second_executor).text_encode(texts, Outputs.EMBEDDINGS, second_arena)
     ref first_encoded = await first_call
@@ -671,7 +713,7 @@ async def _encode_pixels_once[
     widths: Span[UInt32, widths_origin],
 ) raises -> Int:
     """Awaits one deferred pixel encoding and answers the status code it failed with, or zero when it succeeded."""
-    var arena = Arena(executor)
+    var arena = Arena(executor, Residency.RAM)
     var call = model.deferred(executor).image_encode_pixels(pixels, heights, widths, Outputs.EMBEDDINGS, arena)
     try:
         ref encoded = await call
@@ -721,7 +763,7 @@ def test_arenas_free_before_their_executor() raises:
     var library = Library()
     var model = Model.load_ram(Executor(library), path)
     var executor = Executor.for_ram(library, threads=2)
-    var arena = Arena(executor)
+    var arena = Arena(executor, Residency.RAM)
     var texts = "onetwo".as_bytes()
     var offsets: List[UInt] = [0, 3, 6]
     for _ in range(2):
@@ -744,7 +786,7 @@ def test_rows_a_loop_reads_keep_their_arena() raises:
     var library = Library()
     var model = Model.load_ram(Executor(library), path)
     var executor = Executor.for_ram(library, threads=2)
-    var arena = Arena(executor)
+    var arena = Arena(executor, Residency.RAM)
     var texts = "onetwo".as_bytes()
     var offsets: List[UInt] = [0, 3, 6]
     var rows = model.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, arena).embeddings().value()
@@ -800,7 +842,7 @@ def test_a_held_executor_refuses_other_calls() raises:
     var model = Model.load_ram(executor, path)
     var texts = "onetwo".as_bytes()
     var offsets: List[UInt] = [0, 3, 6]
-    var arena = Arena(executor)
+    var arena = Arena(executor, Residency.RAM)
     var reentry = _Reentry(
         Pointer(to=model).unsafe_origin_cast[MutUntrackedOrigin](),
         Pointer(to=executor).unsafe_origin_cast[MutUntrackedOrigin](),
@@ -881,7 +923,7 @@ def test_a_deferred_call_keeps_its_handlers_state() raises:
     var model = Model(library=library, address=NULL_ADDRESS)
     var texts = "onetwo".as_bytes()
     var offsets: List[UInt] = [0, 3, 6]
-    var arena = Arena(executor)
+    var arena = Arena(executor, Residency.RAM)
     var freed = False
     var state = _WatchedState(freed)
     var call = model.deferred(executor).text_encode(
@@ -1026,8 +1068,8 @@ def test_readme_quickstart() raises:
     var library = Library()
     var executor = Executor.for_ram(library)
     var model = Model.load_ram(executor, path)
-    var texts_arena = Arena(executor)
-    var images_arena = Arena(executor)
+    var texts_arena = Arena(executor, Residency.RAM)
+    var images_arena = Arena(executor, Residency.RAM)
 
     var captions: List[String] = ["a cat on a mat", "a sunrise over the bay"]
     var caption_offsets: List[UInt] = [0, 14, 36]
@@ -1067,6 +1109,7 @@ def main() raises:
     var suite = TestSuite()
     suite.test[test_outputs_combine_as_flags]()
     suite.test[test_arenas_serve_only_their_executors_calls]()
+    suite.test[test_a_gpu_writes_where_its_arena_is]()
     suite.test[test_scalar_kinds_follow_their_element_types]()
     suite.test[test_empty_buffers_preserve_pointer_contracts]()
     suite.test[test_tapes_refuse_offsets_past_their_elements]()
@@ -1075,7 +1118,6 @@ def main() raises:
     suite.test[test_names_round_trip_through_the_library_and_refuse_strangers]()
     suite.test[test_gpu_devices_count_what_the_process_drives]()
     suite.test[test_executors_and_arenas_open_and_drain]()
-    suite.test[test_host_reads_follow_host_access]()
     suite.test[test_a_missing_checkpoint_is_refused_with_its_status]()
     suite.test[test_left_out_dtypes_load_as_unsupported]()
     suite.test[test_undecodable_bytes_are_refused]()

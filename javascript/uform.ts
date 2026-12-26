@@ -24,17 +24,17 @@ export {
   Negatives,
   Objective,
   PairLossForm,
+  Residency,
   Scalar,
   Status,
+  deviceFromName,
   gpuDevices,
 } from "./types.js";
 export type {
-  ArenaDescription,
   ExecutorForRamConfig,
   ExecutorForVramConfig,
   GpuDevice,
   GpuVendor,
-  HostAccess,
   MultimemTier,
   UFormError,
 } from "./types.js";

@@ -888,14 +888,14 @@ gpu_class_mask_t gpu_classes_loading(gpu_ladder<classes_...>, uform_gpu_vendor_t
     return loading;
 }
 
-/** The newest class of @p ladder in @p loaded at or under @p ceiling , or @c unknown_k where none
- *  is; @p loaded is one device's set, or every device's sets intersected, as one model's replicas
- *  run one class. */
+/** The newest compiled class of @p ladder in @p loaded at or under @p ceiling , or @c unknown_k
+ *  where none is; @p loaded is one device's set, or every device's sets intersected, as one model's
+ *  replicas run one class, or every class before a device opened. */
 template <gpu_class_t... classes_>
 gpu_class_t pick_gpu_class(gpu_ladder<classes_...>, gpu_class_mask_t loaded, uform_gpu_class_t ceiling) noexcept {
     gpu_class_t picked = gpu_class_t::unknown_k;
     auto rung = [&]<gpu_class_t class_>() noexcept {
-        if (picked == gpu_class_t::unknown_k && (loaded & gpu_class_bit(class_)) &&
+        if (picked == gpu_class_t::unknown_k && gpu_class_compiled(class_) && (loaded & gpu_class_bit(class_)) &&
             gpu_class_under_ceiling(class_, ceiling))
             picked = class_;
     };
@@ -1105,12 +1105,14 @@ using util::kernel_tables;
 
 /** The GPU side of the process, built at its first VRAM call: every vendor's driver, every device
  *  they report, NVIDIA first, then AMD, then Apple, a device's position here being its ordinal in
- *  the C interface, the classes whose bundles loaded on each, and every vendor's kernels, loaded
- *  once per device and shared by every executor there. A device no class runs on is listed too and
- *  refuses all work. */
+ *  the C interface, the classes whose bundles load on each, probed when it is first asked about,
+ *  and every vendor's kernels, loaded once per device and shared by every executor there. A device
+ *  no class runs on is listed too and refuses all work. */
 struct gpu_runtime_t {
     util::gpu_drivers_t drivers;
     util::gpu_device_t devices[3 * util::gpu_devices_capacity_k];
+
+    /** The classes whose bundles load on each device, zero until probed, and where none does. */
     gpu_class_mask_t loaded[3 * util::gpu_devices_capacity_k] = {};
     kernel_tables<util::cuda_module_t> cuda_kernels;
     kernel_tables<util::hip_module_t> hip_kernels;
@@ -1133,12 +1135,6 @@ inline util::gpu_drivers_t& gpu_drivers() noexcept { return gpu_runtime().driver
 inline std::span<util::gpu_device_t const> gpu_devices() noexcept {
     gpu_runtime_t const& runtime = gpu_runtime();
     return {runtime.devices, runtime.devices_count};
-}
-
-/** The classes whose bundles load on each device @ref gpu_devices lists, asked once at listing. */
-inline std::span<gpu_class_mask_t const> gpu_classes_loaded() noexcept {
-    gpu_runtime_t const& runtime = gpu_runtime();
-    return {runtime.loaded, runtime.devices_count};
 }
 
 #pragma endregion Shared VRAM
@@ -1364,14 +1360,15 @@ void take_idle_claim(uform_executor_handle_t& executor) noexcept;
  *      freeing the previous call's outputs.
  *
  *  Refuses a null arena as @c uform_status_uninitialized_k , and an input of @p inputs still inside
- *  it; an arena of another residency or executor than the call's is undefined behavior.
+ *  it; memory the call cannot write is its verb's to refuse, and an arena of another executor than
+ *  the call's is undefined behavior.
  */
 uform_outcome_t rewind_arena(uform_arena_t arena, std::initializer_list<void const*> inputs) noexcept;
 
 /**
  *  @brief Makes room in @p arena for allocations of @p bytes , as their footprints sum: host
- *      pages, or device memory in the order of its executor's first stream, binding that stream's
- *      device before it allocates.
+ *      pages, or on a VRAM executor device memory in the order of its first stream, or pages
+ *      page-locked for that stream's device, binding the device before it allocates.
  *
  *  @par Statuses:
  *  - @c out_of_memory_k The host or the device refused a chunk, or the chunk table could not grow.
@@ -1603,12 +1600,15 @@ struct uform_executor_handle_t {
  *  on one device, and the call holding it. */
 struct uform_arena_handle_t {
 
-    /** Host pages, or the memory of the first device of @ref executor , fixed at
-     *  @c uform_arena_init . */
+    /** Host pages, or for a VRAM @ref executor the memory of its first device or pages page-locked
+     *  for it, as @ref residency names. */
     uf::chunked_arena_t chunks;
 
-    /** The executor the arena was made with, which counts it until its free. Device memory rides
-     *  the first stream of a VRAM one and serves only its calls; host pages serve any host call. */
+    /** Where @ref chunks live, RAM or VRAM, fixed at @c uform_arena_init . */
+    uform_residency_t residency = uform_residency_ram_k;
+
+    /** The executor the arena was made with, which counts it until its free. An arena of a VRAM one
+     *  serves no other; host pages it did not make serve any host call. */
     uform_executor_t executor = nullptr;
 
     /** Whether a call holds the arena, from its claim until just before its final store, read

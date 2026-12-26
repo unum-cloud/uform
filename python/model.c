@@ -256,8 +256,8 @@ static char const doc_Model_load_vram[] =                                       
     "\n"                                                                                            //
     "Args:\n"                                                                                       //
     "  path (str | bytes | os.PathLike): The checkpoint, read in full and closed.\n"                //
-    "  devices (Sequence[int], optional): Positions in `gpu_devices()` to place the weights\n"      //
-    "    on; None takes every device of the executor.\n"                                            //
+    "  devices (Sequence[int | str], optional): Positions in `gpu_devices()` to place the\n"        //
+    "    weights on, or names such as 'cuda:0'; None takes every device of the executor.\n"         //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as; None\n" //
     "    sets no ceiling.\n"                                                                        //
     "  executor (Executor, optional): The executor the upload runs on, one stream per\n"            //
@@ -267,7 +267,7 @@ static char const doc_Model_load_vram[] =                                       
     "  progress_steps (int, optional): Reports the load makes at most; 0 derives to ten.\n"         //
     "\n"                                                                                            //
     "Example:\n"                                                                                    //
-    "  >>> model = uform.Model.load_vram('model.safetensors', devices=[0])   # doctest: +SKIP";
+    "  >>> model = uform.Model.load_vram('model.safetensors', devices=['cuda:0'])   # doctest: +SKIP";
 
 static PyObject* Model_load_vram(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
                                  PyObject* args_names_tuple) {
@@ -280,7 +280,7 @@ static PyObject* Model_load_vram(PyTypeObject* type, PyObject* const* args, Py_s
     if (load_parse("load_vram", args, positional_args_count, args_names_tuple, "path", &path_object, "devices",
                    &devices_object, "gpu_class_ceiling", &uform_py_gpu_class, &gpu_class_ceiling, &options) != 0 ||
         uform_py_path_from_object(path_object, "path", &path, &decoded) != 0 ||
-        uform_py_ordinals_from_object(devices_object, "devices", &devices, &devices_count) != 0)
+        uform_py_devices_from_object(devices_object, &devices, &devices_count) != 0)
         goto release;
 
     uform_model_t handle = NULL;
@@ -316,7 +316,8 @@ static char const doc_Model_load_vram_buffer[] =                                
     "\n"                                                                                       //
     "Args:\n"                                                                                  //
     "  buffer (buffer): The checkpoint itself, any contiguous bytes-like object.\n"            //
-    "  devices (Sequence[int], optional): Positions in `gpu_devices()` to place it on.\n"      //
+    "  devices (Sequence[int | str], optional): Positions in `gpu_devices()` to place it\n"    //
+    "    on, or names such as 'cuda:0'.\n"                                                     //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as.\n" //
     "  executor (Executor, optional): The executor the upload runs on.\n"                      //
     "  quantization (Scalar, optional): The scalar the transformer blocks run in.\n"           //
@@ -335,7 +336,7 @@ static PyObject* Model_load_vram_buffer(PyTypeObject* type, PyObject* const* arg
                    "devices", &devices_object, "gpu_class_ceiling", &uform_py_gpu_class, &gpu_class_ceiling,
                    &options) != 0 ||
         PyObject_GetBuffer(buffer_object, &buffer, PyBUF_C_CONTIGUOUS) != 0 ||
-        uform_py_ordinals_from_object(devices_object, "devices", &devices, &devices_count) != 0)
+        uform_py_devices_from_object(devices_object, &devices, &devices_count) != 0)
         goto release;
 
     uform_model_t handle = NULL;

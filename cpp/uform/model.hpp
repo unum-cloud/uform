@@ -14,7 +14,7 @@
  *  @code{.cpp}
  *  namespace uf = unum::uform;
  *  auto [executor, executor_status] = uf::executor_t::for_ram();
- *  auto [arena, arena_status] = uf::arena_t::make({.executor = executor.handle()});
+ *  auto [arena, arena_status] = uf::arena_t::make(executor, uform_residency_ram_k);
  *  auto [model, model_status] = uf::model_t::load_ram(
  *      {.path = uf::bytes_view("model.safetensors"), .quantization = uform_scalar_bf16_k});
  *  auto [texts, texts_status] = model.on(executor).text_encode(captions, uf::encode_outputs_t::embeddings_k,

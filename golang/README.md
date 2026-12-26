@@ -59,12 +59,12 @@ func main() {
 		log.Fatal(err)
 	}
 	defer executor.Close()
-	textsArena, err := uform.NewArena(executor) // a call rewinds its arena, so two outputs need two
+	textsArena, err := uform.NewArena(executor, uform.ResidencyRam) // a call rewinds its arena, so two outputs need two
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer textsArena.Close()
-	imagesArena, err := uform.NewArena(executor)
+	imagesArena, err := uform.NewArena(executor, uform.ResidencyRam)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -271,22 +271,24 @@ err = threads.Drain(uform.MoodSpinning) // waits until no call holds it, then ke
 The class arguments are ceilings: calls dispatch as the best class under them the hardware runs, and the zero class sets none.
 Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
 `ExecutorForVram` opens one stream per device, or adopts the caller's streams, one per named device, and `Close` destroys them; naming no devices drives every listed device of the first vendor with a known class.
-`uform.GPUDevices(devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and a device's position there is the ordinal `ExecutorForVram` and `ModelLoadVram` name it by.
+`uform.GPUDevices(devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and `ExecutorForVram` and `ModelLoadVram` name a device by its position there.
+Filling in that list opens every GPU in it, while `uform.DeviceFromName("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 `Close` waits until no call holds the executor, and a closed one refuses every later verb with `StatusUninitialized`.
 What an executor owns, and why two overlapping goroutines take one apiece, is in the [C guide](../c/README.md#executors).
 
 ## Arenas
 
 Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `Arena` you pass, and the verb answers views over it without copying.
-`uform.NewArena(executor)` places it where that executor computes, decided once, and `uform.NewArena(nil)` makes host pages for the calling goroutine.
+`uform.NewArena(executor, uform.ResidencyRam)` places it in host memory, page-locked when the executor drives GPUs, which copy their outputs into it before the call is final, and `uform.NewArena(nil, uform.ResidencyRam)` makes host pages for the calling goroutine.
+On an Apple GPU that RAM is storage it shares with the host, with no copy.
 A view read after a later call took its arena fails as `Contended`.
 A slice or segment an accessor returned is valid only until the arena's next call.
-An arena from a VRAM executor holds device memory, which `Describe` reports as `ResidencyVram`; where its `HostAccess` is `HostAccessRefused` no Go code may read it, so a verb given that arena fails with `StatusDevice` before it runs, while managed memory and Apple's shared memory read like host pages.
-The Go binding has no pointer accessor or device export that could hand device outputs on unread, so CUDA and HIP device arenas are not usable from Go.
-An arena holds the executor that made it, which is freed only after the arena, so they close in any order, and an arena from `uform.NewArena(nil)` lives until it is closed.
+`ResidencyVram` keeps a GPU executor's outputs in device memory, which no Go code may read, so a verb given that arena fails with `StatusDevice` before it runs, except on an Apple GPU, whose memory reads like host pages.
+The Go binding has no pointer accessor or device export that could hand device outputs on unread, so Go reads GPU outputs through `ResidencyRam`.
+An arena holds the executor that made it, which is freed only after the arena, so they close in any order, and an arena from a nil executor lives until it is closed.
 
 ```go
-arena, err := uform.NewArena(executor)
+arena, err := uform.NewArena(executor, uform.ResidencyRam)
 for _, batch := range batches {
 	encoded, err := model.On(executor).TextEncode(batch, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
 	if err != nil {

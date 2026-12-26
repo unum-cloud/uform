@@ -27,6 +27,7 @@ if (EMSCRIPTEN)
         _uform_multimem_tier_name
         _uform_cpu_class_name
         _uform_gpu_class_name
+        _uform_device_from_name
         _uform_version_name
         _uform_capabilities_compiled
         _uform_training_compiled

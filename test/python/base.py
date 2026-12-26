@@ -24,6 +24,12 @@ import pytest
 
 import uform
 
+numpy_available = importlib.util.find_spec("numpy") is not None
+"""Whether NumPy is installed, which the README Quickstarts use and the interop suites exchange outputs with."""
+
+if numpy_available:
+    import numpy
+
 # region Shared Settings
 _UINT64_MASK = 2**64 - 1
 
@@ -119,9 +125,6 @@ MAX_CASES_PER_TEST = 12
 matrix past it unnoticed.
 """
 
-numpy_available = importlib.util.find_spec("numpy") is not None
-"""Whether NumPy is installed, which the README Quickstarts use and the interop suites exchange outputs with."""
-
 pyarrow_available = importlib.util.find_spec("pyarrow") is not None
 """Whether PyArrow is installed, whose arrays and streams cross in and out without a copy."""
 
@@ -146,6 +149,13 @@ requires_no_gpu_device = pytest.mark.skipif(
     bool(uform.gpu_devices()), reason="needs no drivable GPU: a build without GPU backends or a machine without GPUs"
 )
 """Marks a test of the refusals the device verbs answer where no GPU is listed, whatever backends the build has."""
+
+
+def fetched(output: uform.ArenaBuffer) -> "numpy.typing.NDArray[numpy.float32]":
+    """The rows of `output`, read in place in host memory and copied through PyTorch out of a GPU's."""
+    if output.__dlpack_device__() == (1, 0):
+        return numpy.asarray(output)
+    return pytest.importorskip("torch").from_dlpack(output).cpu().numpy()
 
 
 def png(side: int = 8) -> bytes:

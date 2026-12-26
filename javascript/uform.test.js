@@ -17,7 +17,7 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const uform = require("./dist/cjs/uform.js");
 
-const { Arena, Executor, Model, Outputs, Scalar, Status } = uform;
+const { Arena, Executor, Model, Outputs, Residency, Scalar, Status } = uform;
 const named = process.env.UFORM_TEST_CHECKPOINT;
 const checkpointPath = named || path.join(fs.mkdtempSync(path.join(os.tmpdir(), "uform-")), "model.safetensors");
 if (!named) fs.writeFileSync(checkpointPath, Buffer.from("a stand-in checkpoint"));
@@ -110,22 +110,22 @@ test("executors: RAM spawns, while VRAM without a device refuses", () => {
   throwsStatus(() => executor.drain("dozing"), Status.InvalidArgument);
   executor.free();
   executor.free();
-  throwsStatus(() => new Arena(executor), Status.InvalidArgument);
-  throwsStatus(() => Executor.forVram({ devices: [0] }), Status.Device);
+  throwsStatus(() => new Arena(executor, Residency.Ram), Status.Uninitialized);
+  throwsStatus(() => Executor.forVram({ devices: [uform.gpuDevices().length] }), Status.Device);
   assert.throws(() => new Executor(Symbol(), {}), (error) => error.code === Status.InvalidArgument);
 });
 
-test("arenas describe where their outputs live and whether the host reads them", () => {
+test("arenas keep the residency they were made with, and must name one on an executor", () => {
   using arena = new Arena();
-  assert.deepStrictEqual(arena.describe(), {
-    residency: "ram",
-    device: null,
-    vendor: "unknown",
-    vendorOrdinal: null,
-    hostAccess: "readable",
-  });
+  assert.strictEqual(arena.residency, Residency.Ram);
   arena.free();
-  throwsStatus(() => arena.describe(), Status.Uninitialized);
+  throwsStatus(() => arena.residency, Status.Uninitialized);
+  using executor = Executor.forRam({ threads: 2 });
+  using host = new Arena(executor, Residency.Ram);
+  assert.strictEqual(host.residency, Residency.Ram);
+  throwsStatus(() => new Arena(executor, Residency.Vram), Status.Device);
+  for (const unnamed of [undefined, "unknown", "RAM", 1])
+    throwsStatus(() => new Arena(executor, unnamed), Status.InvalidArgument);
 });
 
 test("models load from paths and buffers and describe themselves", { skip: needsBf16 }, () => {
@@ -164,12 +164,35 @@ test(
     using gpu = Executor.forVram({ devices: [0] });
     using second = Executor.forVram({ devices: [0] });
     using host = Executor.forRam({ threads: 2 });
-    const pairs = [
-      [model, new Arena(gpu)],
-      [model.on(second), new Arena(gpu)],
-      [model.on(gpu), new Arena(host)],
-    ];
+    const pairs = [Residency.Ram, Residency.Vram].flatMap((residency) => [
+      [model, new Arena(gpu, residency)],
+      [model.on(second), new Arena(gpu, residency)],
+    ]);
+    pairs.push([model.on(gpu), new Arena(host, Residency.Ram)]);
     for (const [receiver, arena] of pairs) throwsStatus(() => receiver.textEncode(["a"], arena), Status.Device);
+  },
+);
+
+test(
+  "a GPU's rows match the host's in an arena in RAM, and throw from one in VRAM, but on Apple",
+  { skip: needsBf16 || (uform.gpuDevices().length === 0 && "needs a GPU") },
+  () => {
+    const texts = ["a caption", "another, longer caption"];
+    using host = Model.loadRam(checkpointPath);
+    const expected = host.textEncode(texts, new Arena()).embeddings;
+    using gpu = Executor.forVram({ devices: [0] });
+    using model = Model.loadVram(checkpointPath, { executor: gpu });
+    using inRam = new Arena(gpu, Residency.Ram);
+    const landed = model.on(gpu).textEncode(texts, inRam).embeddings;
+    for (const item of texts.keys()) {
+      const [row, other] = [expected.row(item), landed.row(item)];
+      const difference = row.reduce((sum, value, column) => sum + (value - other[column]) ** 2, 0);
+      assert.ok(Math.sqrt(difference / row.reduce((sum, value) => sum + value ** 2, 0)) <= 0.05);
+    }
+    using inVram = new Arena(gpu, Residency.Vram);
+    assert.strictEqual(inVram.residency, Residency.Vram);
+    if (uform.gpuDevices()[0].vendor !== "apple")
+      throwsStatus(() => model.on(gpu).textEncode(texts, inVram), Status.Device);
   },
 );
 
@@ -214,7 +237,7 @@ test("every call rewinds its arena, detaching the views of the call before it", 
   assert.strictEqual(elsewhere.embeddings.data.length, dimensions);
   arena.free();
   arena.free();
-  throwsStatus(() => model.textEncode(["third"], arena), Status.InvalidArgument);
+  throwsStatus(() => model.textEncode(["third"], arena), Status.Uninitialized);
   kept.free();
   throwsStatus(() => elsewhere.embeddings.data, Status.InvalidArgument);
 });
@@ -222,7 +245,7 @@ test("every call rewinds its arena, detaching the views of the call before it", 
 test("receivers choose completion and the verb stays: blocking and deferred agree", { skip: needsBf16 }, async () => {
   using executor = Executor.forRam();
   using model = Model.loadRam(checkpointPath, { executor });
-  using arena = new Arena(executor);
+  using arena = new Arena(executor, Residency.Ram);
   const blocking = model.on(executor).textEncode(["hello"], arena);
   assert.deepStrictEqual(Array.from(blocking.embeddings.data), reference.hello);
   assert.strictEqual(model.on(executor).describe().dimensions, dimensions);
@@ -246,12 +269,23 @@ test("receivers choose completion and the verb stays: blocking and deferred agre
 test("a final deferred call gives back its executor and its arena at once", { skip: needsBf16 }, async () => {
   using executor = Executor.forRam();
   using model = Model.loadRam(checkpointPath);
-  using arena = new Arena(executor);
+  using arena = new Arena(executor, Residency.Ram);
   const first = await model.deferred(executor).textEncode(["first"], arena);
   assert.strictEqual(first.embeddings.rows, 1);
   const second = await model.deferred(executor).textEncode(["second", "third"], arena);
   assert.strictEqual(second.embeddings.rows, 2);
   executor.drain();
+});
+
+test("a deferred call's answer is refused once its arena is closed or freed", { skip: needsBf16 }, () => {
+  using executor = Executor.forRam();
+  using model = Model.loadRam(checkpointPath);
+  for (const release of ["close", "free"]) {
+    using arena = new Arena(executor, Residency.Ram);
+    const call = model.deferred(executor).textEncode(["hello"], arena);
+    arena[release]();
+    throwsStatus(() => call.wait(), Status.InvalidArgument);
+  }
 });
 
 test("a call naming an arena another call holds throws contended without running", { skip: needsBf16 }, () => {
@@ -344,6 +378,8 @@ test("progress runs on the calling thread, and stops or reports its throw uncaug
 
 test("class ceilings take their C names and fall to the best class under them, and the GPU listing answers", { skip: needsBf16 }, () => {
   for (const device of uform.gpuDevices()) assert.strictEqual(typeof device.gpuClass, "string");
+  throwsStatus(() => uform.deviceFromName("cuda"), Status.InvalidArgument);
+  throwsStatus(() => uform.deviceFromName("cuda:4096"), Status.Device);
   const classesOf = (options) => {
     using model = Model.loadRam(checkpointPath, options);
     const { cpuClass, gpuClass } = model.describe();
@@ -480,6 +516,8 @@ test("wasm: pixels, samples, receivers and refusals", { skip: wasmSkip || needsB
   throwsStatus(() => model.imageEncode([new Uint8Array(4)], arena), Status.Unsupported);
   throwsStatus(() => wasm.Model.loadRam(checkpointPath), Status.Unsupported);
   throwsStatus(() => wasm.Executor.forVram(), Status.Unsupported);
+  throwsStatus(() => new wasm.Arena(undefined, "unknown"), Status.InvalidArgument);
+  throwsStatus(() => new wasm.Arena(executor), Status.InvalidArgument);
   throwsStatus(() => wasm.Trainer.initVram(executor, { objective: uform.Objective.Masked }), Status.Unsupported);
   throwsStatus(() => model.textEncode(["a"], arena, { outputs: 0 }), Status.InvalidArgument);
   const { tokenWidth: heads, choiceTemperatureGroups: groups } = model.describe();
@@ -493,7 +531,10 @@ test("wasm: pixels, samples, receivers and refusals", { skip: wasmSkip || needsB
     capped.free();
   }
   throwsStatus(() => wasm.Model.loadRamBuffer(bytes, { cpuClassCeiling: "unrecognized" }), Status.UnknownKind);
+  assert.strictEqual(arena.residency, Residency.Ram);
   arena.free();
+  throwsStatus(() => arena.residency, Status.Uninitialized);
+  throwsStatus(() => model.textEncode(["a"], arena), Status.Uninitialized);
   model.free();
   throwsStatus(() => model.describe(), Status.Uninitialized);
 });

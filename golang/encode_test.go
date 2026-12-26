@@ -8,6 +8,8 @@ package uform_test
 
 import (
 	"errors"
+	"math"
+	"os"
 	"runtime"
 	"testing"
 
@@ -59,6 +61,77 @@ func TestTextEncodeSurfaces(t *testing.T) {
 	}
 }
 
+// A GPU's rows match the host's in an arena in RAM, and a verb refuses one in memory Go can't read.
+func TestEncodeOnAGPU(t *testing.T) {
+	gpu, err := uform.ExecutorForVram([]int32{0}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
+	if err != nil {
+		t.Skip("needs a GPU")
+	}
+	defer gpu.Close()
+	checkpoint := os.Getenv("UFORM_TEST_CHECKPOINT")
+	if checkpoint == "" || !keeps(uform.ScalarBF16) {
+		t.Skip("needs UFORM_TEST_CHECKPOINT and bf16 in UFORM_ENCODER_DTYPES")
+	}
+	listed := make([]uform.GPUDevice, 1)
+	if _, err := uform.GPUDevices(listed); err != nil {
+		t.Fatal(err)
+	}
+	host, err := uform.ModelLoadRam(checkpoint, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	model, err := uform.ModelLoadVram(checkpoint, &uform.ModelLoadVramConfig{Executor: gpu})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer model.Close()
+	texts := uform.TapeOf([]string{"a cat on a mat", "a sunrise"})
+	pages, err := uform.NewArena(nil, uform.ResidencyRam)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pages.Close()
+	expected, err := host.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, pages, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, residency := range []uform.Residency{uform.ResidencyRam, uform.ResidencyVram} {
+		arena, err := uform.NewArena(gpu, residency)
+		if err != nil || arena.Residency() != residency {
+			t.Fatalf("an arena in %s reads %v", residency, err)
+		}
+		encoded, err := model.On(gpu).TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+		if residency == uform.ResidencyVram && listed[0].Vendor != uform.GPUVendorApple {
+			if !errors.Is(err, uform.StatusDevice) {
+				t.Fatalf("an arena Go can't read answers %v", err)
+			}
+			if err := arena.Close(); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err != nil || encoded.Embeddings.Count() != 2 {
+			t.Fatalf("%d rows land in %s, %v", encoded.Embeddings.Count(), residency, err)
+		}
+		for item := range uint(2) {
+			landed, _ := uform.RowValues[float32](encoded.Embeddings, item)
+			row, _ := uform.RowValues[float32](expected.Embeddings, item)
+			var difference, norm float64
+			for column := range row {
+				difference += math.Pow(float64(landed[column]-row[column]), 2)
+				norm += math.Pow(float64(row[column]), 2)
+			}
+			if !(math.Sqrt(difference/norm) <= 0.05) {
+				t.Fatalf("row %d differs from the host's by %g", item, math.Sqrt(difference/norm))
+			}
+		}
+		if err := arena.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestEncodeRefusals(t *testing.T) {
 	executor, arena, model := newFixture(t)
 	on := model.On(executor)
@@ -79,7 +152,7 @@ func TestEncodeRefusals(t *testing.T) {
 	if _, err := on.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, nil, nil); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a nil arena answers %v", err)
 	}
-	closed, err := uform.NewArena(executor)
+	closed, err := uform.NewArena(executor, uform.ResidencyRam)
 	if err != nil {
 		t.Fatal(err)
 	}

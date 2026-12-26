@@ -36,7 +36,6 @@ using util::b8_t;
 using util::bytes_span_t;
 using util::bytes_view_t;
 using util::cuda_api_t;
-using util::cuda_context_handle_t;
 using util::cuda_device_address_t;
 using util::cuda_function_handle_t;
 using util::cuda_result_t;
@@ -271,6 +270,13 @@ void ue::vram_nvidia_entries_kit_t::bind(std::size_t vendor_ordinal) noexcept {
 }
 
 nk_capability_t ue::vram_nvidia_entries_kit_t::capabilities_compiled(util::gpu_device_t const& device) noexcept {
+    cuda_api_t& driver = uf::gpu_drivers().cuda;
+    int const ordinal = static_cast<int>(device.vendor_ordinal);
+    util::cuda_caller_context_t const caller {driver};
+    // NumKong selects the current device again after probing, which is device 0 with none bound
+    if (driver.retain_device(ordinal) != util::cuda_success_k ||
+        util::cuda_set_device(driver, ordinal) != util::cuda_success_k)
+        return 0;
     nk_capability_t compiled = 0;
     return nk_capabilities_compiled_cuda(device.vendor_ordinal, &compiled) == nk_success_k ? compiled : 0;
 }
@@ -386,9 +392,8 @@ nk_status_t ue::vram_nvidia_entries_kit_t::load_blackwell_products(products_t& p
     products_t loaded;
     if (nk_status_t const status = load_products(loaded, stream); status != nk_success_k) return status;
     cuda_api_t const& driver = stream.handle.api();
-    cuda_context_handle_t caller = nullptr;
-    if (driver.get_current_context(&caller) != util::cuda_success_k) return nk_device_code_mismatch_k;
-    // A function's attributes are set in its device's context, which the caller's is restored after
+    util::cuda_caller_context_t const caller {driver};
+    // A function's attributes are set in its device's context
     bool configured = util::cuda_set_device(driver, static_cast<int>(stream.ordinal)) == util::cuda_success_k;
     for (std::size_t index = 0; configured && index != bundled_products_k; ++index) {
         cuda_function_handle_t& function = loaded.functions[std::size(product_names_k) + index];
@@ -396,7 +401,6 @@ nk_status_t ue::vram_nvidia_entries_kit_t::load_blackwell_products(products_t& p
                      driver.function_set_attribute(function, util::cuda_function_max_dynamic_shared_bytes_k,
                                                    static_cast<int>(blackwell_shared_bytes_k)) == util::cuda_success_k;
     }
-    [[maybe_unused]] cuda_result_t const restored = driver.set_current_context(caller);
     if (!configured) return nk_device_code_mismatch_k;
     products = std::move(loaded);
     return nk_success_k;

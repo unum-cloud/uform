@@ -15,7 +15,7 @@ import build from "node-gyp-build";
 import * as path from "path";
 import { existsSync } from "fs";
 import { getFileName, getRoot } from "bindings";
-import type { ArenaDescription, GpuVendor, LateInteractionSide, MultimemTier } from "./types.js";
+import type { GpuVendor, LateInteractionSide, MultimemTier, Residency } from "./types.js";
 
 /** The C `uform_completion_t` a verb is submitted with: `0` blocks, `1` defers. */
 export type Completion = 0 | 1;
@@ -35,10 +35,10 @@ export interface CompiledExecutor {
   free(): void;
 }
 
-/** Memory every output whose length scales with a call lands in, made where
- *  its executor computes. */
+/** Memory every output whose length scales with a call lands in, made in the residency named, or
+ *  of host pages without an executor. */
 export interface CompiledArena {
-  describe(): ArenaDescription;
+  readonly residency: Residency;
   close(): void;
   free(): void;
 }
@@ -99,8 +99,7 @@ export interface CompiledDescription {
   choiceTemperatureGroups: number;
 }
 
-/** One GPU this process can drive, its position in the listing being the ordinal VRAM placements
- *  name it by. */
+/** One GPU this process can drive, which VRAM placements name by its position in the listing. */
 export interface CompiledGpuDevice {
   vendor: GpuVendor;
   vendorOrdinal: number;
@@ -267,7 +266,7 @@ export interface CompiledExecutorConstructor {
 /** Everything a backend publishes. */
 export interface Compiled {
   Executor: CompiledExecutorConstructor;
-  Arena: new (executor?: CompiledExecutor) => CompiledArena;
+  Arena: new (executor?: CompiledExecutor, residency?: Residency) => CompiledArena;
   CompiledModel: CompiledModelConstructor;
   CompiledMesh: CompiledMeshConstructor;
   CompiledTrainer: CompiledTrainerConstructor;
@@ -281,6 +280,7 @@ export interface Compiled {
   encoderDTypesCompiled(): number;
   capabilitiesAvailable(): string;
   gpuDevices(): CompiledGpuDevice[];
+  deviceFromName(name: string): number;
 }
 
 /** Walks up from `directory` to the first ancestor holding a build or a prebuild tree. */

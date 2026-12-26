@@ -155,22 +155,13 @@ export enum LateInteractionSide {
 /** The runtime that drives a GPU, one name per `uform_gpu_vendor_t`. */
 export type GpuVendor = "unknown" | "nvidia" | "amd" | "apple";
 
-/** Whether host code may read an arena's outputs, one name per `uform_host_access_t`: host,
- *  pinned and managed memory and Apple's shared memory are `"readable"`. */
-export type HostAccess = "refused" | "readable";
-
-/** Where an arena's outputs live. Mirrors `uform_arena_description_t`. */
-export interface ArenaDescription {
-  /** `"ram"` for host pages, `"vram"` for one device's memory. */
-  residency: "ram" | "vram";
-  /** The device's position in {@link gpuDevices}, or `null` for host pages. */
-  device: number | null;
-  /** The vendor whose memory it is, `"unknown"` for host pages. */
-  vendor: GpuVendor;
-  /** The vendor's own device number, which Arrow and DLPack name, or `null` for host pages. */
-  vendorOrdinal: number | null;
-  /** Whether views read the outputs; under `"refused"` they throw {@link Status.Device}. */
-  hostAccess: HostAccess;
+/** Where an arena keeps its outputs, each value a name of `uform_residency_t`. */
+export enum Residency {
+  /** Host pages, page-locked for a GPU executor. For an Apple GPU they are storage it shares with
+   *  the host, with no copy. */
+  Ram = "ram",
+  /** One device's memory, which no host view reads, except on Apple. */
+  Vram = "vram",
 }
 
 /** One GPU this process can drive. Mirrors `uform_gpu_device_t`. */
@@ -237,10 +228,19 @@ export function negativesCode(negatives: Negatives): number {
 }
 
 /** Lists every GPU this process can drive, NVIDIA devices first, then AMD, then Apple, so a
- *  device's position is the ordinal VRAM placements name it by; a machine without GPUs lists none.
- *  Calls `uform_gpu_devices`. */
+ *  VRAM placement names a device by its position; a machine without GPUs lists none. The listing
+ *  opens every GPU in it, while naming one, such as `cuda:1`, through {@link deviceFromName} and
+ *  making an executor for it opens that one alone. Calls `uform_gpu_devices`. */
 export function gpuDevices(): GpuDevice[] {
   return backend().gpuDevices() as GpuDevice[];
+}
+
+/** The position in {@link gpuDevices} of the GPU its vendor's runtime names: `cuda:N`, `rocm:N` or
+ *  `metal:N`, where `N` is its ordinal there. Another spelling throws
+ *  {@link Status.InvalidArgument}, and a device this process cannot drive {@link Status.Device}.
+ *  Calls `uform_device_from_name`. */
+export function deviceFromName(name: string): number {
+  return backend().deviceFromName(name);
 }
 
 /** Where the host threads of a RAM executor are placed, how many there are, and how many deferred
@@ -260,7 +260,7 @@ export interface ExecutorForRamConfig {
 
 /** Which devices a VRAM executor drives, and on which streams. */
 export interface ExecutorForVramConfig {
-  /** Device ordinals, positions in {@link gpuDevices}, to drive; absent takes every listed device
+  /** Positions in {@link gpuDevices} to drive; absent takes every listed device
    *  of the first vendor with a known class. */
   devices?: number[];
   /** The newest GPU class every device dispatches as, spelled like "nvidia-hopper": the best
@@ -359,22 +359,27 @@ export class Arena implements Disposable {
   /** The backend handle every verb is handed. */
   readonly compiled: CompiledArena;
 
-  /** Makes an arena where `executor` computes, or host pages for calls on the calling
-   *  thread. It holds `executor`, which is released only after the arena, whatever order their
-   *  `free` calls come in. Calls `uform_arena_init`. */
-  constructor(executor?: Executor) {
-    this.compiled = new (backend().Arena)(executor?.compiled);
+  /** Makes host pages for calls on the calling thread. Calls `uform_arena_init`. */
+  constructor();
+  /** Makes memory for calls on `executor` in the `residency` named, or throws
+   *  {@link Status.InvalidArgument} without one. {@link Residency.Ram} is host pages, page-locked
+   *  for a GPU executor, whose calls copy their outputs into them, and {@link Residency.Vram} keeps
+   *  the outputs on the GPU and needs a GPU executor. It holds `executor`, which is released only
+   *  after the arena, whatever order their `free` calls come in. Calls `uform_arena_init`. */
+  constructor(executor: Executor, residency: Residency);
+  constructor(executor?: Executor, residency?: Residency) {
+    this.compiled = new (backend().Arena)(executor?.compiled, residency);
   }
 
-  /** Where the outputs live, as the executor that made it decided; when its `hostAccess` is
-   *  `"refused"`, a call's views throw {@link Status.Device}. Calls `uform_arena_describe`. */
-  describe(): ArenaDescription {
-    return this.compiled.describe();
+  /** The residency the arena was made with. Calls `uform_arena_residency`. */
+  get residency(): Residency {
+    return this.compiled.residency;
   }
 
   /** Releases the memory once every deferred call writing it is final, detaching every view into
    *  it; later calls naming it throw {@link Status.Uninitialized}. Every export of its outputs
-   *  must be closed first, and never call it from a callback of a call it holds. Calls
+   *  must be closed first, and never call it from a callback of a call it holds. Throws
+   *  {@link Status.Device} when the GPU's driver refused to free the memory. Calls
    *  `uform_arena_close`. */
   close(): void {
     this.compiled.close();

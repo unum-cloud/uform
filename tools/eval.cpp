@@ -324,7 +324,10 @@ static bool copy_from_device_(void* host, void const* outputs, std::size_t bytes
                                                  .outcome = &outcome,
                                                  .threads = encoder.threads};
     uform_executor_for_ram(&executor_arguments);
-    uform_arena_init_t arena_arguments {.arena = &encoder.arena, .executor = encoder.executor, .outcome = &outcome};
+    uform_arena_init_t arena_arguments {.arena = &encoder.arena,
+                                        .executor = encoder.executor,
+                                        .residency = uform_residency_ram_k,
+                                        .outcome = &outcome};
     if (outcome.status == uform_status_success_k) uform_arena_init(&arena_arguments);
     uform_model_load_ram_t load_arguments {.model = &encoder.model,
                                            .executor = encoder.executor,
@@ -353,7 +356,10 @@ static bool copy_from_device_(void* host, void const* outputs, std::size_t bytes
         cuDevicePrimaryCtxRetain(&encoder.context, handle) != CUDA_SUCCESS ||
         cuCtxSetCurrent(encoder.context) != CUDA_SUCCESS)
         return fmt::println(stderr, "uform_eval: cannot make GPU {} current", device), false;
-    uform_arena_init_t arena_arguments {.arena = &encoder.arena, .executor = encoder.executor, .outcome = &outcome};
+    uform_arena_init_t arena_arguments {.arena = &encoder.arena,
+                                        .executor = encoder.executor,
+                                        .residency = uform_residency_vram_k,
+                                        .outcome = &outcome};
     uform_arena_init(&arena_arguments);
     uform_model_load_vram_t load_arguments {.model = &encoder.model,
                                             .executor = encoder.executor,

@@ -33,6 +33,7 @@ NAPI_MODULE_INIT() {
         {"encoderDTypesCompiled", NULL, uform_js_encoder_dtypes_compiled, NULL, NULL, NULL, napi_default, NULL},
         {"capabilitiesAvailable", NULL, uform_js_capabilities_available, NULL, NULL, NULL, napi_default, NULL},
         {"gpuDevices", NULL, uform_js_gpu_devices, NULL, NULL, NULL, napi_default, NULL},
+        {"deviceFromName", NULL, uform_js_device_from_name, NULL, NULL, NULL, napi_default, NULL},
     };
 
     uform_js_addon_t* const addon = (uform_js_addon_t*)calloc(1, sizeof(uform_js_addon_t));

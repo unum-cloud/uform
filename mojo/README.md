@@ -26,7 +26,7 @@ Encode two captions and a photo into one space, then pick the caption closest to
 
 ```mojo
 from std.math import sqrt
-from uform import Arena, Executor, Library, Model, Outputs, TapeView
+from uform import Arena, Executor, Library, Model, Outputs, Residency, TapeView
 
 
 def cosine(text: Span[Float32, _], image: Span[Float32, _]) -> Float32:
@@ -44,8 +44,8 @@ def main() raises:
     var library = Library()  # opens the engine once; every handle keeps it mapped
     var executor = Executor.for_ram(library)
     var model = Model.load_ram(executor, "model.safetensors")  # BFloat16 blocks, as the checkpoint stores them
-    var texts_arena = Arena(executor)                          # a call rewinds its arena, so two outputs need two
-    var images_arena = Arena(executor)
+    var texts_arena = Arena(executor, Residency.RAM)           # a call rewinds its arena, so two outputs need two
+    var images_arena = Arena(executor, Residency.RAM)
 
     var captions: List[String] = ["a cat on a mat", "a sunrise over the bay"]
     var caption_offsets: List[UInt] = [0, 14, 36]  # one more offset than captions, end to end
@@ -156,8 +156,8 @@ from std.runtime._asyncrt import create_raising_task  # Mojo's runtime entry poi
 
 async def encode_both(first: Model, second: Model, first_executor: Executor, second_executor: Executor,
                       texts: TapeView) raises -> Int:
-    var first_arena = Arena(first_executor)  # refers to first_executor until it is freed
-    var second_arena = Arena(second_executor)
+    var first_arena = Arena(first_executor, Residency.RAM)  # refers to first_executor until it is freed
+    var second_arena = Arena(second_executor, Residency.RAM)
     var first_call = first.deferred(first_executor).text_encode(texts, Outputs.EMBEDDINGS, first_arena)  # running now
     var second_call = second.deferred(second_executor).text_encode(texts, Outputs.EMBEDDINGS, second_arena)
     ref first_encoded = await first_call  # raises the call's failure
@@ -196,18 +196,22 @@ There is a constructor per C one, and each fixes a kind that must match the resi
 var threads = Executor.for_ram(library, RamOptions.on(domains), threads=8)  # zero takes 7/8 of the cores
 var capped = Executor.for_ram(library, scratch_limit=64 << 20)              # 64 MB of scratch per thread, past which calls fail
 var streams = Executor.for_vram(library, VramOptions.on(devices))           # one host thread, a stream per device
+var named = library.device_from_name("cuda:0")                              # a position in library.gpu_devices
 threads.drain(Mood.SPINNING)                                                # waits until no call holds it, then keeps spinning
 ```
 
+Filling in `library.gpu_devices` opens every GPU in the list, while naming one, such as "cuda:1", and making an executor for it opens that GPU alone.
 What an executor owns, and why two overlapping threads take one apiece, is in the [C guide](../c/README.md#executors).
 
 ## Arenas
 
 Every output whose length only the call knows, embeddings, states, token vectors and probabilities, lands in an `Arena` you pass, and the verb answers a view over it without copying.
-`Arena(executor)` places it where that executor computes, decided once, and `Arena(library)` makes host pages for the calling thread.
+`Arena(executor, Residency.RAM)` makes host pages near a RAM executor, and page-locked ones on a VRAM executor, whose calls copy their outputs into them, while `Arena(library)` makes host pages for the calling thread.
+On an Apple GPU that RAM is storage it shares with the host, with no copy.
 A view read after a later call took its arena fails as `Contended`.
 A slice or segment an accessor returned is valid only until the arena's next call.
-An arena from a VRAM executor holds device memory and serves only that executor's calls; where `describe().host_access` is `HostAccess.REFUSED`, host accessors refuse with `Status.DEVICE`, while managed memory and Apple's shared memory read like host pages.
+`Arena(executor, Residency.VRAM)` holds a VRAM executor's device memory, whose host accessors refuse with `Status.DEVICE`, except on an Apple GPU, whose memory reads like host pages.
+A VRAM executor's arena serves only that executor's calls.
 Every arena refers to the executor that made it, so Mojo frees the arena before that executor.
 
 The engine classifies every input pointer through the driver, so `TapeView.of` takes a host span or a host or device pointer, such as `buffer.unsafe_ptr()` of a MAX `DeviceBuffer`, with its offsets in host memory.

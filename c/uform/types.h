@@ -88,20 +88,23 @@
  *    high-water mark.
  *  - Every output whose length scales with the call lands in an arena: pooled embeddings, per-token states
  *    and their offsets alike. Only fixed-size reports, such as stats and descriptions, stay caller fields.
- *  - Executors make arenas. @c uform_arena_init places one where its executor computes, host pages on its
- *    memory domains or the memory of its GPU, decided once.
+ *  - Executors make arenas. @c uform_arena_init places one in the @c residency it must name, host
+ *    pages on a RAM executor's memory domains, or a VRAM executor's GPU memory or page-locked host
+ *    pages, decided once.
  *  - A call rewinds the arena it is given, invalidating the previous call's outputs, and writes views into
  *    it. Any verb may reuse any arena of its residency, one call at a time.
  *  - A call holds its arena from its start until final.
  *
  *  Outputs are views the call writes, so none has a capacity or a stride for the caller to pick,
- *  and an arena keeps its high-water mark, so a steady loop allocates once. On a VRAM executor the
- *  outputs are device memory, which the caller copies out itself when it wants them elsewhere, or
- *  hands to a USearch VRAM index as they are.
+ *  and an arena keeps its high-water mark, so a steady loop allocates once. On a VRAM executor an
+ *  arena of @c uform_residency_vram_k holds device memory, which the caller hands to a USearch VRAM
+ *  index as it is, and one of @c uform_residency_ram_k has the call's own stream copy the outputs
+ *  to the host.
  *
  *  @code{.c}
  *  uform_arena_t arena = NULL;
- *  uform_arena_init(&(uform_arena_init_t){.arena = &arena, .executor = executor, .outcome = &outcome});
+ *  uform_arena_init(&(uform_arena_init_t){
+ *      .arena = &arena, .executor = executor, .residency = uform_residency_ram_k, .outcome = &outcome});
  *  for (size_t batch = 0; batch != batches_count; ++batch) {
  *      encode.texts = texts[batch], encode.arena = arena, encode.embeddings = &embeddings;
  *      uform_text_encode(&encode);
@@ -687,8 +690,8 @@ typedef enum uform_gpu_vendor_t {
     uform_gpu_vendor_apple_k,
 } uform_gpu_vendor_t;
 
-/** One GPU as UForm numbers it: its position in @c uform_gpu_devices is the UForm device ordinal
- *  every VRAM call names. */
+/** One GPU as @c uform_gpu_devices lists it: every VRAM call names it by its position there, which
+ *  @c uform_device_from_name reads from a name like "cuda:0". */
 typedef struct uform_gpu_device_t {
 
     /** The vendor whose runtime drives the device. */
@@ -716,7 +719,7 @@ typedef struct uform_gpu_devices_t {
     /** Output for the outcome, final when the call returns. */
     uform_outcome_t* outcome;
 
-    /** Output for up to @c devices_capacity devices, in UForm ordinal order; may be @c NULL. */
+    /** Output for up to @c devices_capacity devices, in listing order; may be @c NULL. */
     uform_gpu_device_t* devices;
 
     /** Entries @c devices holds. */
@@ -728,10 +731,12 @@ typedef struct uform_gpu_devices_t {
 
 /**
  *  @brief Lists every GPU this process can drive, NVIDIA devices first, then AMD, then Apple, so
- *      the position of a device is the UForm ordinal @c uform_vram_options_t names it by.
+ *      @c uform_vram_options_t names each device by its position.
  *
  *  A vendor this build does not compile, or whose runtime is absent, lists no devices, so the call
- *  succeeds with a zero count on a machine without GPUs.
+ *  succeeds with a zero count on a machine without GPUs. Filling in the list opens every GPU in it,
+ *  while counting them alone opens none. A program using one GPU names it, such as "cuda:1", in
+ *  @c uform_device_from_name , which opens none, and an executor for it opens that one alone.
  */
 UFORM_EXPORT void uform_gpu_devices(uform_gpu_devices_t* arguments);
 
@@ -750,9 +755,9 @@ typedef struct uform_ram_options_t {
 /** The devices a VRAM-resident model, trainer and executor place their bytes in. */
 typedef struct uform_vram_options_t {
 
-    /** UForm device ordinals, positions in the listing @c uform_gpu_devices reports, read only
-     *  during the call. @c NULL places a model on every device of its executor, while an executor
-     *  takes every listed device of a known class from the first vendor that has one. */
+    /** Positions in the listing @c uform_gpu_devices reports, read only during the call. @c NULL
+     *  places a model on every device of its executor, while an executor takes every listed device
+     *  of a known class from the first vendor that has one. */
     int32_t const* devices;
 
     /** Number of entries in @c devices; zero takes the devices @c NULL does. */
@@ -777,12 +782,15 @@ typedef struct uform_vram_options_t {
  *
  *  The library stages only to change layout on the side that computes, or to make pageable memory DMA-able:
  *
+ *  @verbatim
  *      Case                                          Action
  *      Device inputs on the executor's device        read in place
  *      Pinned or managed host inputs                 a direct asynchronous upload
  *      Pageable host inputs                          the pinned bounce buffer, then an upload
  *      Encoded media needing a host decoder          decoded on the executor's host threads, then uploaded
  *      Outputs in an arena on the executor's device  the kernel writes them directly
+ *      Outputs in a page-locked arena                the call's stream copies them there
+ *  @endverbatim
  */
 typedef struct uform_executor_handle_t* uform_executor_t;
 
@@ -868,14 +876,13 @@ typedef struct uform_executor_for_vram_t {
  *  @brief Opens or adopts one submission stream on every named device, all driven by the host
  *      thread running the call.
  *
- *  Before every step on a device the executor makes that device current on the calling thread,
- *  and leaves it current. Pitfalls of adopted streams:
+ *  The executor makes each device it drives current on the calling thread, and every call gives
+ *  the thread back the CUDA context or HIP device it had, except a HIP device not in use yet.
+ *  Pitfalls of adopted streams:
  *  - A CUDA stream must sit on its device's primary context, which the runtime API creates
  *    streams on.
  *  - A stream under CUDA graph capture can't be waited on from the host, so a call on it fails with
  *    @c uform_status_device_k.
- *  - Each call leaves the primary context of the last device it drove current on the calling
- *    thread, as @c cuCtxSetCurrent does.
  *
  *  @c uform_status_config_mismatch_k Devices of more than one vendor, or a stream on another device
  *  than its entry names. @c uform_status_invalid_argument_k A @c gpu_class_ceiling no class takes,
@@ -1042,28 +1049,48 @@ UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments);
  *  @brief Memory the library allocates for the outputs only a call can size, reused across
  *      calls. @ref types_memory
  *
- *  Made by @c uform_arena_init where its executor computes: host pages on its memory domains, or
- *  the memory of its GPU, and a GPU that runs out reports @c uform_status_out_of_memory_k rather
- *  than falling back to the host. Each call given the arena rewinds it, which invalidates every
- *  output of the previous call, and refills it, growing only when the new outputs outsize
- *  everything it held, so a steady loop allocates once. To keep one call's outputs alive past the
- *  next call, pass the next call another arena.
+ *  Made by @c uform_arena_init in host pages on a RAM executor's memory domains, or on a VRAM
+ *  executor in its GPU's memory or page-locked host pages its results are copied to; a GPU that
+ *  runs out reports @c uform_status_out_of_memory_k rather than falling back to the host. Each call
+ *  given the arena rewinds it, which invalidates every output of the previous call, and refills it,
+ *  growing only when the new outputs outsize everything it held, so a steady loop allocates once.
+ *  To keep one call's outputs alive past the next call, pass the next call another arena.
  *
  *  - A @c NULL arena is refused with @c uform_status_uninitialized_k.
  *  - A call whose inputs point into the arena it is about to rewind reports
  *    @c uform_status_invalid_argument_k.
  *  - An arena serves one call at a time; a second call naming it finishes @c uform_status_contended_k, and a
  *    deferred one does so at submission.
- *  - A call on another residency, device or executor than the arena's, @c NULL included, is
- *    undefined behavior, which nothing here detects; the SDKs keep each arena with its executor.
+ *  - C refuses an arena in memory the call cannot write, such as a VRAM executor's for a host
+ *    encode, or plain host pages or another vendor's memory for a GPU call, with
+ *    @c uform_status_device_k.
+ *  - The SDKs check which arena belongs to which executor, as C detects no such mismatch: a call on
+ *    another executor than the arena's is undefined behavior.
  *  - A blocking call uses the caller's arena until it returns, and a deferred one until it is
  *    final.
  *  - A call that fails or is cancelled leaves its outputs @c NULL.
  *
- *  @note A GPU arena grows, fills and frees on the first device of the executor that made it, so it
- *      serves only calls on that executor.
+ *  @note An arena of a VRAM executor grows and frees through its first device, page-locked pages
+ *      included, so it serves no other GPU executor.
+ *
+ *  Page-locked pages are freed at once rather than in a stream's order, so copies of your own that
+ *  read them must finish before the arena closes.
  */
 typedef struct uform_arena_handle_t* uform_arena_t;
+
+/** Where an arena's outputs live. */
+typedef enum uform_residency_t {
+
+    /** No residency named, which makes host pages without an executor and is refused with one. */
+    uform_residency_unknown_k = 0,
+
+    /** Host pages, which the host reads directly, page-locked for a VRAM executor's device. For an
+     *  Apple GPU they are storage it shares with the host, so its outputs land with no copy. */
+    uform_residency_ram_k = 1,
+
+    /** One GPU's memory, which only device code reads. */
+    uform_residency_vram_k = 2,
+} uform_residency_t;
 
 /** The arguments of @c uform_arena_init. */
 typedef struct uform_arena_init_t {
@@ -1071,21 +1098,33 @@ typedef struct uform_arena_init_t {
     /** Output for the new arena. */
     uform_arena_t* arena;
 
-    /** The executor whose calls the arena serves, which decides where it lives; @c NULL serves
-     *  calls on the calling thread from host pages. */
+    /** The executor whose calls the arena serves; @c NULL serves calls on the calling thread from
+     *  host pages. */
     uform_executor_t executor;
+
+    /** Where the outputs land, named whenever @ref executor is. @c uform_residency_ram_k is host
+     *  pages, and for a VRAM executor page-locked memory of its first device, which each device
+     *  copies its outputs into before the call is final, a deferred call returning as early as
+     *  without the copy. @c uform_residency_vram_k is that device's memory. */
+    uform_residency_t residency;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
     uform_outcome_t* outcome;
 } uform_arena_init_t;
 
 /**
- *  @brief Creates an empty arena where @c executor computes, so its placement is decided once and
- *      GPU code keeps its outputs on the device without asking.
+ *  @brief Creates an empty arena in the @c residency named, or in host pages without an executor,
+ *      so its placement is decided once.
  *
  *  Nothing is allocated until a call writes into it. An arena must not outlive the executor that
  *  made it: free every arena before its executor. An arena made with a @c NULL executor has none,
  *  and lives until it is freed.
+ *
+ *  @par Statuses:
+ *  - @c uform_status_uninitialized_k A closed executor.
+ *  - @c uform_status_invalid_argument_k A @c NULL arena output, a residency that names no value, or
+ *    @c uform_residency_unknown_k with an executor.
+ *  - @c uform_status_device_k A VRAM residency on a RAM executor or a @c NULL one.
  */
 UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments);
 
@@ -1093,12 +1132,14 @@ UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments);
  *  @brief Closes an arena: refuses every later call naming it with @c uform_status_uninitialized_k,
  *      waits until every deferred call naming it is final, then frees every output in it, keeping a
  *      shell. @c NULL and a second close do nothing. Close every export of its outputs first.
+ *  @return @c uform_status_success_k ; or @c uform_status_device_k when the driver refused the
+ *      arena's device or to free some of its memory, which stays allocated until the process ends.
  *
  *  For bindings whose references are shared, where the last reference may die long after the
  *  caller is done; C, C++ and Rust may call @c uform_arena_free alone. Never call it from a
  *  callback of a call it holds, as the close waits for that call.
  */
-UFORM_EXPORT void uform_arena_close(uform_arena_t arena);
+UFORM_EXPORT uform_status_t uform_arena_close(uform_arena_t arena);
 
 /**
  *  @brief Frees the arena and every output in it, closing it first if no close did; @c NULL is
@@ -1117,7 +1158,7 @@ UFORM_EXPORT void uform_arena_free(uform_arena_t arena);
  *      @c uform_status_overflow_k past @c UINT32_MAX open exports.
  *
  *  While any export is open, every call naming the arena answers @c uform_status_contended_k
- *  before it claims its executor; @c uform_arena_describe answers as usual.
+ *  before it claims its executor.
  */
 UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena);
 
@@ -1130,78 +1171,22 @@ UFORM_EXPORT void uform_arena_export_close(uform_arena_t arena);
  *  current while this answers @c g. @c NULL answers 0. */
 UFORM_EXPORT uint64_t uform_arena_generation(uform_arena_t arena);
 
-/** Where an arena's outputs live, as the executor that made it decided. */
-typedef enum uform_residency_t {
-
-    /** No residency named. */
-    uform_residency_unknown_k = 0,
-
-    /** Host pages, which the host reads directly. */
-    uform_residency_ram_k = 1,
-
-    /** One GPU's memory, which only device code reads. */
-    uform_residency_vram_k = 2,
-} uform_residency_t;
-
-/** Whether host code may read an arena's outputs in place. */
-typedef enum uform_host_access_t {
-
-    /** Host code must not read the pages: only device code does. */
-    uform_host_access_refused_k = 0,
-
-    /** Host code reads the pages: host, page-locked, managed and Apple's shared memory. */
-    uform_host_access_readable_k = 1,
-} uform_host_access_t;
+/** The residency @p arena was made with, also while a call holds it and once it is closed, or
+ *  @c uform_residency_unknown_k for @c NULL. */
+UFORM_EXPORT uform_residency_t uform_arena_residency(uform_arena_t arena);
 
 /**
- *  @brief Where an arena's outputs live and who may read them.
+ *  @brief Where an export of @p arena 's outputs says they are: Arrow's device type and the
+ *      vendor's ordinal, with -1 for plain host pages and Apple's RAM.
+ *  @param[in] arena The arena, whose @c NULL reads as plain host pages.
+ *  @param[out] device_type Receives one of the @c ARROW_DEVICE_* numbers, which DLPack shares: CPU,
+ *      CUDA, CUDA_HOST, ROCM, ROCM_HOST or METAL. The host may read all but CUDA and ROCM ones.
+ *  @param[out] device_id Receives the GPU's ordinal in its vendor's runtime, or -1.
  *
- *  An export names the memory it hands out from these fields alone: @c uform_residency_vram_k
- *  refused to the host is device memory; @c uform_residency_vram_k readable by the host is managed
- *  memory on CUDA and shared memory on Metal; @c uform_residency_ram_k with a @c device of zero or
- *  more is page-locked for that device, as CUDA and ROCm host memory; and @c uform_residency_ram_k
- *  with a @c device of -1 is plain host memory.
+ *  Page-locked pages name the GPU they are locked for, and an Apple GPU's RAM arena reads as CPU.
+ *  The answer never changes, also while a call holds the arena and once it is closed.
  */
-typedef struct uform_arena_description_t {
-
-    /** RAM for host pages, VRAM for one device's memory. */
-    uform_residency_t residency;
-
-    /** The UForm ordinal of the device, as @c uform_gpu_devices lists it, or -1 for host pages. */
-    int32_t device;
-
-    /** The vendor whose runtime drives that device, as @c uform_gpu_devices reports it. */
-    uform_gpu_vendor_t vendor;
-
-    /** The device's ordinal in its vendor's runtime, or -1 for host pages. */
-    int32_t vendor_ordinal;
-
-    /** Whether host code may read the outputs in place. */
-    uform_host_access_t host_access;
-} uform_arena_description_t;
-
-/** The arguments of @c uform_arena_describe. */
-typedef struct uform_arena_describe_t {
-
-    /** The arena to describe. */
-    uform_arena_t arena;
-
-    /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
-    uform_outcome_t* outcome;
-
-    /** Output for where the arena's outputs live. */
-    uform_arena_description_t* description;
-} uform_arena_describe_t;
-
-/**
- *  @brief Reports where an arena's outputs live, as the executor that made it decided, so a caller
- *      reads them as host memory or hands them to device code without remembering that executor.
- *
- *  @par Statuses:
- *  - @c uform_status_uninitialized_k A @c NULL arena.
- *  - @c uform_status_invalid_argument_k A @c NULL description.
- */
-UFORM_EXPORT void uform_arena_describe(uform_arena_describe_t* arguments);
+UFORM_EXPORT void uform_arena_export_device(uform_arena_t arena, int32_t* device_type, int64_t* device_id);
 
 /**
  *  @brief The canonical lowercase, dash-separated spelling of each closed set's enumerators, and
@@ -1249,11 +1234,18 @@ UFORM_EXPORT uform_status_t uform_gpu_class_from_name(uform_bytes_view_t name, u
 /** The canonical spelling of a GPU vendor, as @c uform_gpu_vendor_nvidia_k spells "nvidia". */
 UFORM_EXPORT char const* uform_gpu_vendor_name(uform_gpu_vendor_t vendor);
 
-/** The canonical spelling of a host access, as @c uform_host_access_refused_k spells "refused". */
-UFORM_EXPORT char const* uform_host_access_name(uform_host_access_t host_access);
-
 /** The canonical spelling of a residency, as @c uform_residency_ram_k spells "ram". */
 UFORM_EXPORT char const* uform_residency_name(uform_residency_t residency);
+
+/**
+ *  @brief Reads a GPU's position in @c uform_gpu_devices from its vendor's name for it: @c cuda:N ,
+ *      @c rocm:N or @c metal:N , where the decimal @c N is its ordinal in that vendor's runtime.
+ *  @param[in] name The name, whose number is required.
+ *  @param[out] device Receives the position, untouched on failure.
+ *  @return @c uform_status_success_k ; @c uform_status_invalid_argument_k for any other spelling or
+ *      a @c NULL output; or @c uform_status_device_k for a device this process cannot drive.
+ */
+UFORM_EXPORT uform_status_t uform_device_from_name(uform_bytes_view_t name, int32_t* device);
 
 /**
  *  @brief Reports the version of the library this process linked, which may differ from the
@@ -1275,7 +1267,7 @@ UFORM_EXPORT char const* uform_capabilities_compiled(void);
 UFORM_EXPORT uint64_t uform_encoder_dtypes_compiled(void);
 
 /** The hardware capabilities the current machine offers at runtime, as a
- *  comma-separated static string. */
+ *  comma-separated static string. The first call opens every GPU to read them. */
 UFORM_EXPORT char const* uform_capabilities_available(void);
 
 #ifdef __cplusplus

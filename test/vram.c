@@ -7,8 +7,9 @@
  *      floor of the RAM outputs.
  *
  *  The token head's vectors and the byte decoder's choices over the same texts land within it too.
- *  A one-process mesh over every visible GPU must report the class they dispatch as. The outputs of
- *  a VRAM call stay on the device, so only this test copies them back, with the CUDA driver API.
+ *  A one-process mesh over every visible GPU must report the class they dispatch as. The outputs
+ *  land in page-locked host memory, read in place, and in device memory, which this test copies
+ *  back with the CUDA driver API.
  *  The checkpoint comes from @c --checkpoint or @c UFORM_TEST_CHECKPOINT, as written by
  *  @c test/tiny_checkpoint.cpp.
  */
@@ -19,7 +20,7 @@
 #include <stdio.h>  // `printf`, `snprintf`
 #include <stdlib.h> // `exit`, `getenv`, `strtod`, `strtoull`, `malloc`, `free`
 #include <string.h> // `memset`, `strlen`
-#include <time.h>   // `time` - the seed a random run draws
+#include <time.h>   // `time` - the seed a random run draws, `timespec_get`
 
 #include <float.h>    // `FLT_MAX`, `FLT_EPSILON`
 #include <inttypes.h> // `PRIu64`
@@ -29,6 +30,7 @@
 
 #include <cuda.h> // `cuMemcpyDtoH`, the primary context the executor's streams ride
 
+#include "uform/arrow_abi.h" // `ARROW_DEVICE_CUDA`, `ARROW_DEVICE_CUDA_HOST`
 #include "uform/uform.h"
 
 #if UFORM_OS_LINUX_
@@ -531,16 +533,33 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
             .mesh = mesh};
         uform_trainer_init_vram(&init);
         expect_(outcome.status == uform_status_invalid_argument_k && trainer == NULL);
-        init.objective = uform_objective_masked_k;
+        init.objective = uform_objective_joint_k;
         uform_trainer_init_vram(&init);
         if (expect_success_at(&outcome, __FILE__, __LINE__)) {
-            uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer,
-                                                        .executor = box,
-                                                        .outcome = &outcome,
-                                                        .count = 2,
-                                                        .modalities = modalities,
-                                                        .contents = {texts, offsets, uform_scalar_u8_k},
-                                                        .stats = &stats});
+            size_t const attract_offsets[] = {0, 1, 2};
+            uint32_t const attract_ids[] = {1, 0};
+            uform_rows_view_t embeddings = {0};
+            uform_trainer_step_t step = {.trainer = trainer,
+                                         .executor = box,
+                                         .outcome = &outcome,
+                                         .count = 2,
+                                         .modalities = modalities,
+                                         .contents = {texts, offsets, uform_scalar_u8_k},
+                                         .relations = {.attract = {attract_offsets, attract_ids}},
+                                         .embeddings = &embeddings,
+                                         .outputs_scalar = uform_scalar_f32_k,
+                                         .stats = &stats};
+            // Embeddings land in no missing arena, nor in one of pages the GPU cannot write
+            uform_trainer_step(&step);
+            expect_(outcome.status == uform_status_uninitialized_k);
+            uform_outcome_t made = {0};
+            uform_arena_init(&(uform_arena_init_t) {.arena = &step.arena, .outcome = &made});
+            expect_success_at(&made, __FILE__, __LINE__);
+            uform_trainer_step(&step);
+            expect_(outcome.status == uform_status_device_k && !embeddings.data);
+            uform_arena_free(step.arena);
+            step.embeddings = NULL, step.arena = NULL;
+            uform_trainer_step(&step);
             expect_success_at(&outcome, __FILE__, __LINE__);
             expect_(stats.step == 1 && isfinite(stats.loss) && stats.loss > 0.0f);
             printf("- Trained: step %zu, loss %.3f\n", stats.step, stats.loss);
@@ -556,8 +575,8 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
     return trains ? NULL : "built without UFORM_BUILD_TRAIN";
 }
 
-/** A load names its device by the UForm ordinal, which counts AMD devices after NVIDIA's. */
-static void test_model_loads_on_every_listed_ordinal(uform_bytes_view_t path) {
+/** A load names its device by its position in the listing, which the name CUDA gives it reads. */
+static void test_model_loads_on_every_listed_position(uform_bytes_view_t path) {
     uform_outcome_t outcome = {0};
     uform_gpu_device_t listed[64];
     size_t listed_count = 0;
@@ -567,17 +586,23 @@ static void test_model_loads_on_every_listed_ordinal(uform_bytes_view_t path) {
                                               .devices_count = &listed_count});
     expect_success_at(&outcome, __FILE__, __LINE__);
     for (size_t position = 0; position != listed_count && position != 64; ++position) {
-        int32_t const ordinal = (int32_t)position;
+        char name[32];
+        int32_t device = -1;
+        snprintf(name, sizeof name, "%s:%u", listed[position].vendor == uform_gpu_vendor_nvidia_k ? "cuda" : "rocm",
+                 listed[position].vendor_ordinal);
+        expect_(uform_device_from_name((uform_bytes_view_t) {(uint8_t const*)name, strlen(name)}, &device) ==
+                    uform_status_success_k &&
+                device == (int32_t)position);
         uform_executor_t single = NULL;
         uform_model_t replica = NULL;
         uform_executor_for_vram(
-            &(uform_executor_for_vram_t) {.executor = &single, .outcome = &outcome, .vram = {&ordinal, 1}});
+            &(uform_executor_for_vram_t) {.executor = &single, .outcome = &outcome, .vram = {&device, 1}});
         expect_success_at(&outcome, __FILE__, __LINE__);
         uform_model_load_vram_t load = {.model = &replica,
                                         .executor = single,
                                         .outcome = &outcome,
                                         .path = path,
-                                        .vram = {&ordinal, 1},
+                                        .vram = {&device, 1},
                                         .gpu_class_ceiling = (uform_gpu_class_t)-1,
                                         .quantization = uform_scalar_bf16_k};
         uform_model_load_vram(&load);
@@ -590,8 +615,16 @@ static void test_model_loads_on_every_listed_ordinal(uform_bytes_view_t path) {
     }
 }
 
+/** The GPU model's outputs in an arena of @p residency , against the host model's. */
 static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host, loaded_model_t gpu,
+                                                            uform_residency_t residency,
                                                             uform_model_description_t const* description) {
+    bool const is_on_device = residency == uform_residency_vram_k;
+    int32_t device_type = 0;
+    int64_t device_id = -1;
+    uform_arena_export_device(gpu.arena, &device_type, &device_id);
+    expect_(uform_arena_residency(gpu.arena) == residency && device_id == 0 &&
+            device_type == (is_on_device ? ARROW_DEVICE_CUDA : ARROW_DEVICE_CUDA_HOST));
     float const finite = 1.0f, not_a_number = NAN, infinity = INFINITY, negative_infinity = -INFINITY;
     expect_(relative_error(&not_a_number, &finite, 1, 1) == INFINITY);
     expect_(relative_error(&finite, &infinity, 1, 1) == INFINITY);
@@ -623,7 +656,7 @@ static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host,
                 free(reference.embeddings), free(reference.states);
                 return;
             }
-            fetched_t const fetched = fetch(&landed, dimensions, true);
+            fetched_t const fetched = fetch(&landed, dimensions, is_on_device);
             if (!fetched.embeddings) {
                 free(reference.embeddings), free(reference.states);
                 return;
@@ -644,7 +677,7 @@ static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host,
     size_t const token_width = description->token_width;
     heads_t const reference = read_heads(&inputs, host.model, host.executor, host.arena, token_width, false);
     if (!reference.token_vectors) return;
-    heads_t const fetched = read_heads(&inputs, gpu.model, gpu.executor, gpu.arena, token_width, true);
+    heads_t const fetched = read_heads(&inputs, gpu.model, gpu.executor, gpu.arena, token_width, is_on_device);
     if (!fetched.token_vectors ||
         !expect_(memcmp(fetched.token_offsets, reference.token_offsets, sizeof(fetched.token_offsets)) == 0)) {
         free(fetched.token_vectors), free(reference.token_vectors);
@@ -670,6 +703,190 @@ static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host,
     expect_(worst <= tolerance);
 }
 
+/** A page-locked arena a batch outgrows keeps its pages locked and appends others. */
+static void test_page_locked_arena_appends_when_outgrown(loaded_model_t gpu) {
+    static inputs_t inputs;
+    fill_inputs(&inputs);
+    uform_outcome_t outcome = {0};
+    uform_arena_t arena = NULL;
+    uform_arena_init(&(uform_arena_init_t) {.arena = &arena,
+                                            .executor = gpu.executor,
+                                            .residency = uform_residency_ram_k,
+                                            .outcome = &outcome});
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return;
+    static size_t const offsets[4] = {0}; // of empty texts
+    void const* rows[2] = {NULL, NULL};
+    for (size_t batch = 0; batch != 2; ++batch) {
+        uform_rows_view_t embeddings = {0};
+        uform_text_encode(&(uform_text_encode_t) {.model = gpu.model,
+                                                  .executor = gpu.executor,
+                                                  .outcome = &outcome,
+                                                  .count = 1 + 2 * batch,
+                                                  .texts = {inputs.texts, offsets, uform_scalar_u8_k},
+                                                  .embeddings = &embeddings,
+                                                  .arena = arena,
+                                                  .outputs_scalar = uform_scalar_f32_k});
+        if (!expect_success_at(&outcome, __FILE__, __LINE__)) break;
+        rows[batch] = embeddings.data;
+    }
+    CUmemorytype kind = 0;
+    expect_(rows[0] != rows[1] &&
+            cuPointerGetAttribute(&kind, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)rows[0]) == CUDA_SUCCESS &&
+            kind == CU_MEMORYTYPE_HOST);
+    expect_(uform_arena_close(arena) == uform_status_success_k);
+    uform_arena_free(arena);
+}
+
+/** Holds a stream for @p milliseconds , a @c long , so work queued behind it runs late. */
+static void CUDA_CB hold_stream(void* milliseconds) {
+    long const* const limit = milliseconds;
+    struct timespec begin, now;
+    timespec_get(&begin, TIME_UTC);
+    do timespec_get(&now, TIME_UTC);
+    while ((now.tv_sec - begin.tv_sec) * 1000 + (now.tv_nsec - begin.tv_nsec) / 1000000 < *limit);
+}
+
+/** A copy still queued on the executor's stream reads a page-locked arena as its call left it,
+ *  though the next call rewinds the arena. */
+static void test_page_locked_arena_rewinds_behind_queued_readers(loaded_model_t gpu) {
+    static inputs_t inputs;
+    fill_inputs(&inputs);
+    uform_outcome_t outcome = {0};
+    uform_arena_t arena = NULL;
+    uform_arena_init(&(uform_arena_init_t) {.arena = &arena,
+                                            .executor = gpu.executor,
+                                            .residency = uform_residency_ram_k,
+                                            .outcome = &outcome});
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return;
+    void* stream = NULL;
+    uform_executor_stream(
+        &(uform_executor_stream_t) {.executor = gpu.executor, .outcome = &outcome, .stream = &stream});
+    expect_success_at(&outcome, __FILE__, __LINE__);
+    size_t expected[items_count], read[items_count];
+    long milliseconds = 50;
+    CUdeviceptr copied = 0;
+    expect_(cuMemAlloc(&copied, sizeof(read)) == CUDA_SUCCESS);
+    for (size_t round = 0; round != 2; ++round) {
+        uform_rows_tape_view_t states = {0};
+        // The second call leaves out the first text, so its offsets differ
+        uform_text_encode(
+            &(uform_text_encode_t) {.model = gpu.model,
+                                    .executor = gpu.executor,
+                                    .outcome = &outcome,
+                                    .count = items_count - round,
+                                    .texts = {inputs.texts, inputs.text_offsets + round, uform_scalar_u8_k},
+                                    .states = &states,
+                                    .arena = arena,
+                                    .outputs_scalar = uform_scalar_f32_k});
+        if (!expect_success_at(&outcome, __FILE__, __LINE__)) break;
+        if (round) {
+            expect_(cuStreamQuery(stream) == CUDA_SUCCESS && cuMemcpyDtoH(read, copied, sizeof(read)) == CUDA_SUCCESS &&
+                    memcmp(read, expected, sizeof(read)) == 0);
+            break;
+        }
+        memcpy(expected, states.offsets, sizeof(expected));
+        expect_(cuLaunchHostFunc(stream, hold_stream, &milliseconds) == CUDA_SUCCESS &&
+                cuMemcpyAsync(copied, (CUdeviceptr)states.offsets, sizeof(read), stream) == CUDA_SUCCESS);
+    }
+    uform_arena_free(arena);
+    cuMemFree(copied);
+}
+
+/** Whether the calling thread still has no context current, which every call below must leave. */
+static bool no_context_is_current(void) {
+    CUcontext current = NULL;
+    return cuCtxGetCurrent(&current) == CUDA_SUCCESS && !current;
+}
+
+/** Calls that open, use or free the device leave the caller's context current, here none. */
+static void test_calls_leave_the_callers_context(uform_bytes_view_t path) {
+    static inputs_t inputs;
+    fill_inputs(&inputs);
+    CUcontext context = NULL;
+    int32_t const device = 0;
+    uform_outcome_t outcome = {0};
+    uform_rows_view_t embeddings = {0};
+    loaded_model_t gpu = {0};
+    expect_(cuCtxGetCurrent(&context) == CUDA_SUCCESS && cuCtxSetCurrent(NULL) == CUDA_SUCCESS);
+    uform_executor_for_vram(
+        &(uform_executor_for_vram_t) {.executor = &gpu.executor, .outcome = &outcome, .vram = {&device, 1}});
+    expect_(expect_success_at(&outcome, __FILE__, __LINE__) && no_context_is_current());
+    uform_model_load_vram(&(uform_model_load_vram_t) {.model = &gpu.model,
+                                                      .executor = gpu.executor,
+                                                      .outcome = &outcome,
+                                                      .path = path,
+                                                      .quantization = uform_scalar_bf16_k});
+    expect_(expect_success_at(&outcome, __FILE__, __LINE__) && no_context_is_current());
+    uform_arena_init(&(uform_arena_init_t) {.arena = &gpu.arena,
+                                            .executor = gpu.executor,
+                                            .residency = uform_residency_ram_k,
+                                            .outcome = &outcome});
+    uform_text_encode(&(uform_text_encode_t) {.model = gpu.model,
+                                              .executor = gpu.executor,
+                                              .outcome = &outcome,
+                                              .count = items_count,
+                                              .texts = {inputs.texts, inputs.text_offsets, uform_scalar_u8_k},
+                                              .embeddings = &embeddings,
+                                              .arena = gpu.arena,
+                                              .outputs_scalar = uform_scalar_f32_k});
+    expect_(expect_success_at(&outcome, __FILE__, __LINE__) && no_context_is_current());
+    uform_executor_drain(&(uform_executor_drain_t) {.executor = gpu.executor, .outcome = &outcome});
+    expect_(no_context_is_current());
+    uform_arena_free(gpu.arena), expect_(no_context_is_current());
+    uform_model_free(gpu.model), expect_(no_context_is_current());
+    uform_executor_free(gpu.executor), expect_(no_context_is_current());
+    expect_(cuCtxSetCurrent(context) == CUDA_SUCCESS);
+}
+
+/** With the executor's stream held behind a value this test writes last, a deferred encode into an
+ *  arena of @p residency returns before its device work ran, and work queued behind the encode on
+ *  that stream reads its outputs where they landed. */
+static void test_deferred_encode_returns_while_the_stream_waits(loaded_model_t gpu, uform_residency_t residency,
+                                                                size_t dimensions) {
+    static inputs_t inputs;
+    fill_inputs(&inputs);
+    uform_outcome_t outcome = {0};
+    uform_rows_view_t embeddings = {0};
+    uform_rows_tape_view_t states = {0}; // whose offsets the host lands
+    uform_text_encode_t arguments = {.model = gpu.model,
+                                     .executor = gpu.executor,
+                                     .outcome = &outcome,
+                                     .count = items_count,
+                                     .texts = {inputs.texts, inputs.text_offsets, uform_scalar_u8_k},
+                                     .embeddings = &embeddings,
+                                     .states = &states,
+                                     .arena = gpu.arena,
+                                     .outputs_scalar = uform_scalar_f32_k};
+    // The first call grows every buffer, which waits for the device
+    uform_text_encode(&arguments);
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return;
+    size_t const bytes = items_count * dimensions * sizeof(float);
+    float *const expected = malloc(bytes), *const read = malloc(bytes);
+    copy_out(expected, embeddings.data, bytes, residency == uform_residency_vram_k);
+
+    void* stream = NULL;
+    uform_executor_stream(
+        &(uform_executor_stream_t) {.executor = gpu.executor, .outcome = &outcome, .stream = &stream});
+    expect_success_at(&outcome, __FILE__, __LINE__);
+    uint32_t volatile* gate = NULL;
+    CUdeviceptr copied = 0;
+    expect_(cuMemHostAlloc((void**)&gate, sizeof(*gate), CU_MEMHOSTALLOC_PORTABLE) == CUDA_SUCCESS);
+    expect_(cuMemAlloc(&copied, bytes) == CUDA_SUCCESS);
+    *gate = 0;
+    expect_(cuStreamWaitValue32((CUstream)stream, (CUdeviceptr)gate, 1, CU_STREAM_WAIT_VALUE_EQ) == CUDA_SUCCESS);
+    arguments.completion = uform_completion_deferred_k;
+    uform_text_encode(&arguments);
+    expect_(uform_outcome_status(&outcome) == uform_status_deferred_k);
+    expect_(cuMemcpyAsync(copied, (CUdeviceptr)embeddings.data, bytes, (CUstream)stream) == CUDA_SUCCESS);
+    *gate = 1;
+    expect_(uform_outcome_wait(&outcome) == uform_status_success_k);
+    expect_(cuStreamSynchronize((CUstream)stream) == CUDA_SUCCESS);
+    expect_(cuMemcpyDtoH(read, copied, bytes) == CUDA_SUCCESS);
+    expect_(relative_error(read, expected, items_count, dimensions) <= tolerance);
+    cuMemFree(copied), cuMemFreeHost((void*)gate);
+    free(expected), free(read);
+}
+
 int main(int argc, char* argv[]) {
     printf("UForm %s\n- Compiled for: %s\n- This machine: %s\n", uform_version_name(), uform_capabilities_compiled(),
            uform_capabilities_available());
@@ -680,7 +897,10 @@ int main(int argc, char* argv[]) {
     int32_t const device = 0;
     uform_outcome_t outcome = {0};
 
+    // The two arenas of the one GPU executor, in host memory and in the device's
+    uform_residency_t const residencies[] = {uform_residency_ram_k, uform_residency_vram_k};
     loaded_model_t host = {0}, gpu = {0};
+    uform_arena_t arenas[2] = {NULL, NULL};
     uform_executor_for_ram(&(uform_executor_for_ram_t) {.executor = &host.executor, .outcome = &outcome, .threads = 2});
     expect_success_at(&outcome, __FILE__, __LINE__);
     uform_executor_for_vram(
@@ -729,22 +949,49 @@ int main(int argc, char* argv[]) {
         expect_success_at(&outcome, __FILE__, __LINE__);
         printf("- VRAM model: %zu dimensions, %zu context, %s\n", description.dimensions, description.context,
                uform_gpu_class_name(description.gpu_class));
-        uform_arena_init(&(uform_arena_init_t) {.arena = &host.arena, .executor = host.executor, .outcome = &outcome});
+        uform_arena_init(&(uform_arena_init_t) {.arena = &host.arena,
+                                                .executor = host.executor,
+                                                .residency = uform_residency_ram_k,
+                                                .outcome = &outcome});
         expect_success_at(&outcome, __FILE__, __LINE__);
-        uform_arena_init(&(uform_arena_init_t) {.arena = &gpu.arena, .executor = gpu.executor, .outcome = &outcome});
-        expect_success_at(&outcome, __FILE__, __LINE__);
+        for (size_t side = 0; side != 2; ++side) {
+            uform_arena_init(&(uform_arena_init_t) {.arena = &arenas[side],
+                                                    .executor = gpu.executor,
+                                                    .residency = residencies[side],
+                                                    .outcome = &outcome});
+            expect_success_at(&outcome, __FILE__, __LINE__);
+        }
     }
 
     char const* const model_skip = is_bf16_compiled ? NULL : "needs bf16 in UFORM_ENCODER_DTYPES";
-    start_test_case("test_model_loads_on_every_listed_ordinal");
-    if (!model_skip) test_model_loads_on_every_listed_ordinal(path);
+    start_test_case("test_model_loads_on_every_listed_position");
+    if (!model_skip) test_model_loads_on_every_listed_position(path);
     finish_test_case(model_skip);
-    start_test_case("test_vram_matches_ram_within_the_bfloat16_floor");
-    if (!model_skip && expect_(host.arena && gpu.arena && description.dimensions != 0))
-        test_vram_matches_ram_within_the_bfloat16_floor(host, gpu, &description);
+    start_test_case("test_calls_leave_the_callers_context");
+    if (!model_skip) test_calls_leave_the_callers_context(path);
+    finish_test_case(model_skip);
+    for (size_t side = 0; side != 2; ++side) {
+        gpu.arena = arenas[side];
+        printf("- Outputs in %s\n", uform_residency_name(residencies[side]));
+        start_test_case("test_vram_matches_ram_within_the_bfloat16_floor");
+        if (!model_skip && expect_(host.arena && gpu.arena && description.dimensions != 0))
+            test_vram_matches_ram_within_the_bfloat16_floor(host, gpu, residencies[side], &description);
+        finish_test_case(model_skip);
+        start_test_case("test_deferred_encode_returns_while_the_stream_waits");
+        if (!model_skip && expect_(gpu.arena && description.dimensions != 0))
+            test_deferred_encode_returns_while_the_stream_waits(gpu, residencies[side], description.dimensions);
+        finish_test_case(model_skip);
+    }
+
+    start_test_case("test_page_locked_arena_appends_when_outgrown");
+    if (!model_skip) test_page_locked_arena_appends_when_outgrown(gpu);
+    finish_test_case(model_skip);
+    start_test_case("test_page_locked_arena_rewinds_behind_queued_readers");
+    if (!model_skip) test_page_locked_arena_rewinds_behind_queued_readers(gpu);
     finish_test_case(model_skip);
 
-    uform_arena_free(gpu.arena);
+    uform_arena_free(arenas[0]);
+    uform_arena_free(arenas[1]);
     uform_arena_free(host.arena);
     uform_model_free(gpu.model);
     uform_model_free(host.model);

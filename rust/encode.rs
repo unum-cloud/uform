@@ -1147,9 +1147,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::model::Model;
+    use crate::model::{Model, ModelLoadVramBufferConfig};
     use crate::testing;
-    use crate::types::{Executor, Mood};
+    use crate::types::{Executor, GPUDevice, GPUVendor, Mood, Residency, gpu_devices};
 
     /// The shared model in BFloat16, or none in a build leaving bf16 out.
     fn model() -> Option<Model> {
@@ -1268,6 +1268,39 @@ mod tests {
         let deferred =
             model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
         assert_eq!(embeddings_of(&deferred.wait().unwrap()), local);
+    }
+
+    /// A GPU's rows match the host's in an arena in RAM, and stay on the GPU in one in VRAM.
+    #[test]
+    fn texts_encoded_on_a_gpu_land_where_the_arena_is() {
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
+        let Ok(gpu) = (unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }) else {
+            return testing::skipped("no GPU device");
+        };
+        let checkpoint = testing::checkpoint();
+        let config = ModelLoadVramBufferConfig { executor: Some(&gpu), ..ModelLoadVramBufferConfig::from(&checkpoint) };
+        let on_gpu = Model::load_vram_buffer(config).unwrap();
+        let texts = ["a caption", "another, longer caption"];
+        let mut arena = Arena::new().unwrap();
+        let expected = embeddings_of(&model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap());
+
+        let mut in_ram = Arena::new_in(&gpu, Residency::Ram).unwrap();
+        let encoded = on_gpu.on(&gpu).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut in_ram).unwrap();
+        let landed = embeddings_of(&encoded);
+        for (landed, expected) in landed.chunks(landed.len() / 2).zip(expected.chunks(expected.len() / 2)) {
+            let difference: f32 = landed.iter().zip(expected).map(|(one, other)| (one - other).powi(2)).sum();
+            let norm: f32 = expected.iter().map(|value| value * value).sum();
+            assert!((difference / norm).sqrt() <= 0.05, "the GPU and the host agree");
+        }
+
+        let mut in_vram = Arena::new_in(&gpu, Residency::Vram).unwrap();
+        let mut devices = [GPUDevice::default()];
+        gpu_devices(&mut devices).unwrap();
+        let readable = devices[0].vendor() == Some(GPUVendor::Apple);
+        let encoded = on_gpu.on(&gpu).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut in_vram).unwrap();
+        let rows = encoded.embeddings.expect("no embeddings");
+        assert!(rows.count() == texts.len() && !rows.as_ptr().is_null());
+        assert_eq!(rows.values::<f32>().is_ok(), readable);
     }
 
     /// Token vectors share the states' offsets and have unit length, or a model without a token
@@ -1421,7 +1454,7 @@ mod tests {
     fn an_awaited_call_answers_once_final() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
         let call =
             model.deferred(&executor).text_encode(vec!["uform"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
         let mut awaited = pin!(call);
@@ -1440,7 +1473,7 @@ mod tests {
     fn a_held_executor_refuses_other_calls() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
         let (reached, opened) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let submitter = std::thread::current().id();
         // A deferred call refers to its handler for as long as it may run, so the gate is leaked.
@@ -1483,7 +1516,7 @@ mod tests {
     fn a_waited_call_hands_its_inputs_back() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
         let config = TextEncodeConfig {
             outputs_scalar: Scalar::F32,
             progress: Some(Progress::new(Box::leak(Box::new(|_: usize, _: usize| ControlFlow::Continue(()))))),
@@ -1503,7 +1536,7 @@ mod tests {
     fn a_deferred_refusal_arrives_on_creation() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
         let tape = (b"ab".to_vec(), vec![0usize, 3]);
         let refused = model.deferred(&executor).text_encode(tape, Outputs::EMBEDDINGS, Scalar::F32, &mut arena);
         assert_eq!(refused.err().map(|error| error.status), Some(Status::ShapeMismatch));
@@ -1515,7 +1548,7 @@ mod tests {
     fn unfinished_calls_drop_by_waiting_and_leaked_ones_keep_their_arena() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
         let mut context = Context::from_waker(Waker::noop());
         let call =
             model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
@@ -1539,8 +1572,8 @@ mod tests {
     #[test]
     fn readme_quickstart() -> core::result::Result<(), Box<dyn std::error::Error>> {
         let executor = Executor::for_ram(&[], None, 0, 0)?;
-        let mut texts_arena = Arena::new_in(&executor)?;
-        let mut images_arena = Arena::new_in(&executor)?;
+        let mut texts_arena = Arena::new_in(&executor, Residency::Ram)?;
+        let mut images_arena = Arena::new_in(&executor, Residency::Ram)?;
         let Some(model) = model() else {
             testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
             return Ok(());

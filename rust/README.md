@@ -49,8 +49,8 @@ use uform::*;
 
 fn main() -> core::result::Result<(), Box<dyn std::error::Error>> {
     let executor = Executor::for_ram(&[], None, 0, 0)?; // the threads every receiver names
-    let mut texts_arena = Arena::new_in(&executor)?;    // a call rewinds its arena, so two outputs need two
-    let mut images_arena = Arena::new_in(&executor)?;
+    let mut texts_arena = Arena::new_in(&executor, Residency::Ram)?; // a call rewinds its arena, so two outputs need two
+    let mut images_arena = Arena::new_in(&executor, Residency::Ram)?;
     let model = Model::load_ram("model.safetensors")?; // BFloat16 blocks, as the checkpoint stores them
 
     let captions = ["a cat on a mat", "a sunrise over the bay"];
@@ -196,8 +196,8 @@ An `On` refers to the model and the executor, so neither it nor a `Deferred` it 
 use uform::*;
 
 async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec<String>) -> Result<(usize, usize)> {
-    let mut east_arena = Arena::new_in(east)?;
-    let mut west_arena = Arena::new_in(west)?;
+    let mut east_arena = Arena::new_in(east, Residency::Ram)?;
+    let mut west_arena = Arena::new_in(west, Residency::Ram)?;
     let east_call = model.deferred(east).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut east_arena)?;
     let west_call = model.deferred(west).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut west_arena)?;
     let (east_encoded, west_encoded) = futures::join!(east_call, west_call); // both pin in place
@@ -208,7 +208,7 @@ async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec
 fn main() -> Result<()> {
     let model = Model::load_ram("model.safetensors")?;
     let executor = Executor::for_ram(&[], None, 0, 0)?;
-    let mut arena = Arena::new_in(&executor)?;                                       // Arena<'_> refers to the executor
+    let mut arena = Arena::new_in(&executor, Residency::Ram)?;                       // Arena<'_> refers to the executor
     let texts = vec![String::from("a cat on a mat"), String::from("a dog in the fog")];
     let local = model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut Arena::new()?)?;        // the calling thread
     let pooled = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?; // blocks on the executor
@@ -257,7 +257,8 @@ threads.drain(Mood::Spinning)?;                                         // waits
 ```
 
 The second argument is a `CPUClass` or `GPUClass` ceiling: calls dispatch as the best class under it the hardware runs, and `None` sets no ceiling.
-`gpu_devices(&mut devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and a device's position there is the ordinal `for_vram` and `load_vram` name it by.
+`gpu_devices(&mut devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and `for_vram` and `load_vram` name a device by its position there.
+Filling in that list opens every GPU in it, while `device_from_name("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 `for_vram` is `unsafe`, since it takes raw stream handles: `streams` is empty or holds one per device in `devices` order, and a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it, while a Metal queue is retained and stays the caller's to release too.
 An executor is `Send` but not `Sync`, so two threads that overlap take one apiece, while models stay freely shared.
 An arena borrows the executor that made it, so every arena drops before it, and dropping an executor drains it.
@@ -266,12 +267,13 @@ What an executor owns and how it serves models of its residency is in the [C gui
 ## Arenas
 
 Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `Arena` you pass, and the verb answers views over it without copying.
-`Arena::new_in(&executor)` places it where that executor computes, decided once, and `Arena::new()` makes host pages for the calling thread.
+`Arena::new_in(&executor, Residency::Ram)` places it in host memory, page-locked when the executor drives GPUs, which copy their outputs into it before the call is final, and `Arena::new()` makes host pages for the calling thread.
+On an Apple GPU that RAM is storage it shares with the host, with no copy.
 Every call, blocking or deferred, takes the arena as `&mut Arena` and its result refers to it in turn, so the borrow checker refuses a stale view at compile time.
-An arena from a VRAM executor holds device memory, which host accessors refuse with `Status::Device`, while `as_ptr` still hands the rows to another library, such as a USearch VRAM index.
+`Residency::Vram` keeps a GPU executor's outputs in device memory, which host accessors refuse with `Status::Device`, while `as_ptr` still hands the rows to another library, such as a USearch VRAM index.
 
 ```rust
-let mut arena = Arena::new_in(&executor)?;
+let mut arena = Arena::new_in(&executor, Residency::Ram)?;
 for batch in &batches {
     let encoded = model.on(&executor).text_encode(batch, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
     consume(encoded.embeddings.map(|rows| rows.values::<f32>()).transpose()?); // rewinds next iteration

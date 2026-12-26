@@ -24,11 +24,11 @@ Encode two captions and a photo into one space, then pick the caption closest to
 
 ```js
 import { readFileSync } from "node:fs";
-import { Arena, Executor, Model } from "@unum-cloud/uform";
+import { Arena, Executor, Model, Residency } from "@unum-cloud/uform";
 
-const executor = Executor.forRam();     // the threads every receiver names
-const textsArena = new Arena(executor); // a call rewinds its arena, so two outputs need two
-const imagesArena = new Arena(executor);
+const executor = Executor.forRam();                    // the threads every receiver names
+const textsArena = new Arena(executor, Residency.Ram); // a call rewinds its arena, so two outputs need two
+const imagesArena = new Arena(executor, Residency.Ram);
 const model = Model.loadRam("model.safetensors", { executor });
 
 const captions = ["a cat on a mat", "a sunrise over the bay"];
@@ -185,19 +185,23 @@ The rules every binding shares, such as contention and when the library reads in
 
 ## Executors
 
-A model on GPUs takes a VRAM executor and lands its outputs in device memory, which no host view reads:
+A model on GPUs takes a VRAM executor, whose arenas land the outputs in host memory with `Residency.Ram` or keep them in device memory with `Residency.Vram`, which no host view reads:
 
 ```js
 const gpus = Executor.forVram({ devices: [0, 1] });
 const resident = Model.loadVram("model.safetensors", { executor: gpus, devices: [0, 1] });
+const landing = new Arena(gpus, Residency.Ram); // page-locked host memory the GPUs copy their outputs into
 ```
 
-Device ordinals are positions in `gpuDevices()`, NVIDIA devices first, then AMD, then Apple.
+`devices` holds positions in `gpuDevices()`, NVIDIA devices first, then AMD, then Apple.
+That listing opens every GPU in it, while `deviceFromName("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 What an executor owns, and why it runs one call at a time, is in the [C guide](../c/README.md#executors).
 
 ## Arenas
 
 Every output whose length scales with the call lands in an arena, and the verb answers views into it rather than copies.
+An arena on an executor must name its `Residency`, or the constructor throws `invalid-argument`, and `new Arena()` makes host pages for the calling thread.
+On an Apple GPU the RAM of an arena is storage it shares with the host, with no copy.
 Each call rewinds the arena it is given, detaching the buffers under the previous call's views, so a stale view refuses its reads with `invalid-argument` instead of reading another call's memory.
 An arena never outlives the executor that made it, so `arena.free()` comes first, a `using` executor is declared before its arenas, and an arena from `new Arena()` lives until it is freed.
 

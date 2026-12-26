@@ -406,8 +406,8 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
     [[maybe_unused]] status_t const gpu_scope = stream.bind();
     // The caller reads the rows as soon as this returns, so the copy must land first.
     if (gpu_scope.failed() ||
-        !util::copy_host_to_device(util::b8r1_view_t {staging, bytes},
-                                   util::b8r1_span_t {static_cast<b8_t*>(landed), bytes}, stream) ||
+        cuMemcpyAsync(util::device_address(landed), util::device_address(staging), bytes,
+                      util::native_stream(stream)) != CUDA_SUCCESS ||
         cuStreamSynchronize(util::native_stream(stream)) != CUDA_SUCCESS)
         return propagate_error(uform_status_device_k, outcome, "The embeddings could not land in the arena");
     rows = {landed, hidden * bytes_per_value, hidden, scalar};
@@ -557,7 +557,9 @@ static void trainer_step_(uform_trainer_step_t* arguments, uform_outcome_t* outc
     if (arguments->embeddings && !listed_in(scalars_k, arguments->outputs_scalar))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The outputs scalar names no value"), void();
     uform_relations_view_t const& relations = arguments->relations;
-    if (requested)
+    if (arguments->embeddings && arguments->arena && !drives_vram(arguments->arena->executor))
+        return propagate_error(uform_status_device_k, outcome, "The GPU cannot write the arena's memory"), void();
+    if (arguments->embeddings)
         if (uform_outcome_t const refused = rewind_arena(
                 requested,
                 {contents.data, contents.offsets, arguments->modalities, arguments->bags, arguments->temperature_groups,
@@ -630,11 +632,9 @@ static void trainer_save_(uform_trainer_save_t* arguments, uform_outcome_t* outc
  *  finishes, whichever device the body selected. */
 template <auto body_, typename arguments_type_>
 static prepared_call_t serve_in_callers_context(arguments_type_& arguments) noexcept {
-    CUcontext caller = nullptr;
-    cuCtxGetCurrent(&caller);
+    util::cuda_caller_context_t const caller {gpu_drivers().cuda};
     prepared_call_t prepared;
     body_(&arguments, &prepared.outcome);
-    cuCtxSetCurrent(caller);
     return prepared;
 }
 
@@ -695,12 +695,14 @@ UFORM_EXPORT void uform_trainer_save(uform_trainer_save_t* arguments) {
 
 UFORM_EXPORT void uform_trainer_close(uform_trainer_t trainer) {
     if (!trainer || !trainer->lifetime.close<floor_waiter_t, floor_atomic_ref>()) return;
+    util::cuda_caller_context_t const caller {gpu_drivers().cuda};
     trainer->contents.reset(); // the run before a mesh of its own
     trainer->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
 }
 
 UFORM_EXPORT void uform_trainer_free(uform_trainer_t trainer) {
     if (!trainer) return;
+    util::cuda_caller_context_t const caller {gpu_drivers().cuda};
     if (trainer->lifetime.close<floor_waiter_t, floor_atomic_ref>()) trainer->contents.reset();
     util::allocated_pointer<uform_trainer_handle_t, st::default_allocator_t> {trainer}.reset();
 }

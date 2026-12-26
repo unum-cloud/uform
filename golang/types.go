@@ -34,8 +34,8 @@ import (
 #cgo nocallback uform_executor_drain
 #cgo noescape uform_arena_init
 #cgo nocallback uform_arena_init
-#cgo noescape uform_arena_describe
-#cgo nocallback uform_arena_describe
+#cgo noescape uform_arena_export_device
+#cgo nocallback uform_arena_export_device
 #cgo noescape uform_gpu_devices
 #cgo nocallback uform_gpu_devices
 #cgo noescape uform_status_from_name
@@ -48,6 +48,8 @@ import (
 #cgo nocallback uform_cpu_class_from_name
 #cgo noescape uform_gpu_class_from_name
 #cgo nocallback uform_gpu_class_from_name
+#cgo noescape uform_device_from_name
+#cgo nocallback uform_device_from_name
 #cgo noescape uform_arena_export_open
 #cgo nocallback uform_arena_export_open
 #cgo noescape uform_arena_export_close
@@ -559,31 +561,20 @@ type Executor struct {
 	vram bool
 }
 
-// Residency is where an arena's outputs live, as the executor that made it decided.
+// Residency is where an arena's outputs live.
 type Residency int32
 
 const (
-	// ResidencyUnknown names no residency.
-	ResidencyUnknown Residency = C.uform_residency_unknown_k
-	// ResidencyRam is host pages, which Go code reads directly.
+	// ResidencyRam is host pages, which Go code reads directly, page-locked on a GPU executor. For
+	// an Apple GPU they are storage it shares with the host, with no copy.
 	ResidencyRam Residency = C.uform_residency_ram_k
-	// ResidencyVram is one GPU's memory, which Go code reads only where HostAccess lets it.
+	// ResidencyVram is one GPU's memory, which Go code reads only on an Apple GPU.
 	ResidencyVram Residency = C.uform_residency_vram_k
 )
 
-// HostAccess is whether Go code may read an arena's outputs.
-type HostAccess int32
-
-const (
-	// HostAccessRefused is device memory the host must not read.
-	HostAccessRefused HostAccess = C.uform_host_access_refused_k
-	// HostAccessReadable is host, pinned and managed memory, and Apple's shared memory.
-	HostAccessReadable HostAccess = C.uform_host_access_readable_k
-)
-
-// String renders the access as the library spells it, "refused" or "readable".
-func (access HostAccess) String() string {
-	return C.GoString(C.uform_host_access_name(C.uform_host_access_t(access)))
+// String renders the residency as the library spells it, "ram" or "vram".
+func (residency Residency) String() string {
+	return C.GoString(C.uform_residency_name(C.uform_residency_t(residency)))
 }
 
 // Mood is what an executor's threads do between a drain and its next call.
@@ -733,8 +724,7 @@ func (vendor GPUVendor) String() string {
 	return C.GoString(C.uform_gpu_vendor_name(C.uform_gpu_vendor_t(vendor)))
 }
 
-// GPUDevice is one GPU as UForm numbers it: its position in what GPUDevices fills is the ordinal
-// every VRAM call names.
+// GPUDevice is one GPU, which every VRAM call names by its position in what GPUDevices fills.
 //
 // Mirrors uform_gpu_device_t field for field, so the library writes it in place.
 type GPUDevice struct {
@@ -763,11 +753,12 @@ func (device GPUDevice) Name() string {
 // Every struct the library writes in place matches its C twin byte for byte.
 var (
 	_ = [1]byte{}[unsafe.Sizeof(GPUDevice{})-C.sizeof_uform_gpu_device_t]
-	_ = [1]byte{}[unsafe.Sizeof(ArenaDescription{})-C.sizeof_uform_arena_description_t]
 )
 
 // GPUDevices fills devices with the GPUs this process can drive, NVIDIA first, then AMD, then
-// Apple, and reports how many there are, which may exceed len(devices).
+// Apple, and reports how many there are, which may exceed len(devices). Filling in the list opens
+// every GPU in it, while naming one, such as "cuda:1", in DeviceFromName and making an executor for
+// it opens that one alone.
 func GPUDevices(devices []GPUDevice) (uint, error) {
 	var call callWithResult[uint]
 	arguments := open[C.uform_gpu_devices_t](&call)
@@ -779,6 +770,19 @@ func GPUDevices(devices []GPUDevice) (uint, error) {
 	}
 	C.uform_gpu_devices(arguments)
 	return block(&call, nil)
+}
+
+// DeviceFromName reads a GPU's position in what GPUDevices fills from its vendor's name for it:
+// "cuda:N", "rocm:N" or "metal:N", where N is its ordinal in that vendor's runtime. Any other
+// spelling fails with StatusInvalidArgument, and a device this process cannot drive with
+// StatusDevice.
+func DeviceFromName(name string) (int32, error) {
+	var device C.int32_t
+	status := C.uform_device_from_name(view(name), &device)
+	if status != C.uform_status_success_k {
+		return -1, fail(Status(status), "the name spells no GPU this process drives")
+	}
+	return int32(device), nil
 }
 
 // ExecutorForRam spawns host threads for RAM-resident models near the one memory domain
@@ -880,88 +884,63 @@ func (executor *Executor) Drain(mood Mood) error {
 // slice they handed out end there, as they do once it is closed; to keep one call's views past
 // the next, give that call another arena. An arena serves one call at a time, and a second
 // overlapping it fails with StatusContended. Deferred verbs hold it as blocking ones do, since
-// Close waits for every deferred call naming it. A verb given an arena whose Describe refuses host
-// access fails with StatusDevice before it runs, since no Go code may read its views.
+// Close waits for every deferred call naming it. A verb given an arena in CUDA or ROCm device
+// memory fails with StatusDevice before it runs, since no Go code may read its views.
 type Arena struct {
 	handle C.uform_arena_t
-	// description is where the outputs live, fixed when the arena is made, which verbs read
-	// without asking the library again.
-	description ArenaDescription
 	// executor is the one that made the arena, held so its finalizer runs after the arena's.
 	executor *Executor
 }
 
-// NewArena makes an empty arena where executor computes, host pages or the memory of its GPU,
-// decided once; a nil executor makes host pages for calls on the calling goroutine. Nothing is
-// allocated until a call writes into it. The arena holds the executor that made it, which is
-// freed only after the arena, whatever order they close in; one made with a nil executor lives
-// until it is closed. A GPU arena serves only calls on its executor.
-func NewArena(executor *Executor) (*Arena, error) {
+// NewArena makes an empty arena in residency, decided once; a nil executor makes host pages for
+// calls on the calling goroutine. On a GPU executor ResidencyRam is page-locked host pages, which
+// each call copies its outputs into before it is final, and ResidencyVram is the GPU's own memory.
+// Any other executor makes host pages and fails ResidencyVram with StatusDevice. Nothing is
+// allocated until a call writes into it. The arena holds the executor that made it, which is freed
+// only after the arena, whatever order they close in; one made with a nil executor lives until it
+// is closed. An arena of a GPU executor serves only its calls.
+func NewArena(executor *Executor, residency Residency) (*Arena, error) {
 	handle, err := executor.lower()
 	if err != nil {
 		return nil, err
 	}
 	var call callWithResult[C.uform_arena_t]
 	arguments := open[C.uform_arena_init_t](&call)
-	*arguments = C.uform_arena_init_t{arena: call.result, executor: handle, outcome: call.outcome()}
+	*arguments = C.uform_arena_init_t{
+		arena:     call.result,
+		executor:  handle,
+		residency: C.uform_residency_t(residency),
+		outcome:   call.outcome(),
+	}
 	C.uform_arena_init(arguments)
 	arena, err := block(&call, nil)
 	if err != nil {
 		return nil, err
 	}
 	made := &Arena{handle: arena, executor: executor}
-	if made.description, err = made.Describe(); err != nil {
-		made.free()
-		return nil, err
-	}
 	runtime.SetFinalizer(made, (*Arena).free)
 	return made, nil
 }
 
-// ArenaDescription is where an arena's outputs live, which decides whether Go code may read them.
-//
-// Mirrors uform_arena_description_t field for field, so the library writes it in place.
-type ArenaDescription struct {
-	// Residency is ResidencyRam for host pages and ResidencyVram for one device's memory.
-	Residency Residency
-	// Device is the ordinal of the GPU holding the outputs, as GPUDevices lists it, and -1 for host
-	// pages.
-	Device int32
-	// Vendor is the vendor whose memory it is, as GPUDevices reports it.
-	Vendor GPUVendor
-	// VendorOrdinal is the vendor's own device number, which Arrow and DLPack name, and -1 for host
-	// pages.
-	VendorOrdinal int32
-	// HostAccess is whether Go code may read the outputs.
-	HostAccess HostAccess
+// Residency reports the residency the arena was made with, or zero for a nil arena.
+func (arena *Arena) Residency() Residency {
+	if arena == nil {
+		return 0
+	}
+	defer runtime.KeepAlive(arena)
+	return Residency(C.uform_arena_residency(arena.handle))
 }
 
-// The library writes the description in place.
-var _ = [1]byte{}[unsafe.Sizeof(ArenaDescription{})-C.sizeof_uform_arena_description_t]
-
-// host refuses memory Go code may not read with StatusDevice.
-func (description ArenaDescription) host() error {
-	if description.HostAccess != HostAccessReadable {
+// host refuses outputs in memory Go code may not read with StatusDevice.
+func (arena *Arena) host() error {
+	defer runtime.KeepAlive(arena)
+	var deviceType C.int32_t
+	var deviceID C.int64_t
+	C.uform_arena_export_device(arena.handle, &deviceType, &deviceID)
+	if deviceType == C.ARROW_DEVICE_CUDA || deviceType == C.ARROW_DEVICE_ROCM {
 		return fail(StatusDevice, "the outputs are memory the host may not read")
 	}
 	return nil
-}
-
-// Describe reports where the arena's outputs live, as the executor that made it decided.
-func (arena *Arena) Describe() (ArenaDescription, error) {
-	handle, err := arena.lower()
-	if err != nil {
-		return ArenaDescription{}, err
-	}
-	var call callWithResult[ArenaDescription]
-	arguments := open[C.uform_arena_describe_t](&call)
-	*arguments = C.uform_arena_describe_t{
-		arena:       handle,
-		outcome:     call.outcome(),
-		description: (*C.uform_arena_description_t)(unsafe.Pointer(call.result)),
-	}
-	C.uform_arena_describe(arguments)
-	return block(&call, nil)
 }
 
 // endregion: Arenas
@@ -1231,11 +1210,16 @@ func (arena *Arena) lower() (C.uform_arena_t, error) {
 
 // Close refuses every later call naming the arena and every view over it with StatusUninitialized,
 // waits for every deferred call naming it, then releases the memory; it comes after every Arrow
-// export of its outputs is released. Never call it from a callback of a call it holds. It is
-// idempotent; a finalizer frees the rest once the arena is unreachable.
+// export of its outputs is released. Never call it from a callback of a call it holds. It answers
+// StatusDevice when the GPU's driver refused to free the memory, and is idempotent; a finalizer
+// frees the rest once the arena is unreachable.
 func (arena *Arena) Close() error {
-	if arena != nil {
-		C.uform_arena_close(arena.handle)
+	if arena == nil {
+		return nil
+	}
+	defer runtime.KeepAlive(arena)
+	if status := C.uform_arena_close(arena.handle); status != C.uform_status_success_k {
+		return fail(Status(status), "the driver refused to free the arena's memory")
 	}
 	return nil
 }
@@ -1290,7 +1274,7 @@ func (receiver receiver[Handle]) lowerReadableInto(arena *Arena) (Handle, C.ufor
 	if err != nil || arena == nil {
 		return handle, executor, outputs, err
 	}
-	return handle, executor, outputs, arena.description.host()
+	return handle, executor, outputs, arena.host()
 }
 
 // region: Introspection

@@ -23,7 +23,8 @@
  *  uform_arena_t arena = NULL;
  *  uform_outcome_t outcome = {0};
  *  uform_executor_for_vram(&(uform_executor_for_vram_t){.executor = &executor, .outcome = &outcome, .vram = vram});
- *  uform_arena_init(&(uform_arena_init_t){.arena = &arena, .executor = executor, .outcome = &outcome});
+ *  uform_arena_init(&(uform_arena_init_t){
+ *      .arena = &arena, .executor = executor, .residency = uform_residency_vram_k, .outcome = &outcome});
  *  uform_model_load_vram(&(uform_model_load_vram_t){
  *      .model = &model, .executor = executor, .outcome = &outcome, .path = {path, path_length}, .vram = vram,
  *      .quantization = uform_scalar_bf16_k});

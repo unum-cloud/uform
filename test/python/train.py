@@ -123,7 +123,7 @@ def test_mesh_and_trainer_need_a_gpu(executor: uform.Executor, tmp_path: Path, w
 
 
 @pytest.mark.skipif(not uform.training_compiled() or not uform.gpu_devices(), reason="needs training and a GPU")
-def test_trainers_take_only_their_executor_and_its_arenas(seed: int):
+def test_trainers_take_only_their_executor_and_its_arenas(seed: int, residency: uform.Residency):
     """Another executor, or an arena of another, is refused here, as C leaves either undefined."""
     batch = uform.BatchShape(
         max_rows_per_device=4, max_segments_per_device=8, max_columns_per_row=64, max_choices_per_item=4
@@ -145,13 +145,13 @@ def test_trainers_take_only_their_executor_and_its_arenas(seed: int):
                 trainer.on(second).step(*texts)
             for receiver, arena in [
                 (trainer, uform.Arena()),
-                (trainer, uform.Arena(second)),
+                (trainer, uform.Arena(second, residency=residency)),
                 (trainer.on(gpu), uform.Arena()),
             ]:
                 with pytest.raises(uform.DeviceError):
                     receiver.step(*texts, arena=arena)
             attract = uform.Relations(attract=(array("Q", [0, 1, 2]), array("I", [1, 0])))
-            trainer.step(*texts, arena=uform.Arena(gpu), relations=attract)
+            trainer.step(*texts, arena=uform.Arena(gpu, residency=residency), relations=attract)
 
 
 def test_trainer_arguments_are_checked(executor: uform.Executor):

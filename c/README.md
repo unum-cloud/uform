@@ -48,10 +48,10 @@ int main(void) {
     uform_executor_for_ram(&(uform_executor_for_ram_t){.executor = &executor, .outcome = &outcome});
     if (!outcome.status) uform_model_load_ram(&(uform_model_load_ram_t){.model = &model, .executor = executor,
         .outcome = &outcome, .path = {(uint8_t const*)path, strlen(path)}, .quantization = uform_scalar_bf16_k});
-    if (!outcome.status)
-        uform_arena_init(&(uform_arena_init_t){.arena = &texts_arena, .executor = executor, .outcome = &outcome});
-    if (!outcome.status)
-        uform_arena_init(&(uform_arena_init_t){.arena = &images_arena, .executor = executor, .outcome = &outcome});
+    if (!outcome.status) uform_arena_init(&(uform_arena_init_t){.arena = &texts_arena, .executor = executor,
+        .residency = uform_residency_ram_k, .outcome = &outcome});
+    if (!outcome.status) uform_arena_init(&(uform_arena_init_t){.arena = &images_arena, .executor = executor,
+        .residency = uform_residency_ram_k, .outcome = &outcome});
 
     char const* captions[] = {"a cat on a mat", "a sunrise over the bay"};
     char const caption_bytes[] = "a cat on a mata sunrise over the bay";
@@ -274,7 +274,9 @@ The `cpu_class_ceiling` and `gpu_class_ceiling` fields cap one, and the `unknown
 - Devices of one VRAM executor must share a vendor, or the call reports `uform_status_config_mismatch_k`.
 
 `uform_gpu_devices` lists every GPU the process can drive, NVIDIA devices first, then AMD, then Apple, each as a `uform_gpu_device_t` of its vendor, vendor ordinal, class, compute units, memory and name.
-A device's position in that listing is the ordinal `uform_vram_options_t::devices` names it by, and a machine without GPUs lists none and succeeds.
+`uform_vram_options_t::devices` names a device by its position in that listing, and a machine without GPUs lists none and succeeds.
+`uform_device_from_name` reads that position from the vendor's own numbering, spelled `cuda:N`, `rocm:N` or `metal:N`, so a program holding PyTorch's or the CUDA driver's device number names the same GPU here.
+Filling in the listing opens every GPU in it, while naming one, such as `cuda:1`, and making an executor for it opens that GPU alone.
 `uform_cpu_class_name` and `uform_gpu_class_name` spell a class, like `intel-haswell` or `nvidia-hopper`, and the `_from_name` verbs read one back.
 
 ## Arenas
@@ -286,17 +288,22 @@ Callers pass memory, never a way to allocate it, and every byte has one owner th
 - Activations, scratch and staging belong to the executor, grown to a high-water mark.
 
 Every output whose length scales with the call lands in an arena, while fixed-size reports such as stats and descriptions stay caller fields.
-`uform_arena_init` places an arena where its executor computes, host pages or the memory of its GPU, and allocates nothing until a call writes into it.
+`uform_arena_init` makes an arena in the `residency` it names, or in host pages without an executor, and allocates nothing until a call writes into it.
+Every executor refuses an arena that names no `residency` with `uform_status_invalid_argument_k`.
+On a GPU executor `uform_residency_vram_k` keeps the outputs in device memory for the next GPU call, and `uform_residency_ram_k` lands them in page-locked host memory, copied by the call's own stream before it is final, so a deferred call still returns early.
+On an Apple GPU that RAM is storage it shares with the host, with no copy.
 A call rewinds the arena it is given, invalidating the previous call's outputs, and grows it only when the new outputs outsize everything it held, so a steady loop allocates once.
 
-- A `NULL` arena, or inputs inside the arena the call rewinds, report `uform_status_invalid_argument_k`.
+- A `NULL` arena reports `uform_status_uninitialized_k`, and inputs inside the arena the call rewinds report `uform_status_invalid_argument_k`.
 - An arena serves one call at a time, and a second call naming it finishes `uform_status_contended_k`.
-- A call on another residency or device than the arena's reports `uform_status_device_k`.
-- A GPU arena grows on the first device of the executor that made it, so it serves only that executor and is freed before it.
+- An arena in memory the call cannot write, such as a GPU executor's for a host encode, or plain host pages or another vendor's memory for a GPU call, reports `uform_status_device_k`.
+- A VRAM residency on a host executor or none reports `uform_status_device_k`.
+- A GPU arena grows on the first device of the executor that made it, so it serves no other GPU executor and is freed before its own.
 
 ```c
 uform_arena_t arena = NULL;
-uform_arena_init(&(uform_arena_init_t){.arena = &arena, .executor = executor, .outcome = &outcome});
+uform_arena_init(&(uform_arena_init_t){
+    .arena = &arena, .executor = executor, .residency = uform_residency_ram_k, .outcome = &outcome});
 for (size_t batch = 0; batch != batches_count; ++batch) {
     encode.texts = texts[batch], encode.arena = arena, encode.embeddings = &embeddings;
     uform_text_encode(&encode);
@@ -313,7 +320,7 @@ Outputs are views the call writes packed into its arena, so none has a capacity 
 `uform_rows_view_t` holds one row per item as `data`, `stride`, `columns` and `scalar`, field for field USearch's rows, so pooled embeddings feed an index as they are.
 Ragged inputs are `uform_tape_view_t` tapes laid out as Apache Arrow lays them: elements end to end in `data`, and `count + 1` offsets in host memory around them.
 Ragged outputs, such as per-token states, are `uform_rows_tape_view_t`: packed rows and one more offset than items.
-On a VRAM executor every output is device memory, which the caller copies out itself or hands to a USearch VRAM index as it is.
+On a VRAM executor every output is device memory, which the caller copies out itself or hands to a USearch VRAM index as it is, unless the arena keeps them in RAM.
 
 ## Errors
 

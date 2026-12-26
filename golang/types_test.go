@@ -28,7 +28,7 @@ func newFixture(t *testing.T) (*uform.Executor, *uform.Arena, *uform.Model) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	arena, err := uform.NewArena(executor)
+	arena, err := uform.NewArena(executor, uform.ResidencyRam)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,9 +71,6 @@ func TestNamesRoundTrip(t *testing.T) {
 	if err != nil || modality != uform.ModalityImage {
 		t.Fatalf("read back %v, %v", modality, err)
 	}
-	if uform.HostAccessRefused.String() != "refused" || uform.HostAccessReadable.String() != "readable" {
-		t.Fatalf("host access spells %s, %s", uform.HostAccessRefused, uform.HostAccessReadable)
-	}
 	if _, err := uform.MoodFromName("sleepy"); !errors.Is(err, uform.StatusInvalidArgument) {
 		t.Fatalf("an unknown spelling answered %v", err)
 	}
@@ -94,10 +91,9 @@ func TestExecutorsAndArenas(t *testing.T) {
 	if err := executor.Drain(uform.MoodSpinning); err != nil {
 		t.Fatal(err)
 	}
-	description, err := arena.Describe()
-	host := uform.ArenaDescription{Residency: uform.ResidencyRam, Device: -1, VendorOrdinal: -1, HostAccess: uform.HostAccessReadable}
-	if err != nil || description != host {
-		t.Fatalf("a host arena reads %+v, %v", description, err)
+	var none *uform.Arena
+	if arena.Residency() != uform.ResidencyRam || none.Residency() != 0 {
+		t.Fatalf("a host arena reads %s, and none %s", arena.Residency(), none.Residency())
 	}
 	devices := make([]uform.GPUDevice, 4)
 	if _, err := uform.GPUDevices(devices); err != nil {
@@ -106,13 +102,25 @@ func TestExecutorsAndArenas(t *testing.T) {
 	if _, err := uform.ExecutorForVram(nil, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0); err == nil {
 		t.Fatal("the stub carries no GPU")
 	}
+	if _, err := uform.NewArena(executor, uform.ResidencyVram); !errors.Is(err, uform.StatusDevice) {
+		t.Fatalf("a device arena on a host executor answers %v", err)
+	}
+	if _, err := uform.NewArena(executor, uform.Residency(0)); !errors.Is(err, uform.StatusInvalidArgument) {
+		t.Fatalf("an arena naming no residency answers %v", err)
+	}
+	if _, err := uform.DeviceFromName("cuda"); !errors.Is(err, uform.StatusInvalidArgument) {
+		t.Fatalf("a name without its number answers %v", err)
+	}
+	if _, err := uform.DeviceFromName("cuda:0"); !errors.Is(err, uform.StatusDevice) {
+		t.Fatalf("a GPU the stub cannot drive answers %v", err)
+	}
 
 	// An executor closed before the arena it made refuses later calls, and the arena still closes.
 	closed, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kept, err := uform.NewArena(closed)
+	kept, err := uform.NewArena(closed, uform.ResidencyRam)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +129,7 @@ func TestExecutorsAndArenas(t *testing.T) {
 	if err := closed.Drain(uform.MoodParked); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a closed executor answers %v", err)
 	}
-	if _, err := uform.NewArena(closed); !errors.Is(err, uform.StatusUninitialized) {
+	if _, err := uform.NewArena(closed, uform.ResidencyRam); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("an arena on a closed executor answers %v", err)
 	}
 	if err := kept.Close(); err != nil {
@@ -140,7 +148,7 @@ func TestDroppedHandlesFinalizeChildrenFirst(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		arena, err := uform.NewArena(executor)
+		arena, err := uform.NewArena(executor, uform.ResidencyRam)
 		if err != nil {
 			t.Fatal(err)
 		}

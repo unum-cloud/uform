@@ -12,11 +12,15 @@
  */
 #include <cstring> // `std::memcpy` - a listed device's name
 
+#include <charconv> // `std::from_chars` - the ordinal a device name carries
 #include <concepts> // `std::same_as` - the Metal stream an arming takes
 #include <iterator> // `std::size` - the GPU vendors
 #include <span>     // `std::span` - the devices a VRAM executor names
 #include <utility>  // `std::exchange` - the holds a call's end lets go of
 
+#include <stringzilla/compare.hpp> // `sz::starts_with` - the runtime a device name opens with
+
+#include "uform/arrow_abi.h"  // `ARROW_DEVICE_CPU` & kin - what an arena's exports name
 #include "encoder_punned.hpp" // `entries_kit_of`, `vendor_of` - a listed device's description
 
 namespace ue = unum::uform::encoder;
@@ -114,6 +118,16 @@ static bool arm(stream_type_& lead, uform_executor_handle_t& executor) noexcept 
     else return false;
 }
 
+/** Waits for everything queued on every stream of @p executor ; a RAM executor drives none. */
+static util::status_t drain_streams(uform_executor_handle_t& executor) noexcept {
+    return std::visit(
+        []<typename executor_type_>(executor_type_& gpus) noexcept -> util::status_t {
+            if constexpr (std::is_same_v<executor_type_, std::monostate>) return {};
+            else return gpus.wait();
+        },
+        executor.device);
+}
+
 uform_outcome_t uf::hand_to_stream(prepared_call_t const& prepared, uform_executor_handle_t& executor) noexcept {
     return std::visit(
         [&]<typename lead_type_>(lead_type_ lead) noexcept -> uform_outcome_t {
@@ -123,7 +137,7 @@ uform_outcome_t uf::hand_to_stream(prepared_call_t const& prepared, uform_execut
                 call.recorded = prepared.outcome;
                 fu::standard_atomic_ref<util::u64_t>(call.body_thread).store(0, std::memory_order_relaxed);
                 if (arm(*lead, executor)) return handed_to_stream_k; // the last touch of the executor
-                if (util::status_t const waited = lead->wait(); waited.failed()) {
+                if (util::status_t const waited = drain_streams(executor); waited.failed()) {
                     clear_held_outputs(call);
                     return {uform_status_device_k, waited.note ? waited.note : "The device failed the call"};
                 }
@@ -153,6 +167,47 @@ host_verbs_t const& uf::host_verbs() noexcept {
     return *picked;
 }
 
+/** Allocates @p bytes for an arena in @p residency on @p stream , whose device is bound: device
+ *  memory in the stream's order, or host pages the driver allocates and page-locks. */
+static util::expected<std::uintptr_t> allocate_chunk(util::cuda_executor_t::stream_t& stream,
+                                                     uform_residency_t residency, std::size_t bytes) noexcept {
+    if (residency == uform_residency_vram_k) return stream.allocate_async(bytes);
+    void* pages = nullptr;
+    if (stream.handle.api().allocate_host(&pages, bytes, util::cuda_host_portable_k) != util::cuda_success_k)
+        return {0, {util::status_code_t::out_of_memory_k, "The host refused page-locked pages"}};
+    return {reinterpret_cast<std::uintptr_t>(pages), util::status_code_t::success_k};
+}
+static util::expected<std::uintptr_t> allocate_chunk(util::hip_executor_t::stream_t& stream,
+                                                     uform_residency_t residency, std::size_t bytes) noexcept {
+    if (residency == uform_residency_vram_k) return stream.allocate_async(bytes);
+    void* pages = nullptr;
+    if (stream.handle.api().host_malloc(&pages, bytes, util::hip_host_portable_k) != util::hip_success_k)
+        return {0, {util::status_code_t::out_of_memory_k, "The host refused page-locked pages"}};
+    return {reinterpret_cast<std::uintptr_t>(pages), util::status_code_t::success_k};
+}
+static util::expected<std::uintptr_t> allocate_chunk(util::metal_executor_t::stream_t& stream, uform_residency_t,
+                                                     std::size_t bytes) noexcept {
+    return stream.allocate_async(bytes); // shared with the host in either residency
+}
+
+/** Frees @p chunk , which @ref allocate_chunk made on @p stream for an arena in @p residency :
+ *  device memory in the stream's order, page-locked pages at once. False if the driver refuses. */
+static bool free_chunk(util::cuda_executor_t::stream_t& stream, uform_residency_t residency,
+                       util::bytes_span_t chunk) noexcept {
+    util::cuda_api_t const& api = stream.handle.api();
+    if (residency == uform_residency_ram_k) return api.free_host(chunk.data()) == util::cuda_success_k;
+    return api.free_async(reinterpret_cast<std::uintptr_t>(chunk.data()), stream.handle) == util::cuda_success_k;
+}
+static bool free_chunk(util::hip_executor_t::stream_t& stream, uform_residency_t residency,
+                       util::bytes_span_t chunk) noexcept {
+    util::hip_api_t const& api = stream.handle.api();
+    if (residency == uform_residency_ram_k) return api.host_free(chunk.data()) == util::hip_success_k;
+    return api.free_async(chunk.data(), stream.handle) == util::hip_success_k;
+}
+static bool free_chunk(util::metal_executor_t::stream_t& stream, uform_residency_t, util::bytes_span_t chunk) noexcept {
+    return stream.free_async(reinterpret_cast<std::uintptr_t>(chunk.data())), true;
+}
+
 uform_outcome_t uf::rewind_arena(uform_arena_t arena, std::initializer_list<void const*> inputs) noexcept {
     if (!arena) return {uform_status_uninitialized_k, "The arena must not be null"};
     for (void const* input : inputs)
@@ -175,11 +230,14 @@ util::status_t uf::reserve_arena(uform_arena_handle_t& arena, std::size_t bytes)
             else {
                 auto& first = gpus.stream(0);
                 if (util::status_t const bound = first.bind(); bound.failed()) return bound;
-                auto [address, allocate_status] = first.allocate_async(width);
+                auto [address, allocate_status] = allocate_chunk(first, arena.residency, width);
                 if (allocate_status.failed()) return allocate_status;
-                if (util::status_t const appended = chunks.append({reinterpret_cast<util::b8_t*>(address), width});
-                    appended.failed())
-                    return first.free_async(address), appended;
+                util::bytes_span_t const chunk {reinterpret_cast<util::b8_t*>(address), width};
+                if (util::status_t const appended = chunks.append(chunk); appended.failed())
+                    return free_chunk(first, arena.residency, chunk)
+                               ? appended
+                               : util::status_t {util::status_code_t::device_k, "The driver refused to free a chunk"};
+                if (arena.residency == uform_residency_ram_k) return {};
                 // Other streams copy into the arena and the trainer writes it synchronously, so the
                 // rare growth completes on the first stream before the memory leaves it
                 return first.wait();
@@ -243,19 +301,27 @@ static nk_capability_t numkong_vendor_of(util::gpu_vendor_t vendor) noexcept {
     return 0;
 }
 
-uf::gpu_runtime_t::gpu_runtime_t() noexcept {
-    devices_count = util::list_gpu_devices(drivers, devices);
-    // Every class each device loads, by what its vendor's loader runs there
-    for (std::size_t index = 0; index != devices_count; ++index) {
-        util::gpu_device_t const& device = devices[index];
-        visit_vram_residency(
-            numkong_vendor_of(device.vendor), [&]<vendored_residency_t residency_, typename ladder_type_>() noexcept {
-                if constexpr (gpu_vendor_compiled(vendor_of(residency_)))
-                    loaded[index] = gpu_classes_loading(ladder_type_ {}, gpu_vendor_of(residency_),
-                                                        entries_kit_of<residency_>::capabilities_compiled(device));
-                return true;
-            });
-    }
+uf::gpu_runtime_t::gpu_runtime_t() noexcept { devices_count = util::list_gpu_devices(drivers, devices); }
+
+/** The classes whose bundles load on the device at listing @p position , by what its vendor's
+ *  loader runs there, probed until one does, so the process opens a context only on devices
+ *  something asks about. */
+static gpu_class_mask_t gpu_classes_loaded(std::size_t position) noexcept {
+    gpu_runtime_t& runtime = gpu_runtime();
+    fu::standard_atomic_ref<gpu_class_mask_t> const loaded(runtime.loaded[position]);
+    if (gpu_class_mask_t const kept = loaded.load(std::memory_order_acquire)) return kept;
+    util::gpu_device_t const& device = runtime.devices[position];
+    gpu_class_mask_t found = 0;
+    visit_vram_residency(numkong_vendor_of(device.vendor),
+                         [&]<vendored_residency_t residency_, typename ladder_type_>() noexcept {
+                             if constexpr (gpu_vendor_compiled(vendor_of(residency_)))
+                                 found = gpu_classes_loading(ladder_type_ {}, gpu_vendor_of(residency_),
+                                                             entries_kit_of<residency_>::capabilities_compiled(device));
+                             return true;
+                         });
+    // Racing first asks probe the same device alike, so either store stands
+    loaded.store(found, std::memory_order_release);
+    return found;
 }
 
 /** The newest class device @p index of the listing loads under @p ceiling , over its vendor's
@@ -276,11 +342,13 @@ static gpu_class_t best_gpu_class(std::size_t index, gpu_class_mask_t loaded, uf
  *  shares one under it with all taken before, so the devices taken always share a class. */
 static void every_known_gpu(util::per_gpu_array<util::i32_t>& every, uform_gpu_class_t ceiling) noexcept {
     gpu_runtime_t const& runtime = gpu_runtime();
-    gpu_class_mask_t shared = 0;
+    gpu_class_mask_t shared = ~gpu_class_mask_t {0};
     for (std::size_t index = 0; index != runtime.devices_count; ++index) {
-        gpu_class_mask_t const together = every.size() ? shared & runtime.loaded[index] : runtime.loaded[index];
-        if (best_gpu_class(index, together, ceiling) == gpu_class_t::unknown_k) continue;
+        // Neither another vendor's device nor one with no rung under the ceiling is opened
         if (every.size() && runtime.devices[index].vendor != runtime.devices[every[0]].vendor) continue;
+        if (best_gpu_class(index, shared, ceiling) == gpu_class_t::unknown_k) continue;
+        gpu_class_mask_t const together = shared & gpu_classes_loaded(index);
+        if (best_gpu_class(index, together, ceiling) == gpu_class_t::unknown_k) continue;
         if (every.push_back(static_cast<util::i32_t>(index)) != util::status_code_t::success_k) return;
         shared = together;
     }
@@ -294,29 +362,52 @@ static bool names_a_device_twice(uform_vram_options_t const& vram) noexcept {
     return false;
 }
 
+/** Whether the caller's @p stream may become an executor's on @p device , which this leaves closed
+ *  if it was. */
+static util::status_t adoptable(util::gpu_drivers_t& drivers, util::gpu_device_t const& device, void* stream) noexcept {
+    switch (device.vendor) {
+    case util::gpu_vendor_t::nvidia_k:
+        return util::cuda_stream_t::adoptable(drivers.cuda, device.vendor_ordinal, stream);
+    case util::gpu_vendor_t::amd_k: return util::hip_stream_t::adoptable(drivers.hip, device.vendor_ordinal, stream);
+    case util::gpu_vendor_t::apple_k:
+        return util::metal_stream_t::adoptable(drivers.metal_contexts.contexts[device.vendor_ordinal], stream);
+    case util::gpu_vendor_t::unknown_k: break;
+    }
+    return {util::status_code_t::device_k, "The build drives no executor of the vendor"};
+}
+
 /** The listing rows the positions @p listed name into @p rows , and into @p picked the best class
- *  all of them load, never above @p ceiling , as one model's replicas run one class. False once
- *  @p outcome records why not. */
-static bool resolve_placement(std::span<util::i32_t const> listed, uform_gpu_class_t ceiling,
-                              util::gpu_device_t (&rows)[util::gpu_devices_capacity_k], gpu_class_t& picked,
-                              uform_outcome_t* outcome) noexcept {
+ *  all of them load, never above @p ceiling , as one model's replicas run one class. A device opens
+ *  only once every position, the vendors, the ceiling and every one of @p streams hold, unless
+ *  those are empty. False once @p outcome records why not. */
+static bool resolve_placement(std::span<util::i32_t const> listed, std::span<void* const> streams,
+                              uform_gpu_class_t ceiling, util::gpu_device_t (&rows)[util::gpu_devices_capacity_k],
+                              gpu_class_t& picked, uform_outcome_t* outcome) noexcept {
     if (listed.size() > util::gpu_devices_capacity_k)
         return propagate_error(uform_status_invalid_argument_k, outcome, "More devices than one process drives");
-    gpu_runtime_t const& runtime = gpu_runtime();
-    gpu_class_mask_t shared = ~gpu_class_mask_t {0};
+    gpu_runtime_t& runtime = gpu_runtime();
     for (std::size_t index = 0; index != listed.size(); ++index) {
         if (listed[index] < 0 || static_cast<std::size_t>(listed[index]) >= runtime.devices_count)
-            return propagate_error(uform_status_device_k, outcome, "A device ordinal names no GPU this build drives");
+            return propagate_error(uform_status_device_k, outcome, "A device position names no GPU this build drives");
         rows[index] = runtime.devices[listed[index]];
-        shared &= runtime.loaded[listed[index]];
         if (rows[index].vendor != rows[0].vendor)
             return propagate_error(uform_status_config_mismatch_k, outcome, "The devices span vendors");
     }
-    picked = best_gpu_class(static_cast<std::size_t>(listed[0]), shared, ceiling);
-    if (picked == gpu_class_t::unknown_k)
-        return propagate_error(uform_status_unsupported_k, outcome,
-                               "The GPUs share no compiled class under the ceiling");
-    return true;
+    for (std::size_t index = 0; index != streams.size(); ++index)
+        if (util::status_t const checked = adoptable(runtime.drivers, rows[index], streams[index]); checked.failed())
+            return propagate_error(checked, outcome, "The devices refused their streams");
+    gpu_class_mask_t shared = ~gpu_class_mask_t {0};
+    for (std::size_t index = 0;; ++index) {
+        picked = best_gpu_class(static_cast<std::size_t>(listed[0]), shared, ceiling);
+        if (picked == gpu_class_t::unknown_k)
+            return propagate_error(uform_status_unsupported_k, outcome,
+                                   "The GPUs share no compiled class under the ceiling");
+        if (index == listed.size()) return true;
+        if (rows[index].vendor == util::gpu_vendor_t::nvidia_k && // whose contexts alone open here
+            runtime.drivers.cuda.retain_device(static_cast<int>(rows[index].vendor_ordinal)) != util::cuda_success_k)
+            return propagate_error(uform_status_device_k, outcome, "A named GPU could not be opened");
+        shared &= gpu_classes_loaded(static_cast<std::size_t>(listed[index]));
+    }
 }
 
 #pragma endregion Executors
@@ -335,16 +426,20 @@ static uform_status_t read_name(uform_bytes_view_t name, value_type_ const (&val
     return uform_status_invalid_argument_k;
 }
 
-/** Frees every chunk of @p memory , device memory @p gpus made, in the order of its first stream
- *  with that device bound; a stream that cannot bind leaks them rather than free on another. */
+/** Frees every chunk of @p arena , which @p gpus made, through their first stream with that device
+ *  bound. False when the driver refuses the device or a chunk, which it then leaks. */
 template <typename executor_type_>
-static void release_device_chunks(executor_type_& gpus, chunked_arena_t& memory) noexcept {
+static bool release_device_chunks(executor_type_& gpus, uform_arena_handle_t& arena) noexcept {
+    bool released = true;
     if constexpr (!std::is_same_v<executor_type_, std::monostate>) {
+        if (arena.chunks.chunks().empty()) return true;
+        [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), gpus);
         auto& first = gpus.stream(0);
-        if (first.bind().failed()) return;
-        for (util::bytes_span_t const chunk : memory.chunks())
-            first.free_async(reinterpret_cast<std::uintptr_t>(chunk.data()));
+        if (first.bind().failed()) return false;
+        for (util::bytes_span_t const chunk : arena.chunks.chunks())
+            released &= free_chunk(first, arena.residency, chunk);
     }
+    return released;
 }
 
 /** Lets go of an arena of @p executor , releasing the executor under its claim, as a close does, if
@@ -358,12 +453,17 @@ static void leave_executor(uform_executor_handle_t& executor) noexcept {
     executor.lifetime.settle<floor_waiter_t, floor_atomic_ref>();
 }
 
-/** Frees the memory of @p arena , host pages or its executor's device memory, leaving the shell. */
-static void release_arena_memory(uform_arena_handle_t& arena) noexcept {
+/** Frees the memory of @p arena , host pages or what its executor's devices made, leaving the
+ *  shell. False when a driver refused. */
+static bool release_arena_memory(uform_arena_handle_t& arena) noexcept {
     uform_executor_t const executor = arena.executor;
+    bool released = true;
     if (!executor || std::holds_alternative<std::monostate>(executor->device)) util::release_host_pages(arena.chunks);
-    else std::visit([&](auto& gpus) noexcept { release_device_chunks(gpus, arena.chunks); }, executor->device);
+    else
+        released = std::visit([&](auto& gpus) noexcept { return release_device_chunks(gpus, arena); },
+                              executor->device);
     arena.chunks.forget();
+    return released;
 }
 
 extern "C" {
@@ -391,7 +491,7 @@ UFORM_EXPORT void uform_gpu_devices(uform_gpu_devices_t* arguments) {
         entry.vendor = static_cast<uform_gpu_vendor_t>(device.vendor);
         entry.vendor_ordinal = device.vendor_ordinal;
         entry.gpu_class = static_cast<uform_gpu_class_t>(
-            best_gpu_class(index, runtime.loaded[index], uform_gpu_class_unknown_k));
+            best_gpu_class(index, gpu_classes_loaded(index), uform_gpu_class_unknown_k));
         entry.compute_units = device.compute_units;
         entry.memory_bytes = device.memory_bytes;
         std::memcpy(entry.name, device.name, sizeof(entry.name));
@@ -456,6 +556,11 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
     if (util::stored_enum_value(gpu_class_ceiling) != uform_gpu_class_unknown_k &&
         !listed_in(gpu_classes_k, gpu_class_ceiling))
         return propagate_error(uform_status_invalid_argument_k, outcome, "No GPU class has that value"), void();
+    fu::topology_t topology;
+    if (fu::status_t const harvested = topology.harvest(); fu::failed(harvested))
+        return propagate_error(util::status_from_(harvested), outcome, "Topology discovery failed"), void();
+    st::basic_vector<util::i32_t> memory_domains;
+    if (!adopt_memory_domains(memory_domains, arguments->ram, topology, outcome)) return;
     util::per_gpu_array<util::i32_t> every;
     if (!requested.devices_count) every_known_gpu(every, gpu_class_ceiling);
     std::span<util::i32_t const> const listed = requested.devices_count
@@ -466,18 +571,14 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
         return propagate_error(uform_status_unsupported_k, outcome, "No GPU runs a class this build compiled"), void();
     util::gpu_device_t rows[util::gpu_devices_capacity_k];
     gpu_class_t picked = gpu_class_t::unknown_k;
-    if (!resolve_placement(listed, gpu_class_ceiling, rows, picked, outcome)) return;
-    fu::topology_t topology;
-    if (fu::status_t const harvested = topology.harvest(); fu::failed(harvested))
-        return propagate_error(util::status_from_(harvested), outcome, "Topology discovery failed"), void();
+    std::span<void* const> const streams {arguments->streams, arguments->streams ? listed.size() : 0};
+    if (!resolve_placement(listed, streams, gpu_class_ceiling, rows, picked, outcome)) return;
     util::allocated_pointer<uform_executor_handle_t, st::default_allocator_t> executor =
         util::allocate_unique<uform_executor_handle_t>(st::default_allocator_t {});
     if (!executor)
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the executor"), void();
     executor->cpu_ceiling = ceiling;
     executor->gpu_class = picked;
-    st::basic_vector<util::i32_t> memory_domains;
-    if (!adopt_memory_domains(memory_domains, arguments->ram, topology, outcome)) return;
     // The caller is decoder 0: it stages and feeds the devices beside its pool
     fu_memory_domain_id_t const near_domain = memory_domains.size() == 1 ? memory_domains[0] : util::no_memory_domain_k;
     std::size_t const decoders = arguments->threads ? arguments->threads : default_threads(topology, memory_domains);
@@ -487,7 +588,6 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
     executor->threads = std::move(pool);
     // Last, as it adopts the caller's streams only once every fallible step is behind
     std::size_t scratch_limit = arguments->scratch_limit;
-    std::span<void* const> const streams {arguments->streams, arguments->streams ? listed.size() : 0};
     gpu_runtime_t& runtime = gpu_runtime();
     auto [device, spawn_status] = util::spawn_gpu_executor(
         runtime.drivers, std::span<util::gpu_device_t const> {rows, listed.size()}, streams, runtime, scratch_limit);
@@ -512,12 +612,7 @@ UFORM_EXPORT void uform_executor_drain(uform_executor_drain_t* arguments) {
         return propagate_error(uform_status_contended_k, outcome, "A callback cannot drain the executor running it"),
                void();
     take_idle_claim(executor);
-    util::status_t const drained = std::visit(
-        []<typename executor_type_>(executor_type_& gpus) noexcept -> util::status_t {
-            if constexpr (std::is_same_v<executor_type_, std::monostate>) return {};
-            else return gpus.wait();
-        },
-        executor.device);
+    util::status_t const drained = drain_streams(executor);
     // Only the claim holder parks the pool, so no submitter's dispatch races the sleep
     if (drained.succeeded() && arguments->mood == uform_mood_parked_k) executor.threads.sleep();
     fu::standard_atomic_ref<call_claim_t> {executor.holding_call.claim}.store(call_claim_t::free_k,
@@ -567,7 +662,8 @@ static uform_status_t foreign_stream_on_device(util::cuda_executor_t::stream_t& 
     util::cuda_context_handle_t context = nullptr;
     if (api.stream_get_context(static_cast<util::cuda_stream_handle_t>(foreign), &context) != util::cuda_success_k)
         return uform_status_device_k;
-    return context == api.primary_contexts[stream.ordinal] ? uform_status_success_k : uform_status_config_mismatch_k;
+    return context == util::cuda_primary_context(api, stream.ordinal) ? uform_status_success_k
+                                                                      : uform_status_config_mismatch_k;
 }
 static uform_status_t foreign_stream_on_device(util::hip_executor_t::stream_t& stream, void* foreign) noexcept {
     // Handles 0, 1 and 2 name the current device's default streams, meant as this one's
@@ -662,6 +758,7 @@ UFORM_EXPORT void uform_executor_follow(uform_executor_follow_t* arguments) {
                 // Queueing on the executor's stream drives it, as a call does
                 auto [claim, claim_status] = gpus.claim();
                 if (claim_status.failed()) return uform_status_contended_k;
+                [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), gpus);
                 return follow_foreign_(gpus.stream(arguments->position), arguments->event, arguments->stream);
             }
         },
@@ -693,14 +790,24 @@ UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments) {
     if (!arguments->arena)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The arena output must not be null"), void();
     *arguments->arena = nullptr;
-    // A VRAM executor lands outputs on its first stream's device, any other on the host
+    if (util::past_last_enumerator(arguments->residency, uform_residency_vram_k))
+        return propagate_error(uform_status_invalid_argument_k, outcome, "The residency names no value"), void();
     uform_executor_t const executor = arguments->executor;
+    if (executor && arguments->residency == uform_residency_unknown_k)
+        return propagate_error(uform_status_invalid_argument_k, outcome,
+                               "An executor's arena must name its residency, RAM or VRAM"),
+               void();
     // The executor counts the arena, so its release waits for the arena's free
     if (executor && !executor->lifetime.enter_child<floor_waiter_t, floor_atomic_ref>()) {
         bool const was_closed = closed(executor->lifetime);
         return propagate_error(was_closed ? uform_status_uninitialized_k : uform_status_overflow_k, outcome,
                                was_closed ? "The executor was closed" : "The executor holds the most arenas"),
                void();
+    }
+    bool const on_gpu = executor && !std::holds_alternative<std::monostate>(executor->device);
+    if (arguments->residency == uform_residency_vram_k && !on_gpu) {
+        if (executor) leave_executor(*executor);
+        return propagate_error(uform_status_device_k, outcome, "Only a VRAM executor makes a VRAM arena"), void();
     }
     util::allocated_pointer<uform_arena_handle_t, st::default_allocator_t> arena =
         util::allocate_unique<uform_arena_handle_t>(st::default_allocator_t {});
@@ -709,14 +816,16 @@ UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments) {
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the arena"), void();
     }
     arena->executor = executor;
+    if (on_gpu) arena->residency = arguments->residency;
     *arguments->arena = arena.release();
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
 
-UFORM_EXPORT void uform_arena_close(uform_arena_t arena) {
-    if (!arena || !arena->lifetime.close<floor_waiter_t, floor_atomic_ref>()) return;
-    release_arena_memory(*arena);
+UFORM_EXPORT uform_status_t uform_arena_close(uform_arena_t arena) {
+    if (!arena || !arena->lifetime.close<floor_waiter_t, floor_atomic_ref>()) return uform_status_success_k;
+    bool const released = release_arena_memory(*arena);
     arena->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
+    return released ? uform_status_success_k : uform_status_device_k;
 }
 
 UFORM_EXPORT void uform_arena_free(uform_arena_t arena) {
@@ -749,29 +858,32 @@ UFORM_EXPORT uint64_t uform_arena_generation(uform_arena_t arena) {
     return fu::standard_atomic_ref<util::u64_t> {arena->generation}.load(std::memory_order_relaxed);
 }
 
-UFORM_EXPORT void uform_arena_describe(uform_arena_describe_t* arguments) {
-    uform_outcome_t* const outcome = arguments->outcome;
-    if (!arguments->arena)
-        return propagate_error(uform_status_uninitialized_k, outcome, "The arena must not be null"), void();
-    if (!arguments->description)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The description must not be null"), void();
-    *arguments->description = {uform_residency_ram_k, -1, uform_gpu_vendor_unknown_k, -1, uform_host_access_readable_k};
-    if (arguments->arena->executor)
-        std::visit(
-            [&]<typename executor_type_>(executor_type_ const& gpus) noexcept {
-                if constexpr (!std::is_same_v<executor_type_, std::monostate>) {
-                    // Apple's GPU and CPU share one memory, so its device outputs stay readable
-                    constexpr uform_host_access_t host_access = executor_type_::vendor_k == util::gpu_vendor_t::apple_k
-                                                                    ? uform_host_access_readable_k
-                                                                    : uform_host_access_refused_k;
-                    *arguments->description = {uform_residency_vram_k,
-                                               listed_ordinal_of<executor_type_>(gpus.stream(0)),
-                                               static_cast<uform_gpu_vendor_t>(executor_type_::vendor_k),
-                                               static_cast<int32_t>(gpus.stream(0).ordinal), host_access};
+UFORM_EXPORT uform_residency_t uform_arena_residency(uform_arena_t arena) {
+    return arena ? arena->residency : uform_residency_unknown_k;
+}
+
+UFORM_EXPORT void uform_arena_export_device(uform_arena_t arena, int32_t* device_type, int64_t* device_id) {
+    *device_type = ARROW_DEVICE_CPU, *device_id = -1;
+    if (!arena || !arena->executor) return;
+    bool const in_ram = arena->residency == uform_residency_ram_k;
+    std::visit(
+        [&]<typename executor_type_>(executor_type_ const& gpus) noexcept {
+            if constexpr (!std::is_same_v<executor_type_, std::monostate>) {
+                switch (executor_type_::vendor_k) {
+                case util::gpu_vendor_t::nvidia_k:
+                    *device_type = in_ram ? ARROW_DEVICE_CUDA_HOST : ARROW_DEVICE_CUDA;
+                    break;
+                case util::gpu_vendor_t::amd_k:
+                    *device_type = in_ram ? ARROW_DEVICE_ROCM_HOST : ARROW_DEVICE_ROCM;
+                    break;
+                default:
+                    if (in_ram) return; // an Apple GPU shares its RAM arenas with the host
+                    *device_type = ARROW_DEVICE_METAL;
                 }
-            },
-            arguments->arena->executor->device);
-    propagate_error(uform_status_success_k, outcome, nullptr);
+                *device_id = static_cast<int64_t>(gpus.stream(0).ordinal);
+            }
+        },
+        arena->executor->device);
 }
 
 #pragma endregion Outcomes Executors and Arenas
@@ -861,14 +973,6 @@ UFORM_EXPORT char const* uform_gpu_vendor_name(uform_gpu_vendor_t vendor) {
     return "unrecognized";
 }
 
-UFORM_EXPORT char const* uform_host_access_name(uform_host_access_t host_access) {
-    switch (util::stored_enum_value(host_access)) {
-    case uform_host_access_refused_k: return "refused";
-    case uform_host_access_readable_k: return "readable";
-    }
-    return "unrecognized";
-}
-
 UFORM_EXPORT char const* uform_residency_name(uform_residency_t residency) {
     switch (util::stored_enum_value(residency)) {
     case uform_residency_unknown_k: return "unknown";
@@ -876,6 +980,30 @@ UFORM_EXPORT char const* uform_residency_name(uform_residency_t residency) {
     case uform_residency_vram_k: return "vram";
     }
     return "unrecognized";
+}
+
+UFORM_EXPORT uform_status_t uform_device_from_name(uform_bytes_view_t name, int32_t* device) {
+    if (!device) return uform_status_invalid_argument_k;
+    sz::string_view_t const text = text_of(name);
+    struct runtime_t {
+        sz::string_view_t prefix;
+        util::gpu_vendor_t vendor;
+    } const runtimes[] = {
+        {"cuda:", util::gpu_vendor_t::nvidia_k},
+        {"rocm:", util::gpu_vendor_t::amd_k},
+        {"metal:", util::gpu_vendor_t::apple_k},
+    };
+    for (auto const& [prefix, vendor] : runtimes) {
+        if (!sz::starts_with(text, prefix)) continue;
+        char const *const digits = text.data() + prefix.size(), *const end = text.data() + text.size();
+        std::uint32_t vendor_ordinal = 0;
+        auto const [stopped, error] = std::from_chars(digits, end, vendor_ordinal);
+        if (digits == end || stopped != end) return uform_status_invalid_argument_k;
+        util::i32_t const position = error == std::errc {} ? listed_ordinal(vendor, vendor_ordinal) : -1;
+        if (position < 0) return uform_status_device_k;
+        return *device = position, uform_status_success_k;
+    }
+    return uform_status_invalid_argument_k;
 }
 
 UFORM_EXPORT char const* uform_modality_name(uform_modality_t modality) {
@@ -1008,7 +1136,7 @@ UFORM_EXPORT char const* uform_capabilities_available(void) {
         gpu_runtime_t const& runtime = gpu_runtime();
         for (std::size_t index = 0; index != runtime.devices_count; ++index)
             available |= numkong_capabilities_of(
-                best_gpu_class(index, runtime.loaded[index], uform_gpu_class_unknown_k));
+                best_gpu_class(index, gpu_classes_loaded(index), uform_gpu_class_unknown_k));
         nk_capabilities_name(available, text, sizeof(text));
         return text;
     }();

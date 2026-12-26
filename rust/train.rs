@@ -1383,6 +1383,7 @@ impl<'config, Location: AsRef<Path>> Calling for TrainerSave<'config, Location> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Residency;
     use crate::testing;
 
     /// A trainer whose handle is null, which every verb refuses past the binding's own checks.
@@ -1498,7 +1499,7 @@ mod tests {
         // A well-formed step reaches the library, which refuses the null trainer before the RAM
         // executor.
         let refused = Some(Status::Uninitialized);
-        let mut arena = Arena::new_in(&executor).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
         let config = TrainerStepConfig {
             relations: edges(&[0, 1, 2], &[1, 0]),
             arena: Some(&mut arena),

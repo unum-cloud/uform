@@ -206,8 +206,8 @@ typedef struct uform_py_enum_t {
 } uform_py_enum_t;
 
 extern uform_py_enum_t uform_py_status, uform_py_scalar, uform_py_mood, uform_py_cpu_class, uform_py_gpu_class,
-    uform_py_gpu_vendor, uform_py_outputs, uform_py_modality, uform_py_objective, uform_py_negatives,
-    uform_py_pair_loss_form, uform_py_late_interaction_side, uform_py_multimem_tier;
+    uform_py_gpu_vendor, uform_py_residency, uform_py_outputs, uform_py_modality, uform_py_objective,
+    uform_py_negatives, uform_py_pair_loss_form, uform_py_late_interaction_side, uform_py_multimem_tier;
 
 /**
  *  @brief Builds every mirrored enum's class and adds it to @p module, one member per value
@@ -508,12 +508,16 @@ int uform_py_scalar_from_object(PyObject* object, char const* field, uform_scala
 int uform_py_size_from_object(PyObject* object, char const* field, size_t* value);
 
 /**
- *  @brief Reads a sequence of NUMA node IDs or device ordinals into a caller-freed array.
+ *  @brief Reads a sequence of integers, such as NUMA node IDs, into a caller-freed array.
  *  @param[out] ordinals Receives a @c PyMem_Free -able array; @c NULL when @p object is NULL
  *      or @c None.
  *  @return 0 on success, -1 with an exception set otherwise.
  */
 int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t** ordinals, size_t* count);
+
+/** Reads as @ref uform_py_ordinals_from_object does the GPUs of a @c devices option, each a
+ *  position in @c gpu_devices() or a name such as "cuda:0", as that position. */
+int uform_py_devices_from_object(PyObject* object, int32_t** positions, size_t* count);
 
 /**
  *  @brief Reads a filesystem path from a @c str, @c bytes, or @c os.PathLike, as the
@@ -614,8 +618,8 @@ void uform_py_words_release(uform_py_words_t* words);
  *  @brief Holds the @c Arena @p object as the one @p call writes into, whose take advances its
  *      generation so results of earlier calls on it read as stale; the library refuses an arena
  *      another call holds with @c uform_status_contended_k.
- *  @param[in] object The caller's arena; NULL or @c None makes a fresh one on the executor of
- *      @p receiver, which the call's result then owns alone.
+ *  @param[in] object The caller's arena; NULL or @c None makes a fresh one in host memory on the
+ *      executor of @p receiver, which the call's result then owns alone.
  *  @return 0 on success, -1 with a @c TypeError set when @p object is no @c Arena.
  */
 int uform_py_call_hold_arena(uform_py_call_t* call, uform_py_receiver_t const* receiver, PyObject* object);
@@ -655,6 +659,7 @@ extern char const doc_training_compiled[];
 extern char const doc_encoder_dtypes_compiled[];
 extern char const doc_capabilities_available[];
 extern char const doc_gpu_devices[];
+extern char const doc_device_from_name[];
 
 PyObject* api_version(PyObject* self, PyObject* unused);
 PyObject* api_capabilities_compiled(PyObject* self, PyObject* unused);
@@ -662,6 +667,7 @@ PyObject* api_training_compiled(PyObject* self, PyObject* unused);
 PyObject* api_encoder_dtypes_compiled(PyObject* self, PyObject* unused);
 PyObject* api_capabilities_available(PyObject* self, PyObject* unused);
 PyObject* api_gpu_devices(PyObject* self, PyObject* unused);
+PyObject* api_device_from_name(PyObject* self, PyObject* name);
 
 #pragma endregion Shared Helpers
 

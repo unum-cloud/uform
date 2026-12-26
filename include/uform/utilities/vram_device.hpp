@@ -214,7 +214,7 @@ struct gpu_drivers_t {
 };
 
 /** The driver each vendor's executor spawns over: its runtime's table, or Apple's contexts. */
-inline cuda_api_t const& driver_of(gpu_drivers_t& drivers, std::type_identity<cuda_executor_t>) noexcept {
+inline cuda_api_t& driver_of(gpu_drivers_t& drivers, std::type_identity<cuda_executor_t>) noexcept {
     return drivers.cuda;
 }
 inline hip_api_t const& driver_of(gpu_drivers_t& drivers, std::type_identity<hip_executor_t>) noexcept {
@@ -223,6 +223,17 @@ inline hip_api_t const& driver_of(gpu_drivers_t& drivers, std::type_identity<hip
 inline metal_contexts_t& driver_of(gpu_drivers_t& drivers, std::type_identity<metal_executor_t>) noexcept {
     return drivers.metal_contexts;
 }
+
+/** What the calling thread had current in the runtime of one vendor's executor, which is current
+ *  again once the answer dies; Metal selects nothing, and no other runtime is asked, as restoring a
+ *  HIP device opens it. */
+inline cuda_caller_context_t caller_of(gpu_drivers_t const& drivers, cuda_executor_t const&) noexcept {
+    return cuda_caller_context_t {drivers.cuda};
+}
+inline hip_caller_device_t caller_of(gpu_drivers_t const& drivers, hip_executor_t const&) noexcept {
+    return hip_caller_device_t {drivers.hip};
+}
+inline std::monostate caller_of(gpu_drivers_t const&, metal_executor_t const&) noexcept { return {}; }
 
 /** Writes into @p into every device @p drivers reach, NVIDIA first, then AMD, then Apple, as each
  *  driver reports it, and answers how many it wrote. */

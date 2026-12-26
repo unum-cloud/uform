@@ -7,13 +7,13 @@ encode verbs, the mesh and the trainer, and the executors and arenas they run on
 The engine is reached by `dlopen`, so a consumer builds with no linker flags at all:
 
 ```mojo
-from uform import Arena, Executor, Library, Model, Outputs, TapeView
+from uform import Arena, Executor, Library, Model, Outputs, Residency, TapeView
 
 def main() raises:
     var library = Library()
     var executor = Executor.for_ram(library)
     var model = Model.load_ram(executor, "model.safetensors")
-    var arena = Arena(executor)
+    var arena = Arena(executor, Residency.RAM)
     var text = "a photo of a cat".as_bytes()
     var offsets: List[UInt] = [0, UInt(len(text))]
     var encoded = model.on(executor).text_encode(TapeView.of(text, offsets), Outputs.EMBEDDINGS, arena)
@@ -72,7 +72,6 @@ from uform.train import (
 )
 from uform.types import (
     Arena,
-    ArenaDescription,
     BytesView,
     Completion,
     Continuation,
@@ -83,7 +82,6 @@ from uform.types import (
     GPUClass,
     GPUDevice,
     GPUVendor,
-    HostAccess,
     Mood,
     Progress,
     RamOptions,

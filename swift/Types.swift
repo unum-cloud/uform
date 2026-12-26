@@ -308,8 +308,8 @@ public struct GPUVendor: Hashable, Sendable, CustomStringConvertible {
     init(raw: uform_gpu_vendor_t) { self.raw = raw }
 }
 
-/// One GPU this process can drive; its position in `gpuDevices()` is the ordinal every VRAM
-/// placement names it by. Mirrors `uform_gpu_device_t`.
+/// One GPU this process can drive, which every VRAM placement names by its position in
+/// `gpuDevices()`. Mirrors `uform_gpu_device_t`.
 public struct GPUDevice: Sendable {
     /// The vendor whose runtime drives the device.
     public var vendor: GPUVendor
@@ -337,7 +337,8 @@ public struct GPUDevice: Sendable {
 }
 
 /// Every GPU this process can drive, NVIDIA devices first, then AMD, then Apple; empty on a machine
-/// without GPUs. Calls `uform_gpu_devices`.
+/// without GPUs. The listing opens every GPU in it, while naming one, such as `cuda:1`, through
+/// `device(named:)` and making an executor for it opens that one alone. Calls `uform_gpu_devices`.
 public func gpuDevices() throws(UFormError) -> [GPUDevice] {
     let landing = Landing()
     let count = landing.slots(0)
@@ -361,6 +362,20 @@ public func gpuDevices() throws(UFormError) -> [GPUDevice] {
     return try landing.read {
         (0 ..< Swift.min(capacity, count.pointee)).map { GPUDevice(devices[$0]) }
     }
+}
+
+/// The position in `gpuDevices()` of the GPU its vendor's runtime names: `cuda:N`, `rocm:N` or
+/// `metal:N`, where `N` is its ordinal there. Another spelling throws `.invalidArgument`, and a
+/// device this process cannot drive `.device`. Calls `uform_device_from_name`.
+public func device(named name: String) throws(UFormError) -> Int32 {
+    var position: Int32 = -1
+    let status = Array(name.utf8).withUnsafeBufferPointer {
+        uform_device_from_name(uform_bytes_view_t(data: $0.baseAddress, length: $0.count), &position)
+    }
+    guard status == uform_status_success_k else {
+        throw UFormError(status: Status(raw: status), message: "the name spells no GPU this process drives")
+    }
+    return position
 }
 
 // MARK: - Progress
@@ -705,51 +720,13 @@ public struct Residency: Hashable, Sendable {
     /// The C enumerator.
     let raw: uform_residency_t
 
-    /// Host pages, which the host reads directly.
+    /// Host pages, page-locked for a GPU executor, which the host reads directly. For an Apple GPU
+    /// they are storage it shares with the host, with no copy.
     public static let ram = Residency(raw: uform_residency_ram_k)
-    /// One GPU's memory, which the host reads only where `HostAccess` lets it.
+    /// One GPU's memory, which the host reads only on an Apple GPU.
     public static let vram = Residency(raw: uform_residency_vram_k)
 
     init(raw: uform_residency_t) { self.raw = raw }
-}
-
-/// Whether host code may read an arena's outputs, carrying the C enumerator: host, pinned and
-/// managed memory and Apple's shared memory are readable.
-public struct HostAccess: Hashable, Sendable, CustomStringConvertible {
-    /// The C enumerator.
-    let raw: uform_host_access_t
-
-    /// Device memory the host must not read.
-    public static let refused = HostAccess(raw: uform_host_access_refused_k)
-    /// Memory the host reads directly.
-    public static let readable = HostAccess(raw: uform_host_access_readable_k)
-
-    /// The access as the library spells it. Calls `uform_host_access_name`.
-    public var description: String { String(cString: uform_host_access_name(raw)) }
-
-    init(raw: uform_host_access_t) { self.raw = raw }
-}
-
-/// Where an arena's outputs live. Mirrors `uform_arena_description_t`.
-public struct ArenaDescription: Hashable, Sendable {
-    /// `ram` for host pages, `vram` for one device's memory.
-    public var residency: Residency
-    /// The device's position in `gpuDevices()`, or nil for host pages.
-    public var device: Int?
-    /// The vendor whose memory it is, `unknown` for host pages.
-    public var vendor: GPUVendor
-    /// The vendor's own device number, which Arrow and DLPack name, or nil for host pages.
-    public var vendorOrdinal: Int?
-    /// Whether the views over the outputs read them.
-    public var hostAccess: HostAccess
-
-    init(_ raw: uform_arena_description_t) {
-        residency = Residency(raw: raw.residency)
-        device = raw.device < 0 ? nil : Int(raw.device)
-        vendor = GPUVendor(raw: raw.vendor)
-        vendorOrdinal = raw.vendor_ordinal < 0 ? nil : Int(raw.vendor_ordinal)
-        hostAccess = HostAccess(raw: raw.host_access)
-    }
 }
 
 /// Memory the library writes every output whose length scales with a call into, reused across calls
@@ -760,43 +737,51 @@ public struct ArenaDescription: Hashable, Sendable {
 /// out-of-bounds index does. To keep a result past the next call, give that call another arena. An
 /// arena serves one call at a time, deferred ones included, and a call naming it while another
 /// holds it is refused with `contended`. An arena never outlives the executor that made it: it
-/// holds that executor, so ARC releases the arena first. Where `placement` refuses host access, any
-/// read of a view traps, as an out-of-bounds index does. The arena must outlive every export opened
+/// holds that executor, so ARC releases the arena first. Any read of a view over CUDA or ROCm
+/// device memory traps, as an out-of-bounds index does. The arena must outlive every export opened
 /// on it.
 public final class Arena {
     /// The native handle, released by `deinit`.
     let raw: uform_arena_t
     /// The executor that made it, held so the arena is freed first, as the engine insists.
     let executor: Executor?
-    /// Where the outputs live, as the executor that made it decided once. Read from
-    /// `uform_arena_describe`.
-    public let placement: ArenaDescription
+    /// The residency the arena was made with. Calls `uform_arena_residency`.
+    public var residency: Residency { Residency(raw: uform_arena_residency(raw)) }
+
+    /// Whether the host may read the outputs, which it may not in CUDA (2) or ROCm (10) memory.
+    let isReadable: Bool
 
     /// Throws `.device` where C leaves the pairing undefined: a GPU arena serves only the calls of
     /// the executor that made it, and host pages none on a GPU.
     func serves(_ caller: Executor?) throws(UFormError) {
-        let own = placement.residency == .vram ? executor : nil
+        let own = executor?.residency == .vram ? executor : nil
         let call = caller?.residency == .vram ? caller : nil
         guard own === call else {
             throw UFormError(status: .device, message: "the arena serves another executor's calls")
         }
     }
 
-    /// Makes an arena where `executor` computes, host pages or its GPU's memory, decided once; nil
-    /// makes host pages for calls on the calling thread. Calls `uform_arena_init`.
-    public init(on executor: Executor? = nil) throws(UFormError) {
+    /// Makes host pages for calls on the calling thread. Calls `uform_arena_init`.
+    public convenience init() throws(UFormError) { try self.init(on: nil, residency: .ram) }
+
+    /// Makes memory for calls on `executor`, or on the calling thread for nil. `ram` is host pages,
+    /// page-locked for a GPU executor, whose calls copy their outputs into them, and `vram` keeps
+    /// the outputs on the GPU, throwing `.device` without a GPU executor. Calls `uform_arena_init`.
+    public init(on executor: Executor?, residency: Residency) throws(UFormError) {
         let landing = Landing()
         let arena = landing.slots(uform_arena_t?.none)
-        var arguments = uform_arena_init_t(arena: arena, executor: executor?.raw, outcome: landing.outcome)
+        var arguments = uform_arena_init_t(
+            arena: arena,
+            executor: executor?.raw,
+            residency: residency.raw,
+            outcome: landing.outcome
+        )
         uform_arena_init(&arguments)
         raw = try landing.read { () throws(UFormError) in try created(arena) }
-        let asked = Landing()
-        let description = asked.slots(uform_arena_description_t())
-        var describe = uform_arena_describe_t(arena: raw, outcome: asked.outcome, description: description)
-        uform_arena_describe(&describe)
-        placement = ArenaDescription(description.pointee)
         self.executor = executor
-        try asked.read { () throws(UFormError) in }
+        var (type, device): (Int32, Int64) = (0, 0)
+        uform_arena_export_device(raw, &type, &device)
+        isReadable = type != 2 && type != 10
     }
 
     /// Calls `uform_arena_free`.
@@ -817,7 +802,7 @@ struct ArenaWrite {
             uform_arena_generation(arena.raw) == generation,
             "the arena was rewound since this view was written"
         )
-        precondition(arena.placement.hostAccess == .readable, "the outputs are memory the host may not read")
+        precondition(arena.isReadable, "the outputs are memory the host may not read")
         return try body()
     }
 

@@ -271,7 +271,7 @@ Each header lists a verb's refusals under `@par Statuses` in this order and in t
 
 Statuses 0 to 19 keep the same numbers and meanings in every Unum library: success 0, deferred 1, out_of_memory 2, shape_mismatch 3, unsupported_layout 4, unknown_kind 5, read_only 6, io 7, device 8, malformed 9, internal 10, overflow 11, uninitialized 12, config_mismatch 13, contended 14, cancelled 15, unsupported 16, invalid_argument 17, not_found 18, already_exists 19.
 A library leaves out the ones it cannot answer but never renumbers the rest, and numbers its own statuses from 20.
-Every enum the C interface names, statuses included, has a `uform_*_name`, answering "unrecognized" for a value it does not know; one a caller can pass in also has `uform_*_from_name(view, &out)`, answering `invalid_argument` for a name it does not know and leaving `out` as it was.
+Every enum the C interface names, statuses included, has a `uform_*_name`, answering "unrecognized" for a value it does not know; all but the residency and the GPU vendor also have a `uform_*_from_name(view, &out)`, answering `invalid_argument` for a name it does not know and leaving `out` as it was.
 CPU and GPU class values are ABI: each class keeps the number USearch gives the same hardware, written explicitly, with unused numbers reserved rather than reused.
 `uform_version_name` answers the full version, pre-release suffix included, in the engine and in the stub alike.
 
@@ -419,7 +419,8 @@ Each rule below is judged by the shared hooks where a pattern can see it, and by
 
 - __No validation tags.__
   A record never carries a head, magic number, capability mask or vendor tag that exists to check the pointer it came through.
-  Passing a handle of another kind, device or lifetime is undefined behavior, and the docs say so instead of a check.
+  Passing a handle of another kind, executor or lifetime is undefined behavior, and the docs say so instead of a check.
+  A verb still refuses, once, what one call shows is wrong: a null or closed handle, a missing executor, a bad size or enumerator, or an arena in memory it cannot write.
   The `handle_records_carry_no_tags` hook refuses such members.
 - __One opaque type per handle.__
   Every C handle is `typedef struct x_handle_t *x_t;`, left incomplete in the public header, never `typedef void *x_t;`.
@@ -432,7 +433,7 @@ Each rule below is judged by the shared hooks where a pattern can see it, and by
 - __Tagged unions only for representations.__
   A union holds several encodings of one thing, like a tape with 32-bit or 64-bit offsets, and never a safety flag.
 - __The SDKs own safety.__
-  C++ templates and concepts, Rust owning types, and Python classes carry the device and type a handle belongs to, one stream or executor type per vendor, and check arguments in the binding.
+  C++ templates and concepts, Rust owning types, and Python classes carry the device and type a handle belongs to, with one executor type for every vendor, and check arguments in the binding.
 - __Casts go through views.__
   Implementation code converts pointers through typed views and byte helpers rather than raw `reinterpret_cast` or C casts.
   The `pointer_casts_through_views` hook warns at each new cast outside the helpers the project lists in `pointer_view_helpers`.
@@ -738,7 +739,7 @@ Typed bindings are those whose compiler checks callback signatures, and dynamic 
 
 The C library decides what is valid.
 A binding forwards its status, turns each status into its language's error in one place, re-checks nothing the library refuses, and keeps no copy of state the library already holds.
-Name tables come from the library's `uform_*_name` and `uform_*_from_name` pairs, never from a switch written in the binding.
+Name tables come from the library's `uform_*_name` and `uform_*_from_name` pairs, never from a switch written in the binding, except that JavaScript matches the two residencies itself.
 
 One mechanism reports every outcome: `uform_outcome_status` reads it without waiting, and `uform_outcome_wait` parks until it is final.
 Nothing in a binding takes a lock, sends a notification or adds synchronization of its own.
@@ -893,7 +894,7 @@ A binding has no life of its own: the C executor owns every thread and stream, s
 A receiver chooses where a verb runs while the verb stays the same: the model runs it on the calling thread, `on(executor)` blocks on an executor, and `deferred(executor)` submits it and answers a deferred call.
 A deferred call polls through `uform_outcome_status` and waits through `uform_outcome_wait`, and releasing one rides the language's own lifetime construct, which waits first.
 Every output verb takes an arena made through `uform_arena_init` and answers views into it, which the next call on that arena invalidates.
-Enums cross through the C `_name` and `_from_name` functions rather than tables of the binding's own.
+Enums cross through the C `_name` and `_from_name` functions that exist rather than tables of the binding's own.
 
 Each binding reaches the C ABI through a CMake build and compiles nothing of `src/` itself:
 

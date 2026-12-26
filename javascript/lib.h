@@ -34,6 +34,7 @@
 
 #include <node_api.h>
 
+#include "uform/arrow_abi.h"
 #include "uform/uform.h"
 
 #pragma region Vocabulary
@@ -321,7 +322,7 @@ napi_value uform_js_negatives(napi_env env);
 size_t uform_js_row_bytes(uform_scalar_t scalar, size_t columns);
 
 /**
- *  @brief Reads NUMA node IDs or device ordinals from an array of numbers.
+ *  @brief Reads NUMA node IDs or device positions from an array of numbers.
  *  @param[out] ordinals Receives a @c free -able array; @c NULL when the value is absent or empty.
  *  @return @c true on success, @c false with an exception pending otherwise.
  */
@@ -421,8 +422,8 @@ bool uform_js_arena_from_value(napi_env env, napi_value value, uform_js_call_t* 
  *
  *  The backing @c ArrayBuffer references @p arena, so the memory outlives every view of it, and the
  *  arena remembers the buffer, empty ones included, so its next call or its @c free detaches the
- *  view rather than leaving it dangling. Memory whose arena description refuses host access is
- *  never viewed as host memory: the view throws @c uform_status_device_k instead.
+ *  view rather than leaving it dangling. CUDA and ROCm device memory is never viewed as host
+ *  memory: the view throws @c uform_status_device_k instead.
  *
  *  @return The view, or @c NULL with an exception pending.
  */
@@ -525,6 +526,9 @@ napi_value uform_js_capabilities_available(napi_env env, napi_callback_info info
 
 /** Answers with every GPU this process can drive, in the order VRAM placements number them. */
 napi_value uform_js_gpu_devices(napi_env env, napi_callback_info info);
+
+/** Answers with the position in that listing of the GPU a name like @c "cuda:0" spells. */
+napi_value uform_js_device_from_name(napi_env env, napi_callback_info info);
 
 #pragma endregion Classes and Calls
 

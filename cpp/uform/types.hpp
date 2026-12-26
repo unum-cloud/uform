@@ -614,34 +614,30 @@ class arena_t {
     uform_arena_t handle() const noexcept { return owner_.handle(); }
     uform_arena_t* handle_field() noexcept { return owner_.handle_field(); }
 
-    /** The GPU executor whose calls alone the arena serves, or @c nullptr for host pages, which
-     *  serve every call on the host; C leaves any other pairing undefined. */
+    /** The GPU executor whose calls alone the arena serves, or @c nullptr for the host pages of any
+     *  other, which serve every call on the host; C leaves any other pairing undefined. */
     uform_executor_t vram_executor() const noexcept { return vram_executor_; }
 
-    /** Creates an empty arena where the executor @p arguments names computes. */
-    static expected<arena_t> make(uform_arena_init_t arguments = {}) noexcept {
-        auto [arena, status] = opened_<arena_t>(uform_arena_init, arguments, &uform_arena_init_t::arena);
-        if (status.failed()) return {std::move(arena), status};
-        auto [description, describe_status] = arena.describe();
-        if (describe_status.failed()) return {{}, describe_status};
-        if (description.residency == uform_residency_vram_k) arena.vram_executor_ = arguments.executor;
-        return {std::move(arena), status};
-    }
+    /** The residency the arena was made with. */
+    uform_residency_t residency() const noexcept { return uform_arena_residency(owner_.handle()); }
 
-    /** Reports where the arena's outputs live, which decides whether host code may read them. */
-    expected<uform_arena_description_t> describe() const noexcept {
-        return answered_<expected<uform_arena_description_t>>(
-            [&](uform_outcome_t* outcome, outputs<uform_arena_description_t>* written) noexcept {
-                uform_arena_describe_t arguments {.arena = owner_.handle(),
-                                                  .outcome = outcome,
-                                                  .description = &written->value};
-                uform_arena_describe(&arguments);
-            });
+    /** Creates an empty arena of host pages for calls on the calling thread. */
+    static expected<arena_t> make() noexcept { return make(executor_t {}, uform_residency_ram_k); }
+
+    /** Creates an empty arena for calls on @p executor . With @c uform_residency_ram_k a VRAM
+     *  executor's outputs land in page-locked host pages, or on an Apple GPU in storage it shares
+     *  with the host, with no copy; with @c uform_residency_vram_k they stay on its GPU. */
+    static expected<arena_t> make(executor_t const& executor, uform_residency_t residency) noexcept {
+        uform_arena_init_t arguments {.executor = executor.handle(), .residency = residency};
+        auto [arena, status] = opened_<arena_t>(uform_arena_init, arguments, &uform_arena_init_t::arena);
+        if (!status.failed()) arena.vram_executor_ = executor.vram_handle();
+        return {std::move(arena), status};
     }
 };
 
-/** Fills @p devices with the GPUs this process can drive, in ordinal order, answering how many
- *  there are, which may exceed what @p devices holds. */
+/** Fills @p devices with the GPUs this process can drive, which VRAM calls name by their positions,
+ *  answering how many there are, which may exceed what @p devices holds. Filling an entry opens its
+ *  GPU, so a program using one GPU names it through @ref device_from_name , which opens none. */
 inline expected<std::size_t> gpu_devices(std::span<uform_gpu_device_t> devices) noexcept {
     return answered_<expected<std::size_t>>([&](uform_outcome_t* outcome, outputs<std::size_t>* written) noexcept {
         uform_gpu_devices_t arguments {.outcome = outcome,
@@ -650,6 +646,15 @@ inline expected<std::size_t> gpu_devices(std::span<uform_gpu_device_t> devices) 
                                        .devices_count = &written->value};
         uform_gpu_devices(&arguments);
     });
+}
+
+/** Reads a GPU's position in what @ref gpu_devices lists from its vendor's @p name for it, such as
+ *  "cuda:0", "rocm:0" or "metal:0". */
+inline expected<std::int32_t> device_from_name(std::string_view name) noexcept {
+    std::int32_t position = -1;
+    auto const code = static_cast<status_code_t>(uform_device_from_name(bytes_view(name), &position));
+    if (code != status_code_t::success_k) return {{}, {code, "The name spells no GPU this process drives"}};
+    return {position};
 }
 
 /** The linked library's version, a release-candidate suffix included. */

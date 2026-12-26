@@ -208,7 +208,10 @@ int main(int argc, char** argv) {
     }
     if (outcome.status != uform_status_success_k)
         return fmt::println(stderr, "uform_bench_encoder: {}", message_of(outcome)), 1;
-    uform_arena_init_t arena_arguments {.arena = &session.arena, .executor = session.executor, .outcome = &outcome};
+    uform_arena_init_t arena_arguments {.arena = &session.arena,
+                                        .executor = session.executor,
+                                        .residency = home == "vram" ? uform_residency_vram_k : uform_residency_ram_k,
+                                        .outcome = &outcome};
     uform_arena_init(&arena_arguments);
     if (outcome.status != uform_status_success_k)
         return fmt::println(stderr, "uform_bench_encoder: {}", message_of(outcome)), 1;

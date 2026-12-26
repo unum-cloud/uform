@@ -200,6 +200,7 @@ static char const* spell_cpu_class(int value) { return uform_cpu_class_name((ufo
 static char const* spell_gpu_class(int value) { return uform_gpu_class_name((uform_gpu_class_t)value); }
 
 static char const* spell_gpu_vendor(int value) { return uform_gpu_vendor_name((uform_gpu_vendor_t)value); }
+static char const* spell_residency(int value) { return uform_residency_name((uform_residency_t)value); }
 
 uform_py_enum_t uform_py_status = {.name = "Status",
                                    .base = "IntEnum",
@@ -233,6 +234,11 @@ uform_py_enum_t uform_py_gpu_vendor = {.name = "GPUVendor",
                                        .first = uform_gpu_vendor_nvidia_k,
                                        .last = uform_gpu_vendor_apple_k,
                                        .spell = spell_gpu_vendor};
+uform_py_enum_t uform_py_residency = {.name = "Residency",
+                                      .base = "IntEnum",
+                                      .first = uform_residency_ram_k,
+                                      .last = uform_residency_vram_k,
+                                      .spell = spell_residency};
 
 /** The spelling of @p value, or NULL when no member holds it. */
 static char const* enum_spelling(uform_py_enum_t const* mirrored, long value) {
@@ -272,11 +278,20 @@ static int enum_register(PyObject* module, PyObject* enum_module, PyObject* keyw
 }
 
 int uform_py_register_enums(PyObject* module) {
-    uform_py_enum_t* const mirrored[] = {
-        &uform_py_status,       &uform_py_scalar,     &uform_py_mood,           &uform_py_cpu_class,
-        &uform_py_gpu_class,    &uform_py_gpu_vendor, &uform_py_outputs,        &uform_py_modality,
-        &uform_py_objective,    &uform_py_negatives,  &uform_py_pair_loss_form, &uform_py_late_interaction_side,
-        &uform_py_multimem_tier};
+    uform_py_enum_t* const mirrored[] = {&uform_py_status,
+                                         &uform_py_scalar,
+                                         &uform_py_mood,
+                                         &uform_py_cpu_class,
+                                         &uform_py_gpu_class,
+                                         &uform_py_gpu_vendor,
+                                         &uform_py_residency,
+                                         &uform_py_outputs,
+                                         &uform_py_modality,
+                                         &uform_py_objective,
+                                         &uform_py_negatives,
+                                         &uform_py_pair_loss_form,
+                                         &uform_py_late_interaction_side,
+                                         &uform_py_multimem_tier};
     PyObject* const enum_module = PyImport_ImportModule("enum");
     PyObject* keywords = enum_module ? PyDict_New() : NULL;
     if (keywords && uform_py_dict_steal_item(keywords, "module", PyUnicode_FromString("uform")) != 0)
@@ -383,7 +398,37 @@ int uform_py_scalar_from_object(PyObject* object, char const* field, uform_scala
     return 0;
 }
 
-int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t** ordinals, size_t* count) {
+/** Reads one 32-bit integer of the option @p field ; 0, or -1 with an exception set. */
+static int ordinal_from_item(PyObject* item, char const* field, int32_t* ordinal) {
+    long const value = PyLong_AsLong(item);
+    if (value == -1 && PyErr_Occurred()) return -1;
+    if (value < INT32_MIN || value > INT32_MAX)
+        return uform_py_raise(uform_status_invalid_argument_k, "the '%s' option holds %ld, outside the 32-bit range",
+                              field, value);
+    *ordinal = (int32_t)value;
+    return 0;
+}
+
+/** Reads one GPU of the option @p field , its position or its name; -1 with an exception set. */
+static int device_from_item(PyObject* item, char const* field, int32_t* position) {
+    if (!PyUnicode_Check(item)) return ordinal_from_item(item, field, position);
+    Py_ssize_t length = 0;
+    char const* const name = PyUnicode_AsUTF8AndSize(item, &length);
+    if (!name) return -1;
+    uform_status_t const status = uform_device_from_name((uform_bytes_view_t) {(uint8_t const*)name, (size_t)length},
+                                                         position);
+    if (status == uform_status_success_k) return 0;
+    return uform_py_raise(status,
+                          status == uform_status_device_k
+                              ? "the '%s' option names %R, which this process cannot drive"
+                              : "the '%s' option names %R, expected 'cuda:N', 'rocm:N' or 'metal:N'",
+                          field, item);
+}
+
+/** Reads every item of the sequence @p object through @p read , as the public readers document. */
+static int ordinals_from_sequence(PyObject* object, char const* field,
+                                  int (*read)(PyObject* item, char const* field, int32_t* ordinal), int32_t** ordinals,
+                                  size_t* count) {
     *ordinals = NULL;
     *count = 0;
     if (!object || object == Py_None) return 0;
@@ -398,21 +443,30 @@ int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t**
     }
     for (Py_ssize_t position = 0; position != length; ++position) {
         PyObject* const item = PySequence_GetItem(sequence, position);
-        long const ordinal = item ? PyLong_AsLong(item) : -1;
+        int const failed = !item || read(item, field, &claimed[position]) != 0;
         Py_XDECREF(item);
-        if ((ordinal == -1 && PyErr_Occurred()) || ordinal < INT32_MIN || ordinal > INT32_MAX) {
+        if (failed) {
             PyMem_Free(claimed);
             Py_DECREF(sequence);
-            if (PyErr_Occurred()) return -1;
-            return uform_py_raise(uform_status_invalid_argument_k,
-                                  "the '%s' option holds %ld, outside the 32-bit range", field, ordinal);
+            return -1;
         }
-        claimed[position] = (int32_t)ordinal;
     }
     Py_DECREF(sequence);
     *ordinals = claimed;
     *count = (size_t)length;
     return 0;
+}
+
+int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t** ordinals, size_t* count) {
+    return ordinals_from_sequence(object, field, ordinal_from_item, ordinals, count);
+}
+
+int uform_py_devices_from_object(PyObject* object, int32_t** positions, size_t* count) {
+    if (object && PyUnicode_Check(object)) {
+        PyErr_SetString(PyExc_TypeError, "the 'devices' option takes a sequence of positions and names, got one str");
+        return -1;
+    }
+    return ordinals_from_sequence(object, "devices", device_from_item, positions, count);
 }
 
 int uform_py_path_from_object(PyObject* object, char const* field, uform_bytes_view_t* path, PyObject** decoded) {
@@ -935,7 +989,7 @@ static char const doc_Deferred[] =                                              
     "  >>> executor = uform.Executor.for_ram()\n"                                               //
     "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"                //
     "  >>> async def encode():\n"                                                               //
-    "  ...     call = model.deferred(executor).text_encode(['hello'], uform.Arena(executor))\n" //
+    "  ...     call = model.deferred(executor).text_encode(['a photo of two cats on a mat'])\n" //
     "  ...     return await call  # or: call.wait()\n"                                          //
     "  >>> len(asyncio.run(encode()).embeddings)\n"                                             //
     "  1";
@@ -1259,8 +1313,9 @@ static char const doc_Executor_for_vram[] =                                     
     "Calls `uform_executor_for_vram`.\n"                                                           //
     "\n"                                                                                           //
     "Args:\n"                                                                                      //
-    "  devices (Sequence[int], optional): Positions in `gpu_devices()` to drive; None\n"           //
-    "    takes every listed device of the first vendor with a known class.\n"                      //
+    "  devices (Sequence[int | str], optional): Positions in `gpu_devices()` to drive, or\n"       //
+    "    names such as 'cuda:0'; None takes every listed device of the first vendor with a\n"      //
+    "    known class.\n"                                                                           //
     "  threads (int, optional): Host decoder threads, the caller included; 0 takes the\n"          //
     "    default for their placement.\n"                                                           //
     "  scratch_limit (int, optional): The ceiling on scratch bytes per device; 0 lets\n"           //
@@ -1273,7 +1328,7 @@ static char const doc_Executor_for_vram[] =                                     
     "    None sets no ceiling.\n"                                                                  //
     "\n"                                                                                           //
     "Example:\n"                                                                                   //
-    "  >>> executor = uform.Executor.for_vram([0, 1])   # doctest: +SKIP";
+    "  >>> executor = uform.Executor.for_vram(['cuda:0', 'cuda:1'])   # doctest: +SKIP";
 
 static PyObject* Executor_for_vram(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
                                    PyObject* args_names_tuple) {
@@ -1299,7 +1354,7 @@ static PyObject* Executor_for_vram(PyTypeObject* type, PyObject* const* args, Py
             0 ||
         uform_py_class_from_object(cpu_class_object, "cpu_class_ceiling", &uform_py_cpu_class, &cpu_class_ceiling) != 0)
         return NULL;
-    if (uform_py_ordinals_from_object(devices_object, "devices", &devices, &devices_count) != 0) return NULL;
+    if (uform_py_devices_from_object(devices_object, &devices, &devices_count) != 0) return NULL;
     if (uform_py_ordinals_from_object(memory_domains_object, "memory_domains", &memory_domains,
                                       &memory_domains_count) != 0) {
         PyMem_Free(devices);
@@ -1405,47 +1460,25 @@ static struct {
     {"f", {kDLFloat, 32, 1}}, {"d", {kDLFloat, 64, 1}}, {"N", {kDLUInt, sizeof(size_t) * 8, 1}},
 };
 
-/** The DLPack device of the memory @p description names, derived as its type documents: VRAM the
- *  host may not read is device memory, VRAM it may read is CUDA managed memory, RAM placed for a
- *  device is page-locked for it, and other RAM is host memory. Apple's shared memory crosses as
- *  host memory, since no Metal exchange is supported yet. */
-static DLDevice uform_py_dlpack_device(uform_arena_description_t const* description) {
-    int32_t const ordinal = description->vendor_ordinal;
-    int const readable = description->host_access == uform_host_access_readable_k;
-    if (description->residency == uform_residency_vram_k && description->vendor == uform_gpu_vendor_apple_k)
-        return (DLDevice) {kDLCPU, 0};
-    if (description->residency == uform_residency_vram_k && description->vendor == uform_gpu_vendor_amd_k)
-        return (DLDevice) {kDLROCM, ordinal};
-    if (description->residency == uform_residency_vram_k)
-        return (DLDevice) {readable ? kDLCUDAManaged : kDLCUDA, ordinal};
-    if (description->device >= 0 && description->vendor == uform_gpu_vendor_nvidia_k)
-        return (DLDevice) {kDLCUDAHost, ordinal};
-    if (description->device >= 0 && description->vendor == uform_gpu_vendor_amd_k)
-        return (DLDevice) {kDLROCMHost, ordinal};
-    return (DLDevice) {kDLCPU, 0};
-}
-
-/**
- *  @brief Finds the device whose memory a call on @p arena may read: the GPU a VRAM arena lives on.
- *  @return 1 with @p device set, 0 for no arena or host pages, or -1 with an exception set.
- */
-static int arena_device(PyObject* arena, DLDevice* device) {
-    if (!arena || !PyObject_TypeCheck(arena, ArenaType)) return 0; // a stranger is refused once the call holds it
-    uform_arena_description_t description = {0};
-    uform_outcome_t outcome = {0};
-    uform_arena_describe(
-        &(uform_arena_describe_t) {.arena = ((Arena*)arena)->handle, .outcome = &outcome, .description = &description});
-    if (uform_py_raise_on_outcome(&outcome) != 0) return -1;
-    if (description.residency != uform_residency_vram_k) return 0;
-    *device = uform_py_dlpack_device(&description);
-    return 1;
-}
-
 /** The GPU executor whose calls alone @p arena serves, or NULL for host pages, which serve every
  *  call on the host; C leaves any other pairing undefined. */
 static uform_executor_t vram_executor(Arena const* arena) {
     Executor const* const executor = (Executor const*)arena->executor;
     return executor && executor->vram ? executor->handle : NULL;
+}
+
+/** Finds the device whose memory a call on @p arena may read: the first GPU of its executor,
+ *  whichever side the outputs land on; 1 with @p device set, or 0 for a host arena or none. */
+static int arena_device(PyObject* arena, DLDevice* device) {
+    if (!arena || !PyObject_TypeCheck(arena, ArenaType)) return 0; // a stranger is refused once the call holds it
+    if (!vram_executor((Arena*)arena)) return 0;
+    int32_t type = ARROW_DEVICE_CPU;
+    int64_t ordinal = -1;
+    uform_arena_export_device(((Arena*)arena)->handle, &type, &ordinal);
+    int const cuda = type == ARROW_DEVICE_CUDA || type == ARROW_DEVICE_CUDA_HOST;
+    int const rocm = type == ARROW_DEVICE_ROCM || type == ARROW_DEVICE_ROCM_HOST;
+    *device = cuda ? (DLDevice) {kDLCUDA, ordinal} : rocm ? (DLDevice) {kDLROCM, ordinal} : (DLDevice) {kDLCPU, 0};
+    return 1;
 }
 
 /** The executor @p arena serves, which it holds, or NULL for an arena of the calling thread. */
@@ -1470,10 +1503,8 @@ static uform_status_t arena_follow(Arena* arena, void* event, void* stream) {
  *  @p arena's first stream follows it and a drain waits for that stream; 0, or -1 with an error. */
 static int arena_wait(PyObject* arena, void* event) {
     DLDevice device;
-    int const on_device = arena_device(arena, &device);
-    if (on_device <= 0)
-        return on_device ? -1
-                         : uform_py_raise(uform_status_device_k, "only a call on a GPU arena waits for a producer");
+    if (!arena_device(arena, &device))
+        return uform_py_raise(uform_status_device_k, "only a call on a GPU arena waits for a producer");
     uform_status_t const followed = arena_follow((Arena*)arena, event, NULL);
     if (followed != uform_status_success_k)
         return uform_py_raise(followed, "the arena's stream could not follow the Arrow array's producer");
@@ -1494,9 +1525,8 @@ static int arena_wait(PyObject* arena, void* event) {
  */
 static PyObject* dlpack_stream_argument(PyObject* object, PyObject* arena) {
     DLDevice device;
-    int const on_device = arena_device(arena, &device);
-    if (on_device <= 0) return on_device ? NULL : Py_NewRef(Py_None);
-    int const cuda = device.device_type == kDLCUDA || device.device_type == kDLCUDAManaged;
+    if (!arena_device(arena, &device)) return Py_NewRef(Py_None);
+    int const cuda = device.device_type == kDLCUDA;
     if (!cuda && device.device_type != kDLROCM) return Py_NewRef(Py_None); // Apple arenas cross as host memory
     PyObject* const placement = PyObject_HasAttrString(object, "__dlpack_device__")
                                     ? PyObject_CallMethod(object, "__dlpack_device__", NULL)
@@ -1609,10 +1639,6 @@ static int dlpack_acquire(PyObject* object, PyObject* arena, Py_buffer* view) {
                               device == kDLCUDAManaged;
     DLDevice accepted = {kDLCPU, 0};
     int const on_device = host_readable ? 0 : arena_device(arena, &accepted);
-    if (on_device < 0) {
-        Py_DECREF(capsule);
-        return -1;
-    }
     char const* format = NULL;
     for (size_t row = 0; row != sizeof(dlpack_formats) / sizeof(*dlpack_formats) && !format; ++row)
         if (dlpack_formats[row].dtype.code == tensor->dtype.code &&
@@ -1626,11 +1652,10 @@ static int dlpack_acquire(PyObject* object, PyObject* arena, Py_buffer* view) {
         items *= (Py_ssize_t)tensor->shape[axis];
     }
     int failed = 0;
-    int const same_vendor = device == accepted.device_type ||
-                            (device == kDLCUDA && accepted.device_type == kDLCUDAManaged); // managed reads either
     if (device == kDLMetal)
         failed = uform_py_raise(uform_status_unsupported_k, "Metal tensors don't cross DLPack yet; pass host memory");
-    else if (!host_readable && !(on_device && same_vendor && tensor->device.device_id == accepted.device_id))
+    else if (!host_readable &&
+             !(on_device && device == accepted.device_type && tensor->device.device_id == accepted.device_id))
         failed = uform_py_raise(uform_status_device_k, "this input cannot take memory of DLPack device (%d, %d)",
                                 (int)device, (int)tensor->device.device_id);
     else if (!format)
@@ -1670,8 +1695,7 @@ static int dlpack_acquire(PyObject* object, PyObject* arena, Py_buffer* view) {
  */
 static int cuda_array_interface_acquire(PyObject* object, PyObject* arena, Py_buffer* view) {
     DLDevice accepted = {kDLCPU, 0};
-    int const on_device = arena_device(arena, &accepted);
-    if (on_device <= 0 || (accepted.device_type != kDLCUDA && accepted.device_type != kDLCUDAManaged)) return on_device;
+    if (!arena_device(arena, &accepted) || accepted.device_type != kDLCUDA) return 0;
     if (!PyObject_HasAttrString(object, "__cuda_array_interface__")) return 0;
     PyObject* const exported = PyObject_GetAttrString(object, "__cuda_array_interface__");
     if (!exported) return -1;
@@ -1743,47 +1767,51 @@ static int cuda_array_interface_acquire(PyObject* object, PyObject* arena, Py_bu
 
 #pragma region Arenas
 
-static char const doc_Arena[] =                                                                //
-    "Arena(executor=None, /)\n"                                                                //
-    "\n"                                                                                       //
-    "The memory every output whose length scales with a call lands in - embeddings, states\n"  //
-    "and their offsets - which a verb makes afresh when given none, and which each call\n"     //
-    "naming it rewinds, so a steady loop allocates once.\n"                                    //
-    "\n"                                                                                       //
-    "The executor makes it where its calls compute, host pages or the memory of its GPU,\n"    //
-    "and none makes host pages for calls on the calling thread. Results are zero-copy views\n" //
-    "over it until the next call handed it rewinds it, after which they raise `ValueError`.\n" //
-    "It serves one call at a time, and a call finding another one holding it, or a view of\n"  //
-    "a result still alive, raises `ContendedError`, a `BufferError`. A deferred call holds\n"  //
-    "it until it is final. Results over memory the host may not read export `__dlpack__`,\n"   //
-    "and host reads of them raise `BufferError`. A GPU arena serves only calls on the\n"       //
-    "executor that made it, which the arena holds, so that executor is freed only once the\n"  //
-    "arena and every result over it are gone. Calls `uform_arena_init`.\n"                     //
-    "\n"                                                                                       //
-    "Args:\n"                                                                                  //
-    "  executor (Executor, optional): The executor whose calls it serves; None serves the\n"   //
-    "    calling thread.\n"                                                                    //
-    "\n"                                                                                       //
-    "Example:\n"                                                                               //
-    "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"               //
-    "  >>> arena = uform.Arena()\n"                                                            //
-    "  >>> first = model.text_encode(['first'], arena)  # stale once the next call rewinds\n"  //
-    "  >>> memoryview(model.text_encode(['second'], arena).embeddings).shape\n"                //
+static char const doc_Arena[] =                                                                 //
+    "Arena(executor=None, /, *, residency=None)\n"                                              //
+    "\n"                                                                                        //
+    "The memory every output whose length scales with a call lands in - embeddings, states\n"   //
+    "and their offsets - which each call naming it rewinds, so a steady loop allocates once.\n" //
+    "A verb given none lands in one of host memory, which its result owns.\n"                   //
+    "\n"                                                                                        //
+    "`Arena()` is host pages for the calling thread, and an executor's names its residency:\n"  //
+    "`Residency.RAM` is host pages, page-locked for a GPU executor, whose calls copy their\n"   //
+    "outputs into them before they are final, so NumPy reads them in place, or storage an\n"    //
+    "Apple GPU shares with the host, with no copy, and `Residency.VRAM` is the memory of\n"     //
+    "its GPU.\n"                                                                                //
+    "Results are zero-copy views over it until the next call handed it rewinds it, after\n"     //
+    "which they raise `ValueError`. It serves one call at a time, and a call finding\n"         //
+    "another one holding it, or a view of a result still alive, raises `ContendedError`, a\n"   //
+    "`BufferError`. A deferred call holds it until it is final. Results over memory the\n"      //
+    "host may not read export `__dlpack__`, and host reads of them raise `BufferError`. A\n"    //
+    "GPU arena serves only calls on the executor that made it, which the arena holds, so\n"     //
+    "that executor is freed only once the arena and every result over it are gone. Calls\n"     //
+    "`uform_arena_init`.\n"                                                                     //
+    "\n"                                                                                        //
+    "Args:\n"                                                                                   //
+    "  executor (Executor, optional): The executor whose calls it serves; None serves the\n"    //
+    "    calling thread.\n"                                                                     //
+    "  residency (Residency): Where the outputs land, required with an executor and refused\n"  //
+    "    with `InvalidArgumentError` when left out; `VRAM` needs a GPU executor.\n"             //
+    "\n"                                                                                        //
+    "Example:\n"                                                                                //
+    "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"                //
+    "  >>> arena = uform.Arena()\n"                                                             //
+    "  >>> first = model.text_encode(['first'], arena)  # stale once the next call rewinds\n"   //
+    "  >>> memoryview(model.text_encode(['second'], arena).embeddings).shape\n"                 //
     "  (1, 64)";
 
-static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    Py_ssize_t const positional_args_count = PyTuple_Size(args);
-    if (positional_args_count > 1 || (keywords && PyDict_Size(keywords) != 0)) {
-        PyErr_SetString(PyExc_TypeError, "Arena() takes one optional positional argument, the executor");
-        return NULL;
-    }
-    PyObject* const executor_object = positional_args_count ? PyTuple_GetItem(args, 0) : Py_None;
+/** Makes the arena of @p residency for the calls of @p executor_object , an @c Executor or
+ *  @c None; returns a new reference, or NULL with an exception set. */
+static PyObject* arena_make(PyTypeObject* type, PyObject* executor_object, uform_residency_t residency) {
     uform_executor_t executor = NULL;
     if (uform_py_executor_optional(executor_object, &executor) != 0) return NULL;
-
     uform_arena_t handle = NULL;
     uform_outcome_t outcome = {0};
-    uform_arena_init_t arguments = {.arena = &handle, .executor = executor, .outcome = &outcome};
+    uform_arena_init_t arguments = {.arena = &handle,
+                                    .executor = executor,
+                                    .residency = residency,
+                                    .outcome = &outcome};
     uform_arena_init(&arguments);
     if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
     Arena* const arena = (Arena*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
@@ -1796,12 +1824,36 @@ static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keyw
     return (PyObject*)arena;
 }
 
+static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
+    Py_ssize_t const positional_args_count = PyTuple_Size(args);
+    PyObject* const residency_object = keywords ? PyDict_GetItemString(keywords, "residency") : NULL;
+    if (positional_args_count > 1 || (keywords && PyDict_Size(keywords) != (residency_object != NULL))) {
+        PyErr_SetString(PyExc_TypeError, "Arena() takes one optional positional argument, the executor, and residency");
+        return NULL;
+    }
+    PyObject* const executor_object = positional_args_count ? PyTuple_GetItem(args, 0) : Py_None;
+    int residency = uform_residency_unknown_k;
+    if (uform_py_class_from_object(residency_object, "residency", &uform_py_residency, &residency) != 0) return NULL;
+    return arena_make(type, executor_object, (uform_residency_t)residency);
+}
+
+static PyObject* Arena_get_residency(Arena* self, [[maybe_unused]] void* closure) {
+    return uform_py_enum_to_object(&uform_py_residency, uform_arena_residency(self->handle));
+}
+
+static PyGetSetDef Arena_getset[] = {
+    {"residency", (getter)Arena_get_residency, NULL,
+     "The `Residency` the arena was made with. Calls `uform_arena_residency`.", NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
 static void Arena_dealloc(Arena* self);
 static uform_status_t arena_follow_unfollowed(Arena* arena);
 
 static PyType_Slot Arena_slots[] = {
     {Py_tp_doc, (void*)doc_Arena},
     {Py_tp_new, (void*)Arena_tp_new},
+    {Py_tp_getset, Arena_getset},
     {Py_tp_dealloc, (void*)Arena_dealloc},
     {0, NULL},
 };
@@ -1818,8 +1870,8 @@ PyTypeObject* ArenaType;
 int uform_py_call_hold_arena(uform_py_call_t* call, uform_py_receiver_t const* receiver, PyObject* object) {
     if (!object || object == Py_None) {
         int const bound = receiver->origin != receiver->target; // an `On` or `DeferredOn` names its executor
-        call->arena = bound ? PyObject_Vectorcall((PyObject*)ArenaType, &((On*)receiver->origin)->executor, 1, NULL)
-                            : PyObject_CallNoArgs((PyObject*)ArenaType);
+        // Host memory on a GPU executor too, so NumPy reads the results of a call given no arena
+        call->arena = arena_make(ArenaType, bound ? ((On*)receiver->origin)->executor : Py_None, uform_residency_ram_k);
         return call->arena ? 0 : -1;
     }
     if (!PyObject_TypeCheck(object, ArenaType)) {
@@ -1874,16 +1926,6 @@ typedef struct RowsTape {
     PyObject* offsets;
 } RowsTape;
 
-/** Where the outputs of @p buffer live, as the engine reports its arena; 0, or -1 with
- *  an error set. */
-static int arena_buffer_describe(ArenaBuffer const* buffer, uform_arena_description_t* description) {
-    uform_outcome_t outcome = {0};
-    uform_arena_describe(&(uform_arena_describe_t) {.arena = ((Arena*)buffer->arena)->handle,
-                                                    .outcome = &outcome,
-                                                    .description = description});
-    return uform_py_raise_on_outcome(&outcome);
-}
-
 /**
  *  @brief Opens one export of the arena the output @p buffer reads, then checks @p buffer is of
  *      its current generation, so no call rewinds the memory until @c uform_py_view_export_close.
@@ -1906,20 +1948,24 @@ static void uform_py_view_export_close(ArenaBuffer const* buffer) {
     uform_arena_export_close(((Arena*)buffer->arena)->handle);
 }
 
-/** Whether host code may read the pages of the arena behind @p buffer: 1 or 0, or -1 with an
- *  exception set. */
-static int uform_py_host_readable(ArenaBuffer const* buffer) {
-    uform_arena_description_t description = {0};
-    if (arena_buffer_describe(buffer, &description) != 0) return -1;
-    return description.host_access == uform_host_access_readable_k;
+/** The DLPack device of the output @p buffer : its GPU's memory, or host memory for the rest, as
+ *  PyTorch refuses page-locked @c kDLCUDAHost and no Metal exchange is supported yet. */
+static DLDevice arena_buffer_device(ArenaBuffer const* buffer) {
+    int32_t type = ARROW_DEVICE_CPU;
+    int64_t ordinal = -1;
+    uform_arena_export_device(((Arena*)buffer->arena)->handle, &type, &ordinal);
+    if (type == ARROW_DEVICE_CUDA) return (DLDevice) {kDLCUDA, ordinal};
+    if (type == ARROW_DEVICE_ROCM) return (DLDevice) {kDLROCM, ordinal};
+    return (DLDevice) {kDLCPU, 0};
 }
 
 static int ArenaBuffer_getbuffer(ArenaBuffer* self, Py_buffer* view, int flags) {
     view->obj = NULL;
-    int const readable = uform_py_host_readable(self);
-    if (readable < 0) return -1;
-    if (!readable) {
-        PyErr_SetString(PyExc_BufferError, "the host may not read the output's memory; read `__dlpack__`");
+    DLDevice const device = arena_buffer_device(self);
+    if (device.device_type != kDLCPU) {
+        PyErr_Format(PyExc_BufferError,
+                     "the host may not read the output on %s:%d; read `__dlpack__` or land it in a RAM arena",
+                     device.device_type == kDLCUDA ? "cuda" : "rocm", device.device_id);
         return -1;
     }
     if (uform_py_view_export_open(self) != 0) return -1;
@@ -1953,19 +1999,9 @@ static PyObject* extents_to_tuple(Py_ssize_t const* extents, int rank) {
     return tuple;
 }
 
-/** The DLPack device the outputs of @p buffer live on; 0, or -1 with an exception set. */
-static int arena_buffer_device(ArenaBuffer const* buffer, DLDevice* device) {
-    uform_arena_description_t description = {0};
-    if (arena_buffer_describe(buffer, &description) != 0) return -1;
-    *device = uform_py_dlpack_device(&description);
-    return 0;
-}
-
 static PyObject* ArenaBuffer_get_cuda_array_interface(ArenaBuffer* self, void* closure) {
-    DLDevice device;
-    if (arena_buffer_device(self, &device) != 0) return NULL;
-    if (device.device_type != kDLCUDA && device.device_type != kDLCUDAManaged) {
-        PyErr_SetString(PyExc_AttributeError, "only CUDA device and managed memory cross the CUDA Array Interface");
+    if (arena_buffer_device(self).device_type != kDLCUDA) {
+        PyErr_SetString(PyExc_AttributeError, "only CUDA device memory crosses the CUDA Array Interface");
         return NULL;
     }
     if (uform_py_view_export_open(self) != 0) return NULL; // a consumer reads the pointer while it holds this object
@@ -2061,8 +2097,9 @@ static void Arena_dealloc(Arena* self) {
         PyErr_WriteUnraisable(NULL);
         PyErr_SetRaisedException(pending);
     }
+    // Every export holds this object or waited on its stack, so none is open
     Py_BEGIN_ALLOW_THREADS;
-    uform_arena_free(self->handle); // every export holds this object or waits on its stack, so none is open
+    uform_arena_free(self->handle);
     Py_END_ALLOW_THREADS;
     Py_XDECREF(self->executor);
     PyTypeObject* const type = Py_TYPE((PyObject*)self);
@@ -2122,15 +2159,14 @@ static PyObject* ArenaBuffer_dlpack(ArenaBuffer* self, PyObject* const* args, Py
     int const copied = copy == Py_None ? 0 : PyObject_IsTrue(copy);
     if (copied < 0) return NULL;
     if (copied) return PyErr_Format(PyExc_BufferError, "an arena output exports only in place, never a copy");
-    DLDevice device;
-    if (arena_buffer_device(self, &device) != 0) return NULL;
+    DLDevice const device = arena_buffer_device(self);
     void* consumer_stream = NULL;
     if (stream != Py_None) { // checked as the standard asks, and followed once the consumer is done
         if (!PyLong_Check(stream) || PyBool_Check(stream))
             return PyErr_Format(PyExc_TypeError, "stream must be an integer or None, got %S", Py_TYPE(stream));
         long long const handle = PyLong_AsLongLong(stream);
         if (handle == -1 && PyErr_Occurred()) return NULL;
-        int const cuda = device.device_type == kDLCUDA || device.device_type == kDLCUDAManaged;
+        int const cuda = device.device_type == kDLCUDA;
         int const rocm = device.device_type == kDLROCM;
         if (handle != -1 && !(cuda && handle > 0) && !(rocm && handle >= 0))
             return PyErr_Format(PyExc_ValueError, "stream %lld names no stream on DLPack device (%d, %d)", handle,
@@ -2204,9 +2240,8 @@ static PyObject* ArenaBuffer_dlpack(ArenaBuffer* self, PyObject* const* args, Py
 }
 
 static PyObject* ArenaBuffer_dlpack_device(ArenaBuffer* self, PyObject* unused) {
-    DLDevice device;
     if (self->generation != uform_arena_generation(((Arena*)self->arena)->handle)) return result_stale(), NULL;
-    if (arena_buffer_device(self, &device) != 0) return NULL;
+    DLDevice const device = arena_buffer_device(self);
     PyObject* const pair = PyTuple_New(2);
     if (!pair) return NULL;
     PyTuple_SetItem(pair, 0, PyLong_FromLong((long)device.device_type));
@@ -2449,12 +2484,11 @@ static int arrow_export_arguments(char const* method, PyObject* const* args, Py_
 /** Refuses an Arrow export the host would read when it may not read the output; 0, or -1 with an
  *  exception set. */
 static int arrow_export_host_check(ArenaBuffer* buffer) {
-    int const readable = uform_py_host_readable(buffer);
-    if (readable < 0) return -1;
-    if (!readable)
-        return uform_py_raise(uform_status_device_k,
-                              "the host may not read the output; read `__arrow_c_device_array__`");
-    return 0;
+    DLDevice const device = arena_buffer_device(buffer);
+    if (device.device_type == kDLCPU) return 0;
+    return uform_py_raise(uform_status_device_k,
+                          "the host may not read the output on %s:%d; read `__arrow_c_device_array__`",
+                          device.device_type == kDLCUDA ? "cuda" : "rocm", device.device_id);
 }
 
 static PyObject* ArenaBuffer_arrow_c_array(ArenaBuffer* self, PyObject* const* args, Py_ssize_t positional,
@@ -2467,10 +2501,8 @@ static PyObject* ArenaBuffer_arrow_c_array(ArenaBuffer* self, PyObject* const* a
 
 static PyObject* ArenaBuffer_arrow_c_device_array(ArenaBuffer* self, PyObject* const* args, Py_ssize_t positional,
                                                   PyObject* names) {
-    DLDevice device;
-    if (arrow_export_arguments("__arrow_c_device_array__", args, positional, names, 1) != 0 ||
-        arena_buffer_device(self, &device) != 0)
-        return NULL;
+    if (arrow_export_arguments("__arrow_c_device_array__", args, positional, names, 1) != 0) return NULL;
+    DLDevice const device = arena_buffer_device(self);
     return arrow_export_pair(self, &device);
 }
 
@@ -2616,18 +2648,18 @@ static void ArenaBuffer_releasebuffer(ArenaBuffer* self, Py_buffer* view) {
 
 static PyGetSetDef ArenaBuffer_getset[] = {
     {"__cuda_array_interface__", (getter)ArenaBuffer_get_cuda_array_interface, NULL,
-     "Version 3 of the CUDA Array Interface, present only over CUDA device and managed memory. Python-only.", NULL},
+     "Version 3 of the CUDA Array Interface, present only over CUDA device memory. Python-only.", NULL},
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-static char const doc_ArenaBuffer[] =                                                        //
-    "ArenaBuffer\n"                                                                          //
-    "\n"                                                                                     //
-    "One output a call left in an `Arena`, viewing it until it rewinds: a (rows, columns)\n" //
-    "matrix for the scalars a buffer can format, and a (rows, stride) run of 'B' for the\n"  //
-    "rest, `bf16` among them. Every output exports `__dlpack__` and the Arrow arrays;\n"     //
-    "outputs the host may read also export the writable buffer protocol, and CUDA device\n"  //
-    "and managed ones `__cuda_array_interface__`.";
+static char const doc_ArenaBuffer[] =                                                         //
+    "ArenaBuffer\n"                                                                           //
+    "\n"                                                                                      //
+    "One output a call left in an `Arena`, viewing it until it rewinds: a (rows, columns)\n"  //
+    "matrix for the scalars a buffer can format, and a (rows, stride) run of 'B' for the\n"   //
+    "rest, `bf16` among them. Every output exports `__dlpack__` and the Arrow arrays;\n"      //
+    "outputs the host may read also export the writable buffer protocol, and those in CUDA\n" //
+    "device memory `__cuda_array_interface__`.";
 
 static PyType_Slot ArenaBuffer_slots[] = {
     {Py_tp_doc, (void*)doc_ArenaBuffer},
@@ -2806,8 +2838,7 @@ static void arrow_import_capsule_release(PyObject* capsule) {
     PyMem_Free(imported);
 }
 
-/** Whether the host may read memory Arrow places on @p device_type, as the device-type table in
- *  @c c/uform/types.h has it. */
+/** Whether the host may read memory Arrow places on @p device_type . */
 static int arrow_device_host_readable(ArrowDeviceType device_type) {
     return device_type == ARROW_DEVICE_CPU || device_type == ARROW_DEVICE_CUDA_HOST ||
            device_type == ARROW_DEVICE_ROCM_HOST || device_type == ARROW_DEVICE_CUDA_MANAGED;
@@ -2877,18 +2908,17 @@ static int arrow_buffer_acquire(PyObject* object, PyObject* arena, Py_buffer* vi
     int const host_readable = arrow_device_host_readable(imported->device_type);
     DLDevice accepted = {kDLCPU, 0};
     int const on_device = host_readable ? 0 : arena_device(arena, &accepted);
-    int const same_vendor = (int)imported->device_type == (int)accepted.device_type ||
-                            (imported->device_type == ARROW_DEVICE_CUDA && accepted.device_type == kDLCUDAManaged);
-    int failed = on_device < 0 ? -1 : 0;
-    if (!failed && imported->device_type == ARROW_DEVICE_METAL)
+    int const same_vendor = (int)imported->device_type == (int)accepted.device_type;
+    int failed = 0;
+    if (imported->device_type == ARROW_DEVICE_METAL)
         failed = uform_py_raise(uform_status_unsupported_k, "Metal arrays don't cross Arrow yet; pass host memory");
-    else if (!failed && !host_readable && !(on_device && same_vendor && imported->device_id == accepted.device_id))
+    else if (!host_readable && !(on_device && same_vendor && imported->device_id == accepted.device_id))
         failed = uform_py_raise(uform_status_device_k, "this input cannot take memory of Arrow device (%d, %d)",
                                 (int)imported->device_type, (int)imported->device_id);
-    else if (!failed && !format)
+    else if (!format)
         failed = uform_py_raise(uform_status_unsupported_layout_k, "the Arrow array of format '%s' holds no scalars",
                                 schema->format);
-    else if (!failed && values->null_count != 0 && values->buffers[0])
+    else if (values->null_count != 0 && values->buffers[0])
         failed = uform_py_raise(uform_status_invalid_argument_k, "the Arrow array holds nulls");
     // The call or the host reads the values, so the host waits for a producer still writing them
     if (!failed && imported->sync_event && arena_wait(arena, imported->sync_event) != 0) failed = -1;
@@ -3446,7 +3476,7 @@ static PyObject* GPUDevice_repr(GPUDevice* self) {
 }
 
 static PyType_Slot GPUDevice_slots[] = {
-    {Py_tp_doc, "One GPU this process can drive, its position in `gpu_devices()` being its ordinal."},
+    {Py_tp_doc, "One GPU this process can drive, named by its position in `gpu_devices()` or as 'cuda:0'."},
     {Py_tp_repr, (void*)GPUDevice_repr},
     {Py_tp_members, GPUDevice_members},
     {Py_tp_getset, GPUDevice_getset},
@@ -3467,8 +3497,18 @@ char const doc_gpu_devices[] =                                                  
     "\n"                                                                                            //
     "Every GPU this process can drive, NVIDIA devices first, then AMD, then Apple, so a device's\n" //
     "position is the ordinal `Executor.for_vram` and `Model.load_vram` name it by. A vendor this\n" //
-    "build does not compile, or whose runtime is absent, lists none.\n"                             //
+    "build does not compile, or whose runtime is absent, lists none. The listing opens every GPU\n" //
+    "in it, while naming one, as `devices=['cuda:1']`, opens that one alone.\n"                     //
     "Calls `uform_gpu_devices`.";
+
+char const doc_device_from_name[] =                                                                //
+    "device_from_name(name, /) -> int\n"                                                           //
+    "\n"                                                                                           //
+    "The position in `gpu_devices()` of the GPU its vendor's runtime names: `cuda:N`, `rocm:N`\n"  //
+    "or `metal:N`, where `N` is its ordinal there. Another spelling raises\n"                      //
+    "`InvalidArgumentError`, and a device this process cannot drive `DeviceError`. Options that\n" //
+    "take devices read such names themselves.\n"                                                   //
+    "Calls `uform_device_from_name`.";
 
 /** Lists up to @p capacity devices into @p devices; returns how many there are, or -1. */
 static Py_ssize_t gpu_devices_list(uform_gpu_device_t* devices, size_t capacity) {
@@ -3482,6 +3522,13 @@ static Py_ssize_t gpu_devices_list(uform_gpu_device_t* devices, size_t capacity)
     uform_gpu_devices(&arguments);
     Py_END_ALLOW_THREADS;
     return uform_py_raise_on_outcome(&outcome) == 0 ? (Py_ssize_t)devices_count : -1;
+}
+
+PyObject* api_device_from_name([[maybe_unused]] PyObject* self, PyObject* name) {
+    if (!PyUnicode_Check(name))
+        return PyErr_Format(PyExc_TypeError, "the 'name' argument must be a str, got %S", Py_TYPE(name));
+    int32_t position = 0;
+    return device_from_item(name, "name", &position) == 0 ? PyLong_FromLong(position) : NULL;
 }
 
 PyObject* api_gpu_devices(PyObject* self, PyObject* unused) {

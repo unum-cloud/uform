@@ -18,10 +18,11 @@ import threading
 import time
 import wave
 from array import array
+from pathlib import Path
 from typing import NoReturn
 
 import pytest
-from base import numpy_available, png, pyarrow_available
+from base import fetched, numpy_available, png, pyarrow_available
 
 import uform
 
@@ -327,18 +328,18 @@ def test_an_arena_serves_one_call_at_a_time(model: uform.Model, executor: uform.
     model.text_encode(TEXTS, arena)
 
 
-def test_deferred_matches_blocking(model: uform.Model, executor: uform.Executor):
+def test_deferred_matches_blocking(model: uform.Model, executor: uform.Executor, arena: uform.Arena):
     """A deferred call answers exactly what the blocking one does."""
-    blocking = bytes(memoryview(model.on(executor).text_encode(TEXTS, uform.Arena(executor)).embeddings))
-    call = model.deferred(executor).text_encode(TEXTS, uform.Arena(executor))
+    blocking = bytes(memoryview(model.on(executor).text_encode(TEXTS, arena).embeddings))
+    call = model.deferred(executor).text_encode(TEXTS, arena)
     assert bytes(memoryview(call.wait().embeddings)) == blocking
 
 
-def test_deferred_encodings_await(model: uform.Model, executor: uform.Executor):
+def test_deferred_encodings_await(model: uform.Model, executor: uform.Executor, arena: uform.Arena):
     """`await` polls the call between turns of the event loop, which stays free for other coroutines."""
 
     async def encode() -> uform.Encoded:
-        call = model.deferred(executor).image_encode([png(), bytearray(png(16))], uform.Arena(executor))
+        call = model.deferred(executor).image_encode([png(), bytearray(png(16))], arena)
         return await call
 
     assert len(asyncio.run(encode()).embeddings) == 2
@@ -586,16 +587,57 @@ def test_dlpack_stream_argument_is_checked(model: uform.Model, arena: uform.Aren
 
 
 @pytest.mark.skipif(not uform.gpu_devices(), reason="needs a drivable GPU")
-def test_arenas_serve_only_their_executors_calls(model: uform.Model, executor: uform.Executor):
+def test_arenas_serve_only_their_executors_calls(
+    model: uform.Model, executor: uform.Executor, residency: uform.Residency
+):
     """A GPU arena serves its own executor alone and host pages no GPU call, which C leaves undefined."""
     with uform.Executor.for_vram([0]) as gpu, uform.Executor.for_vram([0]) as second:
         for receiver, arena in [
-            (model, uform.Arena(gpu)),
-            (model.on(second), uform.Arena(gpu)),
-            (model.on(gpu), uform.Arena(executor)),
+            (model, uform.Arena(gpu, residency=residency)),
+            (model.on(second), uform.Arena(gpu, residency=residency)),
+            (model.on(gpu), uform.Arena(executor, residency=uform.Residency.RAM)),
         ]:
             with pytest.raises(uform.DeviceError):
                 receiver.text_encode(TEXTS, arena)
+
+
+def test_an_executors_arena_names_its_residency(executor: uform.Executor):
+    """An arena on an executor is refused without its residency, and `VRAM` needs a GPU executor."""
+    assert uform.Arena(executor, residency=uform.Residency.RAM).residency is uform.Residency.RAM
+    assert uform.Arena().residency is uform.Residency.RAM
+    with pytest.raises(uform.InvalidArgumentError):
+        uform.Arena(executor)
+    for owner in (executor, None):
+        with pytest.raises(uform.DeviceError):
+            uform.Arena(owner, residency=uform.Residency.VRAM)
+
+
+@pytest.mark.skipif(not uform.gpu_devices() or not numpy_available, reason="needs a drivable GPU and NumPy")
+@pytest.mark.parametrize("residency", [None, *uform.Residency])
+def test_gpu_outputs_land_in_either_residency(
+    checkpoint: Path, model: uform.Model, arena: uform.Arena, residency: uform.Residency | None
+):
+    """A GPU call's rows match the host's, read in place from a `RAM` arena or none, or from `VRAM` after a copy."""
+    expected = numpy.asarray(model.text_encode(TEXTS, arena).embeddings)
+    with uform.Executor.for_vram([0]) as gpu:
+        on_gpu = uform.Model.load_vram(checkpoint, devices=[0], executor=gpu)
+        landing = uform.Arena(gpu, residency=residency) if residency is not None else None
+        assert landing is None or landing.residency is residency
+        embeddings = on_gpu.deferred(gpu).text_encode(TEXTS, landing).wait().embeddings
+        found = fetched(embeddings)
+        # Page-locked memory too, which PyTorch refuses by any other name, & Apple's shared VRAM
+        is_host_memory = embeddings.__dlpack_device__() == (1, 0)
+        assert is_host_memory or residency == uform.Residency.VRAM
+        if is_host_memory:
+            assert numpy.shares_memory(found, numpy.asarray(embeddings))
+        else:
+            with pytest.raises(BufferError):
+                memoryview(embeddings)
+        largest = numpy.linalg.norm(found - expected, axis=1).max()
+        assert largest <= 0.05, "rows are unit, so this is their relative error"
+        if is_host_memory:
+            torch = pytest.importorskip("torch")
+            assert torch.from_dlpack(embeddings).data_ptr() == found.ctypes.data
 
 
 def test_device_memory_is_refused_on_host_arenas(model: uform.Model, arena: uform.Arena):

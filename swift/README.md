@@ -40,9 +40,9 @@ Encode two captions and a photo into one space, then pick the caption closest to
 import Foundation
 import UForm
 
-let executor = try Executor.forRam()                 // the threads every receiver names
-let textsArena = try Arena(on: executor)             // a call rewinds its arena, so two outputs need two
-let imagesArena = try Arena(on: executor)
+let executor = try Executor.forRam()                             // the threads every receiver names
+let textsArena = try Arena(on: executor, residency: .ram)        // a call rewinds its arena, so two outputs need two
+let imagesArena = try Arena(on: executor, residency: .ram)
 let model = try Model.loadRam(path: "model.safetensors")
 
 let captions = ["a cat on a mat", "a sunrise over the bay"]
@@ -127,11 +127,12 @@ print(description.cpuClass, description.tokenWidth, description.choiceTemperatur
 `quantization` is the scalar the transformer blocks run in: `bf16` as the checkpoint stores it, or `e4m3` quantized at load.
 Every RAM load and executor takes a `cpuClassCeiling`, and every VRAM one a `gpuClassCeiling`, dispatching as the best class under it the hardware runs; nil sets no ceiling.
 `describe()` reports the class the model runs as, nil on the other residency, the `tokenWidth` of its token head, and its `choiceTemperatureGroups`, each zero when the checkpoint has no such head.
-`gpuDevices()` lists every GPU the process can drive, and a device's position in it is the ordinal `devices` names it by.
+`gpuDevices()` lists every GPU the process can drive, and `devices` names each by its position in that listing.
+That listing opens every GPU in it, while `device(named: "cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 
 ```swift
 let capped = try Model.loadRam(path: "model.safetensors", cpuClassCeiling: CPUClass(name: "intel-haswell"))
-for (ordinal, device) in try gpuDevices().enumerated() { print(ordinal, device.name, device.gpuClass!) }
+for (position, device) in try gpuDevices().enumerated() { print(position, device.name, device.gpuClass!) }
 ```
 
 ## Training
@@ -208,14 +209,15 @@ What an executor owns, and how it serves models of its residency, is in the [C g
 
 Every output whose length scales with the call - pooled embeddings, per-token states and their offsets - lands in an `Arena` you pass, and the verb answers views over it without copying.
 There is one verb per operation: no allocating twin, no caller buffers, and no default arena.
-`Arena(on: executor)` places it where that executor computes, decided once, and `Arena()` makes host pages for the calling thread.
+`Arena(on: executor, residency: .ram)` makes host pages near a RAM executor, and page-locked ones on a VRAM executor, whose calls copy their outputs into them, while `Arena()` makes host pages for the calling thread.
+On an Apple GPU that RAM is storage it shares with the host, with no copy.
 A view read after a later call took its arena fails as `Contended`.
 A slice or segment an accessor returned is valid only until the arena's next call.
-An arena from a VRAM executor holds device memory, which `placement` describes; where its `hostAccess` is `.refused`, host accessors refuse with a trap, while managed memory and Apple's shared memory read like host pages.
+`Arena(on: executor, residency: .vram)` holds a VRAM executor's device memory, whose host accessors refuse with a trap, except on an Apple GPU, whose memory reads like host pages.
 An arena never outlives the executor that made it: one in device memory holds that executor, so ARC releases the arena first, and one from `Arena()` has no executor and lives until its last reference goes.
 
 ```swift
-let arena = try Arena(on: executor)
+let arena = try Arena(on: executor, residency: .ram)
 for batch in batches {
     let encoded = try model.on(executor).textEncode(batch, arena: arena) // rewinds: the last batch's rows are gone
     index.add(encoded.embeddings!)

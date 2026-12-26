@@ -12,7 +12,7 @@ import os
 from collections.abc import Buffer, Callable, Generator, Sequence
 from enum import IntEnum, IntFlag
 from types import GenericAlias, TracebackType
-from typing import Any, Final, NoReturn, Protocol, Self, final, type_check_only
+from typing import Any, Final, NoReturn, Protocol, Self, final, overload, type_check_only
 
 from _typeshed import structseq
 
@@ -41,7 +41,17 @@ def capabilities_available() -> str:
     ...
 
 def gpu_devices() -> tuple[GPUDevice, ...]:
-    """Every GPU this process can drive, a device's position being its ordinal. Calls `uform_gpu_devices`."""
+    """Every GPU this process can drive, each named by its position or as `cuda:0`. Calls `uform_gpu_devices`.
+
+    The listing opens every GPU in it, while naming one, as `devices=["cuda:1"]`, opens that one alone.
+    """
+    ...
+
+def device_from_name(name: str, /) -> int:
+    """The position in `gpu_devices()` of the GPU its vendor names `cuda:N`, `rocm:N` or `metal:N`. Calls `uform_device_from_name`.
+
+    Another spelling raises `InvalidArgumentError`, and a device this process cannot drive `DeviceError`.
+    """
     ...
 
 # endregion: Library Probes
@@ -159,9 +169,15 @@ class GPUVendor(IntEnum):
     AMD = 2
     APPLE = 3
 
+class Residency(IntEnum):
+    """Where an arena's outputs live, valued as `uform_residency_t`."""
+
+    RAM = 1
+    VRAM = 2
+
 @final
 class GPUDevice:
-    """One GPU this process can drive, its position in `gpu_devices()` being its ordinal."""
+    """One GPU this process can drive, named by its position in `gpu_devices()` or as `cuda:0`."""
 
     @property
     def vendor(self) -> GPUVendor:
@@ -319,7 +335,7 @@ class Executor:
     @classmethod
     def for_vram(
         cls,
-        devices: Sequence[int] | None = None,
+        devices: Sequence[int | str] | None = None,
         *,
         threads: int = 0,
         scratch_limit: int = 0,
@@ -356,12 +372,27 @@ class Arena:
     """The memory every output whose length scales with a call lands in, rewound by each call handed it.
 
     The arena holds the executor that made it, which is freed only once the arena and every result over it are gone.
-    A call given no arena makes a fresh one its result owns; a result of an earlier call on a reused arena raises
-    `ValueError` once read.
+    A call given no arena lands in a fresh one its result owns, in host memory even on a GPU executor. A result of an
+    earlier call on a reused arena raises `ValueError` once read.
     """
 
-    def __new__(cls, executor: Executor | None = None, /) -> Self:
-        """Makes one where `executor` computes, or host pages for the calling thread. Calls `uform_arena_init`."""
+    @overload
+    def __new__(cls) -> Self:
+        """Makes host pages for calls on the calling thread. Calls `uform_arena_init`."""
+        ...
+
+    @overload
+    def __new__(cls, executor: Executor | None, /, *, residency: Residency) -> Self:
+        """Makes memory for calls on `executor`, or on the calling thread for `None`. Calls `uform_arena_init`.
+
+        `Residency.RAM` is host pages, page-locked for a GPU executor, whose calls copy their outputs into them, or
+        storage an Apple GPU shares with the host, with no copy. `Residency.VRAM` keeps the outputs on the GPU.
+        """
+        ...
+
+    @property
+    def residency(self) -> Residency:
+        """The residency the arena was made with. Calls `uform_arena_residency`."""
         ...
 
 class ArenaBuffer:
@@ -393,7 +424,7 @@ class ArenaBuffer:
 
     @property
     def __cuda_array_interface__(self) -> dict[str, Any]:
-        """Version 3 of the CUDA Array Interface, present only over CUDA device and managed memory. Python-only."""
+        """Version 3 of the CUDA Array Interface, present only over CUDA device memory. Python-only."""
         ...
 
     def __arrow_c_array__(self, requested_schema: object = None, /) -> tuple[object, object]:
@@ -582,7 +613,7 @@ class Model:
         path: _PathLike,
         /,
         *,
-        devices: Sequence[int] | None = None,
+        devices: Sequence[int | str] | None = None,
         gpu_class_ceiling: GPUClass | None = None,
         executor: Executor | None = None,
         quantization: Scalar = ...,
@@ -598,7 +629,7 @@ class Model:
         buffer: Buffer,
         /,
         *,
-        devices: Sequence[int] | None = None,
+        devices: Sequence[int | str] | None = None,
         gpu_class_ceiling: GPUClass | None = None,
         executor: Executor | None = None,
         quantization: Scalar = ...,

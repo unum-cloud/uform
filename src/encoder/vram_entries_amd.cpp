@@ -145,6 +145,7 @@ void ue::vram_amd_entries_kit_t::bind(std::size_t vendor_ordinal) noexcept {
 }
 
 nk_capability_t ue::vram_amd_entries_kit_t::capabilities_compiled(util::gpu_device_t const& device) noexcept {
+    util::hip_caller_device_t const caller {runtime_()};
     nk_capability_t compiled = 0;
     return nk_capabilities_compiled_rocm(device.vendor_ordinal, &compiled) == nk_success_k ? compiled : 0;
 }

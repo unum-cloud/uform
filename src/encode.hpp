@@ -13,7 +13,7 @@
  *  high-water mark. A VRAM call plans in the executor's host pages and packs what the devices read
  *  into its first device's pinned pages; each device copies its run of the slice into its own
  *  scratch, writes its share of the outputs there, and copies it into the arena when the arena
- *  lives on another device.
+ *  lives on another device or in page-locked host pages.
  */
 #pragma once
 
@@ -231,8 +231,8 @@ struct vram_shard {
     /** @b [segments,2] and @b [segments,3] the media shapes of the shard's run. */
     nk::tensor_span<util::u16_t, 2> image_shapes {}, video_shapes {};
 
-    /** Where a device other than the arena's writes its outputs before copying them over; empty
-     *  on the arena's. */
+    /** Where the shard writes its outputs before copying them into an arena on another device or in
+     *  page-locked pages; empty where it writes the arena directly. */
     util::bytes_span_t embeddings {}, states {}, token_vectors {};
 
     /** @b [segments,masked_vocabulary] where every shard writes its logits before copying them
@@ -255,12 +255,25 @@ struct vram_site {
     chunked_arena_t& staging;
     chunked_arena_t& transfers;
 
-    /** The executor's first stream, on whose device the call's arena and pinned pages live, and
-     *  whose shard writes the arena directly. */
+    /** The executor's first stream, whose device the call's arena and pinned pages belong to, and
+     *  whose shard writes an arena in device memory directly. */
     stream_t& lead;
     encoder_verbs<residency_> const& verbs;
+
+    /** Where the call's arena lives: the lead's device memory or pages page-locked for it. */
+    uform_residency_t arena_residency;
     util::per_gpu_array<shard_t> shards {};
     std::size_t cell_bytes = 0;
+
+    /** The lead's device memory @ref land passes host bytes through into page-locked pages; empty
+     *  where the lead writes the arena directly. */
+    util::bytes_span_t bounce {};
+
+    /** Whether the shard on @p stream computes its outputs in its own memory, then copies them into
+     *  the arena; a lead that shares the host's memory writes either arena in place. */
+    bool copies_out(stream_t const& stream) const noexcept {
+        return &stream != &lead || (arena_residency == uform_residency_ram_k && !entries_kit_t::shares_host_memory_k);
+    }
 
     /** Makes room for @p bytes of host allocations in the executor's staging pages. */
     failure_t reserve_staging(std::size_t bytes) noexcept {
@@ -268,10 +281,16 @@ struct vram_site {
         return reserved.failed() ? failure_of(reserved, "Failed to allocate the staging") : failure_t {};
     }
 
-    /** Reserves every shard's activations for up to @p tokens tokens in @p segments items, and the
-     *  lead stream's @p transfer_bytes of pinned pages, then allocates each shard's regions. */
+    /** Queues every other shard behind the lead, whose earlier work may still read the arena, then
+     *  reserves every shard's activations for up to @p tokens tokens in @p segments items, and the
+     *  lead stream's @p transfer_bytes of pinned pages, and allocates each shard's regions. */
     failure_t reserve(std::size_t tokens, std::size_t segments, std::size_t bytes_per_cell, ue::outputs_t surfaces,
                       std::size_t masked_vocabulary, std::size_t transfer_bytes) noexcept {
+        for (shard_t const& shard : shards) {
+            if (shard.stream == &lead) continue;
+            util::status_t const followed = shard.stream->follow(lead);
+            if (followed.failed()) return failure_of(followed, "A device failed to follow the lead stream");
+        }
         cell_bytes = bytes_per_cell;
         std::size_t lead_reserved = 0;
         for (shard_t& shard : shards) {
@@ -283,12 +302,17 @@ struct vram_site {
                 if (!status) return tower_failure(status.status_);
                 bytes = needed;
             }
-            bool const elsewhere = &stream != &lead;
+            bool const elsewhere = &stream != &lead, copied = copies_out(stream);
             auto const staged_bytes = [&](ue::rows_span_t surface, std::size_t rows) noexcept {
-                return elsewhere && !surface.empty() ? rows * surface.bytes.extent(1) : 0;
+                return copied && !surface.empty() ? rows * surface.bytes.extent(1) : 0;
             };
+            // A slice's offsets or one row of zeros
+            std::size_t const bounce_bytes = !elsewhere && copied ? fu::max_of((segments + 1) * sizeof(std::size_t),
+                                                                               staged_bytes(surfaces.embeddings, 1))
+                                                                  : 0;
             std::size_t const footprint = chunked_arena_t::footprint(bytes) +
                                           chunked_arena_t::footprint(tokens * cell_bytes) +
+                                          chunked_arena_t::footprint(bounce_bytes) +
                                           chunked_arena_t::footprint<util::u16_t>(segments * 2) +
                                           chunked_arena_t::footprint<util::u16_t>(segments * 3) +
                                           chunked_arena_t::footprint(staged_bytes(surfaces.embeddings, segments)) +
@@ -312,6 +336,7 @@ struct vram_site {
             };
             shard.scratch = allocate(bytes);
             shard.cells = allocate(tokens * cell_bytes);
+            if (!elsewhere) bounce = allocate(bounce_bytes);
             shard.image_shapes = shapes(2);
             shard.video_shapes = shapes(3);
             shard.embeddings = allocate(staged_bytes(surfaces.embeddings, segments));
@@ -383,9 +408,9 @@ struct vram_site {
                                          outputs.states.slice(begin, end - begin),
                                          outputs.token_vectors.slice(begin, end - begin),
                                          {}};
-            bool const elsewhere = shard.stream != &lead;
+            bool const copies = copies_out(stream);
             ue::outputs_t shard_outputs = landing;
-            if (elsewhere)
+            if (copies)
                 shard_outputs = {rebased(landing.embeddings, shard.embeddings),
                                  rebased(landing.states, shard.states),
                                  rebased(landing.token_vectors, shard.token_vectors),
@@ -396,7 +421,7 @@ struct vram_site {
             util::expected_t encoded = verbs.encode(shard.replica->tower, shard_batch, shard_outputs, shard.scratch,
                                                     stream);
             if (!encoded) return tower_failure(encoded.status_);
-            if (elsewhere &&
+            if (copies &&
                 (!copied(landing.embeddings.bytes.values().value, shard_outputs.embeddings.bytes.values().value) ||
                  !copied(landing.states.bytes.values().value, shard_outputs.states.bytes.values().value) ||
                  !copied(landing.token_vectors.bytes.values().value, shard_outputs.token_vectors.bytes.values().value)))
@@ -410,12 +435,18 @@ struct vram_site {
         return {};
     }
 
-    /** Copies host bytes into the arena on the lead stream, which @ref finish waits for. */
+    /** Copies host bytes into the arena in the lead stream's order, as work queued there may still
+     *  read what the arena held; @ref finish waits for it. Page-locked pages take them through
+     *  @ref bounce , as a copy between host pages holds the caller until the stream reaches it. */
     failure_t land(util::bytes_span_t target, util::bytes_view_t source) noexcept {
+        failure_t const refused {uform_status_device_k, "A device failed to copy into the arena"};
         if (lead.bind().failed()) return unbound_k;
-        if (entries_kit_t::copy(target, source, lead) != nk_success_k)
-            return {uform_status_device_k, "A device failed to copy into the arena"};
-        return {};
+        if (source.size() <= bounce.size()) {
+            util::bytes_span_t const passed = bounce.first(source.size());
+            if (entries_kit_t::copy(passed, source, lead) != nk_success_k) return refused;
+            source = passed;
+        }
+        return entries_kit_t::copy(target, source, lead) == nk_success_k ? failure_t {} : refused;
     }
 
     /** Joins every other shard's stream onto the lead's, waits on the lead once, then binds the
@@ -704,12 +735,6 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
                             {nk::tensor_span<util::b8_t, 2> {token_vectors, bound, token_row_bytes}, dtype},
                             {}};
     offsets[0] = 0;
-    // A batch of no items lands its one offset here, as no slice runs to land it
-    if (ragged && !count)
-        if (failure_t const landed = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(offsets));
-            landed.message)
-            return {landed};
-
     progress_ticks_t ticks {arguments.progress, count};
     // No handler to report to, an embedding verb, and one device: its stream finishes the one slice
     lead_stream_t const finishing = a_choice_call<arguments_type_> || arguments.progress.callback
@@ -738,6 +763,11 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
                                                 transfer_bytes);
         reserved.message)
         return {reserved};
+    // A batch of no items lands its one offset here, as no slice runs to land it
+    if (ragged && !count)
+        if (failure_t const landed = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(offsets));
+            landed.message)
+            return {landed};
     util::f32_t* masked_logits = nullptr; // in host pages, where the choices' softmax reads them
     if (masked_vocabulary) {
         masked_logits = transfers.template allocate<util::f32_t>(count * masked_vocabulary + 1);
@@ -868,11 +898,13 @@ prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& pack
     auto [claim, claim_status] = gpus.claim();
     if (claim_status.failed()) return {{uform_status_contended_k, "Another call holds the executor"}};
     executor.holding_call.device_claim = std::move(claim);
+    [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), gpus);
     auto& lead = gpus.stream(0);
     executor.staging.rewind();
     // The arena and the pinned pages live on the lead device, where the outputs grow first
     if (lead.bind().failed()) return {vram_site<residency_>::unbound_k};
-    vram_site<residency_> site {executor.threads, executor.staging, lead.memory.transfers, lead, verbs};
+    vram_site<residency_> site {executor.threads, executor.staging, lead.memory.transfers, lead, verbs,
+                                arena.residency};
     for (std::size_t index = 0; index != gpus.size(); ++index) {
         auto& stream = gpus.stream(index);
         util::i32_t const ordinal = listed_ordinal_of<executor_of<residency_>>(stream);
@@ -907,6 +939,8 @@ prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uf
             if constexpr (residency_ == vendored_residency_t::ram_k) {
                 if (executor && !std::holds_alternative<std::monostate>(executor->device))
                     return {{uform_status_device_k, "A RAM model computes on a RAM executor or none"}};
+                if (arena->executor && !std::holds_alternative<std::monostate>(arena->executor->device))
+                    return {{uform_status_device_k, "The host cannot write a GPU executor's arena"}};
                 fu::pool_t caller; // empty, so it runs every dispatch on the calling thread
                 ram_site_t site {executor ? executor->threads : caller,
                                  *arena,
@@ -922,6 +956,8 @@ prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uf
             else {
                 auto* const gpus = executor ? std::get_if<executor_of<residency_>>(&executor->device) : nullptr;
                 if (!gpus) return {{uform_status_device_k, "A VRAM model computes on a VRAM executor of its vendor"}};
+                if (!arena->executor || !std::holds_alternative<executor_of<residency_>>(arena->executor->device))
+                    return {{uform_status_device_k, "The GPU cannot write the arena's memory"}};
                 return encode_on_devices(arguments, packer, *verbs, model.towers, *gpus, *executor, *arena);
             }
         },

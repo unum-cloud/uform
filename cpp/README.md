@@ -55,7 +55,8 @@ namespace uf = unum::uform;
 int main() {
     auto [executor, executor_status] = uf::executor_t::for_ram(); // the threads `on(executor)` names
     auto [texts_arena, texts_arena_status] = uf::arena_t::make(); // host pages for the calling thread
-    auto [images_arena, images_arena_status] = uf::arena_t::make({.executor = executor.handle()}); // a call rewinds its arena
+    // A call rewinds its arena, so two outputs need two
+    auto [images_arena, images_arena_status] = uf::arena_t::make(executor, uform_residency_ram_k);
     auto [model, model_status] = uf::model_t::load_ram( // BFloat16 blocks, as the checkpoint stores them
         {.path = uf::bytes_view("model.safetensors"), .quantization = uform_scalar_bf16_k});
     if (model_status.failed()) return 1;
@@ -221,8 +222,8 @@ Any coroutine type awaits a deferred call, with any loop offering `post(void (*)
 ```cpp
 app::task encode_both(uf::model_t const& model, uf::executor_t const& east_executor, uf::executor_t const& west_executor,
                       uf::tape_view<char> texts, app::loop& loop) {
-    auto [east_arena, east_arena_status] = uf::arena_t::make({.executor = east_executor.handle()});
-    auto [west_arena, west_arena_status] = uf::arena_t::make({.executor = west_executor.handle()});
+    auto [east_arena, east_arena_status] = uf::arena_t::make(east_executor, uform_residency_ram_k);
+    auto [west_arena, west_arena_status] = uf::arena_t::make(west_executor, uform_residency_ram_k);
     uf::deferred<uf::encoded_t> east_call = model.deferred(east_executor)
                                                 .text_encode(texts, uf::encode_outputs_t::embeddings_k,
                                                              uform_scalar_f32_k, east_arena);
@@ -267,19 +268,23 @@ uf::status_t const drained = threads.drain(uform_mood_spinning_k);     // waits 
 Every factory takes the C argument struct by designator, so a field left out is zero, which the library derives.
 Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
 `for_vram` opens one stream per device, or adopts the caller's `streams`, one per named device, and the executor destroys them; naming no devices drives every listed device of the first vendor with a known class.
-`uf::gpu_devices(devices)` fills a span of `uform_gpu_device_t` and answers how many GPUs the process can drive, and a device's position there is the ordinal `for_vram` and `load_vram` name it by, while `uf::version_name()` spells the linked library's version.
+`uf::gpu_devices(devices)` fills a span of `uform_gpu_device_t` and answers how many GPUs the process can drive, and `for_vram` and `load_vram` name a device by its position there.
+Filling in that list opens every GPU in it, while `uf::device_from_name("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
+`uf::version_name()` spells the linked library's version.
 Destroying an executor waits until no call holds it, and asserts in Debug builds that no arena made with it lives.
 What an executor owns, and why two overlapping threads take one apiece, is in the [C guide](../c/README.md#executors).
 
 ## Arenas
 
 Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `arena_t` you pass, and the verb answers views over it without copying.
-`arena_t::make({.executor = executor.handle()})` places it where that executor computes, decided once, and `arena_t::make()` makes host pages for the calling thread.
-An arena from a VRAM executor holds device memory, which `describe()` reports as `uform_residency_vram_k` and host code must not read, while `view.data` still hands the rows to another library, such as a USearch VRAM index.
-Views are plain spans that nothing invalidates, so check `describe().host_access` before host code reads one, and copy what you keep instead of holding a span across calls.
+`arena_t::make()` makes host pages for the calling thread, and `arena_t::make(executor, residency)` serves an executor's calls and names where their outputs land.
+`uform_residency_ram_k` makes host pages near a RAM executor, and page-locked ones on a VRAM executor, which its GPU copies the outputs into before the call is final, so host code reads them in place.
+On an Apple GPU that RAM is storage it shares with the host, with no copy.
+`uform_residency_vram_k` keeps a VRAM executor's outputs in device memory, which host code must not read, while `view.data` still hands the rows to another library, such as a USearch VRAM index.
+Views are plain spans that nothing invalidates, so host code reads those of an arena whose `residency()` is `uform_residency_ram_k`, and copies what it keeps instead of holding a span across calls.
 
 ```cpp
-auto [arena, arena_status] = uf::arena_t::make({.executor = executor.handle()});
+auto [arena, arena_status] = uf::arena_t::make(executor, uform_residency_ram_k);
 for (uf::tape_view<char> const batch : batches) {
     auto [encoded, status] = model.on(executor).text_encode(batch, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena);
     consume(encoded.embeddings); // rewinds next iteration

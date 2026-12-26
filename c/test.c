@@ -34,6 +34,7 @@
 #include <stdbool.h>  // `bool`
 #include <stdint.h>   // `uint8_t`, `uint32_t`
 
+#include "uform/arrow_abi.h" // `ARROW_DEVICE_CPU` & kin
 #include "uform/uform.h"
 
 #if UFORM_OS_WINDOWS_
@@ -217,7 +218,10 @@ static uform_executor_t create_executor(void) {
 static uform_arena_t create_arena(uform_executor_t executor) {
     uform_outcome_t outcome = {0};
     uform_arena_t arena = NULL;
-    uform_arena_init(&(uform_arena_init_t) {.arena = &arena, .executor = executor, .outcome = &outcome});
+    uform_arena_init(&(uform_arena_init_t) {.arena = &arena,
+                                            .executor = executor,
+                                            .residency = uform_residency_ram_k,
+                                            .outcome = &outcome});
     expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
     expect_(arena != NULL);
     return arena;
@@ -405,9 +409,6 @@ static void test_library_probes(void) {
             strcmp(uform_gpu_vendor_name(uform_gpu_vendor_amd_k), "amd") == 0 &&
             strcmp(uform_gpu_vendor_name(uform_gpu_vendor_apple_k), "apple") == 0);
     expect_(strcmp(uform_gpu_vendor_name((uform_gpu_vendor_t)7), "unrecognized") == 0);
-    expect_(strcmp(uform_host_access_name(uform_host_access_refused_k), "refused") == 0);
-    expect_(strcmp(uform_host_access_name(uform_host_access_readable_k), "readable") == 0);
-    expect_(strcmp(uform_host_access_name((uform_host_access_t)2), "unrecognized") == 0);
     expect_(strcmp(uform_residency_name(uform_residency_ram_k), "ram") == 0 &&
             strcmp(uform_residency_name(uform_residency_vram_k), "vram") == 0);
     expect_(strcmp(uform_residency_name(uform_residency_unknown_k), "unknown") == 0);
@@ -466,7 +467,25 @@ static void test_library_probes(void) {
                uform_gpu_class_name(devices[position].gpu_class), devices[position].compute_units,
                (unsigned long long)(devices[position].memory_bytes >> 20));
         expect_(devices[position].vendor != uform_gpu_vendor_unknown_k);
+        char const* const runtime = devices[position].vendor == uform_gpu_vendor_nvidia_k ? "cuda"
+                                    : devices[position].vendor == uform_gpu_vendor_amd_k  ? "rocm"
+                                                                                          : "metal";
+        char name[32];
+        int32_t named = -1;
+        snprintf(name, sizeof(name), "%s:%u", runtime, devices[position].vendor_ordinal);
+        expect_(uform_device_from_name(view_of(name), &named) == uform_status_success_k && named == (int32_t)position);
     }
+    // A malformed name is refused before a well-formed one of a device no process drives
+    char const* const malformed[] = {"", "cuda", "cuda:", "cuda:-1", "cuda:+1", "cuda:1 ", "CUDA:0", "gpu:0", "0"};
+    char const* const absent[] = {"cuda:4096", "rocm:4096", "metal:4096", "cuda:99999999999999999999"};
+    int32_t untouched = 7;
+    for (size_t position = 0; position != sizeof(malformed) / sizeof(malformed[0]); ++position)
+        expect_at(uform_device_from_name(view_of(malformed[position]), &untouched) == uform_status_invalid_argument_k,
+                  __FILE__, __LINE__, malformed[position]);
+    for (size_t position = 0; position != sizeof(absent) / sizeof(absent[0]); ++position)
+        expect_at(uform_device_from_name(view_of(absent[position]), &untouched) == uform_status_device_k, __FILE__,
+                  __LINE__, absent[position]);
+    expect_(untouched == 7 && uform_device_from_name(view_of("cuda:0"), NULL) == uform_status_invalid_argument_k);
 }
 
 /** Every executor kind: RAM always, VRAM where the build and the machine have one, a pool the
@@ -1425,9 +1444,9 @@ static void test_closes(uform_scalar_t quantization) {
     // A closed arena and a closed executor refuse the calls naming them, and an arena made before
     // its executor's close is freed after it
     uform_model_t const reloaded = load_model(executor, quantization, &description);
-    uform_arena_close(outputs.arena);
-    uform_arena_close(outputs.arena);
-    uform_arena_close(NULL);
+    expect_(uform_arena_close(outputs.arena) == uform_status_success_k);
+    expect_(uform_arena_close(outputs.arena) == uform_status_success_k);
+    expect_(uform_arena_close(NULL) == uform_status_success_k);
     encode_texts(reloaded, executor, uform_completion_blocking_k, &texts, &outputs, silent);
     expect_(outputs.outcome.status == uform_status_uninitialized_k && outputs.embeddings.data == NULL);
     text_outputs_t kept = {.arena = create_arena(executor)};
@@ -1438,7 +1457,10 @@ static void test_closes(uform_scalar_t quantization) {
     expect_(kept.outcome.status == uform_status_uninitialized_k);
     uform_arena_t refused = NULL;
     uform_outcome_t init_outcome = {0};
-    uform_arena_init(&(uform_arena_init_t) {.arena = &refused, .executor = executor, .outcome = &init_outcome});
+    uform_arena_init(&(uform_arena_init_t) {.arena = &refused,
+                                            .executor = executor,
+                                            .residency = uform_residency_ram_k,
+                                            .outcome = &init_outcome});
     expect_(init_outcome.status == uform_status_uninitialized_k && refused == NULL);
     uform_arena_free(kept.arena);
     uform_model_free(reloaded);
@@ -1527,17 +1549,35 @@ static void test_arenas(uform_scalar_t quantization) {
     expect_(outcome.status == uform_status_invalid_argument_k);
     expect_(embeddings.data == NULL);
 
-    uform_arena_description_t placement = {uform_residency_unknown_k, 0, uform_gpu_vendor_apple_k, 0,
-                                           uform_host_access_refused_k};
-    uform_arena_describe(
-        &(uform_arena_describe_t) {.arena = outputs.arena, .outcome = &outcome, .description = &placement});
-    expect_(outcome.status == uform_status_success_k && placement.residency == uform_residency_ram_k &&
-            placement.device == -1 && placement.vendor == uform_gpu_vendor_unknown_k &&
-            placement.vendor_ordinal == -1 && placement.host_access == uform_host_access_readable_k);
-    uform_arena_describe(&(uform_arena_describe_t) {.arena = NULL, .outcome = &outcome, .description = &placement});
-    expect_(outcome.status == uform_status_uninitialized_k);
-    uform_arena_describe(&(uform_arena_describe_t) {.arena = outputs.arena, .outcome = &outcome, .description = NULL});
-    expect_(outcome.status == uform_status_invalid_argument_k);
+    int32_t device_type = 0;
+    int64_t device_id = 0;
+    uform_arena_export_device(outputs.arena, &device_type, &device_id);
+    expect_(uform_arena_residency(outputs.arena) == uform_residency_ram_k && device_type == ARROW_DEVICE_CPU &&
+            device_id == -1);
+    expect_(uform_arena_residency(NULL) == uform_residency_unknown_k);
+
+    // Host pages are the only side of a RAM executor and of none
+    uform_executor_t const hosts[] = {executor, NULL};
+    for (size_t position = 0; position != 2; ++position) {
+        uform_arena_t sided = NULL;
+        uform_arena_init_t init = {.arena = &sided, .executor = hosts[position], .outcome = &outcome};
+        init.residency = uform_residency_vram_k;
+        uform_arena_init(&init);
+        expect_(outcome.status == uform_status_device_k && sided == NULL);
+        init.residency = (uform_residency_t)3;
+        uform_arena_init(&init);
+        expect_(outcome.status == uform_status_invalid_argument_k && sided == NULL);
+        init.residency = uform_residency_unknown_k; // host pages for no executor, refused with one
+        uform_arena_init(&init);
+        expect_(outcome.status == (init.executor ? uform_status_invalid_argument_k : uform_status_success_k) &&
+                !sided == !!init.executor);
+        uform_arena_free(sided);
+        init.residency = uform_residency_ram_k;
+        uform_arena_init(&init);
+        expect_(outcome.status == uform_status_success_k && sided != NULL);
+        expect_(uform_arena_residency(sided) == uform_residency_ram_k);
+        uform_arena_free(sided);
+    }
 
     // An open export refuses every call naming the arena, until the last one closes.
     expect_(uform_arena_export_open(NULL) == uform_status_uninitialized_k);
@@ -1545,9 +1585,6 @@ static void test_arenas(uform_scalar_t quantization) {
     expect_(uform_arena_export_open(outputs.arena) == uform_status_success_k);
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
     expect_(outputs.outcome.status == uform_status_contended_k);
-    uform_arena_describe(
-        &(uform_arena_describe_t) {.arena = outputs.arena, .outcome = &outcome, .description = &placement});
-    expect_(outcome.status == uform_status_success_k);
     uform_arena_export_close(outputs.arena);
     uform_arena_export_close(outputs.arena);
     uform_arena_export_close(outputs.arena); // a close past the last open leaves the count at zero
@@ -1836,10 +1873,10 @@ static double row_relative_error(float const* actual, float const* expected, siz
     return scale ? difference / scale : difference;
 }
 
-/** On a GPU whose arena the host reads, an Apple one, a text encode lands what the host tower
- *  lands, deferred and blocking alike, its stream finishing the call, and a drain waits for the
- *  device; the other vendors' runs live in @c test/vram.c . */
-static void test_vram_encodes(uform_scalar_t quantization) {
+/** On a GPU, a text encode into an arena of @p residency lands what the host tower lands, deferred
+ *  and blocking alike, its stream finishing the call, and a drain waits for the device; NVIDIA's
+ *  outputs in device memory are read in @c test/vram.c . */
+static void expect_vram_encodes_land(uform_scalar_t quantization, uform_residency_t residency) {
     uform_outcome_t outcome = {0};
     uform_executor_t gpu = NULL;
     uform_executor_for_vram(&(uform_executor_for_vram_t) {.executor = &gpu, .outcome = &outcome, .threads = 2});
@@ -1847,16 +1884,27 @@ static void test_vram_encodes(uform_scalar_t quantization) {
         printf("- skipped: no GPU this build drives\n");
         return;
     }
-    text_outputs_t device = {.arena = create_arena(gpu)};
-    uform_arena_description_t placement = {0};
-    uform_arena_describe(
-        &(uform_arena_describe_t) {.arena = device.arena, .outcome = &outcome, .description = &placement});
-    if (placement.host_access != uform_host_access_readable_k) {
-        printf("- skipped: the host reads no output of this GPU\n");
-        uform_arena_free(device.arena);
-        uform_executor_free(gpu);
-        return;
-    }
+    text_outputs_t device = {0};
+    uform_arena_init(
+        &(uform_arena_init_t) {.arena = &device.arena, .executor = gpu, .residency = residency, .outcome = &outcome});
+    expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
+    int32_t device_type = 0;
+    int64_t device_id = -1;
+    uform_arena_export_device(device.arena, &device_type, &device_id);
+    bool const is_readable = device_type != ARROW_DEVICE_CUDA && device_type != ARROW_DEVICE_ROCM;
+    uform_gpu_device_t listed = {0};
+    size_t listed_count = 0;
+    uform_gpu_devices(&(uform_gpu_devices_t) {.outcome = &outcome,
+                                              .devices = &listed,
+                                              .devices_capacity = 1,
+                                              .devices_count = &listed_count});
+    expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
+    // Page-locked pages name the GPU they are locked for, and Apple's RAM is the host's
+    bool const in_ram = residency == uform_residency_ram_k, on_apple = listed.vendor == uform_gpu_vendor_apple_k;
+    int64_t const ordinal = listed.vendor_ordinal;
+    expect_(uform_arena_residency(device.arena) == residency && is_readable == (in_ram || on_apple));
+    expect_((device_type == ARROW_DEVICE_CPU) == (in_ram && on_apple));
+    expect_(device_id == (device_type == ARROW_DEVICE_CPU ? -1 : ordinal));
     uform_model_t gpu_model = NULL;
     uform_model_load_vram(&(uform_model_load_vram_t) {.model = &gpu_model,
                                                       .executor = gpu,
@@ -1884,6 +1932,7 @@ static void test_vram_encodes(uform_scalar_t quantization) {
         expect_(uform_outcome_wait(&device.outcome) == uform_status_success_k);
         expect_at(!device.outcome.message, __FILE__, __LINE__, device.outcome.message);
         if (device.outcome.status != uform_status_success_k) break;
+        if (!is_readable) continue;
         if (!expect_(memcmp(host.states.offsets, device.states.offsets, (texts.count + 1) * sizeof(size_t)) == 0))
             break;
         for (size_t row = 0; row != host.states.offsets[texts.count]; ++row) {
@@ -1906,12 +1955,31 @@ static void test_vram_encodes(uform_scalar_t quantization) {
     drain(gpu);
     expect_(uform_outcome_wait(&device.outcome) == uform_status_success_k);
 
+    // The host writes no GPU executor's arena, nor a GPU host pages it has not page-locked
+    encode_texts(model, executor, uform_completion_blocking_k, &texts, &device, silent);
+    expect_(device.outcome.status == uform_status_device_k && !device.embeddings.data);
+    text_outputs_t unwritable = {.arena = host.arena};
+    encode_texts(gpu_model, gpu, uform_completion_deferred_k, &texts, &unwritable, silent);
+    expect_(uform_outcome_wait(&unwritable.outcome) == uform_status_device_k && !unwritable.embeddings.data);
+
     uform_arena_free(host.arena);
     uform_model_free(model);
     uform_executor_free(executor);
+
+    // A closed arena still answers where it was
+    int32_t closed_type = 0;
+    int64_t closed_id = -1;
+    expect_(uform_arena_close(device.arena) == uform_status_success_k);
+    uform_arena_export_device(device.arena, &closed_type, &closed_id);
+    expect_(uform_arena_residency(device.arena) == residency && closed_type == device_type && closed_id == device_id);
     uform_arena_free(device.arena);
     uform_model_free(gpu_model);
     uform_executor_free(gpu);
+}
+
+static void test_vram_encodes(uform_scalar_t quantization) {
+    expect_vram_encodes_land(quantization, uform_residency_ram_k);
+    expect_vram_encodes_land(quantization, uform_residency_vram_k);
 }
 
 /** Writes a small stand-in checkpoint to the temporary directory, answering its path. */
@@ -1959,9 +2027,15 @@ static void test_quickstart(uform_scalar_t quantization) {
                                                         .path = {(uint8_t const*)path, strlen(path)},
                                                         .quantization = quantization});
     if (!outcome.status)
-        uform_arena_init(&(uform_arena_init_t) {.arena = &texts_arena, .executor = executor, .outcome = &outcome});
+        uform_arena_init(&(uform_arena_init_t) {.arena = &texts_arena,
+                                                .executor = executor,
+                                                .residency = uform_residency_ram_k,
+                                                .outcome = &outcome});
     if (!outcome.status)
-        uform_arena_init(&(uform_arena_init_t) {.arena = &images_arena, .executor = executor, .outcome = &outcome});
+        uform_arena_init(&(uform_arena_init_t) {.arena = &images_arena,
+                                                .executor = executor,
+                                                .residency = uform_residency_ram_k,
+                                                .outcome = &outcome});
 
     char const* captions[] = {"a cat on a mat", "a sunrise over the bay"};
     char const caption_bytes[] = "a cat on a mata sunrise over the bay";

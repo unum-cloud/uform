@@ -12,11 +12,13 @@ Date: October 18, 2026
 """
 
 import asyncio
+import subprocess
+import sys
 from enum import IntEnum, IntFlag
 from pathlib import Path
 
 import pytest
-from base import encoder_dtype_compiled, gpu_vendors_compiled, requires_no_gpu_device
+from base import encoder_dtype_compiled, fetched, gpu_vendors_compiled, numpy_available, requires_no_gpu_device
 
 import uform
 
@@ -89,6 +91,67 @@ def test_gpu_devices_list_the_drivable_ones():
     assert isinstance(devices, tuple)
     assert all(isinstance(device.vendor, uform.GPUVendor) and device.memory_bytes > 0 for device in devices)
     assert {device.vendor for device in devices} <= gpu_vendors_compiled
+
+
+def test_placements_take_the_vendors_device_names():
+    """`devices` reads `cuda:N` beside positions, and refuses a malformed name and a device it cannot drive."""
+    with pytest.raises(uform.InvalidArgumentError):
+        uform.Executor.for_vram(["cuda"])
+    with pytest.raises(uform.DeviceError):
+        uform.Executor.for_vram([0, "cuda:4096"])
+    with pytest.raises(TypeError):
+        uform.Executor.for_vram("cuda:0")
+    with pytest.raises(uform.InvalidArgumentError):
+        uform.device_from_name("cuda")
+    with pytest.raises(uform.DeviceError):
+        uform.device_from_name("cuda:4096")
+    with pytest.raises(TypeError):
+        uform.device_from_name(0)
+
+
+REFUSED_PLACEMENTS = """
+import ctypes, sys, uform
+for devices, options in (
+    (["cuda:63"], {}),
+    ([0, 63], {}),
+    ([0], {"gpu_class_ceiling": uform.GPUClass.AMD_CDNA3}),
+    ([0], {"memory_domains": [4096]}),
+):
+    try:
+        uform.Executor.for_vram(devices, **options)
+    except uform.Error:
+        continue
+    raise SystemExit(f"{devices} with {options} was not refused")
+flags, is_open = ctypes.c_uint(), ctypes.c_int()
+driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+read = driver.cuDevicePrimaryCtxGetState(0, ctypes.byref(flags), ctypes.byref(is_open))
+raise SystemExit(f"read {read}, open {is_open.value}" if read or is_open.value else 0)
+"""
+"""Run in a process of its own, as a GPU this one opened stays open."""
+
+
+@pytest.mark.skipif(
+    not any(device.vendor == uform.GPUVendor.NVIDIA for device in uform.gpu_devices()), reason="needs an NVIDIA GPU"
+)
+def test_a_refused_placement_opens_no_gpu():
+    """A device or NUMA node out of reach or another vendor's ceiling is refused before the first GPU opens."""
+    subprocess.run([sys.executable, "-c", REFUSED_PLACEMENTS], check=True, timeout=60)
+
+
+@pytest.mark.skipif(not uform.gpu_devices() or not numpy_available, reason="needs a drivable GPU and NumPy")
+def test_a_named_device_loads_as_its_position_does(checkpoint: Path, residency: uform.Residency):
+    """An executor and a model placed on `cuda:N` compute what the same device's position computes."""
+    runtimes = {uform.GPUVendor.NVIDIA: "cuda", uform.GPUVendor.AMD: "rocm", uform.GPUVendor.APPLE: "metal"}
+    device = uform.gpu_devices()[0]
+    name = f"{runtimes[device.vendor]}:{device.vendor_ordinal}"
+    assert uform.device_from_name(name) == 0
+    outputs = []
+    for named in (0, name):
+        with uform.Executor.for_vram([named]) as gpu:
+            model = uform.Model.load_vram(checkpoint, devices=[named], executor=gpu)
+            arena = uform.Arena(gpu, residency=residency)
+            outputs.append(fetched(model.on(gpu).text_encode(["a cat"], arena).embeddings).tobytes())
+    assert outputs[0] == outputs[1]
 
 
 def test_outputs_is_a_flag_set():
@@ -197,7 +260,7 @@ def test_executor_drains_and_closes(model: uform.Model):
     with pytest.raises(uform.UninitializedError):
         model.on(executor).describe()
     with pytest.raises(uform.UninitializedError):
-        uform.Arena(executor)
+        uform.Arena(executor, residency=uform.Residency.RAM)
 
 
 def test_executor_is_built_through_its_residency():

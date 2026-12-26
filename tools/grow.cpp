@@ -521,7 +521,10 @@ int main(int argc, char** argv) {
                                                   .vram = {&device, 1}};
     uform_executor_for_vram(&executor_arguments);
     if (outcome.status == uform_status_success_k) {
-        uform_arena_init_t arena_arguments {.arena = &session.arena, .executor = session.executor, .outcome = &outcome};
+        uform_arena_init_t arena_arguments {.arena = &session.arena,
+                                            .executor = session.executor,
+                                            .residency = uform_residency_vram_k,
+                                            .outcome = &outcome};
         uform_arena_init(&arena_arguments);
     }
     if (outcome.status != uform_status_success_k)

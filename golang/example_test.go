@@ -21,12 +21,12 @@ func Example() {
 		log.Fatal(err)
 	}
 	defer executor.Close()
-	textsArena, err := uform.NewArena(executor) // a call rewinds its arena, so two outputs need two
+	textsArena, err := uform.NewArena(executor, uform.ResidencyRam) // a call rewinds its arena, so two outputs need two
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer textsArena.Close()
-	imagesArena, err := uform.NewArena(executor)
+	imagesArena, err := uform.NewArena(executor, uform.ResidencyRam)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -11,6 +11,7 @@
 #ifndef UNUM_UFORM_GO_SHIM_H
 #define UNUM_UFORM_GO_SHIM_H
 
+#include "uform/arrow_abi.h"
 #include "uform/uform.h"
 
 #ifdef __cplusplus

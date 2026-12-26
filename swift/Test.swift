@@ -145,8 +145,6 @@ struct VocabularyTests {
             #expect(LateInteractionSide(name: side.description) == side)
         }
         #expect(LateInteractionSide.queryAndDocument.description == "query-and-document")
-        #expect(HostAccess.refused.description == "refused")
-        #expect(HostAccess.readable.description == "readable")
         #expect(CPUClass.intelHaswell.description == "intel-haswell")
         #expect(CPUClass(name: "wasm64-extended") == .wasm64Extended)
         #expect(CPUClass(name: "pentium") == nil)
@@ -158,6 +156,8 @@ struct VocabularyTests {
     /// rather than failing.
     @Test func gpuDevicesListWhatTheProcessDrives() throws {
         #expect(try gpuDevices().allSatisfy { $0.vendor != .unknown && $0.gpuClass != nil })
+        #expect(failureStatus(of: try device(named: "cuda")) == .invalidArgument)
+        #expect(failureStatus(of: try device(named: "cuda:4096")) == .device)
     }
 
     @Test(.enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
@@ -185,13 +185,33 @@ struct ExecutorTests {
     @Test func factoriesMirrorTheirConstructors() throws {
         let executor = try Executor.forRam(memoryDomains: [], threads: 2)
         try executor.drain(mood: .spinning)
-        let host = try Arena(on: executor).placement
-        #expect(host.residency == .ram && host.device == nil && host.vendorOrdinal == nil)
-        #expect(host.vendor == .unknown && host.hostAccess == .readable)
-        #expect(try Arena().placement == host)
+        let arena = try Arena(on: executor, residency: .ram)
+        #expect(try arena.residency == .ram && Arena().residency == .ram)
+        #expect(failureStatus(of: try Arena(on: executor, residency: .vram)) == .device)
         #expect(failureStatus(of: try Executor.forVram(devices: [0])) == .device)
         // The streams cross behind a pointer that has no count, so the binding counts them.
         #expect(failureStatus(of: try Executor.forVram(devices: [0, 1], streams: [nil])) == .shapeMismatch)
+    }
+
+    /// A GPU's rows match the host's in an arena in RAM, and stay on the GPU in one in VRAM, which
+    /// this test never reads.
+    @Test(.enabled(if: try !gpuDevices().isEmpty, "needs a GPU"))
+    func aGPUWritesWhereItsArenaIs() throws {
+        let gpu = try Executor.forVram(devices: [0])
+        let path = try checkpoint()
+        let texts = ["a caption", "another, longer caption"]
+        let expected = try #require(try Model.loadRam(path: path).textEncode(texts, arena: Arena()).embeddings)
+        let onGPU = try Model.loadVram(path: path, executor: gpu).on(gpu)
+        for residency in [Residency.ram, .vram] {
+            let arena = try Arena(on: gpu, residency: residency)
+            let rows = try #require(try onGPU.textEncode(texts, arena: arena).embeddings)
+            #expect(arena.residency == residency && rows.count == texts.count)
+            guard residency == .ram else { continue }
+            for (landed, row) in zip(rows, expected) {
+                let difference = zip(landed, row).reduce(Float(0)) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) }
+                #expect((difference / row.reduce(0) { $0 + $1 * $1 }).squareRoot() <= 0.05)
+            }
+        }
     }
 }
 
@@ -471,8 +491,9 @@ struct DeferredTests {
         let executor = try Executor.forRam()
         let texts = ["one", "two words"]
         let here = values(try model.textEncode(texts, arena: try Arena()).embeddings)
-        let blocking = values(try model.on(executor).textEncode(texts, arena: try Arena(on: executor)).embeddings)
-        let call = try model.deferred(executor).textEncode(texts, arena: try Arena(on: executor))
+        let arena = try Arena(on: executor, residency: .ram)
+        let blocking = values(try model.on(executor).textEncode(texts, arena: arena).embeddings)
+        let call = try model.deferred(executor).textEncode(texts, arena: arena)
         let deferred = values(try call.wait().embeddings)
         #expect(call.status == .success)
         #expect(here == blocking && blocking == deferred)
@@ -495,7 +516,8 @@ struct DeferredTests {
             }
             return .continue
         })
-        let call = try model.deferred(executor).textEncode(["a", "b"], arena: try Arena(on: executor), config: config)
+        let arena = try Arena(on: executor, residency: .ram)
+        let call = try model.deferred(executor).textEncode(["a", "b"], arena: arena, config: config)
         #expect(try call.wait().embeddings?.count == 2)
         #expect(!refusals.statuses.isEmpty && refusals.statuses.allSatisfy { $0 == .contended })
         _ = try model.on(executor).describe()
@@ -506,8 +528,9 @@ struct DeferredTests {
     @Test func drainingFinishesTheCopiedCalls() throws {
         let model = try model()
         let executor = try Executor.forRam()
+        let arena = try Arena(on: executor, residency: .ram)
         var texts = ["copied"]
-        let call = try model.deferred(executor).textEncode(texts, outputs: .states, arena: try Arena(on: executor))
+        let call = try model.deferred(executor).textEncode(texts, outputs: .states, arena: arena)
         texts = []
         try executor.drain()
         #expect(call.status == .success)
@@ -523,7 +546,7 @@ struct DeferredTests {
             [Array(repeating: 0.25, count: 512)],
             sampleRate: 8000,
             outputs: [.embeddings, .states],
-            arena: try Arena(on: executor)
+            arena: try Arena(on: executor, residency: .ram)
         )
         let encoded = try await call.value
         #expect(try #require(encoded.states)[0].count > 0 && encoded.embeddings?.count == 1)
@@ -533,11 +556,12 @@ struct DeferredTests {
     @Test func failuresArriveOnceFinal() throws {
         let model = try model()
         let executor = try Executor.forRam()
-        let call = try model.deferred(executor).textEncode(["a"], outputs: [], arena: try Arena(on: executor))
+        let arena = try Arena(on: executor, residency: .ram)
+        let call = try model.deferred(executor).textEncode(["a"], outputs: [], arena: arena)
         #expect(failureStatus(of: try call.wait()) == .invalidArgument)
         #expect(call.status == .invalidArgument)
         let stopped = EncodeConfig(progress: { _, _ in .cancel })
-        let cancelled = try model.deferred(executor).textEncode(["a"], arena: try Arena(on: executor), config: stopped)
+        let cancelled = try model.deferred(executor).textEncode(["a"], arena: arena, config: stopped)
         #expect(failureStatus(of: try cancelled.wait()) == .cancelled)
     }
 
@@ -545,7 +569,7 @@ struct DeferredTests {
     @Test func aFinalDeferredCallGivesBackItsArena() throws {
         let model = try model()
         let executor = try Executor.forRam()
-        let arena = try Arena(on: executor)
+        let arena = try Arena(on: executor, residency: .ram)
         let call = try model.deferred(executor).textEncode(["held"], arena: arena)
         let held = try call.wait()
         #expect(held.embeddings?.count == 1)
@@ -615,8 +639,8 @@ struct QuickstartTests {
         try Data(png()).write(to: photoPath)
 
         let executor = try Executor.forRam()
-        let textsArena = try Arena(on: executor)
-        let imagesArena = try Arena(on: executor)
+        let textsArena = try Arena(on: executor, residency: .ram)
+        let imagesArena = try Arena(on: executor, residency: .ram)
         let model = try Model.loadRam(path: try checkpoint())
 
         let captions = ["a cat on a mat", "a sunrise over the bay"]

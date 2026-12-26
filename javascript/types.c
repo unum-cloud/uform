@@ -47,6 +47,16 @@ static bool uform_js_mood_from_value(napi_env env, napi_value value, uform_mood_
     return uform_js_throw(env, status, "The 'mood' argument names no mood");
 }
 
+static bool uform_js_residency_from_value(napi_env env, napi_value value, uform_residency_t* result) {
+    char name[uform_js_name_capacity_k];
+    *result = uform_residency_unknown_k;
+    if (uform_js_value_absent(env, value)) return true;
+    if (!uform_js_name_from_value(env, value, "residency", name)) return false;
+    if (strcmp(name, "ram") == 0) return *result = uform_residency_ram_k, true;
+    if (strcmp(name, "vram") == 0) return *result = uform_residency_vram_k, true;
+    return uform_js_throw(env, uform_status_invalid_argument_k, "The 'residency' argument names no residency");
+}
+
 bool uform_js_cpu_class_from_value(napi_env env, napi_value value, uform_cpu_class_t* result) {
     char name[uform_js_name_capacity_k];
     *result = uform_cpu_class_unknown_k;
@@ -759,7 +769,7 @@ static uform_js_executor_t* uform_js_executor_live(napi_env env, napi_value valu
                                                       "must be an Executor")
                                                 : NULL;
     if (executor && !executor->handle) { // a freed executor would read as NULL, silently running on this thread
-        uform_js_throw(env, uform_status_invalid_argument_k, "The Executor was already freed");
+        uform_js_throw(env, uform_status_uninitialized_k, "The Executor was already freed");
         return NULL;
     }
     return executor;
@@ -824,25 +834,16 @@ static void uform_js_arena_finalize(napi_env env, void* data, void* hint) {
     free(arena);
 }
 
-/** Where the outputs of @p arena live, as the library reports it; residency
- *  @c uform_residency_unknown_k with an exception pending when it refuses. */
-static uform_arena_description_t uform_js_arena_described(napi_env env, uform_js_arena_t const* arena) {
-    uform_arena_description_t const refused = {uform_residency_unknown_k, -1, uform_gpu_vendor_unknown_k, -1,
-                                               uform_host_access_refused_k};
-    uform_outcome_t outcome = {uform_status_success_k, NULL};
-    uform_arena_description_t description = refused;
-    uform_arena_describe_t describe = {.arena = arena->handle, .outcome = &outcome, .description = &description};
-    uform_arena_describe(&describe);
-    return uform_js_succeeded(env, &outcome) ? description : refused;
-}
-
-/** @c Arena(executor) - empty memory where @p executor computes; host pages for the calling
- *  thread when absent. */
+/** <tt>Arena(executor, residency)</tt> - empty memory in the residency named, which the library requires
+ *  with an executor; host pages for the calling thread when both are absent. */
 static napi_value uform_js_arena_construct(napi_env env, napi_callback_info info) {
-    napi_value self = NULL, argument = NULL;
-    if (!uform_js_arguments(env, info, 1, &argument, &self)) return NULL;
+    napi_value self = NULL, arguments[2] = {NULL, NULL};
+    if (!uform_js_arguments(env, info, 2, arguments, &self)) return NULL;
     uform_js_executor_t* executor = NULL;
-    if (!uform_js_value_absent(env, argument) && !(executor = uform_js_executor_live(env, argument))) return NULL;
+    uform_residency_t requested = uform_residency_unknown_k;
+    if ((!uform_js_value_absent(env, arguments[0]) && !(executor = uform_js_executor_live(env, arguments[0]))) ||
+        !uform_js_residency_from_value(env, arguments[1], &requested))
+        return NULL;
     uform_js_arena_t* const arena = (uform_js_arena_t*)calloc(1, sizeof(uform_js_arena_t));
     if (!arena) {
         uform_js_throw(env, uform_status_out_of_memory_k, "Could not allocate the Arena");
@@ -852,20 +853,15 @@ static napi_value uform_js_arena_construct(napi_env env, napi_callback_info info
     uform_outcome_t outcome = {uform_status_success_k, NULL};
     uform_arena_init_t init = {.arena = &arena->handle,
                                .executor = executor ? executor->handle : NULL,
+                               .residency = requested,
                                .outcome = &outcome};
     uform_arena_init(&init);
     if (!uform_js_succeeded(env, &outcome)) {
         free(arena);
         return NULL;
     }
-    uform_residency_t const residency = uform_js_arena_described(env, arena).residency;
-    if (residency == uform_residency_unknown_k) {
-        uform_arena_free(arena->handle);
-        free(arena);
-        return NULL;
-    }
     if (executor) { // the executor must outlive the arena, so the arena holds it
-        if (napi_create_reference(env, argument, 1, &arena->executor_reference) != napi_ok) {
+        if (napi_create_reference(env, arguments[0], 1, &arena->executor_reference) != napi_ok) {
             uform_arena_free(arena->handle);
             free(arena);
             uform_js_throw(env, uform_status_internal_k, "Could not hold the Executor");
@@ -888,8 +884,13 @@ static napi_value uform_js_arena_construct(napi_env env, napi_callback_info info
 static napi_value uform_js_arena_close(napi_env env, napi_callback_info info) {
     uform_js_arena_t* const arena = (uform_js_arena_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!arena) return NULL;
-    uform_arena_close(arena->handle);
+    uform_status_t const status = uform_arena_close(arena->handle);
     uform_js_arena_detach(env, arena);
+    arena->holder = NULL;
+    if (status != uform_status_success_k) {
+        uform_js_throw(env, status, "The driver refused to free the Arena's memory");
+        return NULL;
+    }
     return uform_js_undefined(env);
 }
 
@@ -913,7 +914,7 @@ bool uform_js_arena_from_value(napi_env env, napi_value value, uform_js_call_t* 
     uform_js_arena_t* const arena = (uform_js_arena_t*)uform_js_unwrap_instance(env, value, addon->arena_class, "arena",
                                                                                 "must be an Arena");
     if (!arena) return false;
-    if (!arena->handle) return uform_js_throw(env, uform_status_invalid_argument_k, "The Arena was already freed");
+    if (!arena->handle) return uform_js_throw(env, uform_status_uninitialized_k, "The Arena was already freed");
     // A GPU arena serves only its own executor's calls and host pages none on a GPU; C leaves any
     // other pairing undefined
     if (arena->vram_executor != call->vram_executor)
@@ -943,9 +944,10 @@ napi_value uform_js_arena_view(napi_env env, napi_value arena_value, napi_typeda
         uform_js_throw(env, uform_status_internal_k, "The Arena is not attached");
         return NULL;
     }
-    uform_arena_description_t const description = uform_js_arena_described(env, arena);
-    if (description.residency == uform_residency_unknown_k) return NULL;
-    if (description.host_access != uform_host_access_readable_k) {
+    int32_t device_type = ARROW_DEVICE_CPU;
+    int64_t device_id = -1;
+    uform_arena_export_device(arena->handle, &device_type, &device_id);
+    if (device_type == ARROW_DEVICE_CUDA || device_type == ARROW_DEVICE_ROCM) {
         uform_js_throw(env, uform_status_device_k, "the outputs are memory the host may not read");
         return NULL;
     }
@@ -1006,34 +1008,20 @@ napi_value uform_js_offsets_view(napi_env env, napi_value arena, size_t const* o
     return uform_js_arena_view(env, arena, uform_js_size_array_k, offsets, (count + 1) * sizeof(size_t), count + 1);
 }
 
-/** A device number, or @c null for the -1 of host pages. */
-static napi_value uform_js_ordinal(napi_env env, int32_t ordinal) {
-    napi_value value = NULL;
-    if (ordinal < 0) napi_get_null(env, &value);
-    else value = uform_js_number(env, (size_t)ordinal);
-    return value;
-}
-
-/** @c describe() → where the outputs live, as the executor that made the arena decided, and
- *  whether host code may read them. */
-static napi_value uform_js_arena_describe(napi_env env, napi_callback_info info) {
+/** @c residency - the name of the residency the arena was made with. */
+static napi_value uform_js_arena_residency(napi_env env, napi_callback_info info) {
     uform_js_arena_t const* const arena = (uform_js_arena_t const*)uform_js_self(env, info, 0, NULL, NULL);
     if (!arena) return NULL;
-    uform_arena_description_t const description = uform_js_arena_described(env, arena);
-    if (description.residency == uform_residency_unknown_k) return NULL;
-    static char const* const names[] = {"residency", "device", "vendor", "vendorOrdinal", "hostAccess"};
-    napi_value const values[] = {
-        uform_js_static_string(env, description.residency == uform_residency_vram_k ? "vram" : "ram"),
-        uform_js_ordinal(env, description.device),
-        uform_js_static_string(env, uform_gpu_vendor_name(description.vendor)),
-        uform_js_ordinal(env, description.vendor_ordinal),
-        uform_js_static_string(env, uform_host_access_name(description.host_access))};
-    return uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
+    if (!arena->handle) {
+        uform_js_throw(env, uform_status_uninitialized_k, "The Arena was already freed");
+        return NULL;
+    }
+    return uform_js_static_string(env, uform_residency_name(uform_arena_residency(arena->handle)));
 }
 
 napi_value uform_js_arena_define(napi_env env) {
     static napi_property_descriptor const properties[] = {
-        {"describe", NULL, uform_js_arena_describe, NULL, NULL, NULL, napi_default_method, NULL},
+        {"residency", NULL, NULL, uform_js_arena_residency, NULL, NULL, napi_default, NULL},
         {"close", NULL, uform_js_arena_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_arena_release, NULL, NULL, NULL, napi_default_method, NULL},
     };
@@ -1103,7 +1091,7 @@ static napi_value uform_js_call_finish(napi_env env, uform_js_call_t* call, napi
     if (!uform_js_succeeded(env, &call->outcome)) return NULL;
     if (call->arena && call->arena->holder != call) {
         uform_js_throw(env, uform_status_invalid_argument_k,
-                       "The arena was rewound or freed since this call wrote into it");
+                       "The arena was rewound, closed or freed since this call wrote into it");
         return NULL;
     }
     return call->finish(env, call, arena);
@@ -1277,6 +1265,20 @@ napi_value uform_js_gpu_devices(napi_env env, napi_callback_info info) {
     }
     free(devices);
     return listed ? listing : NULL;
+}
+
+/** @c deviceFromName(name) → the position in the listing of the GPU its vendor's runtime calls
+ *  @c name , like @c "cuda:0" . */
+napi_value uform_js_device_from_name(napi_env env, napi_callback_info info) {
+    napi_value value = NULL;
+    char name[uform_js_name_capacity_k];
+    if (!uform_js_arguments(env, info, 1, &value, NULL) || !uform_js_name_from_value(env, value, "name", name))
+        return NULL;
+    int32_t position = -1;
+    uform_status_t const status = uform_device_from_name(uform_js_name_view(name), &position);
+    if (status == uform_status_success_k) return uform_js_number(env, (size_t)position);
+    uform_js_throw(env, status, "The name spells no GPU this process drives");
+    return NULL;
 }
 
 #pragma endregion Deferred Calls and Library Probes

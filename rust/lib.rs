@@ -6,7 +6,7 @@
 //! use uform::*;
 //!
 //! let executor = Executor::for_ram(&[], None, 0, 0)?;
-//! let mut arena = Arena::new_in(&executor)?;
+//! let mut arena = Arena::new_in(&executor, Residency::Ram)?;
 //! let model = Model::load_ram("model.safetensors")?;
 //! let texts = ["a photo of a cat", "a dog on the beach"];
 //! let encoded = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
@@ -50,7 +50,7 @@ pub use train::{
     TrainerStepConfig, TrainerStepStats, VideoShape,
 };
 pub use types::{
-    Arena, ArenaDescription, Blocking, CPUClass, Deferred, Deferring, Element, Error, Executor, GPUClass, GPUDevice,
-    GPUVendor, HostAccess, Mood, On, Progress, Residency, Result, Rows, RowsTape, Scalar, Status, Tape,
-    capabilities_available, capabilities_compiled, encoder_dtypes_compiled, gpu_devices, training_compiled, version,
+    Arena, Blocking, CPUClass, Deferred, Deferring, Element, Error, Executor, GPUClass, GPUDevice, GPUVendor, Mood, On,
+    Progress, Residency, Result, Rows, RowsTape, Scalar, Status, Tape, capabilities_available, capabilities_compiled,
+    device_from_name, encoder_dtypes_compiled, gpu_devices, training_compiled, version,
 };

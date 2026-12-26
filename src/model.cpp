@@ -20,13 +20,16 @@ namespace ue = unum::uform::encoder;
 void uform_model_handle_t::release() noexcept {
     std::visit(
         [&]<vendored_residency_t residency_>(encoder_verbs<residency_> const* verbs) noexcept {
-            for (uf::vram_replica_t& replica : towers) {
-                // Its weights free on the device they were packed on
-                if constexpr (residency_ != vendored_residency_t::ram_k && gpu_vendor_compiled(vendor_of(residency_))) {
-                    std::span<util::gpu_device_t const> const listed = gpu_devices();
+            if constexpr (residency_ == vendored_residency_t::ram_k || !gpu_vendor_compiled(vendor_of(residency_)))
+                for (uf::vram_replica_t& replica : towers) verbs->destroy(replica.tower);
+            else {
+                [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), executor_of<residency_> {});
+                std::span<util::gpu_device_t const> const listed = gpu_devices();
+                for (uf::vram_replica_t& replica : towers) {
+                    // Its weights free on the device they were packed on
                     entries_kit_of<residency_>::bind(listed[static_cast<std::size_t>(replica.ordinal)].vendor_ordinal);
+                    verbs->destroy(replica.tower);
                 }
-                verbs->destroy(replica.tower);
             }
         },
         tables);
@@ -194,6 +197,7 @@ static bool load_replicas(uform_model_handle_t& model, util::checkpoint_to_load_
     auto [claim, claim_status] = gpus.claim();
     if (claim_status.failed())
         return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor");
+    [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), gpus);
     auto [verbs, status] = pick_gpu_variant<residency_>(ladder_type_ {}, model.quantization, gpu_class_ceiling,
                                                         numkong_capabilities_of(gpu_class));
     if (!status) return propagate_error(status.status_, outcome);

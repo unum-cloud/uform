@@ -36,8 +36,7 @@ import type {
   Offsets,
   ProgressCallback,
 } from "./library.js";
-import { Status, backend, bind, fail } from "./types.js";
-import type { ArenaDescription } from "./types.js";
+import { Residency, Status, backend, bind, fail } from "./types.js";
 
 /** The Emscripten module surface this backend calls: the heap, the runtime helpers, and the
  *  exported C verbs. */
@@ -49,7 +48,7 @@ export interface WasmModule {
   _malloc(bytes: number): number;
   _free(pointer: number): void;
   _uform_arena_init(arguments_: number): void;
-  _uform_arena_close(arena: number): void;
+  _uform_arena_close(arena: number): number;
   _uform_arena_free(arena: number): void;
   _uform_status_name(status: number): number;
   _uform_scalar_name(scalar: number): number;
@@ -58,6 +57,7 @@ export interface WasmModule {
   _uform_negatives_name(negatives: number): number;
   _uform_cpu_class_name(cpuClass: number): number;
   _uform_gpu_class_name(gpuClass: number): number;
+  _uform_device_from_name(name: number, device: number): number;
   _uform_version_name(): number;
   _uform_capabilities_compiled(): number;
   _uform_training_compiled(): number;
@@ -117,7 +117,12 @@ const progressLayout = struct([["callback", "pointer"], ["state", "pointer"], ["
 const rowsLayout = struct([["data", "pointer"], ["stride", "size"], ["columns", "size"], ["scalar", "enum"]]);
 const rowsTapeLayout = struct([["rows", rowsLayout], ["offsets", "pointer"]]);
 const encodeStatsLayout = struct([["truncated", "size"], ["tokens", "size"]]);
-const arenaInitLayout = struct([["arena", "pointer"], ["executor", "pointer"], ["outcome", "pointer"]]);
+const arenaInitLayout = struct([
+  ["arena", "pointer"],
+  ["executor", "pointer"],
+  ["residency", "enum"],
+  ["outcome", "pointer"],
+]);
 const loadRamBufferLayout = struct([
   ["model", "pointer"],
   ["executor", "pointer"],
@@ -306,15 +311,21 @@ function wasmBackend(module: WasmModule): Compiled {
     handle = 0;
     readonly #views: WeakRef<ArrayBuffer>[] = [];
 
-    constructor(executor?: CompiledExecutor) {
+    constructor(executor?: CompiledExecutor, residency?: Residency) {
       if (executor !== undefined && !(executor instanceof WasmExecutor))
         throw fail(Status.InvalidArgument, "The 'executor' argument must be an Executor of this backend.");
+      // In the order `uform_residency_t` numbers them, whose zero names none. The library is never
+      // told of the executor, so an arena on one that names none is refused here
+      const requested = [undefined, Residency.Ram, Residency.Vram].indexOf(residency);
+      if (requested < 0 || (executor && !requested))
+        throw fail(Status.InvalidArgument, "The 'residency' argument names no residency");
       const frame = new Frame(module);
       try {
         const slot = frame.zeroed(4);
         const outcome = frame.zeroed(outcomeLayout.size);
         const init = frame.zeroed(arenaInitLayout.size);
         frame.store(init + arenaInitLayout.at.arena, slot);
+        frame.store(init + arenaInitLayout.at.residency, requested);
         frame.store(init + arenaInitLayout.at.outcome, outcome);
         module._uform_arena_init(init);
         check(frame, outcome);
@@ -324,9 +335,11 @@ function wasmBackend(module: WasmModule): Compiled {
       }
     }
 
-    /** Host pages on the module's heap, whose outputs reach JavaScript as copies. */
-    describe(): ArenaDescription {
-      return { residency: "ram", device: null, vendor: "unknown", vendorOrdinal: null, hostAccess: "readable" };
+    /** The one residency this build has: the module's heap, whose outputs reach JavaScript as
+     *  copies. */
+    get residency(): Residency {
+      if (!this.handle) throw fail(Status.Uninitialized, "The Arena was already freed");
+      return Residency.Ram;
     }
 
     /** Detaches every copy handed out since the last rewind, as a call rewinding the
@@ -351,7 +364,9 @@ function wasmBackend(module: WasmModule): Compiled {
     close(): void {
       if (!this.handle) return;
       this.rewind();
-      module._uform_arena_close(this.handle);
+      const status = module._uform_arena_close(this.handle);
+      if (status)
+        throw fail(text(module._uform_status_name(status)) as Status, "The driver refused to free the Arena's memory");
     }
 
     free(): void {
@@ -400,8 +415,9 @@ function wasmBackend(module: WasmModule): Compiled {
 
   /** Refuses anything but a live arena of this backend. */
   function liveArena(arena: CompiledArena): WasmArena {
-    if (!(arena instanceof WasmArena) || !arena.handle)
-      throw fail(Status.InvalidArgument, "The 'arena' argument must be a live Arena of this backend.");
+    if (!(arena instanceof WasmArena))
+      throw fail(Status.InvalidArgument, "The 'arena' argument must be an Arena of this backend.");
+    if (!arena.handle) throw fail(Status.Uninitialized, "The Arena was already freed");
     return arena;
   }
 
@@ -735,6 +751,23 @@ function wasmBackend(module: WasmModule): Compiled {
     }
   }
 
+  /** Refuses every name, as this backend drives no GPU: a malformed one first. */
+  function deviceFromName(name: string): number {
+    const frame = new Frame(module);
+    try {
+      const spelled = new TextEncoder().encode(name);
+      const view = frame.zeroed(bytesViewLayout.size);
+      frame.store(view + bytesViewLayout.at.data, frame.copy(spelled));
+      frame.store(view + bytesViewLayout.at.length, spelled.byteLength);
+      const device = frame.zeroed(4);
+      const status = module._uform_device_from_name(view, device);
+      if (status === 0) return frame.load(device);
+      throw fail(text(module._uform_status_name(status)) as Status, "The name spells no GPU this process drives");
+    } finally {
+      frame.free();
+    }
+  }
+
   const unsupported = () => {
     throw fail(Status.Unsupported, "Training needs GPUs, which the WebAssembly build never reaches.");
   };
@@ -755,6 +788,7 @@ function wasmBackend(module: WasmModule): Compiled {
     encoderDTypesCompiled: () => Number(module._uform_encoder_dtypes_compiled()),
     capabilitiesAvailable: () => text(module._uform_capabilities_available()),
     gpuDevices: () => [],
+    deviceFromName,
   };
 }
 
@@ -785,17 +819,17 @@ export {
   Negatives,
   Objective,
   PairLossForm,
+  Residency,
   Scalar,
   Status,
+  deviceFromName,
   gpuDevices,
 } from "./types.js";
 export type {
   ExecutorForRamConfig,
-  ArenaDescription,
   ExecutorForVramConfig,
   GpuDevice,
   GpuVendor,
-  HostAccess,
   MultimemTier,
   UFormError,
 } from "./types.js";

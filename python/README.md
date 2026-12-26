@@ -190,7 +190,9 @@ The rules every binding shares, such as contention and when the library reads in
 ## Executors
 
 `uform.Executor.for_ram(threads=0, *, scratch_limit=0, memory_domains=None, cpu_class_ceiling=None)` creates an executor of host threads, and `uform.Executor.for_vram(devices=None, *, threads=0, scratch_limit=0, gpu_class_ceiling=None)` opens one stream per device, beside `threads` host decoder threads, the caller included, where zero takes the default for their placement.
-A device is named by its position in `uform.gpu_devices()`, which lists every GPU the process can drive as a `uform.GPUDevice`, NVIDIA devices first, then AMD, then Apple.
+A device is named by its position in `uform.gpu_devices()`, which lists every GPU the process can drive as a `uform.GPUDevice`, NVIDIA devices first, then AMD, then Apple, or by its vendor's own number, as `cuda:0`, `rocm:0` or `metal:0`, so PyTorch's `torch.device("cuda:1")` is `devices=["cuda:1"]` here.
+That listing opens every GPU in it, while naming one opens that one alone, and `uform.device_from_name("cuda:1")` answers its position.
+Loads and executors take either form, mixed freely.
 A `uform.CPUClass` or `uform.GPUClass` ceiling dispatches as the best class under it the hardware runs, and `None` sets no ceiling.
 A contended call raises `ContendedError` once waited for.
 A deferred call on the executor's own threads finishes while Python only awaits it, and its progress callbacks run on those threads, holding the GIL while they do.
@@ -201,18 +203,20 @@ What an executor owns, and why it runs one call at a time, is in the [C guide](.
 ## Arenas
 
 Every output whose length only the call knows, the embeddings, the states and their offsets, lands in a `uform.Arena`, and the verb answers views over it without copying.
-A call given no arena makes a fresh one on its executor, which its result owns, so results of separate calls never collide.
-Passing one reuses it: `uform.Arena(executor)` places it where that executor computes, decided once, and `uform.Arena()` makes host pages for the calling thread.
+A call given no arena makes a fresh one in host memory, on a GPU executor too, which its result owns and frees, so results of separate calls never collide.
+Passing one reuses it: `uform.Arena()` makes host pages for the calling thread, and an executor's arena must name its `residency`, or raises `InvalidArgumentError`.
+`uform.Arena(executor, residency=uform.Residency.RAM)` makes host pages near a RAM executor, and page-locked ones on a VRAM executor, whose calls copy their outputs into them before they are final, so `np.asarray` and `torch.from_dlpack` read them in place, as DLPack names them host memory, `kDLCPU`.
+On an Apple GPU that RAM is storage it shares with the host, with no copy.
+`uform.Arena(executor, residency=uform.Residency.VRAM)` keeps a VRAM executor's outputs in device memory: the buffer protocol raises `BufferError` wherever the host may not read the pages, and CUDA device memory also exports `__cuda_array_interface__` for CuPy or Numba.
 A result of an earlier call on an arena raises `ValueError` once read, since each call naming the arena rewinds it.
 A live `memoryview`, NumPy view, DLPack capsule, Arrow array or CUDA Array Interface consumer of a result keeps its arena from rewinding: a call naming it raises `ContendedError`, which is also a `BufferError`.
 A long-lived view, such as `np.from_dlpack` of a result kept across calls, belongs on the arena-less path, where its arena is its own.
-An arena from a VRAM executor holds device memory: the buffer protocol raises `BufferError` wherever the host may not read the pages, and CUDA device and managed memory also export `__cuda_array_interface__` for CuPy or Numba.
 An Apple GPU arena's outputs cross as host memory, through `kDLCPU`, plain Arrow arrays and the buffer protocol, and Metal tensors or Arrow arrays offered as inputs raise `UnsupportedError`, as no Metal exchange is supported yet.
 Every arena and result holds the executor it was made on, so results stay readable after the executor's `with` block ends, and the executor is freed once the last of them is gone.
 The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
 
 ```python
-arena = uform.Arena(executor)
+arena = uform.Arena(executor, residency=uform.Residency.RAM)
 for batch_keys, batch in batches:
     encoded = model.on(executor).text_encode(batch, arena)  # rewinds: the last batch's results are stale
     index.insert(batch_keys, np.array(encoded.embeddings))  # a copy, which outlives the next rewind and holds no view
@@ -264,8 +268,8 @@ The Python binding keeps the rules every UForm binding shares, spelled in its ow
 - __Deferred calls use the language's own idioms.__
   `status` polls through `uform_outcome_status`, `wait` blocks through `uform_outcome_wait`, and `await` re-polls `status` once per turn of the running loop through `loop.call_soon`, so no thread waits.
 - __No life of its own.__
-  The binding starts no threads and keeps no queues or caches; releasing a `Deferred` rides reference counting, which waits for the call first.
-- __Arenas are fresh by default and reused by choice, never shared.__
+  The binding starts no threads, keeps no queues and keeps no arenas; releasing a `Deferred` rides reference counting, which waits for the call first.
+- __Arenas are a call's own by default and reused by choice, never shared.__
   Every output verb answers views into an arena, its own unless the caller passes one; a result is current until the next call on that arena, a live view keeps that call from rewinding it, and the library refuses an arena another call holds.
 - __Nothing costs anything until it is used.__
   Blocking calls take no deferred-table entry, a surface `outputs` leaves out is never computed, and an arena allocates only when a call writes into it.

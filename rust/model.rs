@@ -316,7 +316,7 @@ impl<'config, Bytes: Deref<Target = [u8]>> From<&'config Bytes> for ModelLoadVra
 ///
 /// let model = Model::load_ram("model.safetensors")?;
 /// let executor = Executor::for_ram(&[], None, 0, 0)?;
-/// let mut arena = Arena::new_in(&executor)?;
+/// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
 /// let encoded = model.on(&executor).text_encode(&["a caption"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
 /// if let Some(embeddings) = encoded.embeddings {
 ///     println!("{} rows of {}", embeddings.count(), embeddings.columns());
@@ -364,7 +364,7 @@ impl Model {
     ///
     /// let model = Model::load_ram("model.safetensors")?;
     /// let executor = Executor::for_ram(&[], None, 0, 0)?;
-    /// let mut arena = Arena::new_in(&executor)?;
+    /// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
     /// let texts = vec![String::from("a caption")];
     /// let call = model.deferred(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
     /// # Ok::<(), uform::Error>(())
@@ -378,7 +378,7 @@ impl Model {
     ///
     /// let model = Model::load_ram("model.safetensors")?;
     /// let executor = Executor::for_ram(&[], None, 0, 0)?;
-    /// let mut arena = Arena::new_in(&executor)?;
+    /// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
     /// let texts = vec![String::from("a caption")];
     /// let call = model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
     /// let encoded = call.wait()?;

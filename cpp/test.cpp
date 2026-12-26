@@ -11,7 +11,7 @@
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
-#include <cmath>   // `std::abs`
+#include <cmath>   // `std::abs`, `std::pow`, `std::sqrt`
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uint8_t`, `std::uint32_t`
 #include <cstdlib> // `std::abort`, `std::getenv`, `EXIT_SUCCESS`, `EXIT_FAILURE`
@@ -26,6 +26,7 @@
 
 #include <fmt/format.h> // `fmt::println`
 
+#include "uform/arrow_abi.h" // `ARROW_DEVICE_CUDA` & kin
 #include "uform/uform.hpp"
 
 namespace uf = unum::uform;
@@ -111,6 +112,9 @@ struct fixture_t {
     uf::executor_t executor;
     uf::model_t model;
     uform_model_description_t description {};
+
+    /** The checkpoint a GPU loads too, or null on the stub, which loads arbitrary bytes. */
+    char const* checkpoint = nullptr;
 };
 
 static std::string_view const captions[] = {"a cat on a mat", "a sunrise over the bay", "a dog in the fog"};
@@ -127,12 +131,9 @@ static void test_executors_and_arenas(fixture_t& fixture) {
     expect_true(!fixture.executor.drain(uform_mood_spinning_k).failed());
     expect_true(!fixture.executor.drain().failed());
 
-    auto [arena, arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
+    auto [arena, arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!arena_status.failed() && arena.handle());
-    auto [description, describe_status] = arena.describe();
-    expect_true(!describe_status.failed() && description.residency == uform_residency_ram_k &&
-                description.device == -1 && description.vendor == uform_gpu_vendor_unknown_k &&
-                description.vendor_ordinal == -1 && description.host_access == uform_host_access_readable_k);
+    expect_true(arena.residency() == uform_residency_ram_k);
 
     // A moved arena leaves an empty owner behind, which frees nothing.
     uf::arena_t moved = std::move(arena);
@@ -142,6 +143,11 @@ static void test_executors_and_arenas(fixture_t& fixture) {
     auto [count, devices_status] = uf::gpu_devices(devices);
     expect_true(!devices_status.failed());
     fmt::println("- GPUs: {}", count);
+    expect_true(uf::device_from_name("cuda").status == uf::status_code_t::invalid_argument_k);
+    expect_true(uf::device_from_name("cuda:4096").status == uf::status_code_t::device_k);
+
+    auto [sided, sided_status] = uf::arena_t::make(fixture.executor, uform_residency_vram_k);
+    expect_true(sided_status == uf::status_code_t::device_k && !sided.handle());
 }
 
 static void test_model_lifecycle(fixture_t& fixture) {
@@ -166,6 +172,37 @@ static void test_model_lifecycle(fixture_t& fixture) {
     expect_true(closed_status == uf::status_code_t::uninitialized_k && closed_description.dimensions == 0);
 }
 
+/** Encodes @p texts on a GPU, if there is one: into a RAM arena, whose rows match those the @p host
+ *  tower wrote, and into a VRAM one, whose rows stay on the GPU. */
+static void expect_vram_rows(fixture_t const& fixture, uf::tape_view<char> texts, uf::written_rows_t const& host) {
+    std::int32_t const device = 0;
+    auto [gpu, gpu_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
+    if (gpu_status.failed()) return;
+    auto [model, model_status] = uf::model_t::load_vram(
+        {.executor = gpu.handle(), .path = uf::bytes_view(fixture.checkpoint), .quantization = uform_scalar_bf16_k});
+    expect_true(!model_status.failed());
+    for (uform_residency_t const residency : {uform_residency_ram_k, uform_residency_vram_k}) {
+        auto [arena, arena_status] = uf::arena_t::make(gpu, residency);
+        auto [encoded, status] = model.on(gpu).text_encode(texts, uf::encode_outputs_t::embeddings_k,
+                                                           uform_scalar_f32_k, arena);
+        expect_true(!status.failed() && encoded.embeddings.written == texts.count());
+        std::int32_t device_type = 0;
+        std::int64_t device_id = -1;
+        uform_arena_export_device(arena.handle(), &device_type, &device_id);
+        bool const on_gpu = device_type == ARROW_DEVICE_CUDA || device_type == ARROW_DEVICE_ROCM ||
+                            device_type == ARROW_DEVICE_METAL;
+        expect_true(arena.residency() == residency && on_gpu == (residency == uform_residency_vram_k));
+        if (status.failed() || on_gpu) continue;
+        for (std::size_t item = 0; item != texts.count(); ++item) {
+            std::span<float const> const expected = host.row<float>(item), landed = encoded.embeddings.row<float>(item);
+            double difference = 0, norm = 0;
+            for (std::size_t column = 0; column != expected.size(); ++column)
+                difference += std::pow(landed[column] - expected[column], 2), norm += std::pow(expected[column], 2);
+            expect_true(std::sqrt(difference / norm) <= 0.05);
+        }
+    }
+}
+
 static void test_text_encode(fixture_t& fixture) {
     std::size_t gathered_offsets[4];
     char gathered_elements[64];
@@ -178,7 +215,7 @@ static void test_text_encode(fixture_t& fixture) {
     expect_true(uf::gathered<char>(captions, std::span(gathered_offsets).first(3), gathered_elements).status ==
                 uf::status_code_t::invalid_argument_k);
 
-    auto [arena, arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
+    auto [arena, arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!arena_status.failed());
     uform_text_encode_stats_t stats {};
     counting_handler_t handler;
@@ -198,6 +235,7 @@ static void test_text_encode(fixture_t& fixture) {
     expect_true(encoded.states.written == 3 && offsets.size() == 4 && offsets.back() == stats.tokens);
     expect_true(encoded.states.item(2).written == offsets[3] - offsets[2]);
     expect_true(encoded.token_vectors.written == 0 && encoded.token_vectors.offsets().empty());
+    expect_vram_rows(fixture, texts, encoded.embeddings);
 
     counting_handler_t stopper {.answer = uform_cancel_k};
     auto [cancelled, cancelled_status] = fixture.model.on(fixture.executor)
@@ -207,7 +245,7 @@ static void test_text_encode(fixture_t& fixture) {
 }
 
 static void test_refusals(fixture_t& fixture) {
-    auto [arena, arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
+    auto [arena, arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!arena_status.failed());
     std::string_view const joined = "first documentthe second";
     std::size_t const joined_offsets[] = {0, 14, 24};
@@ -249,20 +287,22 @@ static void test_refusals(fixture_t& fixture) {
     auto [gpu, gpu_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
     auto [second, second_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
     if (gpu_status.failed() || second_status.failed()) return; // a build or machine without a GPU makes none
-    auto [gpu_arena, gpu_arena_status] = uf::arena_t::make({.executor = gpu.handle()});
-    expect_true(!gpu_arena_status.failed());
     auto const foreign = [&](auto const& receiver, uf::arena_t& pairing) {
         auto [encoded, status] = receiver.text_encode({joined, joined_offsets}, uf::encode_outputs_t::embeddings_k,
                                                       uform_scalar_f32_k, pairing);
         return status == uf::status_code_t::device_k && encoded.embeddings.written == 0;
     };
-    expect_true(foreign(fixture.model, gpu_arena));
-    expect_true(foreign(fixture.model.on(second), gpu_arena));
+    for (uform_residency_t const residency : {uform_residency_ram_k, uform_residency_vram_k}) {
+        auto [gpu_arena, gpu_arena_status] = uf::arena_t::make(gpu, residency);
+        expect_true(!gpu_arena_status.failed());
+        expect_true(foreign(fixture.model, gpu_arena));
+        expect_true(foreign(fixture.model.on(second), gpu_arena));
+    }
     expect_true(foreign(fixture.model.on(gpu), arena));
 }
 
 static void test_text_choose(fixture_t& fixture) {
-    auto [arena, arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
+    auto [arena, arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!arena_status.failed());
     std::string_view const states = "keep this candidate?expand which neighbour?";
     std::size_t const state_offsets[] = {0, 20, 43};
@@ -281,7 +321,7 @@ static void test_text_choose(fixture_t& fixture) {
 }
 
 static void test_deferred(fixture_t& fixture) {
-    auto [arena, arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
+    auto [arena, arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!arena_status.failed());
     std::size_t gathered_offsets[4];
     char gathered_elements[64];
@@ -316,8 +356,8 @@ static test_task_t await_encoding(fixture_t& fixture, uf::tape_view<char> texts,
  *  both answered into @p awaited_rows. */
 static test_task_t await_fan_out(fixture_t& fixture, uf::executor_t const& other_executor, uf::tape_view<char> texts,
                                  test_loop_t& loop, std::size_t& awaited_rows) {
-    auto [first_arena, first_arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
-    auto [second_arena, second_arena_status] = uf::arena_t::make({.executor = other_executor.handle()});
+    auto [first_arena, first_arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
+    auto [second_arena, second_arena_status] = uf::arena_t::make(other_executor, uform_residency_ram_k);
     expect_true(!first_arena_status.failed() && !second_arena_status.failed());
     uf::deferred<uf::encoded_t> first = fixture.model.deferred(fixture.executor)
                                             .text_encode(texts, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k,
@@ -343,7 +383,7 @@ static void finish_by_hand(void* state) noexcept {
 
 static void test_awaiter(fixture_t& fixture) {
     test_loop_t loop;
-    auto [arena, arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
+    auto [arena, arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!arena_status.failed());
     std::size_t gathered_offsets[4];
     char gathered_elements[64];
@@ -412,7 +452,7 @@ static void test_training_refusals(fixture_t& fixture) {
          .schedule = {.steps = 10}});
     expect_true(!run_status.failed());
     if (run_status.failed()) return;
-    auto [host_arena, host_arena_status] = uf::arena_t::make({.executor = fixture.executor.handle()});
+    auto [host_arena, host_arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!host_arena_status.failed());
     expect_true(run.on(second).step(modalities, {contents, offsets}).status == uf::status_code_t::invalid_argument_k);
     expect_true(run.step(modalities, {contents, offsets}, {.arena = &host_arena}).status ==
@@ -463,7 +503,7 @@ int main(int argc, char* argv[]) {
         if (failed_checks != 0) return EXIT_FAILURE;
         return refuse_skips ? 3 : EXIT_SUCCESS;
     }
-    fixture.model = std::move(model);
+    fixture.model = std::move(model), fixture.checkpoint = checkpoint;
     auto [description, describe_status] = fixture.model.describe(); // the calling thread
     expect_true(!describe_status.failed());
     fixture.description = description;

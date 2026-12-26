@@ -323,26 +323,15 @@ struct Mood(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
 
 @fieldwise_init
 struct Residency(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """Where an arena's outputs live, as `Arena.describe` reports it, `uform_residency_t`."""
+    """Where an arena's outputs live, as `Arena` takes and reports it, `uform_residency_t`."""
 
     var code: c_int
     """The raw `uform_residency_t` value the ABI exchanges."""
     comptime RAM = Self(1)
-    """Host pages, which the host reads directly."""
+    """Host pages, page-locked for a GPU executor, which the host reads directly. For an Apple GPU they are
+    storage it shares with the host, with no copy."""
     comptime VRAM = Self(2)
-    """One GPU's memory, which the host reads only where `HostAccess` lets it."""
-
-
-@fieldwise_init
-struct HostAccess(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """Whether host code may read an arena's outputs, `uform_host_access_t`."""
-
-    var code: c_int
-    """The raw `uform_host_access_t` value the ABI exchanges."""
-    comptime REFUSED = Self(0)
-    """Device memory the host must not read."""
-    comptime READABLE = Self(1)
-    """Host, pinned and managed memory, and Apple's shared memory, which the host reads directly."""
+    """One GPU's memory, which the host reads only on an Apple GPU."""
 
 
 @fieldwise_init
@@ -446,8 +435,8 @@ struct GPUVendor(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
 
 
 struct GPUDevice(Copyable, Defaultable, Movable):
-    """One GPU as UForm numbers it, `uform_gpu_device_t`: its position in `Library.gpu_devices` is the
-    ordinal every VRAM placement names it by."""
+    """One GPU this process can drive, `uform_gpu_device_t`, which every VRAM placement names by its position
+    in `Library.gpu_devices`."""
 
     var vendor: GPUVendor
     """The vendor whose runtime drives the device."""
@@ -554,6 +543,20 @@ comptime StatusRelease = def(Address) thin abi("C") -> c_int
 comptime ArenaGeneration = def(Address) thin abi("C") -> UInt64
 """`uform_arena_generation`: the calls the engine took on an arena, advanced once by each that names it."""
 
+comptime ArenaResidency = def(Address) thin abi("C") -> c_int
+"""`uform_arena_residency`: the residency an arena was made with."""
+
+comptime ArenaExportDevice = def(Address, Pointer[Int32, MutAnyOrigin], Pointer[Int64, MutAnyOrigin]) thin abi(
+    "C"
+) -> None
+"""`uform_arena_export_device`: Arrow's device type and the vendor's ordinal of an arena's outputs."""
+comptime ARROW_DEVICE_CPU = Int32(1)
+"""Arrow's number for memory the host reads."""
+comptime ARROW_DEVICE_CUDA = Int32(2)
+"""Arrow's number for CUDA device memory."""
+comptime ARROW_DEVICE_ROCM = Int32(10)
+"""Arrow's number for ROCm device memory."""
+
 comptime OutcomeStatus = def(Pointer[Outcome, MutAnyOrigin]) thin abi("C") -> c_int
 """`uform_outcome_wait` and `uform_outcome_status`: an outcome's status, the first once it is final."""
 
@@ -573,8 +576,6 @@ comptime ExecutorDrain = Verb[ExecutorDrainArguments]
 """`uform_executor_drain`."""
 comptime ArenaInit = Verb[ArenaInitArguments]
 """`uform_arena_init`."""
-comptime ArenaDescribe = Verb[ArenaDescribeArguments]
-"""`uform_arena_describe`."""
 
 
 def _slot[
@@ -1016,11 +1017,12 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """The devices a VRAM-resident model, trainer and executor place their bytes in.
 
     Parameters:
-        origin: The caller's ordinal array, kept alive for as long as the options are used.
+        origin: The caller's array of positions, kept alive for as long as the options are used.
     """
 
     var devices: Optional[Pointer[Int32, Self.origin]]
-    """UForm device ordinals, positions in `Library.gpu_devices`; absent places a model on every device of its executor, while an executor takes every listed device of the first vendor with a known class."""
+    """Positions in `Library.gpu_devices`; absent places a model on every device of its
+    executor, while an executor takes every listed device of the first vendor with a known class."""
     var devices_count: Int
     """Entries in `devices`; zero takes what absent does."""
 
@@ -1031,7 +1033,8 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
 
     @staticmethod
     def on[devices_origin: ImmOrigin, //](devices: Span[Int32, devices_origin]) -> VramOptions[devices_origin]:
-        """Names the device ordinals explicitly, pointing at the caller's array, read only during the call."""
+        """Names the devices by their positions in `Library.gpu_devices`, pointing at the caller's array, read
+        only during the call."""
         if len(devices) == 0:
             return VramOptions[devices_origin]()
         return VramOptions[devices_origin](devices.unsafe_ptr(), len(devices))
@@ -1279,45 +1282,12 @@ struct ArenaInitArguments(ImplicitlyCopyable):
 
     var arena: Optional[Pointer[Address, MutUntrackedOrigin]]
     var executor: Address
-    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
-
-
-@fieldwise_init
-struct ArenaDescription(ImplicitlyCopyable):
-    """`uform_arena_description_t`: where an arena's outputs live."""
-
     var residency: Residency
-    """`RAM` for host pages, `VRAM` for one device's memory."""
-    var device: Int32
-    """The device ordinal, as `Executor.for_vram` takes it, or -1 for host pages."""
-    var vendor: GPUVendor
-    """The vendor whose memory it is, as `Library.gpu_devices` reports it; `UNKNOWN` for host pages."""
-    var vendor_ordinal: Int32
-    """The vendor's own device number, which Arrow and DLPack name, or -1 for host pages."""
-    var host_access: HostAccess
-    """Whether host reads of the outputs are allowed."""
-
-    def host(self, detail: StaticString) raises Error:
-        """Refuses memory the host may not read.
-
-        Raises:
-            `Error` with `DEVICE` when `host_access` is `REFUSED`.
-        """
-        if self.host_access != HostAccess.READABLE:
-            raise Error(Status.DEVICE, detail)
-
-
-@fieldwise_init
-struct ArenaDescribeArguments(ImplicitlyCopyable):
-    """`uform_arena_describe_t`, laid out as the ABI declares it."""
-
-    var arena: Address
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
-    var description: Optional[Pointer[ArenaDescription, MutUntrackedOrigin]]
 
 
-def _arena_init(library: Library, executor: Address) raises Error -> Address:
-    """Makes an arena where `executor` computes, or host pages for a null one. Calls `uform_arena_init`."""
+def _arena_init(library: Library, executor: Address, residency: Residency) raises Error -> Address:
+    """Makes an arena in `residency`, or host pages for a null executor. Calls `uform_arena_init`."""
     var created = stack_allocation[1, Address]()
     created[unsafe_offset=0] = NULL_ADDRESS
     var outcome = stack_allocation[1, Outcome]()
@@ -1326,6 +1296,7 @@ def _arena_init(library: Library, executor: Address) raises Error -> Address:
         ArenaInitArguments(
             created.unsafe_origin_cast[MutUntrackedOrigin](),
             executor,
+            residency,
             outcome.unsafe_origin_cast[MutUntrackedOrigin](),
         ),
         library.symbols().arena_init,
@@ -1337,14 +1308,14 @@ def _arena_init(library: Library, executor: Address) raises Error -> Address:
 struct Arena[origin: ImmOrigin]:
     """The memory every output whose length scales with a call lands in, freed when it goes out of scope.
 
-    Made where an executor computes, host pages or the memory of its GPU, decided once; nothing is
+    Made in the residency named, or of host pages without an executor, decided once; nothing is
     allocated until a call writes into it. Every call handed it rewinds and refills it, which
     invalidates the previous call's outputs, so a steady loop allocates once. One arena serves one
     call at a time; a second concurrent use is refused by the engine as `CONTENDED`, which leaves
     the holder's results readable.
 
     A result refuses every read with `INVALID_ARGUMENT` once a later call rewinds its arena, and a
-    result over memory whose `host_access` is `REFUSED` refuses every host read with `DEVICE`. A device arena serves only
+    result over CUDA or ROCm device memory refuses every host read with `DEVICE`. A device arena serves only
     calls on the executor that made it. An arena never outlives that executor: its origin points
     at it, so Mojo frees the arena first. The arena must outlive every export opened on it.
 
@@ -1359,24 +1330,33 @@ struct Arena[origin: ImmOrigin]:
     var _vram_executor: Address
     """The GPU executor whose calls alone it serves, or `NULL_ADDRESS` for host pages, which serve every call
     on the host; C leaves any other pairing undefined."""
+    var _device_type: Int32
+    """Arrow's device type of the outputs, read once as it never changes. Calls `uform_arena_export_device`."""
 
     def __init__(out self: Arena[ImmUntrackedOrigin], library: Library) raises Error:
         """Host pages for calls on the calling thread. Calls `uform_arena_init`."""
-        var address = _arena_init(library, NULL_ADDRESS)
+        var address = _arena_init(library, NULL_ADDRESS, Residency.RAM)
         self._library = library
         self._address = address
         self._vram_executor = NULL_ADDRESS
+        self._device_type = ARROW_DEVICE_CPU
 
-    def __init__(out self, ref[Self.origin] executor: Executor) raises Error:
-        """Memory where `executor` computes, serving the calls of its residency. Calls `uform_arena_init`.
+    def __init__(out self, ref[Self.origin] executor: Executor, residency: Residency) raises Error:
+        """Memory serving the calls of `executor`'s residency. Calls `uform_arena_init`.
 
         Args:
             executor: The executor whose calls it serves, which must outlive the arena.
+            residency: `RAM` for host pages, page-locked for a GPU executor, whose calls copy their outputs into
+                them, or `VRAM` to keep the outputs on the GPU, which any other executor refuses with `DEVICE`.
         """
-        var address = _arena_init(executor.library, executor.address)
+        var address = _arena_init(executor.library, executor.address, residency)
         self._library = executor.library
         self._address = address
         self._vram_executor = executor.vram_address()
+        var device_type = stack_allocation[1, Int32]().unsafe_origin_cast[MutAnyOrigin]()
+        var device_id = stack_allocation[1, Int64]().unsafe_origin_cast[MutAnyOrigin]()
+        executor.library.symbols().arena_export_device(address, device_type, device_id)
+        self._device_type = device_type[]
 
     def __deinit__(deinit self):
         """Frees the arena and every output in it. Calls `uform_arena_free`.
@@ -1392,24 +1372,14 @@ struct Arena[origin: ImmOrigin]:
         comptime combined = _UnionOrigin[origin_of(self), Self.origin]
         return Pointer[Self, combined](to=self).unsafe_bitcast[Arena[ImmUntrackedOrigin]]()
 
-    def describe(self) raises Error -> ArenaDescription:
-        """Where its outputs live, as the executor that made it decided. Calls `uform_arena_describe`."""
-        var description = stack_allocation[1, ArenaDescription]()
-        description[unsafe_offset=0] = ArenaDescription(
-            Residency.RAM, Int32(-1), GPUVendor.UNKNOWN, Int32(-1), HostAccess.REFUSED
-        )
-        var outcome = stack_allocation[1, Outcome]()
-        outcome[unsafe_offset=0] = Outcome()
-        _cross(
-            ArenaDescribeArguments(
-                self._address,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                description.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            self._library.symbols().arena_describe,
-        )
-        self._library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_arena_describe")
-        return description.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
+    def residency(self) -> Residency:
+        """The residency it was made with. Calls `uform_arena_residency`."""
+        return Residency(self._library.symbols().arena_residency(self._address))
+
+    def _host(self, detail: StaticString) raises Error:
+        """Refuses memory the host may not read, CUDA's or ROCm's, with `DEVICE`."""
+        if self._device_type == ARROW_DEVICE_CUDA or self._device_type == ARROW_DEVICE_ROCM:
+            raise Error(Status.DEVICE, detail)
 
 
 def _served[origin: ImmOrigin](arena: Pointer[Arena[ImmUntrackedOrigin], origin]) -> Int:
@@ -1426,7 +1396,7 @@ def _open_read[
     if arena[]._library.symbols().arena_export_open(arena[]._address) != 0:
         raise Error(Status.CONTENDED, detail)
     try:
-        arena[].describe().host(detail)
+        arena[]._host(detail)
         if Int(arena[]._library.symbols().arena_generation(arena[]._address)) != generation:
             raise Error(Status.CONTENDED, detail)
     except error:

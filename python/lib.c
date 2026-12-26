@@ -81,6 +81,7 @@ static PyMethodDef module_methods[] = {
     {"encoder_dtypes_compiled", (PyCFunction)api_encoder_dtypes_compiled, METH_NOARGS, doc_encoder_dtypes_compiled},
     {"capabilities_available", (PyCFunction)api_capabilities_available, METH_NOARGS, doc_capabilities_available},
     {"gpu_devices", (PyCFunction)api_gpu_devices, METH_NOARGS, doc_gpu_devices},
+    {"device_from_name", (PyCFunction)api_device_from_name, METH_O, doc_device_from_name},
     {NULL, NULL, 0, NULL},
 };
 

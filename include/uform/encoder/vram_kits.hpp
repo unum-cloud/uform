@@ -48,6 +48,9 @@ namespace unum::uform::encoder {
 struct vram_nvidia_entries_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
 
+    /** Whether the host and the device share one memory, so neither needs a copy of the other's. */
+    static constexpr bool shares_host_memory_k = false;
+
     /** The executor whose streams every step queues on, and one stream record of it. */
     using executor_t = util::cuda_executor_t;
     using stream_t = executor_t::stream_t;
@@ -191,6 +194,7 @@ struct vram_nvidia_entries_kit_t {
 /** AMD's twin of @ref vram_nvidia_entries_kit_t , which @c vram_entries_amd.cpp defines. */
 struct vram_amd_entries_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
+    static constexpr bool shares_host_memory_k = false;
     using executor_t = util::hip_executor_t;
     using stream_t = executor_t::stream_t;
     static nk_stream_t raw(stream_t& stream) noexcept {
@@ -279,6 +283,7 @@ struct vram_amd_entries_kit_t {
  */
 struct vram_apple_entries_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_metal_k;
+    static constexpr bool shares_host_memory_k = true;
     using executor_t = util::metal_executor_t;
     using stream_t = executor_t::stream_t;
 

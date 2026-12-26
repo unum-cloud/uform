@@ -15,6 +15,7 @@
 #include <variant>   // `std::visit`
 #include <vector>    // `std::vector`
 
+#include "uform/arrow_abi.h" // `ARROW_DEVICE_CPU`
 #include "lib.hpp"
 
 namespace uf = unum::uform;
@@ -223,8 +224,19 @@ void uform_arena_init(uform_arena_init_t* arguments) {
     if (reject_if(!arguments->arena, uform_status_invalid_argument_k, "The arena output must not be null", outcome))
         return;
     *arguments->arena = nullptr;
+    auto const residency = std::bit_cast<std::underlying_type_t<uform_residency_t>>(arguments->residency);
+    if (reject_if(residency != uform_residency_unknown_k && residency != uform_residency_ram_k &&
+                      residency != uform_residency_vram_k,
+                  uform_status_invalid_argument_k, "The residency names no value", outcome))
+        return;
+    if (reject_if(arguments->executor && residency == uform_residency_unknown_k, uform_status_invalid_argument_k,
+                  "An executor's arena must name its residency, RAM or VRAM", outcome))
+        return;
     if (reject_if(arguments->executor && arguments->executor->lifetime.closed<serial_atomic_ref>(),
                   uform_status_uninitialized_k, "The executor was closed", outcome))
+        return;
+    if (reject_if(residency == uform_residency_vram_k, uform_status_device_k, "Only a VRAM executor makes a VRAM arena",
+                  outcome))
         return;
     uform_arena_handle_t* const arena = new (std::nothrow) uform_arena_handle_t {};
     if (reject_if(!arena, uform_status_out_of_memory_k, "The arena could not be allocated", outcome)) return;
@@ -232,14 +244,15 @@ void uform_arena_init(uform_arena_init_t* arguments) {
 }
 
 /** Refuses later calls naming @p arena , waits out those running, then frees its buffer. */
-void uform_arena_close(uform_arena_t arena) {
-    if (!arena) return;
+uform_status_t uform_arena_close(uform_arena_t arena) {
+    if (!arena) return uform_status_success_k;
     if (arena->lifetime.close<serial_waiter_t, serial_atomic_ref>())
         arena->lifetime.settle<serial_waiter_t, serial_atomic_ref>();
     wait_for_calls_using(arena);
     std::lock_guard<std::mutex> lock(calls.guard);
     arena->memory.reset();
     arena->capacity = 0;
+    return uform_status_success_k;
 }
 
 void uform_arena_free(uform_arena_t arena) {
@@ -266,13 +279,12 @@ uint64_t uform_arena_generation(uform_arena_t arena) {
     return arena ? serial_atomic_ref<std::uint64_t> {arena->generation}.load(std::memory_order_relaxed) : 0;
 }
 
-void uform_arena_describe(uform_arena_describe_t* arguments) {
-    deferred_outcome_t outcome(arguments->outcome);
-    if (reject_if(!arguments->arena, uform_status_uninitialized_k, "The arena must not be null", outcome)) return;
-    if (reject_if(!arguments->description, uform_status_invalid_argument_k, "The description must not be null",
-                  outcome))
-        return;
-    *arguments->description = {uform_residency_ram_k, -1, uform_gpu_vendor_unknown_k, -1, uform_host_access_readable_k};
+uform_residency_t uform_arena_residency(uform_arena_t arena) {
+    return arena ? uform_residency_ram_k : uform_residency_unknown_k;
+}
+
+void uform_arena_export_device(uform_arena_t, int32_t* device_type, int64_t* device_id) {
+    *device_type = ARROW_DEVICE_CPU, *device_id = -1;
 }
 
 char const* uform_status_name(uform_status_t status) {
@@ -430,14 +442,6 @@ char const* uform_gpu_vendor_name(uform_gpu_vendor_t vendor) {
     }
 }
 
-char const* uform_host_access_name(uform_host_access_t host_access) {
-    switch (host_access) {
-    case uform_host_access_refused_k: return "refused";
-    case uform_host_access_readable_k: return "readable";
-    }
-    return "unrecognized";
-}
-
 char const* uform_residency_name(uform_residency_t residency) {
     switch (residency) {
     case uform_residency_unknown_k: return "unknown";
@@ -445,6 +449,19 @@ char const* uform_residency_name(uform_residency_t residency) {
     case uform_residency_vram_k: return "vram";
     }
     return "unrecognized";
+}
+
+/** Refuses what no vendor's runtime spells, then any device, as the stand-in drives none. */
+uform_status_t uform_device_from_name(uform_bytes_view_t name, std::int32_t* device) {
+    if (!device) return uform_status_invalid_argument_k;
+    std::string_view const text = as_text(name);
+    std::size_t const colon = text.find(':');
+    if (colon == std::string_view::npos) return uform_status_invalid_argument_k;
+    std::string_view const runtime = text.substr(0, colon), digits = text.substr(colon + 1);
+    if ((runtime != "cuda" && runtime != "rocm" && runtime != "metal") || digits.empty() ||
+        digits.find_first_not_of("0123456789") != std::string_view::npos)
+        return uform_status_invalid_argument_k;
+    return uform_status_device_k;
 }
 
 void uform_gpu_devices(uform_gpu_devices_t* arguments) {
