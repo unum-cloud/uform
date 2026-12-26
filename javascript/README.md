@@ -72,9 +72,11 @@ Every verb keeps the pooled embeddings by default.
 Ask for the final-norm states too, one row per token kept, with the `outputs` flags:
 
 ```js
-const { embeddings, states, stats } = model.textEncode(texts, arena, {
+const stats = {}; // overwritten with the call's counts
+const { embeddings, states } = model.textEncode(texts, arena, {
   outputs: Outputs.Embeddings | Outputs.States,
   outputsScalar: Scalar.BF16,
+  stats,
 });
 const tokensOfFirst = states.item(0); // rows from states.offsets[0] up to states.offsets[1]
 console.log(stats.truncated, stats.tokens);
@@ -138,11 +140,15 @@ const trainer = Trainer.initVram(
   { depth: 12, hidden: 512, batch: { maxRowsPerDevice: 64 }, objective: Objective.Joint, schedule: { steps: 100000 } },
   mesh,
 );
-const { stats } = trainer.step({
-  modalities: [Modality.Text, Modality.Image],
-  contents: ["a small red panda", jpeg],
-  relations: { attract: { offsets: [0, 1, 2], ids: [1, 0] } },
-});
+const stats = {}; // overwritten with the step's losses, which only a step given it reads back
+trainer.step(
+  {
+    modalities: [Modality.Text, Modality.Image],
+    contents: ["a small red panda", jpeg],
+    relations: { attract: { offsets: [0, 1, 2], ids: [1, 0] } },
+  },
+  { stats },
+);
 await trainer.deferred().save("checkpoint.safetensors"); // or: call.wait()
 ```
 

@@ -415,7 +415,8 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
 }
 
 /** The body of @c uform_mesh_bootstrap , which its entry runs inside the caller's context. */
-static void mesh_bootstrap_(uform_mesh_bootstrap_t* arguments, uform_outcome_t* outcome) noexcept {
+static void mesh_bootstrap_(uform_mesh_bootstrap_t* arguments, prepared_call_t& prepared) noexcept {
+    uform_outcome_t* const outcome = &prepared.outcome;
     if (!arguments->mesh)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The mesh output must not be null"), void();
     *arguments->mesh = nullptr;
@@ -432,7 +433,8 @@ static void mesh_bootstrap_(uform_mesh_bootstrap_t* arguments, uform_outcome_t* 
 }
 
 /** The body of @c uform_trainer_init_vram , which its entry runs inside the caller's context. */
-static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, uform_outcome_t* outcome) noexcept {
+static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, prepared_call_t& prepared) noexcept {
+    uform_outcome_t* const outcome = &prepared.outcome;
     if (!arguments->trainer)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The trainer output must not be null"), void();
     *arguments->trainer = nullptr;
@@ -493,17 +495,27 @@ static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, uform_outco
 }
 
 /** The body of @c uform_trainer_step , which its entry runs inside the caller's context. */
-static void trainer_step_(uform_trainer_step_t* arguments, uform_outcome_t* outcome) noexcept {
+static void trainer_step_(uform_trainer_step_t* arguments, prepared_call_t& prepared) noexcept {
+    uform_outcome_t* const outcome = &prepared.outcome;
     uform_arena_t const requested = arguments->embeddings ? arguments->arena : nullptr;
+    if (arguments->embeddings) *arguments->embeddings = {};
+    if (arguments->stats) *arguments->stats = {};
     if (!arguments->trainer)
         return propagate_error(uform_status_uninitialized_k, outcome, "The trainer is null or closed"), void();
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
+    if (!drives_vram(arguments->executor))
+        return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
+    holding_call_t& holding = arguments->executor->holding_call;
+    // The router enters no handle's lifetime when one of them was closed
+    if (!holding.named_calls[0])
+        return propagate_error(uform_status_uninitialized_k, outcome, "The arena was closed"), void();
     trainer_contents_t* const held = arguments->trainer->contents.get();
     // Training drives the executor's streams, so a second call on it answers contended
     auto [claim, claim_status] = std::get<util::cuda_executor_t>(arguments->executor->device).claim();
     if (claim_status.failed())
         return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
+    holding.device_claim = std::move(claim);
     ut::trainer_t& trainer = held->run;
     ut::trainer_config_t const& config = trainer.config;
     std::size_t const count = arguments->count;
@@ -582,8 +594,22 @@ static void trainer_step_(uform_trainer_step_t* arguments, uform_outcome_t* outc
                     {tape_of<u8_t const>(choices, count), tape_of<f32_t const>(targets, count)}};
     optimizer_step_t const optimizer_step {trainer.completed_steps};
     ut::step_report_t report;
-    if (expected_t const stepped = trainer.step(ut::batch_source_of(source), optimizer_step, report); !stepped)
-        return propagate_train_error(stepped, held->mesh, outcome, step_failures_k), void();
+    if (expected_t const stepped = trainer.step(ut::batch_source_of(source), optimizer_step, report); !stepped) {
+        // Recorded before the drain, in which a GPU waiting for the failed one may trap
+        propagate_train_error(stepped, held->mesh, outcome, step_failures_k);
+        // Copies queued before the failure still read the pinned batch, which a close frees
+        [[maybe_unused]] expected_t const drained = trainer.synchronize();
+        return;
+    }
+    // A lone GPU's stream finishes a deferred step, but outputs and a mesh's faults need the host
+    if (arguments->completion == uform_completion_deferred_k &&
+        held->mesh->engine.topology.shape.gpus_per_colocated_domain == 1 && !arguments->stats &&
+        !arguments->embeddings) {
+        prepared = {{uform_status_success_k, nullptr}, &trainer.streams->stream(0)};
+        return;
+    }
+    if (expected_t const drained = trainer.synchronize(); !drained)
+        return propagate_train_error(drained, held->mesh, outcome, step_failures_k), void();
     if (arguments->stats) {
         ut::telemetry_t const telemetry = trainer.telemetry(optimizer_step);
         *arguments->stats = {optimizer_step.ordinal + 1u,
@@ -606,7 +632,8 @@ static void trainer_step_(uform_trainer_step_t* arguments, uform_outcome_t* outc
 }
 
 /** The body of @c uform_trainer_save , which its entry runs inside the caller's context. */
-static void trainer_save_(uform_trainer_save_t* arguments, uform_outcome_t* outcome) noexcept {
+static void trainer_save_(uform_trainer_save_t* arguments, prepared_call_t& prepared) noexcept {
+    uform_outcome_t* const outcome = &prepared.outcome;
     if (!arguments->trainer)
         return propagate_error(uform_status_uninitialized_k, outcome, "The trainer is null or closed"), void();
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
@@ -616,6 +643,8 @@ static void trainer_save_(uform_trainer_save_t* arguments, uform_outcome_t* outc
         return propagate_error(uform_status_invalid_argument_k, outcome, "The trainer saves to a path"), void();
     if (holds_nul(arguments->path))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The path holds a NUL byte"), void();
+    if (!drives_vram(arguments->executor))
+        return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
     // Training drives the executor's streams, so a second call on it answers contended
     auto [claim, claim_status] = std::get<util::cuda_executor_t>(arguments->executor->device).claim();
     if (claim_status.failed())
@@ -634,7 +663,7 @@ template <auto body_, typename arguments_type_>
 static prepared_call_t serve_in_callers_context(arguments_type_& arguments) noexcept {
     util::cuda_caller_context_t const caller {gpu_drivers().cuda};
     prepared_call_t prepared;
-    body_(&arguments, &prepared.outcome);
+    body_(&arguments, prepared);
     return prepared;
 }
 

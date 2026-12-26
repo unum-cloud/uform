@@ -1,4 +1,4 @@
-// Tests of the training verbs' refusals, against the stub library, which carries no GPU.
+// Tests of the training verbs: refusals on the stub library & a deferred step on a GPU.
 //
 // File: golang/train_test.go
 // Author: Ash Vardanian
@@ -48,5 +48,41 @@ func TestTrainingRefusals(t *testing.T) {
 	}
 	if uform.ModalityImage.String() != "image" || uform.ObjectiveJoint.String() != "joint" || uform.PairLossFormRanked.String() != "ranked" {
 		t.Fatal("names are the library's")
+	}
+}
+
+// A deferred step returns before its GPU ends, and the next one's report counts it.
+func TestADeferredStepReturnsBeforeItsGPUEnds(t *testing.T) {
+	gpu, err := uform.ExecutorForVram([]int32{0}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
+	if err != nil || !uform.TrainingCompiled() {
+		t.Skip("needs training and a GPU")
+	}
+	defer gpu.Close()
+	trainer, err := uform.TrainerInitVram(gpu, &uform.TrainerInitVramConfig{
+		Depth:     4,
+		Hidden:    512,
+		Batch:     uform.BatchShape{MaxRowsPerDevice: 32, MaxSegmentsPerDevice: 64, MaxColumnsPerRow: 1024},
+		Objective: uform.ObjectiveMasked,
+		Schedule:  uform.Schedule{Steps: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trainer.Close()
+	modalities, contents := []uform.Modality{uform.ModalityText}, uform.TapeOf([]string{"a caption"})
+	call, err := trainer.Deferred(gpu).Step(modalities, contents, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer call.Close()
+	if status := call.Status(); status != uform.StatusDeferred {
+		t.Fatalf("a step its GPU still runs polls %v", status)
+	}
+	if _, err := call.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	stats := new(uform.TrainerStepStats)
+	if _, err := trainer.On(gpu).Step(modalities, contents, &uform.TrainerStepConfig{Stats: stats}); err != nil || stats.Step != 2 {
+		t.Fatalf("the second step reports step %d, %v", stats.Step, err)
 	}
 }

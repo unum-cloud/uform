@@ -109,6 +109,14 @@ extern "C" __global__ void uform_stage_frames_kernel(segment_layout_t layout, nk
                              layout.lengths[segment], frames, threadIdx.x, blockDim.x, vram_scalars_t {});
 }
 
+/** __grid_size__ grid-stride over items. */
+extern "C" __global__ void uform_choose_bytes_kernel(f32r2_view_t logits, offered_choices_t choices,
+                                                     f32r1_span_t probabilities) {
+    for (std::size_t item = stride_first_(), step = stride_step_(); item < logits.extent(0); item += step)
+        ue::choose_bytes_item(logits, item, choices.bytes, choices.offsets[item], choices.offsets[item + 1],
+                              choices.inverse_temperatures[item], probabilities);
+}
+
 /** __grid_size__ grid-stride over channel pairs. */
 extern "C" __global__ void uform_mrope_kernel(bf16r2_span_t values, rope_grids_t angles, i16r2_view_t coords,
                                               u32_t heads, u32_t head_width, u32_t role_offset) {

@@ -152,6 +152,11 @@ def test_trainers_take_only_their_executor_and_its_arenas(seed: int, residency: 
                     receiver.step(*texts, arena=arena)
             attract = uform.Relations(attract=(array("Q", [0, 1, 2]), array("I", [1, 0])))
             trainer.step(*texts, arena=uform.Arena(gpu, residency=residency), relations=attract)
+            # A deferred step its stream finishes counts in the next one's report
+            assert trainer.deferred(gpu).step(*texts, relations=attract).wait() is None
+            stats = uform.TrainerStepStats()
+            trainer.step(*texts, relations=attract, stats=stats)
+            assert stats.step == 3
 
 
 def test_trainer_arguments_are_checked(executor: uform.Executor):

@@ -71,6 +71,14 @@ using e4m3r1_span_t = nk::tensor_span<nk_e4m3_t, 1>;
 using e4m3r2_view_t = nk::tensor_view<nk_e4m3_t, 2>;
 using e4m3r2_span_t = nk::tensor_span<nk_e4m3_t, 2>;
 
+/** What each item of a choice offers, and at which scale: item @c i the bytes
+ *  @c [offsets[i],offsets[i+1]) of its call's, whose probabilities land at the same places. */
+struct offered_choices_t {
+    nk::tensor_view<std::size_t, 1> offsets {};
+    nk::tensor_view<u8_t, 1> bytes {};
+    f32r1_view_t inverse_temperatures {};
+};
+
 /** Where every segment's live cells sit in the batch grid, and where they land in
  *  the packed rows. */
 struct segment_layout_t {

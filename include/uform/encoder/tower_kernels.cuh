@@ -23,6 +23,8 @@
 #include <cmath>   // `std::fmax`, `std::fabs`, `std::exp`, `std::isinf`
 #include <cstddef> // `std::size_t`
 
+#include <limits> // `std::numeric_limits` — the peak a softmax starts from
+
 #include "uform/encoder/multimodal_batch.hpp" // `modality_t`
 #include "uform/utilities/types.hpp"          // the scalar aliases and the rank-tagged views
 
@@ -178,6 +180,24 @@ constexpr void rescale_tokens_cells(products_type_ products, scales_type_ token_
         if (!residual.empty()) value += scalars.widen(residual[token, channel]);
         values[token, channel] = scalars.narrow(value);
     }
+}
+
+/** The probabilities of the choices @c [first,last) one item offers, the softmax of its row of
+ *  @p logits at their bytes alone, less the largest of them, at @p inverse_temperature . */
+template <typename logits_type_, typename choices_type_, typename probabilities_type_>
+constexpr void choose_bytes_item(logits_type_ logits, std::size_t item, choices_type_ choices, std::size_t first,
+                                 std::size_t last, f32_t inverse_temperature,
+                                 probabilities_type_ probabilities) noexcept {
+    f32_t peak = -std::numeric_limits<f32_t>::infinity(), sum = 0.0f;
+    for (std::size_t choice = first; choice != last; ++choice) {
+        f32_t const logit = logits[item, choices[choice]];
+        peak = logit > peak ? logit : peak;
+    }
+    for (std::size_t choice = first; choice != last; ++choice) {
+        probabilities[choice] = std::exp(inverse_temperature * (logits[item, choices[choice]] - peak));
+        sum += probabilities[choice];
+    }
+    for (std::size_t choice = first; choice != last; ++choice) probabilities[choice] /= sum;
 }
 
 /** The packed rows' layout, serially: @c packed_offsets prefix sums of @p lengths , and

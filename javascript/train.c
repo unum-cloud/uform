@@ -135,7 +135,7 @@ typedef struct uform_js_trainer_call_t {
     /** The pooled embeddings the contrastive loss scored, one row per item. */
     uform_rows_view_t embeddings;
 
-    /** The step's report. */
+    /** The step's report, zeroed when the caller asked for none. */
     uform_trainer_step_stats_t stats;
 
     /** Items in the step. */
@@ -393,23 +393,24 @@ static napi_value uform_js_finish_step(napi_env env, uform_js_call_t* call, napi
                                         "choicesLoss",
                                         "truncated",
                                         "dropped"};
-    napi_value values[sizeof(names) / sizeof(names[0])];
-    float const reals[] = {stats->learning_rate,     stats->loss,
-                           stats->contrastive_loss,  stats->masked_text_loss,
-                           stats->masked_image_loss, stats->masked_video_loss,
-                           stats->masked_audio_loss, stats->late_interaction_loss,
-                           stats->choices_loss};
-    size_t const reals_count = sizeof(reals) / sizeof(reals[0]);
-    values[0] = uform_js_number(env, stats->step);
-    for (size_t position = 0; position != reals_count; ++position)
-        napi_create_double(env, reals[position], &values[position + 1]);
-    values[reals_count + 1] = uform_js_number(env, stats->truncated);
-    values[reals_count + 2] = uform_js_number(env, stats->dropped);
-    napi_value const report = uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
     napi_value object = NULL;
-    if (!report || napi_create_object(env, &object) != napi_ok ||
-        napi_set_named_property(env, object, "stats", report) != napi_ok)
-        return NULL;
+    if (napi_create_object(env, &object) != napi_ok) return NULL;
+    if (stats->step) { // steps count from one
+        napi_value values[sizeof(names) / sizeof(names[0])];
+        float const reals[] = {stats->learning_rate,     stats->loss,
+                               stats->contrastive_loss,  stats->masked_text_loss,
+                               stats->masked_image_loss, stats->masked_video_loss,
+                               stats->masked_audio_loss, stats->late_interaction_loss,
+                               stats->choices_loss};
+        size_t const reals_count = sizeof(reals) / sizeof(reals[0]);
+        values[0] = uform_js_number(env, stats->step);
+        for (size_t position = 0; position != reals_count; ++position)
+            napi_create_double(env, reals[position], &values[position + 1]);
+        values[reals_count + 1] = uform_js_number(env, stats->truncated);
+        values[reals_count + 2] = uform_js_number(env, stats->dropped);
+        napi_value const report = uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
+        if (!report || napi_set_named_property(env, object, "stats", report) != napi_ok) return NULL;
+    }
     if (!uform_js_value_absent(env, arena)) {
         napi_value const embeddings = uform_js_rows_object(env, arena, &step->embeddings, step->count);
         if (!embeddings || napi_set_named_property(env, object, "embeddings", embeddings) != napi_ok) return NULL;
@@ -457,10 +458,11 @@ static bool uform_js_choices_from_value(napi_env env, napi_value const* argument
 /** @c step(executor, completion, modalities, contents, offsets, bags, temperatureGroups, sides,
  *  choices, choiceOffsets, choiceTargets, choiceTargetOffsets, attractOffsets, attractIds,
  *  attractWeights, repelOffsets, repelIds, repelWeights, ignoreOffsets, ignoreIds, arena,
- *  outputsScalar) → @c {stats, embeddings}, the embeddings present when an arena was given. */
+ *  outputsScalar, stats) → @c {stats, embeddings}, the report present when @c stats was given, and
+ *  the embeddings when an arena was. */
 static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
-    napi_value arguments[22], self = NULL, deferred = NULL;
-    uform_js_trainer_t* const trainer = uform_js_trainer_live(env, info, 22, arguments, &self);
+    napi_value arguments[23], self = NULL, deferred = NULL;
+    uform_js_trainer_t* const trainer = uform_js_trainer_live(env, info, 23, arguments, &self);
     if (!trainer) return NULL;
     uform_js_trainer_call_t local;
     uform_trainer_step_t step = {.trainer = trainer->handle};
@@ -513,7 +515,7 @@ static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
     step.modalities = (uform_modality_t const*)modalities;
     step.outcome = &call->header.outcome;
     step.embeddings = with_arena ? &call->embeddings : NULL;
-    step.stats = &call->stats;
+    step.stats = uform_js_value_absent(env, arguments[22]) ? NULL : &call->stats;
     if (!uform_js_call_hold(env, &call->header, &local.header, self, arguments[0], arguments[20], inputs,
                             sizeof(inputs) / sizeof(inputs[0]), &deferred))
         return NULL;

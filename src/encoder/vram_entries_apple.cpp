@@ -118,6 +118,7 @@ enum class kernel_t : std::size_t {
     stage_patches_k,
     stage_frames_k,
     mrope_k,
+    choose_bytes_k,
     quantize_bf16_tokens_k,
     quantize_f32_tokens_k,
     rescale_tokens_k,
@@ -127,10 +128,10 @@ enum class kernel_t : std::size_t {
 };
 
 static char const* const kernel_names_k[] = {
-    "uform_fill_layout_kernel",          "uform_fill_coords_kernel",         "uform_gather_bytes_kernel",
-    "uform_stage_patches_kernel",        "uform_stage_frames_kernel",        "uform_mrope_kernel",
-    "uform_quantize_bf16_tokens_kernel", "uform_quantize_f32_tokens_kernel", "uform_rescale_tokens_kernel",
-    "uform_copy_bytes_kernel",           "uform_zero_bytes_kernel",
+    "uform_fill_layout_kernel",    "uform_fill_coords_kernel",          "uform_gather_bytes_kernel",
+    "uform_stage_patches_kernel",  "uform_stage_frames_kernel",         "uform_mrope_kernel",
+    "uform_choose_bytes_kernel",   "uform_quantize_bf16_tokens_kernel", "uform_quantize_f32_tokens_kernel",
+    "uform_rescale_tokens_kernel", "uform_copy_bytes_kernel",           "uform_zero_bytes_kernel",
 };
 
 static_assert(sizeof(kernel_names_k) / sizeof(kernel_names_k[0]) == std::size_t(kernel_t::count_k),
@@ -203,6 +204,11 @@ struct mrope_arguments_t {
     u32_t heads = 0, head_width = 0, role_offset = 0;
 };
 
+struct choose_bytes_arguments_t {
+    u64_t addresses[5] = {};
+    metal_view_t logits, offsets, bytes, inverse_temperatures, probabilities;
+};
+
 struct quantize_arguments_t {
     u64_t addresses[3] = {};
     metal_view_t values, shadow, token_scales;
@@ -223,8 +229,8 @@ static_assert(sizeof(metal_view_t) == 48 && sizeof(metal_layout_t) == 192, "View
 static_assert(sizeof(fill_layout_arguments_t) == 168 && sizeof(fill_coords_arguments_t) == 400 &&
                   sizeof(gather_bytes_arguments_t) == 392 && sizeof(stage_patches_arguments_t) == 456 &&
                   sizeof(stage_frames_arguments_t) == 336 && sizeof(mrope_arguments_t) == 296 &&
-                  sizeof(quantize_arguments_t) == 168 && sizeof(rescale_arguments_t) == 232 &&
-                  sizeof(bytes_arguments_t) == 24,
+                  sizeof(choose_bytes_arguments_t) == 280 && sizeof(quantize_arguments_t) == 168 &&
+                  sizeof(rescale_arguments_t) == 232 && sizeof(bytes_arguments_t) == 24,
               "Records travel as the kernels read them");
 
 /** The records of NumKong's kernels, named and laid out field for field as its MSL declares them:
@@ -2077,6 +2083,20 @@ nk_status_t ue::vram_apple_entries_kit_t::mrope(bf16r2_span_t values, u32_t role
                    stream,
                    {first_of_(values), first_of_(angles.temporal), first_of_(angles.height), first_of_(angles.width),
                     first_of_(coords)},
+                   arguments);
+}
+
+nk_status_t ue::vram_apple_entries_kit_t::choose_bytes(f32r2_view_t logits, offered_choices_t choices,
+                                                       f32r1_span_t probabilities,
+                                                       vram_apple_entries_kit_t::stream_t& record) noexcept {
+    choose_bytes_arguments_t arguments;
+    arguments.logits = view_of_(logits), arguments.offsets = view_of_(choices.offsets);
+    arguments.bytes = view_of_(choices.bytes);
+    arguments.inverse_temperatures = view_of_(choices.inverse_temperatures);
+    arguments.probabilities = view_of_(probabilities);
+    return launch_(kernel_t::choose_bytes_k, stride_blocks_(logits.extent(0)), entries_block_threads_k, raw(record),
+                   {first_of_(logits), first_of_(choices.offsets), first_of_(choices.bytes),
+                    first_of_(choices.inverse_temperatures), first_of_(probabilities)},
                    arguments);
 }
 

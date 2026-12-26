@@ -54,6 +54,7 @@ enum class kernel_t : std::size_t {
     stage_patches_k,
     stage_frames_k,
     mrope_k,
+    choose_bytes_k,
     quantize_bf16_tokens_k,
     quantize_f32_tokens_k,
     rescale_tokens_k,
@@ -61,9 +62,10 @@ enum class kernel_t : std::size_t {
 };
 
 static char const* const kernel_names_k[] = {
-    "uform_fill_layout_kernel",          "uform_fill_coords_kernel",         "uform_gather_bytes_kernel",
-    "uform_stage_patches_kernel",        "uform_stage_frames_kernel",        "uform_mrope_kernel",
-    "uform_quantize_bf16_tokens_kernel", "uform_quantize_f32_tokens_kernel", "uform_rescale_tokens_kernel",
+    "uform_fill_layout_kernel",    "uform_fill_coords_kernel",          "uform_gather_bytes_kernel",
+    "uform_stage_patches_kernel",  "uform_stage_frames_kernel",         "uform_mrope_kernel",
+    "uform_choose_bytes_kernel",   "uform_quantize_bf16_tokens_kernel", "uform_quantize_f32_tokens_kernel",
+    "uform_rescale_tokens_kernel",
 };
 
 /** The leading kernels of @ref kernel_names_k the bundle carries, the E4M3 ones only when kept. */
@@ -333,6 +335,12 @@ nk_status_t ue::vram_nvidia_entries_kit_t::mrope(bf16r2_span_t values, u32_t rol
                                                  i16r2_view_t coords, rope_grids_t angles, stream_t& stream) noexcept {
     return launch_(kernel_t::mrope_k, stride_blocks_(values.extent(0) * (head_width / 2u)), entries_block_threads_k,
                    stream, values, angles, coords, heads, head_width, role_offset);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::choose_bytes(f32r2_view_t logits, offered_choices_t choices,
+                                                        f32r1_span_t probabilities, stream_t& stream) noexcept {
+    return launch_(kernel_t::choose_bytes_k, stride_blocks_(logits.extent(0)), entries_block_threads_k, stream, logits,
+                   choices, probabilities);
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::quantize_tokens_e4m3(bf16r2_view_t values, e4m3r2_span_t shadow,

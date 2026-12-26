@@ -27,7 +27,7 @@
 
 using namespace unum::uform;
 
-/** The arguments of the encode verbs, the only bodies that hand their call to a stream. */
+/** The arguments of the encode verbs, the only calls a stream finishes that name outputs. */
 template <typename arguments_type_>
 concept an_encode_call =
     std::same_as<arguments_type_, uform_text_encode_t> || std::same_as<arguments_type_, uform_text_choose_t> ||

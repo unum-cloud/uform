@@ -97,6 +97,11 @@ struct vram_nvidia_entries_kit_t {
                                     bf16r2_span_t frames, stream_t& stream) noexcept;
     static nk_status_t mrope(bf16r2_span_t values, u32_t role_offset, u32_t heads, u32_t head_width,
                              i16r2_view_t coords, rope_grids_t angles, stream_t& stream) noexcept;
+
+    /** The probabilities of every item's @p choices , the softmax of its row of @p logits at their
+     *  bytes alone and at its own scale, as the host's @ref choose_bytes_item . */
+    static nk_status_t choose_bytes(f32r2_view_t logits, offered_choices_t choices, f32r1_span_t probabilities,
+                                    stream_t& stream) noexcept;
     static nk_status_t quantize_tokens_e4m3(bf16r2_view_t values, e4m3r2_span_t shadow, f32r1_span_t token_scales,
                                             stream_t& stream) noexcept;
     static nk_status_t quantize_tokens_e4m3(f32r2_view_t values, e4m3r2_span_t shadow, f32r1_span_t token_scales,
@@ -219,6 +224,8 @@ struct vram_amd_entries_kit_t {
                                     bf16r2_span_t frames, stream_t& stream) noexcept;
     static nk_status_t mrope(bf16r2_span_t values, u32_t role_offset, u32_t heads, u32_t head_width,
                              i16r2_view_t coords, rope_grids_t angles, stream_t& stream) noexcept;
+    static nk_status_t choose_bytes(f32r2_view_t logits, offered_choices_t choices, f32r1_span_t probabilities,
+                                    stream_t& stream) noexcept;
     static nk_status_t quantize_tokens_e4m3(bf16r2_view_t values, e4m3r2_span_t shadow, f32r1_span_t token_scales,
                                             stream_t& stream) noexcept;
     static nk_status_t quantize_tokens_e4m3(f32r2_view_t values, e4m3r2_span_t shadow, f32r1_span_t token_scales,
@@ -317,6 +324,8 @@ struct vram_apple_entries_kit_t {
                                     bf16r2_span_t frames, stream_t& stream) noexcept;
     static nk_status_t mrope(bf16r2_span_t values, u32_t role_offset, u32_t heads, u32_t head_width,
                              i16r2_view_t coords, rope_grids_t angles, stream_t& stream) noexcept;
+    static nk_status_t choose_bytes(f32r2_view_t logits, offered_choices_t choices, f32r1_span_t probabilities,
+                                    stream_t& stream) noexcept;
     static nk_status_t quantize_tokens_e4m3(bf16r2_view_t values, e4m3r2_span_t shadow, f32r1_span_t token_scales,
                                             stream_t& stream) noexcept;
     static nk_status_t quantize_tokens_e4m3(f32r2_view_t values, e4m3r2_span_t shadow, f32r1_span_t token_scales,
@@ -345,6 +354,7 @@ concept an_entries_kit = requires(typename kit_type_::stream_t& stream, bf16r2_v
     kit_type_::fill_coords;
     kit_type_::fill_layout;
     kit_type_::mrope;
+    kit_type_::choose_bytes;
 };
 
 #pragma endregion Entries

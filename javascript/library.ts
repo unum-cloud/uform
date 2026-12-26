@@ -120,9 +120,9 @@ export interface CompiledMeshDescription {
   gpuClass: string | null;
 }
 
-/** What one optimizer step reports, and the embeddings it scored when an arena was given. */
+/** What one optimizer step reports when asked, and the embeddings it scored when given an arena. */
 export interface CompiledStepped {
-  stats: {
+  stats?: {
     step: number;
     learningRate: number;
     loss: number;
@@ -247,6 +247,7 @@ export interface CompiledTrainer {
       ignoreIds: Uint32Array | undefined,
       arena: CompiledArena | undefined,
       outputsScalar: number | undefined,
+      stats: object | undefined,
     ]
   ): CompiledStepped | CompiledDeferred;
   save(...arguments_: [...On, path: string]): undefined | CompiledDeferred;

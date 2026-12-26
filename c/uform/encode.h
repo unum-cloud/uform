@@ -150,7 +150,8 @@ typedef struct uform_text_choose_t {
 
 /** Scores each item's legal choices through one forward, a softmax over them alone at the item's
  *  group's calibrated inverse temperature; a model without the byte decoder reports
- *  @c uform_status_unsupported_k. */
+ *  @c uform_status_unsupported_k. On one GPU and without a progress handler, its stream finishes
+ *  the call as it does an encode. */
 UFORM_EXPORT void uform_text_choose(uform_text_choose_t* arguments);
 
 /** What an image call reports beside its outputs. */

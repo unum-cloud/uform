@@ -68,10 +68,12 @@ Every verb runs one forward and keeps the surfaces `outputs` names, deciding whi
 - naming none is refused with `invalidArgument`.
 
 ```swift
-let encoded = try model.textEncode(texts, outputs: [.embeddings, .states], arena: arena)
+let stats = EncodeStats()                         // overwritten with the call's counts
+let encoded = try model.textEncode(
+    texts, outputs: [.embeddings, .states], arena: arena, config: EncodeConfig(stats: stats))
 let pooled = encoded.embeddings!                  // pooled[i] is item i's row
 let states = encoded.states!                      // states[i] is item i's rows, one per byte of its text
-print(pooled.columns, pooled.stride, pooled.scalar, states[0].count, encoded.stats.truncated)
+print(pooled.columns, pooled.stride, pooled.scalar, states[0].count, stats.truncated)
 ```
 
 The six verbs take one input form each:
@@ -147,17 +149,18 @@ let trainer = try Trainer.initVram(
     batch: BatchShape(maxRowsPerDevice: 64, maxSegmentsPerDevice: 256, maxColumnsPerRow: 1024,
                       maxBagsPerDevice: 128, image: ImageShape(patchSide: 16)),
     objective: .joint, schedule: Schedule(steps: 100_000), mesh: mesh, seed: 42)
-let step = try trainer.step(
+let stats = TrainerStepStats()
+try trainer.step(
     modalities: [.text, .image, .text, .image], contents: items, bags: [0, 0, 1, 1],
-    relations: Relations(attract: Edges(offsets: [0, 1, 2, 3, 4], ids: [1, 0, 3, 2])))
-print(step.stats.step, step.stats.loss, step.stats.contrastiveLoss)
+    relations: Relations(attract: Edges(offsets: [0, 1, 2, 3, 4], ids: [1, 0, 3, 2])), stats: stats)
+print(stats.step, stats.loss, stats.contrastiveLoss)
 try trainer.save(path: "checkpoint.safetensors")
 ```
 
 `Modality`, `Objective`, `Negatives`, `MultimemTier`, `PairLossForm` and `LateInteractionSide` spell themselves through the library's own name tables.
 `Contrastive` and `LateInteraction` each take a `PairLossForm`, and a positive `LateInteraction.weight` trains the token head over the items whose `sides` name them a query, a document or both.
 A positive `Choices.weight` trains calibrated choices, which needs `BatchShape.maxChoicesPerItem`, over the legal bytes each step's `choices` names, as `textChoose` takes them, and their `choiceTargets`.
-The step reports both terms as `lateInteractionLoss` and `choicesLoss`.
+A step given a `TrainerStepStats` overwrites it with its losses, both terms among them as `lateInteractionLoss` and `choicesLoss`, and one given none skips their readback.
 A step over arrays of items gathers each into one tape, its one copy, while a step over `(data, offsets)` tapes has the library read their storage in place.
 The same types read a spelling back with `init?(name:)`, answering nil for a name the library's table would quietly read as its default.
 

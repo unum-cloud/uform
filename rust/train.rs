@@ -1519,6 +1519,41 @@ mod tests {
         assert_eq!(status_of(step), Some(Status::InvalidArgument));
         assert_eq!(status_of(foreign.save("/tmp/uform-rust.safetensors")), Some(Status::InvalidArgument));
     }
+
+    /// A deferred step polls pending while its GPU works, and the next one's report counts it.
+    #[test]
+    fn a_deferred_step_returns_before_its_gpu_ends() {
+        let gpu = match unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) } {
+            Ok(gpu) if crate::training_compiled() => gpu,
+            _ => return testing::skipped("needs training and a GPU"),
+        };
+        let config = TrainerInitVramConfig {
+            depth: 4,
+            hidden: 512,
+            batch: BatchShape {
+                max_rows_per_device: 32,
+                max_segments_per_device: 64,
+                max_columns_per_row: 1024,
+                ..BatchShape::default()
+            },
+            objective: Objective::Masked,
+            schedule: Schedule { steps: 2, ..Schedule::default() },
+            ..TrainerInitVramConfig::default()
+        };
+        let trainer = Trainer::init_vram(&gpu, config).unwrap();
+        {
+            let step =
+                trainer.deferred(&gpu).step(vec![Modality::Text], vec!["a caption"], TrainerStepConfig::default());
+            let mut step = core::pin::pin!(step.unwrap());
+            let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+            assert!(step.as_mut().poll(&mut context).is_pending());
+            testing::block_on(step).unwrap();
+        }
+        let mut stats = TrainerStepStats::default();
+        let config = TrainerStepConfig { stats: Some(&mut stats), ..TrainerStepConfig::default() };
+        trainer.on(&gpu).step([Modality::Text], ["a caption"], config).unwrap();
+        assert_eq!(stats.step, 2);
+    }
 }
 
 // endregion: Tests

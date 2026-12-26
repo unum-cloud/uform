@@ -458,6 +458,12 @@ static void test_training_refusals(fixture_t& fixture) {
     expect_true(run.step(modalities, {contents, offsets}, {.arena = &host_arena}).status ==
                 uf::status_code_t::device_k);
     expect_true(!run.step(modalities, {contents, offsets}).status.failed());
+
+    // A deferred step its stream finishes counts in the next one's report
+    uf::deferred<uf::written_rows_t> call = run.deferred(gpu).step(modalities, {contents, offsets});
+    expect_true(!call.wait().status.failed());
+    uform_trainer_step_stats_t stats {};
+    expect_true(!run.step(modalities, {contents, offsets}, {.stats = &stats}).status.failed() && stats.step == 3);
 }
 
 int main(int argc, char* argv[]) {

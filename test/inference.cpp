@@ -15,7 +15,7 @@
  *    it with its note, and only the serial class serves the serial kernels.
  *  - Every device @c UFORM_DEVICES selects encodes through each class of its vendor's ladder it
  *    runs and matches the floor again at the same bound, its products accumulating in another
- *    order.
+ *    order. Its probabilities over random choices match the host's within a few Float32 steps.
  *  - With the Rust crate's dumps, the floor's BFloat16 states and embeddings match them. The crate
  *    deviates from the training recipe in three known places, so agreement is expected at the
  *    BFloat16 floor, not bitwise: its QK-norm reads BFloat16 rather than the Float32 product, its
@@ -41,6 +41,7 @@
 #include <filesystem> // `std::filesystem::exists`, `std::filesystem::remove` — the round trip's files
 #include <limits>     // `std::numeric_limits` — a mismatched non-finite lane's difference
 #include <memory>     // `std::align` — the fused products' packs
+#include <random>     // `std::minstd_rand` — the choices' logits
 #include <span>       // `std::span` — the Rust dumps' destination
 #include <string>     // `std::string` — the round trip's path
 #include <utility>    // `std::in_range` — whether a mapping fits the address space
@@ -400,6 +401,59 @@ static case_result_t device_variant_parity(encoder_verbs<residency_> const* verb
     return policy;
 }
 
+/** Scores random logits on @p stream and on the host, one item more than a grid has threads, each
+ *  offering from no byte to sixteen at its own inverse temperature, and compares the probabilities
+ *  within a few Float32 steps; a lone NaN or +Inf among an item's choices, like a whole row of one
+ *  non-finite logit, scores NaN on both. */
+template <vendored_residency_t residency_, typename stream_type_>
+[[maybe_unused]] static void device_choice_parity(stream_type_& stream, nk_allocator_t shared) {
+    constexpr std::size_t items = std::size_t(entries_grid_blocks_max_k) * entries_block_threads_k + 1;
+    constexpr std::size_t vocabulary = 16, most = 17, tolerated_steps = 16;
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    struct inputs_t {
+        std::size_t offsets[items + 1];
+        float logits[items * vocabulary], inverse_temperatures[items], probabilities[items * most];
+        std::uint8_t bytes[items * most];
+    };
+    nk_stream_t const raw = entries_kit_of<residency_>::raw(stream);
+    auto* const inputs = static_cast<inputs_t*>(shared.allocate(sizeof(inputs_t), shared.handle, raw));
+    if (!expect_true(inputs != nullptr, "device choices: allocated")) return;
+    std::minstd_rand random(42);
+    std::uniform_real_distribution<float> logit(-20.0f, 20.0f), inverse_temperature(0.05f, 8.0f);
+    for (float& value : inputs->logits) value = logit(random);
+    std::fill_n(inputs->logits + 14 * vocabulary, vocabulary, std::numeric_limits<float>::quiet_NaN());
+    std::fill_n(inputs->logits + 15 * vocabulary, vocabulary, infinity);
+    std::fill_n(inputs->logits + 16 * vocabulary, vocabulary, -infinity);
+    for (float& value : inputs->probabilities) value = -1.0f; // an item left unscored stays far off
+    for (float& value : inputs->inverse_temperatures) value = inverse_temperature(random);
+    for (std::uint8_t& byte : inputs->bytes) byte = static_cast<std::uint8_t>(random() % vocabulary);
+    inputs->offsets[0] = 0;
+    for (std::size_t item = 0; item != items; ++item) inputs->offsets[item + 1] = inputs->offsets[item] + item % most;
+    inputs->logits[31 * vocabulary + inputs->bytes[inputs->offsets[31]]] = std::numeric_limits<float>::quiet_NaN();
+    inputs->logits[32 * vocabulary + inputs->bytes[inputs->offsets[32]]] = infinity;
+    std::size_t const values = inputs->offsets[items];
+    f32r2_view_t const logits {inputs->logits, items, vocabulary};
+    nk_status_t const launched = entries_kit_of<residency_>::choose_bytes(
+        logits, {{inputs->offsets, items + 1}, {inputs->bytes, values}, {inputs->inverse_temperatures, items}},
+        {inputs->probabilities, values}, stream);
+    if (expect_true(launched == nk_success_k && stream.wait().succeeded(), "device choices: scored")) {
+        std::vector<float> reference(values);
+        float worst = 0;
+        for (std::size_t item = 0; item != items; ++item)
+            choose_bytes_item(logits, item, inputs->bytes, inputs->offsets[item], inputs->offsets[item + 1],
+                              inputs->inverse_temperatures[item], reference.data());
+        for (std::size_t value = 0; value != values; ++value) {
+            // `fmax` drops NaN, so a NaN on one side alone is infinitely off
+            float const got = inputs->probabilities[value], wanted = reference[value];
+            float const difference = std::isnan(got) && std::isnan(wanted) ? 0.0f : std::fabs(got - wanted);
+            worst = std::fmax(worst, std::isnan(difference) ? infinity : difference);
+        }
+        expect_true(worst <= tolerated_steps * std::numeric_limits<float>::epsilon(),
+                    "device choices: largest difference {:.3e}", worst);
+    }
+    shared.free(inputs, sizeof(inputs_t), shared.handle, raw);
+}
+
 /** Encodes in @p quantization on @p device through every class of its vendor's ladder it runs,
  *  and compares each with the serial floor's @p reference . */
 static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
@@ -429,6 +483,7 @@ static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, 
                 return true;
             auto& stream = std::get<executor_of<residency_>>(spawned).stream(0);
             if (!expect_true(stream.bind().succeeded(), "device: {}", device.vendor_ordinal)) return true;
+            device_choice_parity<residency_>(stream, pinned_policy(row));
             // Each class the device runs, newest first, as a ceiling picks the newest under it
             [&]<gpu_class_t... classes_>(gpu_ladder<classes_...>) {
                 encoder_verbs<residency_> const* previous = nullptr;

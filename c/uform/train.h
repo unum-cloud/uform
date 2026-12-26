@@ -736,8 +736,15 @@ typedef struct uform_trainer_step_t {
     uform_trainer_step_stats_t* stats;
 } uform_trainer_step_t;
 
-/** Applies one optimizer step over this process's items and every peer's; every process of the run
- *  calls it once per step. */
+/**
+ *  @brief Applies one optimizer step over this process's items and every peer's; every process of
+ *      the run calls it once per step.
+ *
+ *  In a mesh of one GPU its stream finishes a deferred step that names neither @c stats nor
+ *  @c embeddings, while any other step waits for its GPUs and returns with the call final. Until a
+ *  step is final it holds the executor, so another step or a save answers
+ *  @c uform_status_contended_k, while closing or freeing the trainer waits for it.
+ */
 UFORM_EXPORT void uform_trainer_step(uform_trainer_step_t* arguments);
 
 /** The arguments of @c uform_trainer_save. */

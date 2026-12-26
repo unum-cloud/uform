@@ -604,6 +604,36 @@ def test_a_gpu_writes_where_its_arena_is() raises:
     assert_true(status == (Status.SUCCESS if listed[0].vendor == GPUVendor.APPLE else Status.DEVICE))
 
 
+def test_a_deferred_step_counts_in_the_next_report() raises:
+    """A deferred step its GPU's stream finishes answers once final, and the next step's report counts it."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var library = Library()
+    var listed = List[GPUDevice]()
+    if not library.training_compiled() or library.gpu_devices(listed) == 0:
+        _skipped("needs training and a GPU")
+        return
+    var positions: List[Int32] = [0]
+    var gpu = Executor.for_vram(library, VramOptions.on(positions))
+    var config = TrainerInitVramConfig()
+    config.depth = 2
+    config.hidden = 128
+    config.batch.max_rows_per_device = 4
+    config.batch.max_segments_per_device = 8
+    config.batch.max_columns_per_row = 64
+    config.schedule.steps = 2
+    var trainer = Trainer.init_vram(gpu, config)
+    var modalities: List[Modality] = [Modality.TEXT]
+    var contents = "a caption".as_bytes()
+    var offsets: List[UInt] = [0, 9]
+    var call = trainer.deferred(gpu).step(modalities, TapeView.of(contents, offsets))
+    _ = call.wait()
+    var stats = TrainerStepStats()
+    trainer.on(gpu).step(modalities, TapeView.of(contents, offsets), TrainerStepConfig(stats=Pointer(to=stats)))
+    assert_equal(stats.step, 2, "both steps must count")
+
+
 def test_a_later_call_retires_earlier_rows() raises:
     """A second call on the same arena rewinds it, so reading the first call's rows is refused."""
     if not _library_is_present():
@@ -1123,6 +1153,7 @@ def main() raises:
     suite.test[test_undecodable_bytes_are_refused]()
     suite.test[test_a_device_executor_needs_a_device]()
     suite.test[test_training_verbs_refuse_a_host_executor]()
+    suite.test[test_a_deferred_step_counts_in_the_next_report]()
     suite.test[test_a_loaded_model_describes_itself_on_every_receiver]()
     suite.test[test_a_ceiling_loads_the_best_class_under_it]()
     suite.test[test_texts_land_one_embedding_per_item_and_one_state_per_byte]()

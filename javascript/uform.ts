@@ -57,6 +57,7 @@ export type {
   TrainerBatch,
   TrainerConfig,
   TrainerStepConfig,
+  TrainerStepStats,
 } from "./train.js";
 export type { Offsets, ProgressCallback } from "./library.js";
 

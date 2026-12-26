@@ -17,11 +17,10 @@
  */
 #pragma once
 
-#include <cmath>   // `std::exp` - a choice's softmax
 #include <cstring> // `std::memcpy`, `std::memset`
 
 #include <initializer_list> // `std::initializer_list` - the inputs a call checks against its arena
-#include <limits>           // `std::numeric_limits` - the peak a choice's softmax starts below
+#include <limits>           // `std::numeric_limits` - the most tokens a slice's 32-bit offsets reach
 #include <span>             // `std::span` - an item's bytes as the decoders take them
 
 #include <forkunion/locks.hpp> // `fu::spin_mutex_t` - the guard over a batch's results
@@ -154,6 +153,25 @@ inline failure_t failure_of(util::status_t status, char const* note) noexcept {
     return {status_of(status), status.note ? status.note : note};
 }
 
+/** What a choice's items offer and where their probabilities land: item @c i the bytes
+ *  @c [offsets[i],offsets[i+1]) , whose probabilities take the same places of the call's arena,
+ *  each at the inverse temperature of its group; empty for every other call. All but the
+ *  probabilities are host pages a device reads. */
+struct choices_t {
+    std::span<std::size_t> offsets {};
+    std::span<util::u8_t> bytes {};
+    std::span<util::f32_t> inverse_temperatures {};
+    std::span<util::f32_t> probabilities {};
+
+    std::size_t count() const noexcept { return inverse_temperatures.size(); }
+
+    /** The @p items items from @p first on, over the same bytes and probabilities. */
+    choices_t slice(std::size_t first, std::size_t items) const noexcept {
+        if (!count()) return {};
+        return {offsets.subspan(first, items + 1), bytes, inverse_temperatures.subspan(first, items), probabilities};
+    }
+};
+
 /** A RAM call: the host tower on a pool, packing into the call's own arena, which also holds the
  *  staging, the transfers and the scratch, each reserved before it is allocated. */
 struct ram_site_t {
@@ -172,16 +190,20 @@ struct ram_site_t {
     std::size_t scratch_limit = 0;
     util::bytes_span_t scratch {};
 
+    /** @b [segments,masked_vocabulary] the logits a slice's choices are read at. */
+    util::f32r2_span_t masked_logits {};
+
     /** Makes room for @p bytes of host allocations in the call's arena. */
     failure_t reserve_staging(std::size_t bytes) noexcept {
         util::status_t const reserved = reserve_arena(arena, bytes);
         return reserved.failed() ? failure_of(reserved, "Failed to allocate the staging") : failure_t {};
     }
 
-    /** Reserves the tower's scratch for up to @p tokens tokens in @p segments items, with
-     *  @p transfer_bytes of transfers beside it, and allocates the scratch. */
-    failure_t reserve(std::size_t tokens, std::size_t segments, std::size_t, ue::outputs_t, std::size_t,
-                      std::size_t transfer_bytes) noexcept {
+    /** Reserves the tower's scratch for up to @p tokens tokens in @p segments items and their
+     *  logits over @p masked_vocabulary , with @p transfer_bytes of transfers beside them, and
+     *  allocates the scratch and the logits. */
+    failure_t reserve(std::size_t tokens, std::size_t segments, std::size_t, ue::outputs_t,
+                      std::size_t masked_vocabulary, std::size_t, std::size_t transfer_bytes) noexcept {
         std::size_t bytes = 0;
         if (tokens) {
             auto [needed, status] = verbs.scratch_bytes(tower, tokens, segments, pool);
@@ -191,19 +213,31 @@ struct ram_site_t {
         std::size_t const threads = pool.threads_count() ? pool.threads_count() : 1;
         if (scratch_limit && bytes / threads + (bytes % threads != 0) > scratch_limit)
             return {uform_status_out_of_memory_k, "The executor's scratch limit is too low"};
-        if (failure_t const reserved = reserve_staging(chunked_arena_t::footprint(bytes) + transfer_bytes);
+        std::size_t const logits = segments * masked_vocabulary;
+        if (failure_t const reserved = reserve_staging(
+                chunked_arena_t::footprint(bytes) + chunked_arena_t::footprint<util::f32_t>(logits) + transfer_bytes);
             reserved.message)
             return reserved;
         util::b8_t* const data = static_cast<util::b8_t*>(staging.allocate(bytes));
         if (!data && bytes) return {uform_status_out_of_memory_k, "Failed to allocate the activations"};
         scratch = {data, bytes};
+        if (!logits) return {};
+        util::f32_t* const rows = staging.template allocate<util::f32_t>(logits);
+        if (!rows) return {uform_status_out_of_memory_k, "Failed to allocate the logits"};
+        masked_logits = {rows, segments, masked_vocabulary};
         return {};
     }
 
     failure_t encode(ue::multimodal_batch_view_t const& batch, util::bytes_view_t, std::span<std::size_t const>,
-                     std::size_t, ue::outputs_t outputs) noexcept {
+                     std::size_t, ue::outputs_t outputs, choices_t const& choices) noexcept {
+        std::size_t const items = choices.count();
+        if (items) outputs.masked_logits = masked_logits[nk::range(0, items), nk::slice];
         util::expected_t encoded = verbs.encode(tower, batch, outputs, scratch, pool);
-        return encoded ? failure_t {} : tower_failure(encoded.status_);
+        if (!encoded) return tower_failure(encoded.status_);
+        for (std::size_t item = 0; item != items; ++item)
+            ue::choose_bytes_item(outputs.masked_logits, item, choices.bytes, choices.offsets[item],
+                                  choices.offsets[item + 1], choices.inverse_temperatures[item], choices.probabilities);
+        return {};
     }
 
     failure_t land(util::bytes_span_t target, util::bytes_view_t source) noexcept {
@@ -235,9 +269,13 @@ struct vram_shard {
      *  page-locked pages; empty where it writes the arena directly. */
     util::bytes_span_t embeddings {}, states {}, token_vectors {};
 
-    /** @b [segments,masked_vocabulary] where every shard writes its logits before copying them
-     *  into host pages. */
+    /** @b [segments,masked_vocabulary] the logits a slice's choices are read at. */
     util::f32r2_span_t masked_logits {};
+
+    /** Room for every byte a choice offers, of which the shard copies in only its own run, at the
+     *  run's offset, and for their probabilities, as @ref embeddings is room for its rows. */
+    std::span<util::u8_t> choices {};
+    std::span<util::f32_t> probabilities {};
 };
 
 /** A VRAM call: plans on the decoder pool into the executor's host pages, packs into the lead
@@ -282,10 +320,11 @@ struct vram_site {
     }
 
     /** Queues every other shard behind the lead, whose earlier work may still read the arena, then
-     *  reserves every shard's activations for up to @p tokens tokens in @p segments items, and the
-     *  lead stream's @p transfer_bytes of pinned pages, and allocates each shard's regions. */
+     *  reserves every shard's activations for up to @p tokens tokens in @p segments items and
+     *  @p choices choices of the call, and the lead stream's @p transfer_bytes of pinned pages,
+     *  and allocates each shard's regions. */
     failure_t reserve(std::size_t tokens, std::size_t segments, std::size_t bytes_per_cell, ue::outputs_t surfaces,
-                      std::size_t masked_vocabulary, std::size_t transfer_bytes) noexcept {
+                      std::size_t masked_vocabulary, std::size_t choices, std::size_t transfer_bytes) noexcept {
         for (shard_t const& shard : shards) {
             if (shard.stream == &lead) continue;
             util::status_t const followed = shard.stream->follow(lead);
@@ -310,15 +349,15 @@ struct vram_site {
             std::size_t const bounce_bytes = !elsewhere && copied ? fu::max_of((segments + 1) * sizeof(std::size_t),
                                                                                staged_bytes(surfaces.embeddings, 1))
                                                                   : 0;
-            std::size_t const footprint = chunked_arena_t::footprint(bytes) +
-                                          chunked_arena_t::footprint(tokens * cell_bytes) +
-                                          chunked_arena_t::footprint(bounce_bytes) +
-                                          chunked_arena_t::footprint<util::u16_t>(segments * 2) +
-                                          chunked_arena_t::footprint<util::u16_t>(segments * 3) +
-                                          chunked_arena_t::footprint(staged_bytes(surfaces.embeddings, segments)) +
-                                          chunked_arena_t::footprint(staged_bytes(surfaces.states, tokens)) +
-                                          chunked_arena_t::footprint(staged_bytes(surfaces.token_vectors, tokens)) +
-                                          chunked_arena_t::footprint<util::f32_t>(segments * masked_vocabulary);
+            std::size_t const footprint =
+                chunked_arena_t::footprint(bytes) + chunked_arena_t::footprint(tokens * cell_bytes) +
+                chunked_arena_t::footprint(bounce_bytes) + chunked_arena_t::footprint<util::u16_t>(segments * 2) +
+                chunked_arena_t::footprint<util::u16_t>(segments * 3) +
+                chunked_arena_t::footprint(staged_bytes(surfaces.embeddings, segments)) +
+                chunked_arena_t::footprint(staged_bytes(surfaces.states, tokens)) +
+                chunked_arena_t::footprint(staged_bytes(surfaces.token_vectors, tokens)) +
+                chunked_arena_t::footprint<util::f32_t>(segments * masked_vocabulary) +
+                chunked_arena_t::footprint(choices) + chunked_arena_t::footprint<util::f32_t>(copied ? choices : 0);
             std::size_t const pinned = elsewhere ? 0 : transfer_bytes;
             if (util::status_t const reserved = stream.memory.reserve(stream, footprint, pinned); reserved.failed())
                 return failure_of(reserved, "The executor's scratch limit is too low");
@@ -347,6 +386,10 @@ struct vram_site {
                 shard.masked_logits = nk::as_writable_values<util::f32_t>(logits).reshape<2>(
                     {segments, masked_vocabulary});
             }
+            std::size_t const staged = copied ? choices : 0;
+            shard.choices = {nk::as_writable_values<util::u8_t>(allocate(choices)).data(), choices};
+            shard.probabilities = {nk::as_writable_values<util::f32_t>(allocate(staged * sizeof(util::f32_t))).data(),
+                                   staged};
             if (failure.message) return failure;
         }
         // A lead holding no replica still holds the pinned pages
@@ -362,7 +405,8 @@ struct vram_site {
      *  shard, each taking a contiguous run of items of about equal tokens by @p packed_offsets ,
      *  their outputs landing at the run's rows. */
     failure_t encode(ue::multimodal_batch_view_t const& batch, util::bytes_view_t cells,
-                     std::span<std::size_t const> packed_offsets, std::size_t stride, ue::outputs_t outputs) noexcept {
+                     std::span<std::size_t const> packed_offsets, std::size_t stride, ue::outputs_t outputs,
+                     choices_t const& choices) noexcept {
         std::size_t const segments = packed_offsets.size() - 1, origin = packed_offsets[0];
         std::size_t const tokens = packed_offsets[segments] - origin, count = shards.size();
         failure_t const moved {uform_status_device_k, "A device failed to copy a batch or its outputs"};
@@ -415,9 +459,8 @@ struct vram_site {
                                  rebased(landing.states, shard.states),
                                  rebased(landing.token_vectors, shard.token_vectors),
                                  {}};
-            if (!outputs.masked_logits
-                     .empty()) // they land in host pages, so every shard computes them in its own memory
-                shard_outputs.masked_logits = shard.masked_logits[nk::range(0, items), nk::slice];
+            choices_t const offered = choices.slice(first, items);
+            if (offered.count()) shard_outputs.masked_logits = shard.masked_logits[nk::range(0, items), nk::slice];
             util::expected_t encoded = verbs.encode(shard.replica->tower, shard_batch, shard_outputs, shard.scratch,
                                                     stream);
             if (!encoded) return tower_failure(encoded.status_);
@@ -426,10 +469,20 @@ struct vram_site {
                  !copied(landing.states.bytes.values().value, shard_outputs.states.bytes.values().value) ||
                  !copied(landing.token_vectors.bytes.values().value, shard_outputs.token_vectors.bytes.values().value)))
                 return moved;
-            if (!outputs.masked_logits.empty() &&
-                !copied(nk::as_writable_bytes(outputs.masked_logits[nk::range(first, last), nk::slice]).values().value,
-                        nk::as_bytes(shard_outputs.masked_logits).values().value))
-                return moved;
+            if (offered.count()) {
+                std::size_t const lowest = offered.offsets.front(), values = offered.offsets.back() - lowest;
+                std::span<util::f32_t> const probabilities = copies ? shard.probabilities : offered.probabilities;
+                if (!copied(std::as_writable_bytes(shard.choices.subspan(lowest, values)),
+                            std::as_bytes(offered.bytes.subspan(lowest, values))))
+                    return moved;
+                if (entries_kit_t::choose_bytes(shard_outputs.masked_logits,
+                                                {offered.offsets, shard.choices, offered.inverse_temperatures},
+                                                probabilities, stream) != nk_success_k)
+                    return {uform_status_device_k, "A device failed to score a batch's choices"};
+                if (copies && !copied(std::as_writable_bytes(offered.probabilities.subspan(lowest, values)),
+                                      std::as_bytes(probabilities.subspan(lowest, values))))
+                    return moved;
+            }
             first = last;
         }
         return {};
@@ -568,62 +621,31 @@ inline std::size_t choice_values(uform_text_choose_t const& arguments) noexcept 
     return choices.offsets[arguments.count] - choices.offsets[0];
 }
 
-/** The footprint the probabilities of @p count items over @p values choices take, on either side:
- *  their offsets, then the values. */
-inline std::size_t choice_footprint(std::size_t count, std::size_t values) noexcept {
-    return chunked_arena_t::footprint<std::size_t>(count + 1) +
-           chunked_arena_t::footprint<util::f32_t>(values ? values : 1);
+/** The footprint of the pages @ref stage_choices takes for @p count items and @p values bytes. */
+inline std::size_t choices_footprint(std::size_t count, std::size_t values) noexcept {
+    return chunked_arena_t::footprint<std::size_t>(count + 1) + chunked_arena_t::footprint(values + 1) +
+           chunked_arena_t::footprint<util::f32_t>(count + 1);
 }
 
-/** Where a choice lands its probabilities: their offsets and values in host pages, where the
- *  softmax writes them, and in the call's arena, where they land; each pair is allocated with the
- *  reservation it was counted in. */
-struct choice_buffers_t {
-    std::span<std::size_t> offsets {}, landed_offsets {};
-    std::span<util::f32_t> probabilities {}, landed {};
-};
-
-/** Allocates a pair of buffers for @p count items over @p values choices from @p arena , which the
- *  call reserved for them, or empty spans when it is full. */
-inline void allocate_choice_pair(chunked_arena_t& arena, std::size_t count, std::size_t values,
-                                 std::span<std::size_t>& offsets, std::span<util::f32_t>& probabilities) noexcept {
-    std::size_t* const offsets_memory = arena.template allocate<std::size_t>(count + 1);
-    util::f32_t* const values_memory = arena.template allocate<util::f32_t>(values ? values : 1);
-    if (offsets_memory && values_memory) offsets = {offsets_memory, count + 1}, probabilities = {values_memory, values};
-}
-
-/** Turns the decoder's @p logits at each item's mask into probabilities over its choices alone, at
- *  its group's inverse temperature, on the host, and lands them in @p memory through @p site . */
-template <typename site_type_>
-failure_t land_choices(uform_text_choose_t& arguments, util::f32r2_view_t logits, site_type_& site,
-                       choice_buffers_t const& buffers) noexcept {
-    uform_model_handle_t const& model = *arguments.model;
-    std::size_t const count = arguments.count;
-    util::tape_view<util::u8_t const> const choices = tape_of<util::u8_t const>(arguments.choices, count);
-    std::size_t const origin = choices.offsets[0], total = choices.offsets[count] - origin;
-    std::span<std::size_t> const offsets = buffers.offsets;
-    std::span<util::f32_t> const probabilities = buffers.probabilities.first(total);
-    std::span<std::size_t> const landed_offsets = buffers.landed_offsets;
-    std::span<util::f32_t> const landed = buffers.landed.first(total);
+/** Copies what every item of @p arguments offers, and its group's inverse temperature, into
+ *  @p pages , for probabilities landing in @p probabilities ; empty when the pages are full. */
+inline choices_t stage_choices(uform_text_choose_t const& arguments, chunked_arena_t& pages,
+                               std::span<util::f32_t> probabilities) noexcept {
+    std::size_t const count = arguments.count, values = probabilities.size();
+    util::tape_view<util::u8_t const> const tape = tape_of<util::u8_t const>(arguments.choices, count);
+    std::size_t* const offsets = pages.template allocate<std::size_t>(count + 1);
+    util::u8_t* const bytes = pages.template allocate<util::u8_t>(values + 1);
+    util::f32_t* const inverse_temperatures = pages.template allocate<util::f32_t>(count + 1);
+    if (!offsets || !bytes || !inverse_temperatures) return {};
     for (std::size_t item = 0; item != count; ++item) {
-        std::span<util::u8_t const> const offered = choices[item];
-        std::span<util::f32_t> const chances = probabilities.subspan(choices.offsets[item] - origin, offered.size());
-        util::f32_t const* const row = logits.row(item).data();
-        util::f32_t const beta =
-            model.choice_inverse_temperatures[arguments.temperature_groups ? arguments.temperature_groups[item] : 0];
-        util::f32_t peak = -std::numeric_limits<util::f32_t>::infinity(), sum = 0.0f;
-        for (util::u8_t const byte : offered) peak = fu::max_of(peak, row[byte]);
-        for (std::size_t choice = 0; choice != offered.size(); ++choice)
-            sum += chances[choice] = std::exp(beta * (row[offered[choice]] - peak));
-        for (util::f32_t& chance : chances) chance /= sum;
-        offsets[item] = choices.offsets[item] - origin;
+        std::span<util::u8_t const> const offered = tape[item];
+        offsets[item] = tape.offsets[item] - tape.offsets[0];
+        if (!offered.empty()) std::memcpy(bytes + offsets[item], offered.data(), offered.size());
+        std::size_t const group = arguments.temperature_groups ? arguments.temperature_groups[item] : 0;
+        inverse_temperatures[item] = arguments.model->choice_inverse_temperatures[group];
     }
-    offsets[count] = total;
-    failure_t failure = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(offsets));
-    if (!failure.message) failure = site.land(std::as_writable_bytes(landed), std::as_bytes(probabilities));
-    if (!failure.message) failure = site.finish();
-    if (!failure.message) *arguments.probabilities = {landed.data(), landed_offsets.data(), uform_scalar_f32_k};
-    return failure;
+    offsets[count] = values;
+    return {{offsets, count + 1}, {bytes, values}, {inverse_temperatures, count}, probabilities};
 }
 
 /** Runs @p step for every item of @c [begin,end) on @p pool , answering the first
@@ -661,9 +683,8 @@ failure_t land_zero_rows(site_type_& site, ue::rows_span_t embeddings, slice_t s
  *  @param[in] arena The call's arena, where the outputs land.
  *
  *  Each slice finishes before the next one packs, so the pinned pages a device still reads are
- *  never overwritten, and a progress report means its items are encoded. An embedding verb without
- *  a handler, whose one slice runs on the lead stream alone, leaves that slice to the stream, which
- *  finishes the call.
+ *  never overwritten, and a progress report means its items are encoded. A call without a handler,
+ *  whose one slice runs on the lead stream alone, leaves the slice and the call's end to it.
  */
 template <typename arguments_type_, typename packer_type_, typename site_type_>
 prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& site,
@@ -674,13 +695,11 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     std::size_t const count = arguments.count, threads = site.pool.threads_count();
 
     if (failure_t const prepared = packer.prepare(site, threads, geometry); prepared.message) return {prepared};
-    if (failure_t const reserved = site.reserve_staging(chunked_arena_t::footprint<item_plan_t>(count ? count : 1) +
-                                                        chunked_arena_t::footprint<std::size_t>(count + 1));
+    if (failure_t const reserved = site.reserve_staging(chunked_arena_t::footprint<item_plan_t>(count ? count : 1));
         reserved.message)
         return {reserved};
     item_plan_t* const plans = staging.template allocate<item_plan_t>(count ? count : 1);
-    std::size_t* const offsets_memory = staging.template allocate<std::size_t>(count + 1);
-    if (!plans || !offsets_memory) return {{uform_status_out_of_memory_k, "Failed to allocate the plans"}};
+    if (!plans) return {{uform_status_out_of_memory_k, "Failed to allocate the plans"}};
     for (std::size_t item = 0; item != count; ++item) plans[item] = {};
     // Each item stages at its own stride of the grid, so its plan needs no dispatch of its own, and
     // the outputs a token count sizes take the grid's bound
@@ -698,48 +717,43 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
         util::wraps_on_multiply(count, geometry.masked_vocabulary))
         return {{uform_status_out_of_memory_k, "The batch's outputs overflow the address space"}};
     bool const ragged = requested.states || requested.token_vectors;
-    std::size_t values = 0; // the probabilities a choice lands, on the host and in the arena
+    std::size_t values = 0; // the probabilities a choice lands
     if constexpr (a_choice_call<arguments_type_>) values = choice_values(arguments);
     // An output named lands at least one byte, as the outputs below take no less
     auto const output_footprint = [](std::size_t bytes) noexcept {
         return chunked_arena_t::footprint(bytes ? bytes : 1);
     };
-    std::size_t const output_bytes = (ragged ? chunked_arena_t::footprint<std::size_t>(count + 1) : 0) +
+    bool const lists = ragged || a_choice_call<arguments_type_>; // whether items land offsets
+    std::size_t const output_bytes = (lists ? chunked_arena_t::footprint<std::size_t>(count + 1) : 0) +
                                      (requested.embeddings ? output_footprint(count * row_bytes) : 0) +
                                      (requested.states ? output_footprint(bound * row_bytes) : 0) +
                                      (requested.token_vectors ? output_footprint(bound * token_row_bytes) : 0) +
-                                     (a_choice_call<arguments_type_> ? choice_footprint(count, values) : 0);
+                                     (a_choice_call<arguments_type_> ? output_footprint(values * sizeof(util::f32_t))
+                                                                     : 0);
     if (util::status_t const reserved = reserve_arena(arena, output_bytes); reserved.failed())
         return {failure_of(reserved, "Failed to allocate the outputs")};
-    std::size_t* const landed_offsets_memory = ragged ? memory.template allocate<std::size_t>(count + 1) : nullptr;
+    std::size_t* const landed_offsets_memory = lists ? memory.template allocate<std::size_t>(count + 1) : nullptr;
     auto const output = [&](void* requested_view, chunked_arena_t& into, std::size_t bytes) noexcept {
         return requested_view ? static_cast<util::b8_t*>(into.allocate(bytes ? bytes : 1)) : nullptr;
     };
     util::b8_t* const embeddings = output(requested.embeddings, memory, count * row_bytes);
     util::b8_t* const states = output(requested.states, memory, bound * row_bytes);
     util::b8_t* const token_vectors = output(requested.token_vectors, memory, bound * token_row_bytes);
-    if (!offsets_memory || (ragged && !landed_offsets_memory) || (requested.embeddings && !embeddings) ||
-        (requested.states && !states) || (requested.token_vectors && !token_vectors))
+    util::f32_t* const probabilities = a_choice_call<arguments_type_>
+                                           ? memory.template allocate<util::f32_t>(values ? values : 1)
+                                           : nullptr;
+    if ((lists && !landed_offsets_memory) || (requested.embeddings && !embeddings) || (requested.states && !states) ||
+        (requested.token_vectors && !token_vectors) || (a_choice_call<arguments_type_> && !probabilities))
         return {{uform_status_out_of_memory_k, "Failed to allocate the outputs"}};
-    choice_buffers_t choice; // where a choice lands, allocated with the outputs and the transfers
-    if constexpr (a_choice_call<arguments_type_>) {
-        allocate_choice_pair(memory, count, values, choice.landed_offsets, choice.landed);
-        if (choice.landed_offsets.empty())
-            return {{uform_status_out_of_memory_k, "Failed to allocate the probabilities"}};
-    }
-    std::span<std::size_t> const offsets {offsets_memory, count + 1};
-    std::span<std::size_t> const landed_offsets {landed_offsets_memory, ragged ? count + 1 : 0};
+    std::span<std::size_t> const landed_offsets {landed_offsets_memory, lists ? count + 1 : 0};
     nk_dtype_t const dtype = output_dtype(requested.scalar);
     ue::outputs_t surfaces {{nk::tensor_span<util::b8_t, 2> {embeddings, count, row_bytes}, dtype},
                             {nk::tensor_span<util::b8_t, 2> {states, bound, row_bytes}, dtype},
                             {nk::tensor_span<util::b8_t, 2> {token_vectors, bound, token_row_bytes}, dtype},
                             {}};
-    offsets[0] = 0;
     progress_ticks_t ticks {arguments.progress, count};
-    // No handler to report to, an embedding verb, and one device: its stream finishes the one slice
-    lead_stream_t const finishing = a_choice_call<arguments_type_> || arguments.progress.callback
-                                        ? lead_stream_t {}
-                                        : site.finishing_stream();
+    // No handler to report to and one device: its stream finishes the one slice
+    lead_stream_t const finishing = arguments.progress.callback ? lead_stream_t {} : site.finishing_stream();
     bool const may_hand_off = !std::holds_alternative<std::monostate>(finishing);
     std::size_t widest_items = 0, widest_tokens = 0;
     for (slice_t const slice : ticks) {
@@ -749,31 +763,30 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     widest_tokens = widest_items * stride;
     if (widest_tokens > (std::numeric_limits<util::u32_t>::max)())
         return {{uform_status_out_of_memory_k, "A slice's grid overflows its 32-bit segment offsets"}};
-    // The pinned pages every slice packs into, the logits a choice reads, and its probabilities
+    // The pinned pages every slice packs into, and what a choice offers
     std::size_t const masked_vocabulary = a_choice_call<arguments_type_> ? geometry.masked_vocabulary : 0;
-    std::size_t const transfer_bytes =
-        (masked_vocabulary ? chunked_arena_t::footprint<util::f32_t>(count * masked_vocabulary + 1) : 0) +
-        chunked_arena_t::footprint<util::u32_t>(widest_items + 1) * 2 +
-        chunked_arena_t::footprint<modality_t>(widest_items + 1) +
-        chunked_arena_t::footprint<util::u16_t>(widest_items * 2 + 2) +
-        chunked_arena_t::footprint<util::u16_t>(widest_items * 3 + 3) +
-        chunked_arena_t::footprint(widest_tokens * cell_bytes + 1) + chunked_arena_t::footprint(row_bytes) +
-        (a_choice_call<arguments_type_> ? choice_footprint(count, values) : 0);
+    std::size_t const transfer_bytes = chunked_arena_t::footprint<std::size_t>(count + 1) +
+                                       chunked_arena_t::footprint<util::u32_t>(widest_items + 1) * 2 +
+                                       chunked_arena_t::footprint<modality_t>(widest_items + 1) +
+                                       chunked_arena_t::footprint<util::u16_t>(widest_items * 2 + 2) +
+                                       chunked_arena_t::footprint<util::u16_t>(widest_items * 3 + 3) +
+                                       chunked_arena_t::footprint(widest_tokens * cell_bytes + 1) +
+                                       chunked_arena_t::footprint(row_bytes) +
+                                       (a_choice_call<arguments_type_> ? choices_footprint(count, values) : 0);
     if (failure_t const reserved = site.reserve(widest_tokens, widest_items, cell_bytes, surfaces, masked_vocabulary,
-                                                transfer_bytes);
+                                                values, transfer_bytes);
         reserved.message)
         return {reserved};
+    // In pinned pages, as a copy of many pageable bytes holds the caller until its stream runs it
+    std::size_t* const offsets_memory = transfers.template allocate<std::size_t>(count + 1);
+    if (!offsets_memory) return {{uform_status_out_of_memory_k, "Failed to allocate the offsets"}};
+    std::span<std::size_t> const offsets {offsets_memory, count + 1};
+    offsets[0] = 0;
     // A batch of no items lands its one offset here, as no slice runs to land it
     if (ragged && !count)
         if (failure_t const landed = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(offsets));
             landed.message)
             return {landed};
-    util::f32_t* masked_logits = nullptr; // in host pages, where the choices' softmax reads them
-    if (masked_vocabulary) {
-        masked_logits = transfers.template allocate<util::f32_t>(count * masked_vocabulary + 1);
-        if (!masked_logits) return {{uform_status_out_of_memory_k, "Failed to allocate the logits"}};
-        surfaces.masked_logits = {masked_logits, count, masked_vocabulary};
-    }
     util::u32_t* const segment_offsets = transfers.template allocate<util::u32_t>(widest_items + 1);
     util::u32_t* const segment_lengths = transfers.template allocate<util::u32_t>(widest_items + 1);
     modality_t* const segment_modality = transfers.template allocate<modality_t>(widest_items + 1);
@@ -784,9 +797,13 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     if (!segment_offsets || !segment_lengths || !segment_modality || !image_shapes || !video_shapes || !cells_memory ||
         !zero_row_memory)
         return {{uform_status_out_of_memory_k, "Failed to allocate the batch"}};
+    choices_t choices;
     if constexpr (a_choice_call<arguments_type_>) {
-        allocate_choice_pair(transfers, count, values, choice.offsets, choice.probabilities);
-        if (choice.offsets.empty()) return {{uform_status_out_of_memory_k, "Failed to allocate the probabilities"}};
+        choices = stage_choices(arguments, transfers, {probabilities, values});
+        if (choices.offsets.empty()) return {{uform_status_out_of_memory_k, "Failed to allocate the choices"}};
+        if (failure_t const landed = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(choices.offsets));
+            landed.message)
+            return {landed};
     }
     util::bytes_span_t const cells {cells_memory, widest_tokens * cell_bytes};
     util::bytes_span_t const zero_row {zero_row_memory, row_bytes};
@@ -855,10 +872,8 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
                                    surfaces.states.slice(first_row, slice_tokens),
                                    surfaces.token_vectors.slice(first_row, slice_tokens),
                                    {}};
-            if (masked_logits)
-                outputs.masked_logits = surfaces.masked_logits[nk::range(slice.begin, slice.end), nk::slice];
             if (failure_t const encoded = site.encode(batch, cells, offsets.subspan(slice.begin, items + 1), stride,
-                                                      outputs);
+                                                      outputs, choices.slice(slice.begin, items));
                 encoded.message)
                 return {encoded};
         }
@@ -877,12 +892,11 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     if (requested.token_vectors)
         *requested.token_vectors = {{token_vectors, token_row_bytes, geometry.token_width, scalar},
                                     landed_offsets.data()};
+    if constexpr (a_choice_call<arguments_type_>)
+        *arguments.probabilities = {probabilities, landed_offsets.data(), uform_scalar_f32_k};
     if (arguments.stats) *arguments.stats = {truncated, tokens};
     if (may_hand_off) return {{uform_status_success_k, nullptr}, finishing};
     if (failure_t const finished = site.finish(); finished.message) return {finished};
-    if constexpr (a_choice_call<arguments_type_>)
-        if (failure_t const chosen = land_choices(arguments, surfaces.masked_logits, site, choice); chosen.message)
-            return {chosen};
     return {{uform_status_success_k, nullptr}};
 }
 

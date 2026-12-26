@@ -26,12 +26,21 @@ public struct Outputs: OptionSet, Sendable {
     public static let tokenVectors = Outputs(rawValue: 1 << 2)
 }
 
-/// What an encode call reports beside its outputs. Mirrors every `uform_*_encode_stats_t`.
-public struct EncodeStats: Equatable, Sendable {
+/// What an encode call reports beside its outputs, overwritten by each call given it once that
+/// call's caller waits for it. Mirrors every `uform_*_encode_stats_t`.
+public final class EncodeStats {
     /// Items cut at the model's context.
-    public var truncated: Int
+    public private(set) var truncated = 0
     /// Tokens the call encoded, after truncation: bytes of text, patches, tubes or frames.
-    public var tokens: Int
+    public private(set) var tokens = 0
+
+    /// Reports nothing until a call given it is final.
+    public init() {}
+
+    func overwrite(with raw: some EncodeStatsFields) {
+        truncated = raw.truncated
+        tokens = raw.tokens
+    }
 }
 
 /// The knobs every encode verb takes beside its inputs, outputs and arena.
@@ -42,12 +51,20 @@ public struct EncodeConfig {
     public var progress: Progress?
     /// Reports the call makes at most, the last at completion; zero derives to ten.
     public var progressSteps: Int
+    /// Takes the call's counts; nil skips them.
+    public var stats: EncodeStats?
 
     /// Takes every knob by name; a zero `progressSteps` derives ten.
-    public init(outputsScalar: Scalar = .f32, progress: Progress? = nil, progressSteps: Int = 0) {
+    public init(
+        outputsScalar: Scalar = .f32,
+        progress: Progress? = nil,
+        progressSteps: Int = 0,
+        stats: EncodeStats? = nil
+    ) {
         self.outputsScalar = outputsScalar
         self.progress = progress
         self.progressSteps = progressSteps
+        self.stats = stats
     }
 }
 
@@ -60,16 +77,12 @@ public struct Encoded {
     /// One run of token-width rows per item, one row per token kept, or nil when `outputs`
     /// left them out.
     public let tokenVectors: RowsTape?
-    /// What the call counted on the way.
-    public let stats: EncodeStats
 }
 
 /// What one choose call wrote into its arena, read in place until the arena's next call.
 public struct Chosen {
     /// One probability per choice, in the order each item offered them.
     public let probabilities: Tape
-    /// What the call counted on the way.
-    public let stats: EncodeStats
 }
 
 // MARK: - Model
@@ -151,14 +164,15 @@ extension Model {
     /// alone at the calibrated inverse temperature of the item's `temperatureGroups` entry; nil
     /// puts every item in group zero. The call appends the mask byte, and a text longer than the
     /// context loses its head. A model without the byte decoder reports `unsupported`. `progress`
-    /// hears items scored. Calls `uform_text_choose`.
+    /// hears items scored, and `stats` takes the call's counts. Calls `uform_text_choose`.
     public func textChoose(
         _ texts: [String],
         choices: [[UInt8]],
         temperatureGroups: [UInt32]? = nil,
         arena: Arena,
         progress: Progress? = nil,
-        progressSteps: Int = 0
+        progressSteps: Int = 0,
+        stats: EncodeStats? = nil
     ) throws(UFormError) -> Chosen {
         try here.textChoose(
             texts,
@@ -166,7 +180,8 @@ extension Model {
             temperatureGroups: temperatureGroups,
             arena: arena,
             progress: progress,
-            progressSteps: progressSteps
+            progressSteps: progressSteps,
+            stats: stats
         )
     }
 }
@@ -248,10 +263,11 @@ extension ModelOn {
         temperatureGroups: [UInt32]? = nil,
         arena: Arena,
         progress: Progress? = nil,
-        progressSteps: Int = 0
+        progressSteps: Int = 0,
+        stats: EncodeStats? = nil
     ) throws(UFormError) -> Chosen {
         try run { (call) throws(UFormError) in
-            try call.textChoose(texts, choices, temperatureGroups, arena, progress, progressSteps)
+            try call.textChoose(texts, choices, temperatureGroups, arena, progress, progressSteps, stats)
         }
     }
 }
@@ -331,10 +347,11 @@ extension ModelDeferredOn {
         temperatureGroups: [UInt32]? = nil,
         arena: Arena,
         progress: Progress? = nil,
-        progressSteps: Int = 0
+        progressSteps: Int = 0,
+        stats: EncodeStats? = nil
     ) throws(UFormError) -> Deferred<Chosen> {
         try submit { (call) throws(UFormError) in
-            try call.textChoose(texts, choices, temperatureGroups, arena, progress, progressSteps)
+            try call.textChoose(texts, choices, temperatureGroups, arena, progress, progressSteps, stats)
         }
     }
 }
@@ -396,7 +413,8 @@ extension ModelCall {
         let embeddings = outputs.contains(.embeddings) ? landing.slots(uform_rows_view_t()) : nil
         let states = outputs.contains(.states) ? landing.slots(uform_rows_tape_view_t()) : nil
         let tokenVectors = outputs.contains(.tokenVectors) ? landing.slots(uform_rows_tape_view_t()) : nil
-        let stats = landing.slots(Arguments.Stats())
+        let stats = config.stats
+        let report = stats.map { _ in landing.slots(Arguments.Stats()) }
         try arena.serves(executor)
         let write = landing.write(arena)
         arguments.model = model.raw
@@ -410,14 +428,14 @@ extension ModelCall {
         arguments.arena = arena.raw
         arguments.outputs_scalar = config.outputsScalar.raw
         arguments.progress = landing.progress(config.progress, steps: config.progressSteps)
-        arguments.stats = stats
+        arguments.stats = report
         verb(&arguments)
         return try landing.submitted {
-            Encoded(
+            if let report, let stats { stats.overwrite(with: report.pointee) }
+            return Encoded(
                 embeddings: embeddings.map { Rows(write: write, view: $0.pointee, count: count) },
                 states: states.map { RowsTape(write: write, view: $0.pointee, count: count) },
-                tokenVectors: tokenVectors.map { RowsTape(write: write, view: $0.pointee, count: count) },
-                stats: EncodeStats(truncated: stats.pointee.truncated, tokens: stats.pointee.tokens)
+                tokenVectors: tokenVectors.map { RowsTape(write: write, view: $0.pointee, count: count) }
             )
         }
     }
@@ -428,14 +446,15 @@ extension ModelCall {
         _ temperatureGroups: [UInt32]?,
         _ arena: Arena,
         _ progress: Progress?,
-        _ progressSteps: Int
+        _ progressSteps: Int,
+        _ stats: EncodeStats?
     ) throws(UFormError) -> Submission<Chosen> {
         // The C side reads one entry per item behind tapes and pointers whose count is the texts'.
         guard choices.count == texts.count, temperatureGroups.map({ $0.count == texts.count }) ?? true else {
             throw UFormError(status: .shapeMismatch, message: "the choices and groups must name one per text")
         }
         let probabilities = landing.slots(uform_tape_view_t())
-        let stats = landing.slots(uform_text_encode_stats_t())
+        let report = stats.map { _ in landing.slots(uform_text_encode_stats_t()) }
         try arena.serves(executor)
         let write = landing.write(arena)
         var arguments = uform_text_choose_t()
@@ -450,13 +469,11 @@ extension ModelCall {
         arguments.probabilities = probabilities
         arguments.arena = arena.raw
         arguments.progress = landing.progress(progress, steps: progressSteps)
-        arguments.stats = stats
+        arguments.stats = report
         uform_text_choose(&arguments)
         return try landing.submitted {
-            Chosen(
-                probabilities: Tape(write: write, view: probabilities.pointee, count: texts.count),
-                stats: EncodeStats(truncated: stats.pointee.truncated, tokens: stats.pointee.tokens)
-            )
+            if let report, let stats { stats.overwrite(with: report.pointee) }
+            return Chosen(probabilities: Tape(write: write, view: probabilities.pointee, count: texts.count))
         }
     }
 

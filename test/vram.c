@@ -563,6 +563,34 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
             expect_success_at(&outcome, __FILE__, __LINE__);
             expect_(stats.step == 1 && isfinite(stats.loss) && stats.loss > 0.0f);
             printf("- Trained: step %zu, loss %.3f\n", stats.step, stats.loss);
+            // Without a GPU executor neither verb runs
+            uform_executor_t host = NULL;
+            uform_executor_for_ram(&(uform_executor_for_ram_t) {.executor = &host, .outcome = &made, .threads = 1});
+            expect_success_at(&made, __FILE__, __LINE__);
+            uform_executor_t const misplaced[] = {NULL, host};
+            for (size_t index = 0; index != 2; ++index) {
+                step.executor = misplaced[index], step.embeddings = &embeddings;
+                embeddings.data = texts, stats.step = 1; // left by an earlier step, and cleared by a refusal
+                uform_trainer_step(&step);
+                expect_(outcome.status == uform_status_device_k && !embeddings.data && !stats.step);
+                uform_trainer_save(&(uform_trainer_save_t) {.trainer = trainer,
+                                                            .executor = misplaced[index],
+                                                            .outcome = &outcome,
+                                                            .path = {(uint8_t const*)"unwritten", 9}});
+                expect_(outcome.status == uform_status_device_k);
+            }
+            uform_executor_free(host);
+            // A closed arena is refused even by a step landing nothing there
+            step.executor = box, step.embeddings = NULL;
+            uform_arena_init(&(uform_arena_init_t) {.arena = &step.arena,
+                                                    .executor = box,
+                                                    .residency = uform_residency_ram_k,
+                                                    .outcome = &made});
+            expect_success_at(&made, __FILE__, __LINE__);
+            uform_arena_close(step.arena);
+            uform_trainer_step(&step);
+            expect_(outcome.status == uform_status_uninitialized_k);
+            uform_arena_free(step.arena);
             uform_trainer_close(trainer);
             uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer, .executor = box, .outcome = &outcome});
             expect_(outcome.status == uform_status_uninitialized_k);
@@ -573,6 +601,82 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
     }
     uform_executor_free(box);
     return trains ? NULL : "built without UFORM_BUILD_TRAIN";
+}
+
+/** On one GPU a deferred step naming no output returns while its device works, holding the executor
+ *  until its stream finishes it, whatever context the caller left current; a blocking step leaves
+ *  the stream idle, a step reporting stats is final on return, and a close waits a step out. */
+static char const* test_deferred_step_returns_before_its_gpu(void) {
+    int32_t const device = 0;
+    uform_outcome_t outcome = {0}, refused = {0};
+    uform_executor_t executor = NULL;
+    uform_trainer_t trainer = NULL;
+    uform_executor_for_vram(
+        &(uform_executor_for_vram_t) {.executor = &executor, .outcome = &outcome, .vram = {&device, 1}});
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return NULL;
+    // Wide enough that the device still works long after the host queued a step
+    uform_trainer_init_vram(&(uform_trainer_init_vram_t) {
+        .trainer = &trainer,
+        .executor = executor,
+        .outcome = &outcome,
+        .depth = 4,
+        .hidden = 512,
+        .batch = {.max_rows_per_device = 32, .max_segments_per_device = 64, .max_columns_per_row = 1024},
+        .objective = uform_objective_joint_k,
+        .schedule = {.steps = 8}});
+    if (outcome.status == uform_status_unsupported_k)
+        return uform_executor_free(executor), "built without UFORM_BUILD_TRAIN";
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return uform_executor_free(executor), NULL;
+
+    char const texts[] = "The quick brown fox jumps over the lazy dogPack my box with five dozen liquor jugs";
+    size_t const offsets[] = {0, 43, sizeof(texts) - 1}, attract_offsets[] = {0, 1, 2};
+    uint32_t const attract_ids[] = {1, 0};
+    uform_modality_t const modalities[] = {uform_modality_text_k, uform_modality_text_k};
+    uform_trainer_step_stats_t stats = {0};
+    void* stream = NULL;
+    uform_executor_stream(&(uform_executor_stream_t) {.executor = executor, .outcome = &outcome, .stream = &stream});
+    expect_success_at(&outcome, __FILE__, __LINE__);
+    uform_trainer_step_t step = {.trainer = trainer,
+                                 .executor = executor,
+                                 .outcome = &outcome,
+                                 .count = 2,
+                                 .modalities = modalities,
+                                 .contents = {texts, offsets, uform_scalar_u8_k},
+                                 .relations = {.attract = {attract_offsets, attract_ids, NULL}}};
+    uform_trainer_step(&step);
+    expect_(cuStreamQuery((CUstream)stream) == CUDA_SUCCESS);
+    expect_success_at(&outcome, __FILE__, __LINE__);
+
+    CUcontext context = NULL, left = NULL;
+    expect_(cuCtxGetCurrent(&context) == CUDA_SUCCESS && cuCtxSetCurrent(NULL) == CUDA_SUCCESS);
+    step.completion = uform_completion_deferred_k;
+    uform_trainer_step(&step);
+    expect_(uform_outcome_status(&outcome) == uform_status_deferred_k);
+    expect_(cuCtxGetCurrent(&left) == CUDA_SUCCESS && left == NULL && cuCtxSetCurrent(context) == CUDA_SUCCESS);
+    uform_trainer_step_t second = step;
+    second.outcome = &refused;
+    uform_trainer_step(&second);
+    expect_(refused.status == uform_status_contended_k);
+    uform_trainer_save_t save = {.trainer = trainer,
+                                 .executor = executor,
+                                 .outcome = &refused,
+                                 .path = {(uint8_t const*)"unwritten", 9}};
+    uform_trainer_save(&save);
+    expect_(refused.status == uform_status_contended_k);
+    expect_(cuStreamQuery((CUstream)stream) == CUDA_ERROR_NOT_READY);
+    expect_(uform_outcome_wait(&outcome) == uform_status_success_k);
+
+    step.stats = &stats;
+    uform_trainer_step(&step);
+    expect_(uform_outcome_status(&outcome) == uform_status_success_k && stats.step == 3 && isfinite(stats.loss));
+
+    step.stats = NULL;
+    uform_trainer_step(&step);
+    uform_trainer_close(trainer);
+    expect_(uform_outcome_status(&outcome) == uform_status_success_k);
+    uform_trainer_free(trainer);
+    uform_executor_free(executor);
+    return NULL;
 }
 
 /** A load names its device by its position in the listing, which the name CUDA gives it reads. */
@@ -840,7 +944,7 @@ static void test_calls_leave_the_callers_context(uform_bytes_view_t path) {
 
 /** With the executor's stream held behind a value this test writes last, a deferred encode into an
  *  arena of @p residency returns before its device work ran, and work queued behind the encode on
- *  that stream reads its outputs where they landed. */
+ *  that stream reads its outputs where they landed; a deferred choice returns the same way. */
 static void test_deferred_encode_returns_while_the_stream_waits(loaded_model_t gpu, uform_residency_t residency,
                                                                 size_t dimensions) {
     static inputs_t inputs;
@@ -883,6 +987,30 @@ static void test_deferred_encode_returns_while_the_stream_waits(loaded_model_t g
     expect_(cuStreamSynchronize((CUstream)stream) == CUDA_SUCCESS);
     expect_(cuMemcpyDtoH(read, copied, bytes) == CUDA_SUCCESS);
     expect_(relative_error(read, expected, items_count, dimensions) <= tolerance);
+
+    uform_tape_view_t probabilities = {0};
+    uform_text_choose_t choice = {.model = gpu.model,
+                                  .executor = gpu.executor,
+                                  .outcome = &outcome,
+                                  .count = items_count,
+                                  .texts = arguments.texts,
+                                  .choices = {choice_bytes, choice_offsets, uform_scalar_u8_k},
+                                  .probabilities = &probabilities,
+                                  .arena = gpu.arena};
+    uform_text_choose(&choice);
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return;
+    float blocking[sizeof(choice_bytes)], deferred[sizeof(choice_bytes)];
+    size_t const choices_size = choice_offsets[items_count] * sizeof(float);
+    copy_out(blocking, probabilities.data, choices_size, residency == uform_residency_vram_k);
+    *gate = 0;
+    expect_(cuStreamWaitValue32((CUstream)stream, (CUdeviceptr)gate, 1, CU_STREAM_WAIT_VALUE_EQ) == CUDA_SUCCESS);
+    choice.completion = uform_completion_deferred_k;
+    uform_text_choose(&choice);
+    expect_(uform_outcome_status(&outcome) == uform_status_deferred_k);
+    *gate = 1;
+    expect_(uform_outcome_wait(&outcome) == uform_status_success_k);
+    copy_out(deferred, probabilities.data, choices_size, residency == uform_residency_vram_k);
+    expect_(memcmp(deferred, blocking, choices_size) == 0);
     cuMemFree(copied), cuMemFreeHost((void*)gate);
     free(expected), free(read);
 }
@@ -919,6 +1047,8 @@ int main(int argc, char* argv[]) {
     start_test_case("test_executor_leaves_its_creator_cores"), test_executor_leaves_its_creator_cores(),
         finish_test_case(NULL);
     start_test_case("test_mesh_dispatches_as_a_known_class"), finish_test_case(test_mesh_dispatches_as_a_known_class());
+    start_test_case("test_deferred_step_returns_before_its_gpu"),
+        finish_test_case(test_deferred_step_returns_before_its_gpu());
 
     // A build without BFloat16 blocks refuses the BFloat16 model, and the cases needing it skip
     int const is_bf16_compiled = (int)((uform_encoder_dtypes_compiled() >> uform_scalar_bf16_k) & 1u);

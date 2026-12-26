@@ -132,6 +132,75 @@ func TestEncodeOnAGPU(t *testing.T) {
 	}
 }
 
+// A deferred choice its GPU finishes scores each item's choices as the host does.
+func TestADeferredChoiceOnAGPU(t *testing.T) {
+	gpu, err := uform.ExecutorForVram([]int32{0}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
+	if err != nil {
+		t.Skip("needs a GPU")
+	}
+	defer gpu.Close()
+	checkpoint := os.Getenv("UFORM_TEST_CHECKPOINT")
+	if checkpoint == "" || !keeps(uform.ScalarBF16) {
+		t.Skip("needs UFORM_TEST_CHECKPOINT and bf16 in UFORM_ENCODER_DTYPES")
+	}
+	host, err := uform.ModelLoadRam(checkpoint, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	if description, err := host.Describe(); err != nil || description.ChoiceTemperatureGroups == 0 {
+		t.Skip("needs a checkpoint with a byte decoder")
+	}
+	model, err := uform.ModelLoadVram(checkpoint, &uform.ModelLoadVramConfig{Executor: gpu})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer model.Close()
+	pages, err := uform.NewArena(nil, uform.ResidencyRam)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pages.Close()
+	arena, err := uform.NewArena(gpu, uform.ResidencyRam)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer arena.Close()
+	texts := uform.TapeOf([]string{"keep this candidate?", "expand which neighbour?"})
+	choices := uform.TapeOf([]string{"yn", "ABCD"})
+	expected, err := host.TextChoose(texts, choices, pages, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := new(uform.TextEncodeStats)
+	call, err := model.Deferred(gpu).TextChoose(texts, choices, arena, &uform.TextChooseConfig{Stats: stats})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scored, err := call.Wait()
+	if err != nil || scored.Entries() != 2 || stats.Tokens == 0 {
+		t.Fatalf("a deferred choice scores %d items of %d tokens, %v", scored.Entries(), stats.Tokens, err)
+	}
+	for item := range uint(2) {
+		landed, err := uform.TapeEntry[float32](scored, item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reference, err := uform.TapeEntry[float32](expected, item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(landed) != len(reference) {
+			t.Fatalf("item %d scores %d choices of %d", item, len(landed), len(reference))
+		}
+		for choice := range reference {
+			if !(math.Abs(float64(landed[choice]-reference[choice])) <= 0.02) {
+				t.Fatalf("item %d scores %v, and the host %v", item, landed, reference)
+			}
+		}
+	}
+}
+
 func TestEncodeRefusals(t *testing.T) {
 	executor, arena, model := newFixture(t)
 	on := model.On(executor)

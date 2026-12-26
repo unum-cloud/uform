@@ -188,7 +188,7 @@ struct ExecutorTests {
         let arena = try Arena(on: executor, residency: .ram)
         #expect(try arena.residency == .ram && Arena().residency == .ram)
         #expect(failureStatus(of: try Arena(on: executor, residency: .vram)) == .device)
-        #expect(failureStatus(of: try Executor.forVram(devices: [0])) == .device)
+        if try gpuDevices().isEmpty { #expect(failureStatus(of: try Executor.forVram(devices: [0])) == .device) }
         // The streams cross behind a pointer that has no count, so the binding counts them.
         #expect(failureStatus(of: try Executor.forVram(devices: [0, 1], streams: [nil])) == .shapeMismatch)
     }
@@ -296,7 +296,13 @@ struct EncodeTests {
         let model = try model()
         let dimensions = try model.describe().dimensions
         let arena = try Arena()
-        let encoded = try model.textEncode(["ab", "cde"], outputs: [.embeddings, .states], arena: arena)
+        let stats = EncodeStats()
+        let encoded = try model.textEncode(
+            ["ab", "cde"],
+            outputs: [.embeddings, .states],
+            arena: arena,
+            config: EncodeConfig(stats: stats)
+        )
         let embeddings = try #require(encoded.embeddings)
         let states = try #require(encoded.states)
         #expect(embeddings.count == 2 && embeddings.columns == dimensions && embeddings.scalar == .f32)
@@ -304,7 +310,7 @@ struct EncodeTests {
         #expect(embeddings.allSatisfy { row in row.count == dimensions && row.allSatisfy(\.isFinite) })
         #expect(states.map(\.count) == [2, 3])
         #expect(states.rows.count == 5)
-        #expect(encoded.stats.truncated == 0 && encoded.stats.tokens == 5)
+        #expect(stats.truncated == 0 && stats.tokens == 5)
         #expect(embeddings.withUnsafeBytes(\.count) == 2 * dimensions * 4)
     }
 
@@ -351,7 +357,15 @@ struct EncodeTests {
             #expect(failureStatus(of: try model.textChoose(texts, choices: choices, arena: arena)) == .unsupported)
             return
         }
-        let chosen = try model.textChoose(texts, choices: choices, temperatureGroups: [0, 0, 0], arena: arena)
+        let stats = EncodeStats()
+        let chosen = try model.textChoose(
+            texts,
+            choices: choices,
+            temperatureGroups: [0, 0, 0],
+            arena: arena,
+            stats: stats
+        )
+        #expect(stats.truncated == 0 && stats.tokens > 0)
         #expect(chosen.probabilities.map(\.count) == [2, 3, 1])
         #expect(chosen.probabilities.allSatisfy { abs($0.reduce(0, +) - 1) < 0.001 })
         let past = [0, UInt32(groups), 0]
@@ -364,13 +378,15 @@ struct EncodeTests {
     @Test func longItemsAreTruncatedAtTheContext() throws {
         let model = try model()
         let context = try model.describe().context
+        let stats = EncodeStats()
         let encoded = try model.textEncode(
             [String(repeating: "x", count: context + 88), "short"],
             outputs: .states,
-            arena: try Arena()
+            arena: try Arena(),
+            config: EncodeConfig(stats: stats)
         )
         #expect(encoded.states?.map(\.count) == [context, 5])
-        #expect(encoded.stats.truncated == 1 && encoded.stats.tokens == context + 5)
+        #expect(stats.truncated == 1 && stats.tokens == context + 5)
     }
 
     /// Every verb lowers its inputs into the tape its C structure reads, and equal items
@@ -397,8 +413,14 @@ struct EncodeTests {
         )
         #expect(try #require(pixels.states)[0].count > 0)
 
-        let samples = try model.audioEncodeSamples([Array(repeating: 0.5, count: 600)], sampleRate: 16000, arena: arena)
-        #expect(samples.embeddings?.count == 1 && samples.stats.tokens > 0)
+        let stats = EncodeStats()
+        let samples = try model.audioEncodeSamples(
+            [Array(repeating: 0.5, count: 600)],
+            sampleRate: 16000,
+            arena: arena,
+            config: EncodeConfig(stats: stats)
+        )
+        #expect(samples.embeddings?.count == 1 && stats.tokens > 0)
     }
 
     @Test func malformedInputsAreRefused() throws {
@@ -626,6 +648,29 @@ struct TrainTests {
             try trainer.deferred(executor).save(path: "checkpoint.safetensors")
         }
         _ = (blocking, deferred, saved)
+    }
+
+    /// A deferred step returns before its GPU ends, and only a step given stats reports, counting
+    /// those before it.
+    @Test(.enabled(if: try trainingCompiled() && !gpuDevices().isEmpty, "needs training and a GPU"))
+    func aDeferredStepReturnsBeforeItsGPUEnds() throws {
+        let gpu = try Executor.forVram(devices: [0])
+        let trainer = try Trainer.initVram(
+            executor: gpu,
+            depth: 4,
+            hidden: 512,
+            batch: BatchShape(maxRowsPerDevice: 32, maxSegmentsPerDevice: 64, maxColumnsPerRow: 1024),
+            objective: .masked,
+            schedule: Schedule(steps: 2)
+        )
+        let contents = [Array("a caption".utf8)]
+        let call = try trainer.deferred(gpu).step(modalities: [.text], contents: contents)
+        #expect(call.status == .deferred)
+        _ = try call.wait()
+        #expect(call.status == .success)
+        let stats = TrainerStepStats()
+        _ = try trainer.deferred(gpu).step(modalities: [.text], contents: contents, stats: stats).wait()
+        #expect(stats.step == 2)
     }
 }
 

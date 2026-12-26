@@ -226,17 +226,22 @@ export interface TrainerBatch {
   relations?: { attract?: Edges; repel?: Edges; ignore?: Edges };
 }
 
-/** Where a step lands the embeddings it scored, when a caller wants them. */
+/** What a step reports, every loss its world mean. Mirrors `uform_trainer_step_stats_t`. */
+export type TrainerStepStats = NonNullable<CompiledStepped["stats"]>;
+
+/** Where a step lands its report and the embeddings it scored, when a caller wants them. */
 export interface TrainerStepConfig {
   /** The memory the embeddings land in; absent skips the copy. */
   arena?: Arena;
   /** The scalar they land as; absent lands `f32`. */
   outputsScalar?: Scalar;
+  /** Overwritten with the step's report once a caller has its answer; absent skips reading the
+   *  losses back, which a deferred step would wait for. */
+  stats?: Partial<TrainerStepStats>;
 }
 
-/** What one step reports, and the embeddings it scored when an arena was given. */
+/** The embeddings a step scored when an arena was given. */
 export interface Stepped {
-  stats: CompiledStepped["stats"];
   embeddings?: Rows;
 }
 
@@ -264,6 +269,7 @@ function trainerStep(
   const choiceTargets = batch.choiceTargets && samplesTape(batch.choiceTargets);
   const arena = config.arena?.compiled;
   const scalar = arena ? scalarCode(config.outputsScalar ?? Scalar.F32) : undefined;
+  const { stats } = config;
   return callOf(
     (completion: Completion) =>
       trainer.step(
@@ -289,11 +295,12 @@ function trainerStep(
         uint32Of(ignore?.ids),
         arena,
         scalar,
+        stats,
       ),
-    (stepped: CompiledStepped) => ({
-      stats: stepped.stats,
-      embeddings: stepped.embeddings && new Rows(stepped.embeddings),
-    }),
+    (stepped: CompiledStepped) => {
+      if (stats) Object.assign(stats, stepped.stats);
+      return { embeddings: stepped.embeddings && new Rows(stepped.embeddings) };
+    },
   );
 }
 
@@ -352,7 +359,7 @@ export class Trainer implements Disposable {
    *  Applies one optimizer step over this process's items and every
    *  peer's. Calls `uform_trainer_step`.
    *  @param batch - This process's items, their modalities, bags and relations.
-   *  @param config - Where the scored embeddings land.
+   *  @param config - Where the report and the scored embeddings land.
    */
   step(batch: TrainerBatch, config: TrainerStepConfig = {}): Stepped {
     return block(trainerStep(this.#trainer, this.executor, batch, config));

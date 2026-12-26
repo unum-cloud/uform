@@ -44,6 +44,8 @@ export interface EncodeConfig {
   /** Hears the items encoded so far and may stop the call by answering `false`; only a model's own
    *  verbs, which run on the calling thread, take one. */
   progress?: ProgressCallback;
+  /** Overwritten with the call's counts once a caller has its answer. */
+  stats?: Partial<EncodeStats>;
 }
 
 /** One decoded image: `ImageData` as a canvas hands it out, or interleaved RGB or RGBA bytes
@@ -148,8 +150,6 @@ export interface Encoded {
   states?: States;
   /** The token head's unit vectors of every item, sharing the states' offsets. */
   tokenVectors?: States;
-  /** Truncation and token counts. */
-  stats: EncodeStats;
 }
 
 /** Lifts a backend's answer into the binding's views. */
@@ -158,7 +158,6 @@ function encodedOf(landed: CompiledEncoded): Encoded {
     embeddings: landed.embeddings && new Rows(landed.embeddings),
     states: landed.states && new States(landed.states),
     tokenVectors: landed.tokenVectors && new States(landed.tokenVectors),
-    stats: { truncated: landed.stats.truncated, tokens: landed.stats.tokens },
   };
 }
 
@@ -205,14 +204,14 @@ export interface ChooseConfig {
   /** Hears the items scored so far and may stop the call by answering `false`; only a model's own
    *  verbs take one. */
   progress?: ProgressCallback;
+  /** Overwritten with the call's counts once a caller has its answer. */
+  stats?: Partial<EncodeStats>;
 }
 
 /** What one choose call landed. */
 export interface Chosen {
   /** One probability per choice, summing to one per item that offers any. */
   probabilities: Probabilities;
-  /** Truncation and token counts. */
-  stats: EncodeStats;
 }
 
 /** A ragged batch packed as the C interface reads it: elements end to end, and `count + 1` offsets
@@ -320,7 +319,14 @@ function encodeCall(
   if (!(arena instanceof Arena)) throw fail(Status.InvalidArgument, "The 'arena' argument must be an Arena.");
   const outputs = config.outputs ?? Outputs.Embeddings;
   const scalar = scalarCode(config.outputsScalar ?? Scalar.F32);
-  return callOf((completion) => run(completion, arena.compiled, outputs, scalar, config.progress), encodedOf);
+  const { stats } = config;
+  return callOf(
+    (completion) => run(completion, arena.compiled, outputs, scalar, config.progress),
+    (landed: CompiledEncoded) => {
+      if (stats) Object.assign(stats, landed.stats);
+      return encodedOf(landed);
+    },
+  );
 }
 
 /** The body of every receiver's `textEncode`. */
@@ -355,6 +361,7 @@ export function modelTextChoose(
   const groups = config.temperatureGroups;
   const temperatureGroups = groups === undefined || groups instanceof Uint32Array ? groups : Uint32Array.from(groups);
   const on = executor?.compiled;
+  const { stats } = config;
   return callOf(
     (completion) =>
       model.textChoose(
@@ -368,10 +375,10 @@ export function modelTextChoose(
         arena.compiled,
         config.progress,
       ),
-    (landed: CompiledChosen) => ({
-      probabilities: new Probabilities(landed),
-      stats: { truncated: landed.stats.truncated, tokens: landed.stats.tokens },
-    }),
+    (landed: CompiledChosen) => {
+      if (stats) Object.assign(stats, landed.stats);
+      return { probabilities: new Probabilities(landed) };
+    },
   );
 }
 

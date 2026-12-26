@@ -1303,6 +1303,37 @@ mod tests {
         assert_eq!(rows.values::<f32>().is_ok(), readable);
     }
 
+    /// A deferred choice its GPU finishes scores each item's choices as the host does.
+    #[test]
+    fn deferred_choices_on_a_gpu_match_the_host() {
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
+        let Ok(gpu) = (unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }) else {
+            return testing::skipped("no GPU device");
+        };
+        if model.describe().unwrap().choice_temperature_groups == 0 {
+            return testing::skipped("needs a checkpoint with a byte decoder");
+        }
+        let checkpoint = testing::checkpoint();
+        let config = ModelLoadVramBufferConfig { executor: Some(&gpu), ..ModelLoadVramBufferConfig::from(&checkpoint) };
+        let on_gpu = Model::load_vram_buffer(config).unwrap();
+        let texts = vec!["keep this candidate?", "expand which neighbour?"];
+        let choices = vec!["yn", "ABCD"];
+        let mut arena = Arena::new().unwrap();
+        let expected = model.text_choose(&texts, &choices, TextChooseConfig::default(), &mut arena).unwrap();
+
+        let mut in_ram = Arena::new_in(&gpu, Residency::Ram).unwrap();
+        let deferred =
+            on_gpu.deferred(&gpu).text_choose(texts, choices, TextChooseConfig::default(), &mut in_ram).unwrap();
+        let landed = deferred.wait().unwrap();
+        assert_eq!(landed.offsets().unwrap(), [0, 2, 6]);
+        for item in 0..2 {
+            let expected = expected.item::<f32>(item).unwrap();
+            for (landed, expected) in landed.item::<f32>(item).unwrap().iter().zip(expected) {
+                assert!((landed - expected).abs() <= 0.02, "the GPU and the host agree");
+            }
+        }
+    }
+
     /// Token vectors share the states' offsets and have unit length, or a model without a token
     /// head refuses them.
     #[test]

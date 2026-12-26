@@ -205,6 +205,12 @@ struct mrope_arguments_t {
     uint heads, head_width, role_offset;
 };
 
+/** The record of @c uform_choose_bytes_kernel . */
+struct choose_bytes_arguments_t {
+    ulong addresses[5];
+    view_t logits, offsets, bytes, inverse_temperatures, probabilities;
+};
+
 /** The record of both quantize kernels. */
 struct quantize_arguments_t {
     ulong addresses[3];
@@ -402,6 +408,33 @@ kernel void uform_mrope_kernel(constant mrope_arguments_t& arguments [[buffer(0)
             write_bf16(values, real_offset, real * cosine - imaginary * sine);
             write_bf16(values, imaginary_offset, real * sine + imaginary * cosine);
         }
+    }
+}
+
+/** __grid_size__ grid-stride over items: the probabilities of the choices each offers, the softmax
+ *  of its logits at their bytes alone, as @c choose_bytes_item . */
+kernel void uform_choose_bytes_kernel(constant choose_bytes_arguments_t& arguments [[buffer(0)]],
+                                      uint begin [[thread_position_in_grid]], uint stride [[threads_per_grid]]) {
+    device uchar const* const logits = reinterpret_cast<device uchar const*>(arguments.addresses[0]);
+    device ulong const* const offsets = reinterpret_cast<device ulong const*>(arguments.addresses[1]);
+    device uchar const* const bytes = reinterpret_cast<device uchar const*>(arguments.addresses[2]);
+    device float const* const inverse_temperatures = reinterpret_cast<device float const*>(arguments.addresses[3]);
+    device float* const probabilities = reinterpret_cast<device float*>(arguments.addresses[4]);
+    for (ulong item = begin; item < arguments.logits.extents[0]; item += stride) {
+        ulong const first = offsets[item], last = offsets[item + 1];
+        float const inverse_temperature = inverse_temperatures[item];
+        float peak = -INFINITY, sum = 0.0f;
+        for (ulong choice = first; choice != last; ++choice) {
+            float const logit = read_f32(logits, offset_of(arguments.logits, item, bytes[choice]));
+            peak = logit > peak ? logit : peak;
+        }
+        for (ulong choice = first; choice != last; ++choice) {
+            float const logit = read_f32(logits, offset_of(arguments.logits, item, bytes[choice]));
+            probabilities[choice] = precise::exp(inverse_temperature * (logit - peak));
+            sum += probabilities[choice];
+        }
+        for (ulong choice = first; choice != last; ++choice)
+            probabilities[choice] = precise::divide(probabilities[choice], sum);
     }
 }
 

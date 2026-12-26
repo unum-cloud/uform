@@ -584,35 +584,39 @@ public struct Relations: Sendable {
     }
 }
 
-/// What a step reports, every loss its world mean. Mirrors `uform_trainer_step_stats_t`.
-public struct TrainerStepStats: Sendable {
+/// What a step reports, every loss its world mean, overwritten by each step given it once that
+/// step's caller waits for it. Mirrors `uform_trainer_step_stats_t`.
+public final class TrainerStepStats {
     /// The optimizer step the call applied, counted from one across resumes.
-    public var step: Int
+    public private(set) var step = 0
     /// The learning rate it applied.
-    public var learningRate: Float
+    public private(set) var learningRate: Float = 0
     /// The total loss the step minimized.
-    public var loss: Float
+    public private(set) var loss: Float = 0
     /// The contrastive term; zero when the objective is masked alone.
-    public var contrastiveLoss: Float
+    public private(set) var contrastiveLoss: Float = 0
     /// The text reconstruction term, before its weight; zero when absent.
-    public var maskedTextLoss: Float
+    public private(set) var maskedTextLoss: Float = 0
     /// The image reconstruction term, before its weight; zero when absent.
-    public var maskedImageLoss: Float
+    public private(set) var maskedImageLoss: Float = 0
     /// The video reconstruction term, before its weight; zero when absent.
-    public var maskedVideoLoss: Float
+    public private(set) var maskedVideoLoss: Float = 0
     /// The audio reconstruction term, before its weight; zero when absent.
-    public var maskedAudioLoss: Float
+    public private(set) var maskedAudioLoss: Float = 0
     /// The late-interaction term, weighted; zero when absent.
-    public var lateInteractionLoss: Float
+    public private(set) var lateInteractionLoss: Float = 0
     /// The choices term over the items that made a choice, before its weight; zero when absent.
-    public var choicesLoss: Float
+    public private(set) var choicesLoss: Float = 0
     /// Items cut at a row's width.
-    public var truncated: Int
+    public private(set) var truncated = 0
     /// Segments dropped whole because the batch had no room for them, since the last step that
     /// read its stats.
-    public var dropped: Int
+    public private(set) var dropped = 0
 
-    init(_ raw: uform_trainer_step_stats_t) {
+    /// Reports nothing until a step given it is final.
+    public init() {}
+
+    func overwrite(with raw: uform_trainer_step_stats_t) {
         step = raw.step
         learningRate = raw.learning_rate
         loss = raw.loss
@@ -628,10 +632,8 @@ public struct TrainerStepStats: Sendable {
     }
 }
 
-/// What one step wrote: its report, and the pooled embeddings it scored when given an arena.
+/// What one step wrote: the pooled embeddings it scored when given an arena.
 public struct TrainerStep {
-    /// What the step reports.
-    public let stats: TrainerStepStats
     /// One row per item, as the contrastive loss scored it before the update, or nil
     /// without an arena.
     public let embeddings: Rows?
@@ -746,9 +748,11 @@ public final class Trainer: @unchecked Sendable {
     /// run calls it once per step. With an `arena`, the step also lands the pooled embeddings it
     /// scored there, as `outputsScalar`. `sides` places each item in the late-interaction loss, nil
     /// leaving every item out, `choices` names each item's legal bytes as `textChoose` takes them,
-    /// and `choiceTargets` their target probabilities, an entry as long as the item's choices. Each
-    /// list of items is gathered into one tape, the one copy this form makes before passing it as
-    /// the packed form does. Calls `uform_trainer_step`.
+    /// and `choiceTargets` their target probabilities, an entry as long as the item's choices.
+    /// `stats` takes the step's losses, nil skipping their readback. Each list of items is gathered
+    /// into one tape, the one copy this form makes before passing it as the packed form does. Calls
+    /// `uform_trainer_step`.
+    @discardableResult
     public func step(
         modalities: [Modality],
         contents: [[UInt8]],
@@ -759,7 +763,8 @@ public final class Trainer: @unchecked Sendable {
         choices: [[UInt8]]? = nil,
         choiceTargets: [[Float]]? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32
+        outputsScalar: Scalar = .f32,
+        stats: TrainerStepStats? = nil
     ) throws(UFormError) -> TrainerStep {
         try here.step(
             modalities: modalities,
@@ -771,13 +776,15 @@ public final class Trainer: @unchecked Sendable {
             choices: choices,
             choiceTargets: choiceTargets,
             arena: arena,
-            outputsScalar: outputsScalar
+            outputsScalar: outputsScalar,
+            stats: stats
         )
     }
 
     /// Applies one optimizer step over tapes already packed as `data` and its `count + 1`
     /// Apache Arrow `offsets`, which the library reads in place, without a copy, until the step
     /// returns. Calls `uform_trainer_step`.
+    @discardableResult
     public func step(
         modalities: [Modality],
         contents: (data: [UInt8], offsets: [Int]),
@@ -788,7 +795,8 @@ public final class Trainer: @unchecked Sendable {
         choices: (data: [UInt8], offsets: [Int])? = nil,
         choiceTargets: (data: [Float], offsets: [Int])? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32
+        outputsScalar: Scalar = .f32,
+        stats: TrainerStepStats? = nil
     ) throws(UFormError) -> TrainerStep {
         try here.step(
             modalities: modalities,
@@ -800,7 +808,8 @@ public final class Trainer: @unchecked Sendable {
             choices: choices,
             choiceTargets: choiceTargets,
             arena: arena,
-            outputsScalar: outputsScalar
+            outputsScalar: outputsScalar,
+            stats: stats
         )
     }
 
@@ -824,6 +833,7 @@ public struct TrainerOn: Sendable {
     let executor: Executor
 
     /// Calls `uform_trainer_step`, gathering each list of items into one tape.
+    @discardableResult
     public func step(
         modalities: [Modality],
         contents: [[UInt8]],
@@ -834,7 +844,8 @@ public struct TrainerOn: Sendable {
         choices: [[UInt8]]? = nil,
         choiceTargets: [[Float]]? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32
+        outputsScalar: Scalar = .f32,
+        stats: TrainerStepStats? = nil
     ) throws(UFormError) -> TrainerStep {
         try step(
             modalities: modalities,
@@ -846,11 +857,13 @@ public struct TrainerOn: Sendable {
             choices: choices.map(packed),
             choiceTargets: choiceTargets.map(packed),
             arena: arena,
-            outputsScalar: outputsScalar
+            outputsScalar: outputsScalar,
+            stats: stats
         )
     }
 
     /// Calls `uform_trainer_step`, reading the packed tapes in place until the step returns.
+    @discardableResult
     public func step(
         modalities: [Modality],
         contents: (data: [UInt8], offsets: [Int]),
@@ -861,7 +874,8 @@ public struct TrainerOn: Sendable {
         choices: (data: [UInt8], offsets: [Int])? = nil,
         choiceTargets: (data: [Float], offsets: [Int])? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32
+        outputsScalar: Scalar = .f32,
+        stats: TrainerStepStats? = nil
     ) throws(UFormError) -> TrainerStep {
         try checkStep(modalities.count, contents, bags, temperatureGroups, sides, relations, choices, choiceTargets)
         let call = TrainerCall(trainer: trainer, executor: executor, landing: Landing())
@@ -880,7 +894,8 @@ public struct TrainerOn: Sendable {
                             sides: sides,
                             relations: relations,
                             arena: arena,
-                            outputsScalar: outputsScalar
+                            outputsScalar: outputsScalar,
+                            stats: stats
                         )
                     }
                     catch {
@@ -923,7 +938,8 @@ public struct TrainerDeferredOn: Sendable {
         choices: [[UInt8]]? = nil,
         choiceTargets: [[Float]]? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32
+        outputsScalar: Scalar = .f32,
+        stats: TrainerStepStats? = nil
     ) throws(UFormError) -> Deferred<TrainerStep> {
         try step(
             modalities: modalities,
@@ -935,7 +951,8 @@ public struct TrainerDeferredOn: Sendable {
             choices: choices.map(packed),
             choiceTargets: choiceTargets.map(packed),
             arena: arena,
-            outputsScalar: outputsScalar
+            outputsScalar: outputsScalar,
+            stats: stats
         )
     }
 
@@ -950,7 +967,8 @@ public struct TrainerDeferredOn: Sendable {
         choices: (data: [UInt8], offsets: [Int])? = nil,
         choiceTargets: (data: [Float], offsets: [Int])? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32
+        outputsScalar: Scalar = .f32,
+        stats: TrainerStepStats? = nil
     ) throws(UFormError) -> Deferred<TrainerStep> {
         try checkStep(modalities.count, contents, bags, temperatureGroups, sides, relations, choices, choiceTargets)
         let landing = Landing(uform_completion_deferred_k)
@@ -965,7 +983,8 @@ public struct TrainerDeferredOn: Sendable {
                 sides: sides,
                 relations: relations,
                 arena: arena,
-                outputsScalar: outputsScalar
+                outputsScalar: outputsScalar,
+                stats: stats
             )
         )
     }
@@ -1007,10 +1026,11 @@ struct TrainerCall {
         sides: [LateInteractionSide]?,
         relations: Relations,
         arena: Arena?,
-        outputsScalar: Scalar
+        outputsScalar: Scalar,
+        stats: TrainerStepStats?
     ) throws(UFormError) -> Submission<TrainerStep> {
         let count = modalities.count
-        let stats = landing.slots(uform_trainer_step_stats_t())
+        let report = stats.map { _ in landing.slots(uform_trainer_step_stats_t()) }
         try owned()
         try arena?.serves(executor)
         let embeddings = arena.map { _ in landing.slots(uform_rows_view_t()) }
@@ -1044,13 +1064,11 @@ struct TrainerCall {
         arguments.embeddings = embeddings
         arguments.arena = arena?.raw
         arguments.outputs_scalar = outputsScalar.raw
-        arguments.stats = stats
+        arguments.stats = report
         uform_trainer_step(&arguments)
         return try landing.submitted {
-            TrainerStep(
-                stats: TrainerStepStats(stats.pointee),
-                embeddings: embeddings.map { Rows(write: write!, view: $0.pointee, count: count) }
-            )
+            if let report { stats!.overwrite(with: report.pointee) }
+            return TrainerStep(embeddings: embeddings.map { Rows(write: write!, view: $0.pointee, count: count) })
         }
     }
 

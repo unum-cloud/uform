@@ -200,8 +200,9 @@ test("text lands embeddings and states with Arrow offsets and stats", { skip: ne
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const texts = ["hello", "", "a".repeat(context + 88)];
-  const encoded = model.textEncode(texts, arena, { outputs: Outputs.Embeddings | Outputs.States });
-  assert.deepStrictEqual(encoded.stats, { truncated: 1, tokens: 5 + 0 + context });
+  const stats = {};
+  const encoded = model.textEncode(texts, arena, { outputs: Outputs.Embeddings | Outputs.States, stats });
+  assert.deepStrictEqual(stats, { truncated: 1, tokens: 5 + 0 + context });
   assert.strictEqual(encoded.embeddings.rows, 3);
   assert.strictEqual(encoded.embeddings.columns, dimensions);
   assert.ok(encoded.embeddings.data instanceof Float32Array);
@@ -307,10 +308,11 @@ test("pixels take ImageData and RGB alike", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const rgba = imageData(17, 9, 3);
-  const encoded = model.imageEncodePixels([rgba, rgbOf(rgba)], arena, { outputs: Outputs.States });
+  const stats = {};
+  const encoded = model.imageEncodePixels([rgba, rgbOf(rgba)], arena, { outputs: Outputs.States, stats });
   const [, first, both] = encoded.states.offsets;
   assert.ok(first > 0n && both === 2n * first);
-  assert.deepStrictEqual(encoded.stats, { truncated: 0, tokens: Number(both) });
+  assert.deepStrictEqual(stats, { truncated: 0, tokens: Number(both) });
   const embedded = model.imageEncodePixels([rgba, rgbOf(rgba)], arena);
   assert.deepStrictEqual(Array.from(embedded.embeddings.row(0)), Array.from(embedded.embeddings.row(1)));
   reference.pixels = Array.from(embedded.embeddings.row(0));
@@ -320,19 +322,21 @@ test("pixels take ImageData and RGB alike", { skip: needsBf16 }, () => {
 test("samples and encoded files count their tokens", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
+  const stats = {};
   const samples = model.audioEncodeSamples([new Float32Array(1000), new Float32Array(256)], 16000, arena, {
     outputs: Outputs.Embeddings | Outputs.States,
+    stats,
   });
   const [, longer, both] = samples.states.offsets;
   assert.ok(longer >= both - longer && both - longer > 0n);
-  assert.deepStrictEqual(samples.stats, { truncated: 0, tokens: Number(both) });
+  assert.deepStrictEqual(stats, { truncated: 0, tokens: Number(both) });
   reference.samples = Array.from(samples.embeddings.row(0));
   throwsStatus(() => model.audioEncodeSamples([new Float32Array(4)], 0, arena), Status.InvalidArgument);
   for (const [verb, file] of [["imageEncode", png()], ["audioEncode", wav()]]) {
-    const encoded = model[verb]([file, file], arena, { outputs: Outputs.States });
+    const encoded = model[verb]([file, file], arena, { outputs: Outputs.States, stats });
     const [, first, twice] = encoded.states.offsets;
     assert.ok(first > 0n && twice === 2n * first, verb);
-    assert.strictEqual(encoded.stats.tokens, Number(twice), verb);
+    assert.strictEqual(stats.tokens, Number(twice), verb);
   }
   // The engine fails an undecodable file whole as malformed; the stub decodes nothing, so it
   // encodes any bytes.
@@ -426,7 +430,9 @@ test("choices sum to one per item, or unsupported without the byte decoder", { s
   const choices = ["yn", "ABC", "s"];
   if (!choiceTemperatureGroups)
     return throwsStatus(() => model.textChoose(texts, choices, arena), Status.Unsupported);
-  const chosen = model.textChoose(texts, choices, arena, { temperatureGroups: [0, 0, 0] });
+  const stats = {};
+  const chosen = model.textChoose(texts, choices, arena, { temperatureGroups: [0, 0, 0], stats });
+  assert.strictEqual(stats.truncated, 1);
   assert.deepStrictEqual([...chosen.probabilities.offsets], [0n, 2n, 5n, 6n]);
   for (let item = 0; item < texts.length; item++) {
     const sum = chosen.probabilities.item(item).reduce((total, value) => total + value, 0);
@@ -471,6 +477,29 @@ test("training constructors refuse a RAM executor", () => {
   throwsStatus(() => uform.Trainer.initVram(executor, steep), Status.InvalidArgument);
 });
 
+test(
+  "a deferred step returns before its GPU ends, and only a step given stats reports",
+  { skip: (!uform.trainingCompiled() || uform.gpuDevices().length === 0) && "needs training and a GPU" },
+  async () => {
+    using gpu = Executor.forVram({ devices: [0] });
+    using trainer = uform.Trainer.initVram(gpu, {
+      depth: 4,
+      hidden: 512,
+      batch: { maxRowsPerDevice: 32, maxSegmentsPerDevice: 64, maxColumnsPerRow: 1024 },
+      objective: uform.Objective.Masked,
+      schedule: { steps: 2 },
+    });
+    const batch = { modalities: [uform.Modality.Text], contents: [Buffer.from("a caption")] };
+    const call = trainer.deferred().step(batch);
+    assert.strictEqual(call.status, Status.Deferred);
+    await call;
+    assert.strictEqual(call.status, Status.Success);
+    const stats = {};
+    await trainer.deferred().step(batch, { stats });
+    assert.strictEqual(stats.step, 2);
+  },
+);
+
 const wasmModule = path.join(__dirname, "dist", "wasm", "uform.mjs");
 const wasmSkip = fs.existsSync(wasmModule) ? false : "run `npm run build-wasm` first";
 
@@ -480,10 +509,12 @@ test("wasm: text reproduces the addon's embeddings through heap-laid structures"
   const model = wasm.Model.loadRamBuffer(fs.readFileSync(checkpointPath));
   assert.strictEqual(model.describe().dimensions, dimensions);
   const arena = new wasm.Arena();
+  const stats = {};
   const encoded = model.textEncode(["hello", "", "a".repeat(context + 88)], arena, {
     outputs: wasm.Outputs.Embeddings | wasm.Outputs.States,
+    stats,
   });
-  assert.deepStrictEqual(encoded.stats, { truncated: 1, tokens: 5 + context });
+  assert.deepStrictEqual(stats, { truncated: 1, tokens: 5 + context });
   assertReproduces(encoded.embeddings.row(0), reference.hello);
   assert.deepStrictEqual([...encoded.states.offsets], [0n, 5n, 5n, BigInt(5 + context)]);
   assert.strictEqual(encoded.states.item(2).length, context * dimensions);
