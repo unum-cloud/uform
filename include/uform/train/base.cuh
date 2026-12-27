@@ -33,7 +33,8 @@
  */
 #pragma once
 
-#include <array> // `std::array` — the summand pairs
+#include <array>  // `std::array` — the summand pairs
+#include <limits> // `std::numeric_limits`
 
 #include "uform/utilities/array.hpp"              // `per_gpu_array`
 #include "uform/utilities/safetensors_format.hpp" // `checkpoint_to_load_t`
@@ -172,8 +173,8 @@ struct trainer_config_t {
     /** Embedding width, a multiple of the block's head dimension; set by the tier. */
     u32_t hidden = 0;
 
-    /** The run's length in optimizer steps, counted across resumes; the cosine spans
-     *  all of them. */
+    /** The run's length in optimizer steps, counted across resumes; the cosine ends with
+     *  them. */
     u32_t steps = 100;
 
     /** The peak Adafactor learning rate the warmup ramps to and the cosine decays from. */
@@ -183,8 +184,12 @@ struct trainer_config_t {
     f32_t min_learning_rate = 1.0e-5f;
 
     /** Linear warmup steps from zero to @ref learning_rate before the cosine decay begins; zero
-     *  derives a tenth of @ref steps , at most 400. */
+     *  derives a tenth of the steps from @ref cycle_start on, at most 400. */
     u32_t warmup_steps = 0;
+
+    /** The step the warmup and the cosine start from, at most @ref steps ; a finished run that
+     *  trains on sets it to its last checkpoint's step, while data draws keep the absolute one. */
+    u32_t cycle_start = 0;
 
     /** Adafactor's first-moment decay of the clipped update; zero keeps none. */
     f32_t adafactor_beta1 = 0.9f;
@@ -280,9 +285,10 @@ struct trainer_config_t {
     f64_t segments_per_row = 1.0;
 
     /** Step @p optimizer_step 's scheduled learning rate: the linear warmup to @ref learning_rate
-     *  over @ref warmup_steps , then the cosine decay to @ref min_learning_rate over the rest of
-     *  @ref steps . The ordinal is absolute, so a resumed run continues the same curve. Host math,
-     *  bitwise-stable across runs — replicas step in lockstep on it. */
+     *  over @ref warmup_steps from @ref cycle_start , then the cosine decay to
+     *  @ref min_learning_rate over the rest of @ref steps . The ordinal is absolute, at least
+     *  @ref cycle_start , so a resumed run continues the same curve. Host math, bitwise-stable
+     *  across runs — replicas step in lockstep on it. */
     [[nodiscard]] f32_t learning_rate_for(optimizer_step_t optimizer_step) const noexcept;
 
     /** Whether the objective reconstructs masked inputs. */
@@ -457,16 +463,35 @@ struct base_replica_t {
  *  @brief Upload every matrix of @p weights from @p checkpoint by name, all or nothing, on
  *      @p stream ; the caller drains before the checkpoint is released.
  *
- *  A @c masked_tokens decoder or a @c token_head.* matrix the checkpoint misses is re-seeded as
- *  @ref unum::uform::train::seed_weights seeds it, so a run adds the head its base never trained.
+ *  A @c masked_* decoder, a @c token_head.* matrix or the projection of a modality the checkpoint's
+ *  metadata records as absent is re-seeded as @ref unum::uform::train::seed_weights seeds it, so a
+ *  run adds the head or the modality its base never trained.
  *
  *  @par Statuses:
- *  - @c status_code_t::invalid_argument_k A matrix the checkpoint misses.
+ *  - @c status_code_t::invalid_argument_k Any other matrix the checkpoint misses.
  *  - @c status_code_t::unsupported_k A matrix of another shape.
  */
 [[nodiscard]] expected_t load_weights(checkpoint_to_load_t const& checkpoint,
                                       st::basic_vector<differentiable_weights_t> const& weights,
                                       executor_stream_t& stream) noexcept;
+
+/** The live temperature group a modality the checkpoint never trained starts. */
+inline constexpr u32_t new_temperature_group_k = (std::numeric_limits<u32_t>::max)();
+
+/**
+ *  @brief The saved group each temperature group of @p config continues, or
+ *      @ref new_temperature_group_k . A checkpoint of one group seeds every live one.
+ *
+ *  A checkpoint of the run's own media and group count resumes group for group, however a caller
+ *  numbered them. Any other one matches by modality, as groups number the modalities a mixture
+ *  trains in @ref modality_t order. A checkpoint records only its media, so one group more than
+ *  they are is text's.
+ *
+ *  @par Statuses:
+ *  - @c status_code_t::unsupported_k Groups that number no modalities.
+ */
+[[nodiscard]] expected<st::basic_vector<u32_t>> match_temperature_groups(checkpoint_to_load_t const& checkpoint,
+                                                                         trainer_config_t const& config) noexcept;
 
 /** Snapshot @p weights into @p checkpoint as @c model.* , with @p steps and the geometry a reader
  *  rebuilds the tower from. */

@@ -10,7 +10,8 @@
  *  With @c UFORM_TEST_CHECKPOINT naming a checkpoint, @c uform_eval also calibrates on generated
  *  choices, takes a SIGINT once it prints progress, and must print @c stopped @c in, exit with 130
  *  and write no output. Given no task, it must check that checkpoint, exit with 0 and print that
- *  each text row lies nearest its own.
+ *  each text row lies nearest its own. @c uform_grow widens that checkpoint, and every weight must
+ *  sit whole in one of its two copies.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
@@ -23,11 +24,17 @@
 #include <sys/wait.h> // `waitpid`, `WIFEXITED`, `WEXITSTATUS`
 #include <unistd.h>   // `fork`, `execv`, `pipe`, `dup2`
 
+#include <bit>              // `std::bit_cast`
 #include <initializer_list> // `std::initializer_list`
 #include <string_view>      // `std::string_view`
 #include <utility>          // `std::forward`
 
 #include <fmt/format.h>
+
+#include "uform/utilities/safetensors_format.hpp" // `checkpoint_to_load_t` — the widened weights
+
+namespace nk = ashvardanian::numkong;
+namespace util = unum::uform::utilities;
 
 /** What one run of the binary printed to both streams, and how it exited. */
 struct run_t {
@@ -172,6 +179,30 @@ int main(int argc, char** argv) {
         run_(run, {checkpoint, "--batch", "16"});
         expect_(run.exit_code == 0 && run.contains("PASS packing text: 16 of 16 rows nearest their own"),
                 "the checkup exited {} with {:?}", run.exit_code, run.text());
+    }
+    if (binary == "uform_grow" && checkpoint && *checkpoint) {
+        char const* const output_path = "uform_test_tools.grown.safetensors";
+        run_(run, {checkpoint, output_path, "--widen"});
+        auto [source, source_status] = util::checkpoint_to_load_t::make(checkpoint);
+        auto [grown, grown_status] = util::checkpoint_to_load_t::make(output_path);
+        std::remove(output_path);
+        expect_(run.exit_code == 0 && source_status && grown_status, "--widen exited {} with {:?}", run.exit_code,
+                run.text());
+        if (source_status && grown_status) {
+            nk::tensor_view<nk_bf16_t, 2> const weights = source["model.head.fc1"], copies = grown["model.head.fc1"];
+            std::size_t const rows = weights.extent(0), cols = weights.extent(1);
+            bool sums = rows && copies.extent(0) == 2 * rows && copies.extent(1) == 2 * cols, differ = false;
+            for (std::size_t row = 0; sums && row != 2 * rows; ++row)
+                for (std::size_t col = 0; col != cols; ++col) {
+                    auto const whole = std::bit_cast<util::u16_t>(weights[row % rows, col]);
+                    auto const first = std::bit_cast<util::u16_t>(copies[row, col]);
+                    auto const second = std::bit_cast<util::u16_t>(copies[row, cols + col]);
+                    sums = sums && ((first == whole && second == 0) || (first == 0 && second == whole));
+                    differ = differ || first != second;
+                }
+            expect_(sums, "a widened weight does not sit whole in one of its two copies");
+            expect_(differ, "the two copies of a widened tensor are equal");
+        }
     }
     fmt::println("{}: {} failures", binary, failures_count);
     return failures_count ? 1 : 0;

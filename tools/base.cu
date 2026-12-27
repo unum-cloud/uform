@@ -228,6 +228,11 @@ struct base_gpu_t {
         if (expected_t resumed = trainer.resume(config.resume); !resumed) return fail_out_(resumed.description_.view());
         fmt::println("uform_base: resumed from {} at step {}", config.resume, trainer.completed_steps);
     }
+    if (trainer.completed_steps < config.cycle_start) {
+        fmt::println(stderr, "uform_base: --cycle-start {} is past the {} steps completed; resume a later checkpoint",
+                     config.cycle_start, trainer.completed_steps);
+        return 1;
+    }
     int stepped = 0;
     if (!config.eval_mixture.empty() && config.eval_every)
         if (expected_t made = dataset_source_t::make(held_out, trainer, 1); !made)
@@ -287,9 +292,10 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     std::size_t constexpr u32_max_k = (std::numeric_limits<u32_t>::max)();
     std::string_view tier_name, mixture, eval_mixture, checkpoint, resume, telemetry;
     count_t steps {config.steps, 0, u32_max_k}, rows {0, 0, u32_max_k},
-        warmup_steps {config.warmup_steps, 0, u32_max_k}, nvdec_engines {config.nvdec_engines, 0, u32_max_k},
-        batches_per_fill {config.batches_per_fill}, checkpoint_every {config.checkpoint_every, 0, u32_max_k},
-        report_every {config.report_every, 0, u32_max_k}, eval_every {config.eval_every, 0, u32_max_k};
+        warmup_steps {config.warmup_steps, 0, u32_max_k}, cycle_start {config.cycle_start, 0, u32_max_k},
+        nvdec_engines {config.nvdec_engines, 0, u32_max_k}, batches_per_fill {config.batches_per_fill},
+        checkpoint_every {config.checkpoint_every, 0, u32_max_k}, report_every {config.report_every, 0, u32_max_k},
+        eval_every {config.eval_every, 0, u32_max_k};
     // A negative rate is no value a flag parses to, so it stands for the tier's own.
     double learning_rate = -1, late_interaction_weight = config.late_interaction.weight,
            choices_weight = config.choices.weight, brier_weight = config.choices.brier_weight,
@@ -299,14 +305,15 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     choice_t objective_choice {objective_names_k};
     choice_t pair_loss_choice {pair_loss_names_k};
     switch_t eager = switch_t::absent_k;
-    std::array<flag_t, 26> const flags {{
+    std::array<flag_t, 27> const flags {{
         {"--tier", "name", "tiny, small, medium, large or xl: the width, depth, rows and learning rate", &tier_name},
         {"--mixture", "path", "a mixture JSON, or the synthetic tokens or omni draw", &mixture},
         {"--objective", "name", "masked, contrastive or joint: which losses a step relaxes", &objective_choice},
         {"--steps", "count", "the run's length in optimizer steps, counted across resumes", &steps},
         {"--rows", "count", "rows per GPU, zero to measure them from free memory", &rows},
         {"--learning-rate", "real", "the peak learning rate, the tier's unless given", &learning_rate},
-        {"--warmup-steps", "count", "linear warmup steps, zero for a tenth of the run up to 400", &warmup_steps},
+        {"--warmup-steps", "count", "linear warmup steps, zero for a tenth of the cycle up to 400", &warmup_steps},
+        {"--cycle-start", "step", "the completed step the warmup and the cosine start over from", &cycle_start},
         {"--seed", "seed", "the run's base seed, which every draw derives from", &seed},
         {"--nvdec-engines", "count", "the NVDEC engines a GPU has, which a video mixture needs", &nvdec_engines},
         {"--batches-per-fill", "count", "steps' batches one data fill packs per GPU", &batches_per_fill},
@@ -391,6 +398,8 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     config.steps = static_cast<u32_t>(steps.value);
     config.batch.max_rows_per_gpu = static_cast<u32_t>(rows.value);
     config.warmup_steps = static_cast<u32_t>(warmup_steps.value);
+    if (cycle_start.value > steps.value) exit_unparsed_("--cycle-start", cycle_start.value, "a step within --steps");
+    config.cycle_start = static_cast<u32_t>(cycle_start.value);
     config.seed = seed;
     config.nvdec_engines = static_cast<u32_t>(nvdec_engines.value);
     config.batches_per_fill = batches_per_fill.value;

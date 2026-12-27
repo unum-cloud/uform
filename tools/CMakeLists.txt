@@ -23,10 +23,10 @@ set(uform_bundled_files_
     PARENT_SCOPE
 )
 # Each binary's flags, variables and stop, through the emulator a cross build runs it in, labelled `cuda` as each
-# loads the CUDA driver; the calibration stop runs against the tiny checkpoint the suites write.
+# loads the CUDA driver; the calibration stop and the widening run against the tiny checkpoint the suites write.
 if (UFORM_BUILD_TEST)
     add_executable(uform_test_tools ${PROJECT_SOURCE_DIR}/test/tools.cpp)
-    target_link_libraries(uform_test_tools PRIVATE fmt::fmt)
+    target_link_libraries(uform_test_tools PRIVATE uform::train fmt::fmt)
     target_compile_features(uform_test_tools PRIVATE cxx_std_23)
     foreach (tool_ IN ITEMS base eval grow)
         add_test(NAME uform_test_tools_${tool_} COMMAND uform_test_tools -- ${CMAKE_CROSSCOMPILING_EMULATOR}
@@ -35,8 +35,9 @@ if (UFORM_BUILD_TEST)
         set_tests_properties(uform_test_tools_${tool_} PROPERTIES LABELS cuda)
     endforeach ()
     set_tests_properties(
-        uform_test_tools_eval PROPERTIES FIXTURES_REQUIRED uform_tiny_checkpoint ENVIRONMENT
-                                         "UFORM_TEST_CHECKPOINT=${PROJECT_BINARY_DIR}/tiny.safetensors"
+        uform_test_tools_eval uform_test_tools_grow
+        PROPERTIES FIXTURES_REQUIRED uform_tiny_checkpoint ENVIRONMENT
+                   "UFORM_TEST_CHECKPOINT=${PROJECT_BINARY_DIR}/tiny.safetensors"
     )
     add_dependencies(uform_test_tools uform_tiny_checkpoint)
 endif ()

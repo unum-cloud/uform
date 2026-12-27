@@ -11,6 +11,7 @@
 #include <cuda.h> // `cuMemsetD8`, `cuEventRecord`, `cuStreamWaitEvent`
 
 #include "uform/train/optimizer.hpp"
+#include "uform/train/base.cuh" // `new_temperature_group_k`
 
 using namespace unum::uform::train;
 namespace ut = unum::uform::train;
@@ -662,20 +663,24 @@ util::expected_t adafactor_temperatures_t::save(util::checkpoint_to_save_t& chec
 }
 
 util::expected_t adafactor_temperatures_t::load(util::checkpoint_to_load_t const& checkpoint,
+                                                std::span<util::u32_t const> saved_groups,
                                                 util::executor_stream_t& stream) noexcept {
     util::f32r2_view_t const saved = checkpoint.float32(key_.view());
-    if (saved.empty()) return util::zero_async(moments_.span(), stream);
-    // One group's checkpoint seeds every group of a run that splits them, log-β then bias moments.
-    std::size_t const groups = moments_.numel() / 2u;
-    bool const broadcast = saved.extent(0) == 1u && saved.extent(1) == 2u && groups > 1u;
-    if (saved.extent(0) != 1u || (saved.extent(1) != moments_.numel() && !broadcast))
-        return util::expected_t::fail(util::status_code_t::unsupported_k, "{} holds [{},{}], the run [1,{}]",
-                                      key_.view(), saved.extent(0), saved.extent(1), moments_.numel());
-    if (!broadcast) return util::copy_host_to_device(saved.flatten<1>(), moments_.span(), stream);
-    st::basic_vector<util::f32_t> staging;
-    if (st::failed(staging.resize(moments_.numel())))
-        return util::expected_t::fail(util::status_code_t::out_of_memory_k, "{} staging failed", key_.view());
-    for (std::size_t group = 0; group != groups; ++group)
-        staging[group] = saved[0, 0], staging[groups + group] = saved[0, 1];
-    return util::copy_host_to_device(std::span<util::f32_t const> {staging}, moments_.span(), stream);
+    util::expected_t loaded = util::zero_async(moments_.span(), stream);
+    if (saved.empty()) return loaded;
+    std::size_t const groups = moments_.numel() / 2u, held = saved.extent(1) / 2u;
+    // A row of log-β moments, then one of bias moments.
+    util::f32r2_view_t const saved_rows {saved.data(), 2, held};
+    util::f32r2_span_t const rows {moments_.data(), 2, groups};
+    for (std::size_t group = 0; group != groups; ++group) {
+        std::size_t const from = saved_groups[group];
+        if (from == new_temperature_group_k) continue;
+        if (saved.extent(0) != 1u || from >= held)
+            return util::expected_t::fail(util::status_code_t::unsupported_k, "{} is [{},{}] and misses group {}",
+                                          key_.view(), saved.extent(0), saved.extent(1), from);
+        for (std::size_t row = 0; loaded && row != 2; ++row)
+            loaded = util::copy_host_to_device(util::f32r1_view_t {&saved_rows[row, from], 1},
+                                               util::f32r1_span_t {&rows[row, group], 1}, stream);
+    }
+    return loaded;
 }

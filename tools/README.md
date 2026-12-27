@@ -58,8 +58,9 @@ Retrieval benchmarks on COCO, MSR-VTT, Clotho and COCO-SM run in [EmbedEval](htt
 ## Checkpoint Growth
 
 `uform_grow <in> <out> --deepen` or `--widen` runs one function-preserving Net2Net step offline.
-Deepening inserts identity blocks with zeroed out and down projections, and widening duplicates the residual stream as `[x, x]` with the input-side columns halved.
-It keeps the output only if its embeddings reproduce the source's to a cosine of 0.9999, which is how each tier warm-starts from the one below.
+Deepening inserts identity blocks with zeroed out and down projections, and widening duplicates the residual stream as `[x, x]`.
+Each input-side weight goes whole to one of the two copies and leaves zero in the other, picked by a hash of its row and column, so the outputs stay the same while the copies train apart.
+It keeps the output only if its embeddings reproduce the source's to a cosine of 0.999, which is how each tier warm-starts from the one below.
 
 ## Flags
 

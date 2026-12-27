@@ -23,15 +23,17 @@
  *
  *  The rate is the trainer's policy, computed on host per step (legal because the optimizer region
  *  is eager): a linear ramp from zero to the peak over @c warmup_steps , then a cosine decay to
- *  @c min_learning_rate over the run's remainder — the validated draft envelope's shape.
+ *  @c min_learning_rate over the run's remainder — the validated draft envelope's shape. Both count
+ *  from @c cycle_start , so a finished run can train on through a second ramp and decay.
  */
 #include <cmath> // `std::cos`, `std::sqrt`, `std::ceil`
 
 #include <unistd.h> // `::write`, `STDOUT_FILENO` — the host diagnostic channel
 
-#include <algorithm> // `std::clamp`
+#include <algorithm> // `std::clamp`, `std::equal`
 #include <limits>    // `std::numeric_limits` — the i16 coordinate ceiling
 #include <numbers>   // `std::numbers::pi_v` — the decay's half-period
+#include <numeric>   // `std::iota`
 
 #include <cuda.h> // `cuMemcpyHtoDAsync`, `cuMemcpyDtoHAsync`, `cuStreamSynchronize`, `cuMemsetD8`
 
@@ -272,12 +274,12 @@ util::expected_t ut::seed_weights(st::basic_vector<util::differentiable_weights_
 }
 
 util::f32_t trainer_config_t::learning_rate_for(util::optimizer_step_t optimizer_step) const noexcept {
-    util::u32_t const warmup = warmup_steps ? warmup_steps : fu::min_of(400u, steps / 10u);
-    if (optimizer_step.ordinal < warmup)
-        return learning_rate * static_cast<util::f32_t>(optimizer_step.ordinal + 1u) / static_cast<util::f32_t>(warmup);
-    util::u32_t const decay_steps = steps > warmup ? steps - warmup : 1u;
-    util::f32_t const progress = static_cast<util::f32_t>(optimizer_step.ordinal - warmup) /
-                                 static_cast<util::f32_t>(decay_steps);
+    util::u32_t const cycle_steps = steps - cycle_start, ordinal = optimizer_step.ordinal - cycle_start;
+    util::u32_t const warmup = warmup_steps ? warmup_steps : fu::min_of(400u, cycle_steps / 10u);
+    if (ordinal < warmup)
+        return learning_rate * static_cast<util::f32_t>(ordinal + 1u) / static_cast<util::f32_t>(warmup);
+    util::u32_t const decay_steps = cycle_steps > warmup ? cycle_steps - warmup : 1u;
+    util::f32_t const progress = static_cast<util::f32_t>(ordinal - warmup) / static_cast<util::f32_t>(decay_steps);
     util::f32_t const cosine = 0.5f * (1.0f + std::cos(std::numbers::pi_v<util::f32_t> * fu::min_of(progress, 1.0f)));
     return min_learning_rate + (learning_rate - min_learning_rate) * cosine;
 }
@@ -384,8 +386,12 @@ util::expected_t ut::load_weights(util::checkpoint_to_load_t const& checkpoint,
             return util::expected_t::fail(util::status_code_t::out_of_memory_k, "matrix name format failed ({})",
                                           matrix.name);
         nk::tensor_view<nk_bf16_t, 2> const saved = checkpoint[name_text.view()];
-        // A base trained without the decoder or the token head warm-starts a run adding either.
-        bool const optional = matrix.name.view() == "masked_tokens" || sz::starts_with(matrix.name, "token_head.");
+        // A base without a decoder, the token head or a modality warm-starts a run adding it.
+        sz::string_view_t const name = matrix.name.view();
+        bool const optional = sz::starts_with(name, "masked_") || sz::starts_with(name, "token_head.") ||
+                              (name == "image_projection" && checkpoint.metadata("image_patch_side") == "0") ||
+                              (name == "video_projection" && checkpoint.metadata("video_patch_side") == "0") ||
+                              (name == "audio_projection" && checkpoint.metadata("audio_chunk_samples") == "0");
         if (saved.empty() && optional) {
             if (util::expected_t seeded = seed_matrix_(list, weight_index, residual_writers, stream); !seeded)
                 return seeded;
@@ -404,6 +410,43 @@ util::expected_t ut::load_weights(util::checkpoint_to_load_t const& checkpoint,
             return util::cuda_failure(result, "{} upload failed", name_text.view());
     }
     return {};
+}
+
+util::expected<st::basic_vector<util::u32_t>> ut::match_temperature_groups(util::checkpoint_to_load_t const& checkpoint,
+                                                                           trainer_config_t const& config) noexcept {
+    using result_t = util::expected<st::basic_vector<util::u32_t>>;
+    std::size_t const live_groups = fu::max_of(config.contrastive.temperature_groups, 1u);
+    std::size_t const saved_groups = checkpoint.float32("contrastive.inverse_temperatures").extent(1);
+    st::basic_vector<util::u32_t> matched;
+    if (st::failed(matched.resize(live_groups, 0u)))
+        return result_t::fail(util::status_code_t::out_of_memory_k, "temperature group table allocation failed");
+    if (!config.contrasts() || saved_groups <= 1u) return result_t {std::move(matched)};
+
+    sz::string_view_t const records[4] = {"", "image_patch_side", "video_patch_side", "audio_chunk_samples"};
+    bool saved[4] = {}, live[4] = {};
+    std::size_t saved_media = 0, live_media = 0;
+    for (std::size_t modality = 1; modality != 4; ++modality) {
+        sz::string_view_t const record = checkpoint.metadata(records[modality]);
+        saved[modality] = !record.empty() && record != "0";
+        live[modality] = config.batch.contains(static_cast<modality_t>(modality));
+        saved_media += saved[modality], live_media += live[modality];
+    }
+    if (saved_groups == live_groups && std::equal(std::begin(saved), std::end(saved), live)) {
+        std::iota(matched.begin(), matched.end(), 0u);
+        return result_t {std::move(matched)};
+    }
+    saved[0] = saved_groups == saved_media + 1u, live[0] = live_groups == live_media + 1u;
+    if (saved_groups != saved_media + saved[0] || live_groups != live_media + live[0])
+        return result_t::fail(util::status_code_t::unsupported_k,
+                              "the checkpoint holds {} temperature groups over {} media modalities, the run {} over {}",
+                              saved_groups, saved_media, live_groups, live_media);
+    util::u32_t from = 0;
+    std::size_t to = 0;
+    for (std::size_t modality = 0; modality != 4; ++modality) {
+        if (live[modality]) matched[to++] = saved[modality] ? from : new_temperature_group_k;
+        from += saved[modality];
+    }
+    return result_t {std::move(matched)};
 }
 
 util::expected_t ut::save_weights(util::checkpoint_to_save_t& checkpoint, trainer_config_t const& config,

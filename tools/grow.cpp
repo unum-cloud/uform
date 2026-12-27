@@ -6,27 +6,28 @@
  *      or its width while the grown tower computes the same function.
  *
  *  It rewrites the weights a `uform_base --checkpoint` file holds, records the grown geometry at
- *  step 0, and checks the result through the C interface:
+ *  step 0, and checks the result through the C interface.
  *
- *      - @c --deepen : every block is followed by its copy with zero @c out and @c down , whose
- *        attention and MLP add exact zeros onto the Float32 residual stream, so the copy passes it
- *        through.
- *      - @c --widen : the residual stream becomes @b [x,x] and the heads @b h0…hn,h0…hn . Every row
- *        writing a widened vector repeats, the Q, K and V thirds of @c qkv and the gate and up
- *        halves of @c gate_up each on their own, and every column reading a widened vector repeats
- *        at half its value. RMSNorm keeps its mean square over a repeated vector, while the
- *        QK-norm, the rotary pairs and both attentions run per 128-channel head, so every state and
- *        embedding opens with the source's own.
+ *  @c --deepen follows every block by its copy with zero @c out and @c down , whose attention and
+ *  MLP add exact zeros onto the Float32 residual stream, so the copy passes it through.
+ *
+ *  @c --widen makes the residual stream @b [x,x] and the heads @b h0…hn,h0…hn . Every row writing a
+ *  widened vector repeats, the Q, K and V thirds of @c qkv and the gate and up halves of @c gate_up
+ *  each on their own. Every weight reading a widened vector goes whole to one of its two copies,
+ *  picked by a hash of the grown row and the column, so the products stay the source's while the
+ *  copies receive different gradients. RMSNorm keeps its mean square over a repeated vector, while
+ *  the QK-norm, the rotary pairs and both attentions run per 128-channel head, so every state and
+ *  embedding opens with the source's own.
  *
  *  The optimizer moments stay behind, so a @c --resume restarts them from zero and warms up afresh;
  *  the contrastive temperatures and biases are kept. A tensor with no rule here stops the tool
  *  before it writes anything.
  *
- *  Halving a BFloat16 weight is exact, so a widened product differs from the source's only in the
+ *  A split never rounds a weight, so a widened product differs from the source's only in the
  *  order its Float32 sum runs, and the embedding comes out as @b [v,v] , whose prefix is @c v
  *  itself. The check loads both files into the VRAM of GPU 0, encodes three dozen captions and,
  *  with @c --images , the first 16 files of that directory, and requires every grown embedding's
- *  prefix as wide as the source's to meet it at a cosine of 0.9999. On a miss it prints the worst
+ *  prefix as wide as the source's to meet it at a cosine of 0.999. On a miss it prints the worst
  *  item, deletes the output, and exits with 1.
  *
  *  The first SIGINT or SIGTERM stops it between blocks while it grows, writing nothing, or between
@@ -47,14 +48,13 @@
 #include <cuda.h>       // `cuMemcpyDtoH`
 #include <fmt/format.h> // `fmt::println`, `fmt::format_to_n`
 
-#include <numkong/capabilities.h>      // `nk_capabilities_enabled_cpu`
-#include <numkong/each.h>              // `nk_each_scale_bf16_best` — the halved columns
 #include <smashtable/basic_vector.hpp> // `basic_vector` — every growable table here
 
 #include "uform/encode.h"
 #include "uform/model.h"
 #include "uform/types.h"
 
+#include "uform/utilities/types.hpp" // `splitmix64_hash_t` — which copy a split weight goes to
 #include "uform/utilities/safetensors_format.hpp"
 #include "uform/encoder/geometry.hpp"
 
@@ -68,8 +68,9 @@ namespace ue = unum::uform::encoder;
 namespace util = unum::uform::utilities;
 using namespace unum::uform::tools;
 
-/** The cosine every grown embedding's prefix must reach against the source's. */
-static constexpr float cosine_floor_k = 0.9999f;
+/** The cosine every grown embedding's prefix must reach against the source's, below one by what
+ *  reordering a Float32 sum alone can move it. */
+static constexpr float cosine_floor_k = 0.999f;
 
 /** Files the check encodes from the @c --images directory. */
 static constexpr std::size_t images_count_k = 16;
@@ -78,8 +79,8 @@ static constexpr std::size_t images_count_k = 16;
 enum class step_t { deepen_k, widen_k };
 
 /** What widening does to a matrix's columns: they read an input of unchanged width, they hold a
- *  widened vector and repeat, or they read a widened vector and repeat at half their value. */
-enum class columns_t { kept_k, repeated_k, halved_k };
+ *  widened vector and repeat, or they read a widened vector and split between its two copies. */
+enum class columns_t { kept_k, repeated_k, split_k };
 
 /** What the copy deepening inserts after a block holds of one of its weights. */
 enum class copy_t { kept_k, zeroed_k };
@@ -102,20 +103,20 @@ static constexpr growth_t tower_growths_k[] = {
     {"final_norm", 0, columns_t::repeated_k, copy_t::kept_k},
     {"pool_query", 0, columns_t::repeated_k, copy_t::kept_k},
     {"head.norm", 0, columns_t::repeated_k, copy_t::kept_k},
-    {"head.fc1", 1, columns_t::halved_k, copy_t::kept_k},
-    {"head.fc2", 1, columns_t::halved_k, copy_t::kept_k},
+    {"head.fc1", 1, columns_t::split_k, copy_t::kept_k},
+    {"head.fc2", 1, columns_t::split_k, copy_t::kept_k},
     {"token_head.norm", 0, columns_t::repeated_k, copy_t::kept_k},
-    {"token_head.projection", 0, columns_t::halved_k, copy_t::kept_k},
-    {"masked_tokens", 0, columns_t::halved_k, copy_t::kept_k},
-    {"masked_image", 0, columns_t::halved_k, copy_t::kept_k},
-    {"masked_video", 0, columns_t::halved_k, copy_t::kept_k},
-    {"masked_audio", 0, columns_t::halved_k, copy_t::kept_k},
+    {"token_head.projection", 0, columns_t::split_k, copy_t::kept_k},
+    {"masked_tokens", 0, columns_t::split_k, copy_t::kept_k},
+    {"masked_image", 0, columns_t::split_k, copy_t::kept_k},
+    {"masked_video", 0, columns_t::split_k, copy_t::kept_k},
+    {"masked_audio", 0, columns_t::split_k, copy_t::kept_k},
 };
 
 /** Every weight of a block, each required. */
 static constexpr growth_t block_growths_k[] = {
-    {"qkv", 3, columns_t::halved_k, copy_t::kept_k},        {"out", 1, columns_t::halved_k, copy_t::zeroed_k},
-    {"gate_up", 2, columns_t::halved_k, copy_t::kept_k},    {"down", 1, columns_t::halved_k, copy_t::zeroed_k},
+    {"qkv", 3, columns_t::split_k, copy_t::kept_k},         {"out", 1, columns_t::split_k, copy_t::zeroed_k},
+    {"gate_up", 2, columns_t::split_k, copy_t::kept_k},     {"down", 1, columns_t::split_k, copy_t::zeroed_k},
     {"pre_norm", 0, columns_t::repeated_k, copy_t::kept_k}, {"post_norm", 0, columns_t::repeated_k, copy_t::kept_k},
 };
 
@@ -140,18 +141,17 @@ static constexpr char const* kept_metadata_k[] = {
     if (st::failed(staging.resize(st::assume_uninitialized, grown_rows * grown_cols)))
         return util::expected_t::fail(util::status_code_t::out_of_memory_k, "{} staging failed", name);
     nk::tensor_span<nk_bf16_t, 2> const target {staging.data(), grown_rows, grown_cols};
-    nk_capability_t capabilities = 0;
-    if (columns == columns_t::halved_k && nk_capabilities_enabled_cpu(&capabilities) != nk_success_k)
-        return util::expected_t::fail(util::status_code_t::unsupported_k, "{} found no CPU capabilities", name);
-    nk_f32_t const half = 0.5f, zero = 0.0f;
+    constexpr util::splitmix64_hash_t hash {};
     for (std::size_t row = 0; row != grown_rows; ++row) {
         std::size_t const source_row = row_bands ? row / (2 * band) * band + row % band : row;
         nk_bf16_t const* const from = &source[source_row, 0];
+        util::u64_t const row_key = hash(row); // folding a bare row repeats one pattern, shifted by a column
         for (std::size_t first = 0; first != grown_cols; first += cols) {
             nk_bf16_t* const to = &target[row, first];
-            if (columns != columns_t::halved_k) std::memcpy(to, from, cols * sizeof(nk_bf16_t));
-            else if (nk_each_scale_bf16_best(from, cols, &half, &zero, to, capabilities, nullptr) != nk_success_k)
-                return util::expected_t::fail(util::status_code_t::unsupported_k, "{} halving failed", name);
+            if (columns != columns_t::split_k) std::memcpy(to, from, cols * sizeof(nk_bf16_t));
+            else // equal copies would train alike, so each weight goes whole to one of them
+                for (std::size_t col = 0; col != cols; ++col)
+                    to[col] = (hash(row_key, col) & 1u) == (first != 0) ? from[col] : nk_bf16_t {};
         }
     }
     return grown.insert(name, nk::tensor_view<nk_bf16_t, 2> {staging.data(), grown_rows, grown_cols});

@@ -327,13 +327,16 @@ struct adafactor_temperatures_t {
     [[nodiscard]] expected_t save(checkpoint_to_save_t& checkpoint, executor_stream_t& stream) const noexcept;
 
     /**
-     *  @brief Upload the second moment @p checkpoint holds on @p stream ; a file without one
-     *      restarts it at zero.
+     *  @brief Upload the second moments of @p saved_groups , one per live group as
+     *      @ref match_temperature_groups gives them, from @p checkpoint on @p stream .
+     *
+     *  The moments of a new group restart at zero, and so do all when the file has none.
      *
      *  @par Statuses:
-     *  - @c status_code_t::unsupported_k A saved moment of another group count.
+     *  - @c status_code_t::unsupported_k A saved moment without a named group.
      */
-    [[nodiscard]] expected_t load(checkpoint_to_load_t const& checkpoint, executor_stream_t& stream) noexcept;
+    [[nodiscard]] expected_t load(checkpoint_to_load_t const& checkpoint, std::span<u32_t const> saved_groups,
+                                  executor_stream_t& stream) noexcept;
 
   private:
     adafactor_config_t config_ {};

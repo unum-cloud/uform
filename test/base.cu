@@ -46,8 +46,9 @@
 #include <cstdlib> // `std::getenv`, `std::strtod`
 #include <cstring> // `std::memcmp`, `std::memcpy`, `std::strlen`
 
-#include <span>   // `std::span` — device lists
-#include <vector> // `std::vector` — the world's pooled rows and coding rates
+#include <span>    // `std::span` — device lists
+#include <utility> // `std::pair`
+#include <vector>  // `std::vector` — the world's pooled rows and coding rates
 
 #include <cuda.h> // `cuInit`, `cuStreamSynchronize`
 
@@ -275,7 +276,7 @@ inline constexpr char const* world_unhealthy_k = "needs a healthy world";
 
 /** The warmup / cosine policy's own properties, pure host math: a strictly monotone ramp topping
  *  out exactly at the peak, a never-rising decay bounded by @b [floor, peak] , and a tail settling
- *  onto the floor. */
+ *  onto the floor. A second cycle repeats the first from its own start. */
 static void test_learning_rate_schedule() {
     trainer_config_t config;
     config.seed = test_run.settings.seed;
@@ -306,6 +307,25 @@ static void test_learning_rate_schedule() {
     util::f32_t const tail = config.learning_rate_for(util::optimizer_step_t {config.steps - 1u});
     expect_true(tail <= config.min_learning_rate * 1.1f, "the tail settles onto the floor: got {} want <= {}", tail,
                 config.min_learning_rate * 1.1f);
+
+    // The whole curve as three rates, so a cycle starting at zero stays the one-cycle schedule.
+    std::pair<util::u32_t, util::f32_t> const pinned[] = {{0u, 1.0e-4f}, {55u, 5.05e-4f}, {99u, 1.030154e-05f}};
+    for (auto const& [ordinal, want] : pinned) {
+        util::f32_t const rate = config.learning_rate_for(util::optimizer_step_t {ordinal});
+        expect_true(std::fabs(rate - want) <= 1.0e-6f * want, "step {} reads {} want {}", ordinal, rate, want);
+    }
+
+    trainer_config_t second = config;
+    second.cycle_start = 7500, second.steps = 7600;
+    for (util::u32_t ordinal = 0; ordinal < config.steps; ++ordinal) {
+        util::f32_t const rate = second.learning_rate_for(util::optimizer_step_t {second.cycle_start + ordinal});
+        util::f32_t const first = config.learning_rate_for(util::optimizer_step_t {ordinal});
+        expect_true(rate == first, "step {} of a second cycle reads {}, of the first {}", ordinal, rate, first);
+    }
+    second.warmup_steps = 0;
+    util::f32_t const derived = second.learning_rate_for(util::optimizer_step_t {second.cycle_start + 9u});
+    expect_true(derived == second.learning_rate, "the derived warmup is a tenth of the cycle: got {} want {}", derived,
+                second.learning_rate);
 }
 
 /** The checkpoint naming contract over one built replica: the registration list holds the semantic
@@ -737,9 +757,55 @@ static case_result_t test_graph_capture(world_health_t& health, tier_t tier) {
     return true;
 }
 
+/** Saved temperature groups match a run's by modality: text, images and sound resume beside a new
+ *  video group, a run without text leaves its group behind, and groups that number no modalities
+ *  are refused, unless the run has the same media and count. */
+static void test_temperature_groups_match_by_modality() {
+    util::checkpoint_to_save_t checkpoint;
+    util::f32_t const values[3] = {1.0f, 2.0f, 3.0f};
+    scratch_directory_t const scratch;
+    sz::string_t path;
+    bool const written = util::format_into(path, "{}/groups.safetensors", scratch.path.c_str()) &&
+                         checkpoint.insert("contrastive.inverse_temperatures", util::f32r2_view_t {values, 1, 3}) &&
+                         checkpoint.metadata("image_patch_side", "16") &&
+                         checkpoint.metadata("video_patch_side", "0") &&
+                         checkpoint.metadata("audio_chunk_samples", "320") && checkpoint.save(path.view());
+    auto [saved, status] = util::checkpoint_to_load_t::make(path.view());
+    if (!expect_true(written && status, "the checkpoint should write and open: {}", status.description_)) return;
+
+    trainer_config_t config;
+    config.objective = objective_t::contrastive_k;
+    config.batch.image = image_batch_shape_t {16u, 4u};
+    config.batch.video = video_batch_shape_t {16u, 3u, 2u};
+    config.batch.audio = audio_batch_shape_t {320u, 16000u};
+    config.contrastive.temperature_groups = 4;
+    auto const all = match_temperature_groups(saved, config);
+    expect_true(all && (*all)[0] == 0u && (*all)[1] == 1u && (*all)[2] == new_temperature_group_k && (*all)[3] == 2u,
+                "a video group starts between the images' and the sound's: {}", all.description_);
+    config.contrastive.temperature_groups = 3;
+    auto const media = match_temperature_groups(saved, config);
+    expect_true(media && (*media)[0] == 1u && (*media)[1] == new_temperature_group_k && (*media)[2] == 2u,
+                "a run without text leaves its group behind: {}", media.description_);
+    config.contrastive.temperature_groups = 2;
+    expect_true(match_temperature_groups(saved, config).status_ == util::status_code_t::unsupported_k,
+                "two groups over three media number no modalities");
+    config.batch = multimodal_batch_shape_t {};
+    config.batch.audio = audio_batch_shape_t {320u, 16000u};
+    config.contrastive.temperature_groups = 3;
+    expect_true(!match_temperature_groups(saved, config), "three groups over sound alone number no modalities");
+    checkpoint.clear();
+    bool const rewritten = checkpoint.insert("contrastive.inverse_temperatures", util::f32r2_view_t {values, 1, 3}) &&
+                           checkpoint.metadata("audio_chunk_samples", "320") && checkpoint.save(path.view());
+    auto [own, own_status] = util::checkpoint_to_load_t::make(path.view());
+    auto const alike = match_temperature_groups(own, config);
+    expect_true(rewritten && own_status && alike && (*alike)[0] == 0u && (*alike)[1] == 1u && (*alike)[2] == 2u,
+                "a caller's own numbering resumes group for group: {}", alike.description_);
+}
+
 /** The late-interaction temperatures and their Adafactor moments survive a checkpoint: a
  *  trainer resumed from another's file takes the identical next temperature step, which zeroed
- *  moments would not. */
+ *  moments would not. A run adding images between the saved text and audio keeps the temperatures
+ *  and moments of both and starts the images' own. */
 static case_result_t test_late_interaction_resume(world_health_t& health, tier_t tier) {
     if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
     trainer_config_t config = test_geometry_(test_mixture_t::tokens_k, test_run.settings.seed);
@@ -747,9 +813,13 @@ static case_result_t test_late_interaction_resume(world_health_t& health, tier_t
     config.late_interaction.weight = 1.0f;
     config.late_interaction.width = 32;
     config.capture = util::eager_k;
+    config.batch = multimodal_batch_shape_t {4u, 4u, 64u};
+    config.batch.audio = audio_batch_shape_t {256u, 16000u};
+    config.contrastive.temperature_groups = 2;
     scratch_directory_t const scratch;
-    sz::string_t path;
-    if (!expect_true(util::format_into(path, "{}/late_interaction.safetensors", scratch.path.c_str()),
+    sz::string_t path, grown_path;
+    if (!expect_true(util::format_into(path, "{}/late_interaction.safetensors", scratch.path.c_str()) &&
+                         util::format_into(grown_path, "{}/grown.safetensors", scratch.path.c_str()),
                      "checkpoint path formatting failed"))
         return {};
     st::basic_vector<util::f32_t> started, continued, resumed;
@@ -771,22 +841,57 @@ static case_result_t test_late_interaction_resume(world_health_t& health, tier_t
                          "late-interaction steps: {}", stepped.description_))
             return {};
     }
-    trainer_t trainer;
-    if (util::expected_t built = make_trainer_(trainer, tier, config, health);
-        !expect_true(built, "resumed trainer bring-up: {}", built.description_))
-        return {};
-    [[maybe_unused]] util::status_t const gpu_scope = (trainer.streams->stream(0)).bind();
-    util::expected_t stepped = trainer.resume(path.view());
-    if (stepped) stepped = run_steps_(trainer, 3, 4);
-    if (stepped) stepped = trainer.synchronize();
-    if (!expect_true(stepped && read_temperatures_(trainer.replicas[0], trainer.streams->stream(0), resumed),
-                     "resumed step: {}", stepped.description_))
-        return {};
+    {
+        trainer_t trainer;
+        if (util::expected_t built = make_trainer_(trainer, tier, config, health);
+            !expect_true(built, "resumed trainer bring-up: {}", built.description_))
+            return {};
+        [[maybe_unused]] util::status_t const gpu_scope = (trainer.streams->stream(0)).bind();
+        util::expected_t stepped = trainer.resume(path.view());
+        if (stepped) stepped = run_steps_(trainer, 3, 4);
+        if (stepped) stepped = trainer.synchronize();
+        if (!expect_true(stepped && read_temperatures_(trainer.replicas[0], trainer.streams->stream(0), resumed),
+                         "resumed step: {}", stepped.description_))
+            return {};
+    }
     expect_true(std::memcmp(started.data(), continued.data(), started.size() * sizeof(util::f32_t)) != 0,
                 "four late-interaction steps move the temperatures");
     expect_true(std::memcmp(continued.data(), resumed.data(), continued.size() * sizeof(util::f32_t)) == 0,
                 "the resumed trainer takes the identical temperature step: β {} vs {}, bias {} vs {}", continued[0],
                 resumed[0], continued[continued.size() / 2], resumed[resumed.size() / 2]);
+
+    // Other starts than the saved run's tell a group that starts from one that resumes.
+    config.batch.image = image_batch_shape_t {8u, 3u};
+    config.contrastive.temperature_groups = 3;
+    config.contrastive.inverse_temperature = 3.0f, config.contrastive.bias = -3.0f;
+    config.late_interaction.inverse_temperature = 5.0f, config.late_interaction.bias = -5.0f;
+    trainer_t trainer;
+    if (util::expected_t built = make_trainer_(trainer, tier, config, health);
+        !expect_true(built, "grown trainer bring-up: {}", built.description_))
+        return {};
+    [[maybe_unused]] util::status_t const gpu_scope = (trainer.streams->stream(0)).bind();
+    util::expected_t grown_saved = trainer.resume(path.view());
+    if (grown_saved) grown_saved = trainer.save(grown_path.view());
+    auto [saved, saved_status] = util::checkpoint_to_load_t::make(path.view());
+    auto [grown, grown_status] = util::checkpoint_to_load_t::make(grown_path.view());
+    if (!expect_true(grown_saved && saved_status && grown_status, "grown checkpoint: {}", grown_saved.description_))
+        return {};
+    std::pair<char const*, util::f32_t> const starts[] = {
+        {"contrastive.inverse_temperatures", 3.0f}, {"contrastive.biases", -3.0f},
+        {"contrastive.temperature_moments", 0.0f},  {"late_interaction.inverse_temperatures", 5.0f},
+        {"late_interaction.biases", -5.0f},         {"late_interaction.temperature_moments", 0.0f}};
+    for (auto const& [name, start] : starts) {
+        util::f32r2_view_t const before = saved.float32(name), after = grown.float32(name);
+        std::size_t const rows = before.numel() / 2u;
+        if (!expect_true(rows != 0 && after.numel() == rows * 3u, "{} holds {} values, then {}", name, before.numel(),
+                         after.numel()))
+            continue;
+        util::f32r2_view_t const two {before.data(), rows, 2}, three {after.data(), rows, 3};
+        for (std::size_t row = 0; row != rows; ++row)
+            expect_true(three[row, 0] == two[row, 0] && three[row, 1] == start && three[row, 2] == two[row, 1],
+                        "{} resumes as {}, {}, {} from {}, {}", name, three[row, 0], three[row, 1], three[row, 2],
+                        two[row, 0], two[row, 1]);
+    }
     return {};
 }
 
@@ -993,6 +1098,7 @@ int main(int argc, char** argv) {
 
     // The schedule and the segment budget are pure host math — asserted before any GPU work.
     run_test_case("test_learning_rate_schedule", test_learning_rate_schedule);
+    run_test_case("test_temperature_groups_match_by_modality", test_temperature_groups_match_by_modality);
     run_test_case("test_segment_budget", test_segment_budget);
 
     int device_count = 0;

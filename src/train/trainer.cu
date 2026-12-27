@@ -821,23 +821,26 @@ util::expected_t trainer_t::make(trainer_t& placed, mesh_t& mesh, util::cuda_exe
         placed.envelope.free_bytes);
 }
 
-/** Upload the saved Float32 vector @p name into @p destination when @p checkpoint holds it, on
- *  @p stream . */
+/** Upload the groups @p saved_groups names of the Float32 vector @p name into @p destination when
+ *  @p checkpoint holds it, on @p stream ; a new group keeps its start. */
 [[nodiscard]] static util::expected_t restore_vector_(util::checkpoint_to_load_t const& checkpoint,
-                                                      sz::string_view_t name, util::f32r1_span_t destination,
+                                                      sz::string_view_t name, std::span<util::u32_t const> saved_groups,
+                                                      util::f32r1_span_t destination,
                                                       util::executor_stream_t& stream) noexcept {
     util::f32r2_view_t const saved = checkpoint.float32(name);
     if (saved.empty()) return {};
-    // A checkpoint of one group seeds every group of a run that splits them.
-    bool const broadcast = saved.extent(0) == 1u && saved.extent(1) == 1u;
-    if (saved.extent(0) != 1u || (saved.extent(1) != destination.extent(0) && !broadcast))
-        return util::expected_t::fail(util::status_code_t::unsupported_k, "{} holds [{},{}], the run [1,{}]", name,
-                                      saved.extent(0), saved.extent(1), destination.extent(0));
-    if (!broadcast) return util::copy_host_to_device(saved.flatten<1>(), destination, stream);
-    st::basic_vector<util::f32_t> staging;
-    if (st::failed(staging.resize(destination.extent(0), saved[0, 0])))
-        return util::expected_t::fail(util::status_code_t::out_of_memory_k, "{} staging failed", name);
-    return util::copy_host_to_device(std::span<util::f32_t const> {staging}, destination, stream);
+    for (std::size_t group = 0; group != saved_groups.size(); ++group) {
+        std::size_t const from = saved_groups[group];
+        if (from == new_temperature_group_k) continue;
+        if (saved.extent(0) != 1u || from >= saved.extent(1))
+            return util::expected_t::fail(util::status_code_t::unsupported_k, "{} is [{},{}] and misses group {}", name,
+                                          saved.extent(0), saved.extent(1), from);
+        if (util::expected_t copied = util::copy_host_to_device(util::f32r1_view_t {&saved[0, from], 1},
+                                                                util::f32r1_span_t {&destination[group], 1}, stream);
+            !copied)
+            return copied;
+    }
+    return {};
 }
 
 /** Download the device vector @p values into @p checkpoint as the @b [1,n] Float32 entry
@@ -860,6 +863,8 @@ util::expected_t trainer_t::resume(sz::string_view_t path) noexcept {
     if (lead_scope.failed()) return util::expected_t::fail(util::status_code_t::device_k, "Context entry failed");
     auto [checkpoint, status] = util::checkpoint_to_load_t::make(path);
     if (!status) return util::expected_t::fail(std::move(status));
+    auto [saved_groups, match_status] = match_temperature_groups(checkpoint, config);
+    if (!match_status) return util::expected_t::fail(std::move(match_status));
     for (std::size_t member = 0; member != replicas.size(); ++member) {
         if (util::status_t const bound = streams->stream(member).bind(); bound.failed())
             return util::expected_t::fail(util::status_code_t::device_k, "Context entry failed");
@@ -868,20 +873,20 @@ util::expected_t trainer_t::resume(sz::string_view_t path) noexcept {
             return warmed;
         if (!config.contrasts()) continue;
         base_replica_t& replica = replicas[member];
-        util::expected_t restored = restore_vector_(checkpoint, "contrastive.inverse_temperatures",
+        util::expected_t restored = restore_vector_(checkpoint, "contrastive.inverse_temperatures", saved_groups,
                                                     replica.inverse_temperatures.span(), streams->stream(member));
         if (restored)
-            restored = restore_vector_(checkpoint, "contrastive.biases", replica.biases.span(),
+            restored = restore_vector_(checkpoint, "contrastive.biases", saved_groups, replica.biases.span(),
                                        streams->stream(member));
-        if (restored) restored = temperatures[member].load(checkpoint, streams->stream(member));
+        if (restored) restored = temperatures[member].load(checkpoint, saved_groups, streams->stream(member));
         if (restored && config.late_interacts())
-            restored = restore_vector_(checkpoint, "late_interaction.inverse_temperatures",
+            restored = restore_vector_(checkpoint, "late_interaction.inverse_temperatures", saved_groups,
                                        replica.token_inverse_temperatures.span(), streams->stream(member));
         if (restored && config.late_interacts())
-            restored = restore_vector_(checkpoint, "late_interaction.biases", replica.token_biases.span(),
+            restored = restore_vector_(checkpoint, "late_interaction.biases", saved_groups, replica.token_biases.span(),
                                        streams->stream(member));
         if (restored && config.late_interacts())
-            restored = token_temperatures[member].load(checkpoint, streams->stream(member));
+            restored = token_temperatures[member].load(checkpoint, saved_groups, streams->stream(member));
         if (!restored) return restored;
     }
     // After the weights, since every state the file misses restarts from them.

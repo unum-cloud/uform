@@ -431,8 +431,10 @@ struct trainer_t {
      *      state it misses restarts, the masters re-seeded from the loaded weights.
      *
      *  @par Statuses:
-     *  - @c status_code_t::invalid_argument_k A matrix the checkpoint misses.
-     *  - @c status_code_t::unsupported_k A matrix or a state of another shape.
+     *  - @c status_code_t::invalid_argument_k A matrix the checkpoint misses that @ref load_weights
+     *    does not seed.
+     *  - @c status_code_t::unsupported_k A matrix or a state of another shape, or temperatures
+     *    @ref match_temperature_groups cannot match, told before anything is restored.
      */
     [[nodiscard]] expected_t resume(sz::string_view_t path) noexcept;
 
