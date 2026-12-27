@@ -124,7 +124,8 @@ print(described.dimensions, described.context, described.cpu_class, described.me
 ## Training
 
 Training is GPU-only.
-The configuration arrives as keyword-built structures mirroring the C ones field by field, so a field left out is zero, which the library derives:
+The configuration arrives as keyword-built structures mirroring the C ones field by field.
+A loss or a schedule takes the C defaults for the fields left out, so `uform.Choices(weight=1, brier_weight=0)` trains the soft cross-entropy alone, while a count or width left at zero is derived:
 
 ```python
 executor = uform.Executor.for_vram(devices=[0, 1])

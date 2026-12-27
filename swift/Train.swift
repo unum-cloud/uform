@@ -391,34 +391,52 @@ public struct BatchShape: Sendable {
     }
 }
 
-/// How the masked objective corrupts a batch and weighs its heads. Mirrors `uform_masking_t`, every
-/// zero deriving the default the C field names.
+/// How the masked objective corrupts a batch and weighs its heads. Mirrors `uform_masking_t`,
+/// whose defaults it starts from; zero is a value.
 public struct Masking: Sendable {
-    /// Fraction of text positions covered by spans; zero derives 0.15.
-    public var tokenMaskProbability: Float = 0
-    /// Mean geometric span length in bytes; zero derives 16.
-    public var tokenMeanSpan: Float = 0
-    /// Of covered positions, the share shown as MASK; zero derives 0.8.
-    public var replaceFraction: Float = 0
-    /// The share of covered positions given a random byte, the rest kept clean; zero derives 0.1.
-    public var randomFraction: Float = 0
-    /// Fraction of image patches masked; zero derives 0.75.
-    public var imageMaskRatio: Float = 0
-    /// Fraction of video tubes masked, tubed across time; zero derives 0.75.
-    public var videoMaskRatio: Float = 0
-    /// Fraction of audio frames masked; zero derives 0.75.
-    public var audioMaskRatio: Float = 0
-    /// The weight λ of the text head; zero derives 1.
-    public var textWeight: Float = 0
-    /// The weight λ of the image head; zero derives 1.
-    public var imageWeight: Float = 0
-    /// The weight λ of the video head; zero derives 1.
-    public var videoWeight: Float = 0
-    /// The weight λ of the audio head; zero derives 1.
-    public var audioWeight: Float = 0
+    /// Fraction of text positions covered by spans; 0.15, and zero is refused beside a
+    /// text weight.
+    public var tokenMaskProbability: Float
+    /// Mean geometric span length in bytes; 16, and zero is refused.
+    public var tokenMeanSpan: Float
+    /// Of covered positions, the share shown as MASK; 0.8.
+    public var replaceFraction: Float
+    /// The share of covered positions given a random byte, the rest kept clean; 0.1.
+    public var randomFraction: Float
+    /// Fraction of image patches masked; 0.75, and zero is refused beside
+    /// an image weight.
+    public var imageMaskRatio: Float
+    /// Fraction of video tubes masked, tubed across time; 0.75, and zero is refused beside
+    /// a video weight.
+    public var videoMaskRatio: Float
+    /// Fraction of audio frames masked; 0.75, and zero is refused beside
+    /// an audio weight.
+    public var audioMaskRatio: Float
+    /// The weight λ of the text head; 1, and zero switches it off.
+    public var textWeight: Float
+    /// The weight λ of the image head; 1, and zero switches it off.
+    public var imageWeight: Float
+    /// The weight λ of the video head; 1, and zero switches it off.
+    public var videoWeight: Float
+    /// The weight λ of the audio head; 1, and zero switches it off.
+    public var audioWeight: Float
 
-    /// Starts every field at zero, so each derives its default.
-    public init() {}
+    /// Starts from the defaults. Calls `uform_masking_defaults`.
+    public init() {
+        var defaults = uform_masking_t()
+        uform_masking_defaults(&defaults)
+        tokenMaskProbability = defaults.token_mask_probability
+        tokenMeanSpan = defaults.token_mean_span
+        replaceFraction = defaults.replace_fraction
+        randomFraction = defaults.random_fraction
+        imageMaskRatio = defaults.image_mask_ratio
+        videoMaskRatio = defaults.video_mask_ratio
+        audioMaskRatio = defaults.audio_mask_ratio
+        textWeight = defaults.text_weight
+        imageWeight = defaults.image_weight
+        videoWeight = defaults.video_weight
+        audioWeight = defaults.audio_weight
+    }
 
     var raw: uform_masking_t {
         uform_masking_t(
@@ -437,8 +455,8 @@ public struct Masking: Sendable {
     }
 }
 
-/// How the contrastive loss scores the pooled embeddings. Mirrors `uform_contrastive_t`, every zero
-/// deriving the default the C field names.
+/// How the contrastive loss scores the pooled embeddings. Mirrors `uform_contrastive_t`, whose
+/// defaults for its pair loss it starts from.
 public struct Contrastive: Sendable {
     /// Matryoshka prefix widths, strictly ascending, each a multiple of 8, at most 8; empty scores
     /// the full width.
@@ -446,38 +464,46 @@ public struct Contrastive: Sendable {
     /// Learnable inverse temperature and bias pairs, one per group of a step's items;
     /// zero derives one.
     public var temperatureGroups: Int = 0
-    /// The starting inverse temperature of every group; zero derives 10 under the sigmoid form,
-    /// SigLIP's, else 1.
-    public var inverseTemperature: Float = 0
-    /// The starting logit bias of every group; zero derives −10 under the sigmoid form,
-    /// SigLIP's, else zero.
-    public var bias: Float = 0
+    /// The starting inverse temperature of every group; 10 under the sigmoid form, SigLIP's,
+    /// else 1, and zero is refused.
+    public var inverseTemperature: Float
+    /// The starting logit bias of every group; −10 under the sigmoid form, SigLIP's, else zero.
+    public var bias: Float
     /// Which pairs repel.
     public var negatives: Negatives = .ambient
-    /// The weight of every pair no edge names under `.ambient` negatives; zero derives 1.
-    public var ambientRepulsionWeight: Float = 0
+    /// The weight of every pair no edge names under `.ambient` negatives; 1, and zero is refused
+    /// there, as `.named` says it.
+    public var ambientRepulsionWeight: Float
     /// Edges one device's step names per edge set at most; zero derives it from the segments and
     /// the largest bag.
     public var maxEdgesPerDevice: Int = 0
-    /// The pair loss over each anchor's row; `.derived` takes sigmoid.
-    public var pairLoss: PairLossForm = .derived
+    /// The pair loss over each anchor's row; `.derived` takes sigmoid. Fixed at
+    /// creation, as the starting temperature and bias depend on it.
+    public let pairLoss: PairLossForm
 
-    /// Starts every field at zero or empty, so each derives its default.
-    public init() {}
+    /// Starts from the defaults under `pairLoss`. Calls `uform_contrastive_defaults`.
+    public init(pairLoss: PairLossForm = .derived) {
+        var defaults = uform_contrastive_t()
+        uform_contrastive_defaults(pairLoss.raw, &defaults)
+        inverseTemperature = defaults.inverse_temperature
+        bias = defaults.bias
+        ambientRepulsionWeight = defaults.ambient_repulsion_weight
+        self.pairLoss = pairLoss
+    }
 }
 
 /// How the late-interaction loss scores the per-token vectors of query and document items. Mirrors
-/// `uform_late_interaction_t`, every zero deriving the default the C field names; a zero `weight`
-/// trains no token head.
+/// `uform_late_interaction_t`, whose defaults it starts from; a zero `weight` trains no token head.
 public struct LateInteraction: Sendable {
     /// The loss weight; zero trains no token head.
-    public var weight: Float = 0
+    public var weight: Float
     /// The token vectors' width, a multiple of 8; zero derives 128.
     public var width: Int = 0
-    /// The starting inverse temperature of every contrastive group; zero derives 1.
-    public var inverseTemperature: Float = 0
-    /// The starting logit bias of every contrastive group.
-    public var bias: Float = 0
+    /// The starting inverse temperature of every contrastive group; 1, and zero is refused
+    /// beside a weight.
+    public var inverseTemperature: Float
+    /// The starting logit bias of every contrastive group; zero.
+    public var bias: Float
     /// Tokens one query segment contributes at most, its first past the prefix; zero derives 64.
     public var maxQuerySpan: Int = 0
     /// Query token rows one device's step holds at most; zero derives `maxQuerySpan`
@@ -491,8 +517,15 @@ public struct LateInteraction: Sendable {
     /// The pair loss over each query's row of hard MaxSim scores; `.derived` takes ranked.
     public var pairLoss: PairLossForm = .derived
 
-    /// Starts every field at zero, so each derives its default and no token head trains.
-    public init() {}
+    /// Starts from the defaults, which train no token head.
+    /// Calls `uform_late_interaction_defaults`.
+    public init() {
+        var defaults = uform_late_interaction_t()
+        uform_late_interaction_defaults(&defaults)
+        weight = defaults.weight
+        inverseTemperature = defaults.inverse_temperature
+        bias = defaults.bias
+    }
 
     var raw: uform_late_interaction_t {
         uform_late_interaction_t(
@@ -514,32 +547,42 @@ public struct LateInteraction: Sendable {
 public struct Choices: Sendable {
     /// The loss weight; zero trains no choices.
     public var weight: Float
-    /// The Brier term's weight beside the soft cross-entropy; zero derives 0.5.
+    /// The Brier term's weight beside the soft cross-entropy; 0.5, and zero leaves the
+    /// cross-entropy alone.
     public var brierWeight: Float
 
-    /// Takes every field by name; a zero derives as its field documents.
-    public init(weight: Float = 0, brierWeight: Float = 0) {
-        self.weight = weight
-        self.brierWeight = brierWeight
+    /// Takes every field by name, one left out as `uform_choices_defaults` has it.
+    public init(weight: Float? = nil, brierWeight: Float? = nil) {
+        var defaults = uform_choices_t()
+        uform_choices_defaults(&defaults)
+        self.weight = weight ?? defaults.weight
+        self.brierWeight = brierWeight ?? defaults.brier_weight
     }
 }
 
 /// The learning-rate schedule: a linear warmup to the peak, then a cosine decay to the
 /// floor. Mirrors `uform_schedule_t`.
 public struct Schedule: Sendable {
-    /// The peak learning rate; zero derives 5e-3.
+    /// The peak learning rate; 5e-4, and zero is refused.
     public var learningRate: Float
-    /// The floor the cosine settles at; zero derives 1e-5.
+    /// The floor the cosine settles at; 1e-5, and zero decays the rate to nothing.
     public var minLearningRate: Float
     /// Steps from zero to the peak; zero derives a tenth of `steps`, at most 400.
     public var warmupSteps: Int
     /// Steps the run takes across resumes, which the cosine spans; zero is refused.
     public var steps: Int
 
-    /// Takes every field by name; a zero derives as its field documents.
-    public init(learningRate: Float = 0, minLearningRate: Float = 0, warmupSteps: Int = 0, steps: Int = 0) {
-        self.learningRate = learningRate
-        self.minLearningRate = minLearningRate
+    /// Takes every field by name, a rate left out as `uform_schedule_defaults` has it.
+    public init(
+        learningRate: Float? = nil,
+        minLearningRate: Float? = nil,
+        warmupSteps: Int = 0,
+        steps: Int = 0
+    ) {
+        var defaults = uform_schedule_t()
+        uform_schedule_defaults(&defaults)
+        self.learningRate = learningRate ?? defaults.learning_rate
+        self.minLearningRate = minLearningRate ?? defaults.min_learning_rate
         self.warmupSteps = warmupSteps
         self.steps = steps
     }

@@ -7,7 +7,8 @@
  *
  *  Training is GPU-only, so a trainer runs its verbs blocking on the executor it was created on,
  *  and its receivers name another completion or another executor of the same devices. The
- *  configuration arrives as keyword-built structures mirroring the C ones field by field, so a
+ *  configuration arrives as keyword-built structures mirroring the C ones field by field: one
+ *  configuring a loss or the schedule starts from its @c uform_*_defaults , while in the others a
  *  field left out is zero, which the library derives as its header documents.
  */
 #include "lib.h"
@@ -138,40 +139,46 @@ uform_py_fields_t BatchShapeType = {
 
 static uform_py_field_t const Masking_fields[] = {
     {"token_mask_probability", uform_py_field_float_k, offsetof(uform_masking_t, token_mask_probability), NULL,
-     "Fraction of text positions covered by spans; 0 derives 0.15."},
+     "Fraction of text positions covered by spans; 0.15 unless given, and 0 is refused beside a text weight."},
     {"token_mean_span", uform_py_field_float_k, offsetof(uform_masking_t, token_mean_span), NULL,
-     "Mean geometric span length in bytes; 0 derives 16."},
+     "Mean geometric span length in bytes; 16 unless given, and 0 is refused."},
     {"replace_fraction", uform_py_field_float_k, offsetof(uform_masking_t, replace_fraction), NULL,
-     "Of covered positions, the share shown as MASK; 0 derives 0.8."},
+     "Of covered positions, the share shown as MASK; 0.8 unless given."},
     {"random_fraction", uform_py_field_float_k, offsetof(uform_masking_t, random_fraction), NULL,
-     "Of covered positions, the share replaced by a random byte; 0 derives 0.1."},
+     "Of covered positions, the share replaced by a random byte; 0.1 unless given."},
     {"image_mask_ratio", uform_py_field_float_k, offsetof(uform_masking_t, image_mask_ratio), NULL,
-     "Fraction of image patches masked; 0 derives 0.75."},
+     "Fraction of image patches masked; 0.75 unless given, and 0 is refused beside an image weight."},
     {"video_mask_ratio", uform_py_field_float_k, offsetof(uform_masking_t, video_mask_ratio), NULL,
-     "Fraction of video tubes masked; 0 derives 0.75."},
+     "Fraction of video tubes masked; 0.75 unless given, and 0 is refused beside a video weight."},
     {"audio_mask_ratio", uform_py_field_float_k, offsetof(uform_masking_t, audio_mask_ratio), NULL,
-     "Fraction of audio frames masked; 0 derives 0.75."},
+     "Fraction of audio frames masked; 0.75 unless given, and 0 is refused beside an audio weight."},
     {"text_weight", uform_py_field_float_k, offsetof(uform_masking_t, text_weight), NULL,
-     "The weight of the text head; 0 derives 1."},
+     "The weight of the text head; 1 unless given, and 0 switches it off."},
     {"image_weight", uform_py_field_float_k, offsetof(uform_masking_t, image_weight), NULL,
-     "The weight of the image head; 0 derives 1."},
+     "The weight of the image head; 1 unless given, and 0 switches it off."},
     {"video_weight", uform_py_field_float_k, offsetof(uform_masking_t, video_weight), NULL,
-     "The weight of the video head; 0 derives 1."},
+     "The weight of the video head; 1 unless given, and 0 switches it off."},
     {"audio_weight", uform_py_field_float_k, offsetof(uform_masking_t, audio_weight), NULL,
-     "The weight of the audio head; 0 derives 1."},
+     "The weight of the audio head; 1 unless given, and 0 switches it off."},
 };
+
+static void Masking_defaults(PyObject* const* given, void* target) {
+    (void)given;
+    uform_masking_defaults(target);
+}
 
 uform_py_fields_t MaskingType = {
     .name = "uform.Masking",
-    .doc = "Masking(*, token_mask_probability=0.0, ..., audio_weight=0.0)\n\n" //
-           "How the masked objective corrupts a batch and weighs its heads; every zero derives.",
+    .doc = "Masking(*, token_mask_probability=0.15, ..., audio_weight=1.0)\n\n" //
+           "How the masked objective corrupts a batch and weighs its heads.",
     .fields = Masking_fields,
     .count = sizeof(Masking_fields) / sizeof(*Masking_fields),
+    .defaults = Masking_defaults,
 };
 
-/** The index of `matryoshka_dimensions` among the fields of `Contrastive`, which the
- *  trainer converts itself. */
-enum { contrastive_matryoshka_k = 0 };
+/** The indices among the fields of @c Contrastive of @c matryoshka_dimensions, which the trainer
+ *  converts itself, and of @c pair_loss, which decides its other defaults. */
+enum { contrastive_matryoshka_k = 0, contrastive_pair_loss_k = 7 };
 
 static uform_py_field_t const Contrastive_fields[] = {
     {"matryoshka_dimensions", uform_py_field_object_k, 0, NULL,
@@ -179,27 +186,35 @@ static uform_py_field_t const Contrastive_fields[] = {
     {"temperature_groups", uform_py_field_size_k, offsetof(uform_contrastive_t, temperature_groups), NULL,
      "Learnable (inverse temperature, bias) pairs; 0 derives one."},
     {"inverse_temperature", uform_py_field_float_k, offsetof(uform_contrastive_t, inverse_temperature), NULL,
-     "The starting inverse temperature of every group; 0 derives 10 under the sigmoid form, SigLIP's, else 1."},
+     "The starting inverse temperature of every group; unless given, 10 under the sigmoid form, SigLIP's, else 1."},
     {"bias", uform_py_field_float_k, offsetof(uform_contrastive_t, bias), NULL,
-     "The starting logit bias of every group; 0 derives -10 under the sigmoid form, SigLIP's, else 0."},
+     "The starting logit bias of every group; unless given, -10 under the sigmoid form, SigLIP's, else 0."},
     {"negatives", uform_py_field_enum_k, offsetof(uform_contrastive_t, negatives), &uform_py_negatives,
      "Which pairs repel, a `Negatives`."},
     {"ambient_repulsion_weight", uform_py_field_float_k, offsetof(uform_contrastive_t, ambient_repulsion_weight), NULL,
-     "The weight of every pair no edge names, under `Negatives.AMBIENT`; 0 derives 1."},
+     "The weight of every pair no edge names, 1 unless given; 0 is refused under `Negatives.AMBIENT`."},
     {"max_edges_per_device", uform_py_field_size_k, offsetof(uform_contrastive_t, max_edges_per_device), NULL,
      "Edges one device's step names per edge set at most; 0 derives `max_segments_per_device`."},
     {"pair_loss", uform_py_field_enum_k, offsetof(uform_contrastive_t, pair_loss), &uform_py_pair_loss_form,
      "The `PairLossForm` over each anchor's row; `PairLossForm.DERIVED` takes sigmoid."},
 };
 
+static void Contrastive_defaults(PyObject* const* given, void* target) {
+    PyObject* const pair_loss = given[contrastive_pair_loss_k];
+    uform_contrastive_defaults(
+        pair_loss ? (uform_pair_loss_form_t)PyLong_AsLong(pair_loss) : uform_pair_loss_form_derived_k, target);
+}
+
 uform_py_fields_t ContrastiveType = {
     .name = "uform.Contrastive",
-    .doc = "Contrastive(*, matryoshka_dimensions=None, temperature_groups=0, inverse_temperature=0.0, "    //
-           "bias=0.0, negatives=Negatives.AMBIENT, ambient_repulsion_weight=0.0, max_edges_per_device=0, " //
-           "pair_loss=PairLossForm.DERIVED)\n\n"                                                           //
-           "How the contrastive loss scores the pooled embeddings; every zero derives.",
+    .doc = "Contrastive(*, matryoshka_dimensions=None, temperature_groups=0, inverse_temperature=10.0, "     //
+           "bias=-10.0, negatives=Negatives.AMBIENT, ambient_repulsion_weight=1.0, max_edges_per_device=0, " //
+           "pair_loss=PairLossForm.DERIVED)\n\n"                                                             //
+           "How the contrastive loss scores the pooled embeddings; a `pair_loss` other than sigmoid\n"       //
+           "starts at an inverse temperature of 1 and a bias of 0.",
     .fields = Contrastive_fields,
     .count = sizeof(Contrastive_fields) / sizeof(*Contrastive_fields),
+    .defaults = Contrastive_defaults,
 };
 
 static uform_py_field_t const LateInteraction_fields[] = {
@@ -208,7 +223,7 @@ static uform_py_field_t const LateInteraction_fields[] = {
     {"width", uform_py_field_size_k, offsetof(uform_late_interaction_t, width), NULL,
      "The token vectors' width, a multiple of 8; 0 derives 128."},
     {"inverse_temperature", uform_py_field_float_k, offsetof(uform_late_interaction_t, inverse_temperature), NULL,
-     "The starting inverse temperature of every contrastive group; 0 derives 1."},
+     "The starting inverse temperature of every contrastive group; 1 unless given, and 0 is refused beside a weight."},
     {"bias", uform_py_field_float_k, offsetof(uform_late_interaction_t, bias), NULL,
      "The starting logit bias of every contrastive group."},
     {"max_query_span", uform_py_field_size_k, offsetof(uform_late_interaction_t, max_query_span), NULL,
@@ -225,50 +240,68 @@ static uform_py_field_t const LateInteraction_fields[] = {
      "The `PairLossForm` over each query's row of hard MaxSim scores; `PairLossForm.DERIVED` takes ranked."},
 };
 
+static void LateInteraction_defaults(PyObject* const* given, void* target) {
+    (void)given;
+    uform_late_interaction_defaults(target);
+}
+
 uform_py_fields_t LateInteractionType = {
     .name = "uform.LateInteraction",
-    .doc = "LateInteraction(*, weight=0.0, width=0, inverse_temperature=0.0, bias=0.0, max_query_span=0, " //
+    .doc = "LateInteraction(*, weight=0.0, width=0, inverse_temperature=1.0, bias=0.0, max_query_span=0, " //
            "max_query_tokens_per_device=0, max_documents_per_device=0, "                                   //
            "max_document_tokens_per_device=0, pair_loss=PairLossForm.DERIVED)\n\n"                         //
            "How the late-interaction loss scores the token vectors of query and document items, read\n"    //
-           "when its weight is positive; every zero derives.",
+           "when its weight is positive; every size of zero derives.",
     .fields = LateInteraction_fields,
     .count = sizeof(LateInteraction_fields) / sizeof(*LateInteraction_fields),
+    .defaults = LateInteraction_defaults,
 };
 
 static uform_py_field_t const Choices_fields[] = {
     {"weight", uform_py_field_float_k, offsetof(uform_choices_t, weight), NULL,
      "The loss weight; 0 trains no choices."},
     {"brier_weight", uform_py_field_float_k, offsetof(uform_choices_t, brier_weight), NULL,
-     "The Brier term's weight beside the soft cross-entropy; 0 derives 0.5."},
+     "The Brier term's weight beside the soft cross-entropy; 0.5 unless given, and 0 leaves the cross-entropy alone."},
 };
+
+static void Choices_defaults(PyObject* const* given, void* target) {
+    (void)given;
+    uform_choices_defaults(target);
+}
 
 uform_py_fields_t ChoicesType = {
     .name = "uform.Choices",
-    .doc = "Choices(*, weight=0.0, brier_weight=0.0)\n\n"                                             //
+    .doc = "Choices(*, weight=0.0, brier_weight=0.5)\n\n"                                             //
            "Calibrated choices over the byte decoder, its logits read at a mask byte appended to a\n" //
            "state and restricted to the item's legal bytes; needs the batch's `max_choices_per_item`.",
     .fields = Choices_fields,
     .count = sizeof(Choices_fields) / sizeof(*Choices_fields),
+    .defaults = Choices_defaults,
 };
 
 static uform_py_field_t const Schedule_fields[] = {
     {"learning_rate", uform_py_field_float_k, offsetof(uform_schedule_t, learning_rate), NULL,
-     "The peak learning rate; 0 derives 5e-4."},
+     "The peak learning rate; 5e-4 unless given, and 0 is refused."},
     {"min_learning_rate", uform_py_field_float_k, offsetof(uform_schedule_t, min_learning_rate), NULL,
-     "The floor the cosine settles at; 0 derives 1e-5."},
+     "The floor the cosine settles at; 1e-5 unless given, and 0 decays the rate to nothing."},
     {"warmup_steps", uform_py_field_size_k, offsetof(uform_schedule_t, warmup_steps), NULL,
-     "Steps from zero to the peak; 0 derives 400."},
+     "Steps from zero to the peak; 0 derives a tenth of `steps`, at most 400."},
     {"steps", uform_py_field_size_k, offsetof(uform_schedule_t, steps), NULL,
      "Steps the run takes, which the cosine spans; 0 is refused."},
 };
 
+static void Schedule_defaults(PyObject* const* given, void* target) {
+    (void)given;
+    uform_schedule_defaults(target);
+}
+
 uform_py_fields_t ScheduleType = {
     .name = "uform.Schedule",
-    .doc = "Schedule(*, learning_rate=0.0, min_learning_rate=0.0, warmup_steps=0, steps=0)\n\n" //
+    .doc = "Schedule(*, learning_rate=5e-4, min_learning_rate=1e-5, warmup_steps=0, steps=0)\n\n" //
            "The learning-rate schedule: a linear warmup to the peak, then a cosine decay to the floor.",
     .fields = Schedule_fields,
     .count = sizeof(Schedule_fields) / sizeof(*Schedule_fields),
+    .defaults = Schedule_defaults,
 };
 
 /** The indices of the two paths among the fields of `MeshOptions`, which the
@@ -690,6 +723,11 @@ static PyObject* Trainer_init_vram(PyTypeObject* type, PyObject* const* args, Py
         {"progress_steps", &progress_steps_object},
     };
     uform_trainer_init_vram_t init = {0};
+    uform_masking_defaults(&init.masking);
+    uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
+    uform_late_interaction_defaults(&init.late_interaction);
+    uform_choices_defaults(&init.choices);
+    uform_schedule_defaults(&init.schedule);
     uform_outcome_t outcome = {0};
     PyObject* progress = NULL;
     size_t *matryoshka = NULL, progress_steps = 0;

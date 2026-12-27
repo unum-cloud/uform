@@ -552,14 +552,16 @@ static PyObject* field_accept(uform_py_field_t const* field, PyObject* value) {
     return NULL;
 }
 
-/** The value a field the caller left out holds: zero for a number, the zero member of an
- *  enum, None otherwise. */
-static PyObject* field_default(uform_py_field_t const* field) {
+/** The value a field the caller left out holds: the one @p defaults holds for it, or without them
+ *  zero for a number, the zero member of an enum, None otherwise. */
+static PyObject* field_default(uform_py_field_t const* field, void const* defaults) {
+    void const* const at = defaults ? uform_advance_bytes_const_(defaults, field->offset) : NULL;
     switch (field->kind) {
-    case uform_py_field_size_k: return PyLong_FromLong(0);
-    case uform_py_field_float_k:
-    case uform_py_field_double_k: return PyFloat_FromDouble(0.0);
-    case uform_py_field_enum_k: return uform_py_enum_to_object((uform_py_enum_t const*)field->detail, 0);
+    case uform_py_field_size_k: return PyLong_FromSize_t(at ? *(size_t const*)at : 0);
+    case uform_py_field_float_k: return PyFloat_FromDouble(at ? *(float const*)at : 0.0);
+    case uform_py_field_double_k: return PyFloat_FromDouble(at ? *(double const*)at : 0.0);
+    case uform_py_field_enum_k:
+        return uform_py_enum_to_object((uform_py_enum_t const*)field->detail, at ? *(int const*)at : 0);
     default: return Py_NewRef(Py_None);
     }
 }
@@ -588,14 +590,26 @@ static PyObject* Fields_tp_new(PyTypeObject* type, PyObject* args, PyObject* key
     for (size_t index = 0; index != schema->count; ++index) {
         uform_py_field_t const* const field = &schema->fields[index];
         PyObject* const value = keywords ? PyDict_GetItemString(keywords, field->name) : NULL;
-        instance->values[index] = value ? field_accept(field, value) : field_default(field);
-        matched += value != NULL;
-        if (!instance->values[index]) goto failed;
+        if (!value) continue;
+        ++matched;
+        if (!(instance->values[index] = field_accept(field, value))) goto failed;
     }
     if (matched != given) {
         PyErr_Format(PyExc_TypeError, "%s() got an unexpected keyword argument among %R", name, keywords);
         goto failed;
     }
+    union {
+        uform_masking_t masking;
+        uform_contrastive_t contrastive;
+        uform_late_interaction_t late_interaction;
+        uform_choices_t choices;
+        uform_schedule_t schedule;
+    } defaults = {0};
+    if (schema->defaults) schema->defaults(instance->values, &defaults);
+    for (size_t index = 0; index != schema->count; ++index)
+        if (!instance->values[index] &&
+            !(instance->values[index] = field_default(&schema->fields[index], schema->defaults ? &defaults : NULL)))
+            goto failed;
     return (PyObject*)instance;
 
 failed:

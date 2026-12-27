@@ -19,7 +19,7 @@ foreach (target_ uform_shared_stub uform_static_stub)
     target_include_directories(
         ${target_}
         PUBLIC ${PROJECT_SOURCE_DIR}/c
-        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src # the latter for `train_defaults.hpp` alone
     )
     target_link_libraries(${target_} PRIVATE Threads::Threads forkunion::header)
     target_compile_features(${target_} PRIVATE cxx_std_23)

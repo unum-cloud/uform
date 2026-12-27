@@ -162,7 +162,8 @@ try trainer.save(path: "checkpoint.safetensors")
 ```
 
 `Modality`, `Objective`, `Negatives`, `MultimemTier`, `PairLossForm` and `LateInteractionSide` spell themselves through the library's own name tables.
-`Contrastive` and `LateInteraction` each take a `PairLossForm`, and a positive `LateInteraction.weight` trains the token head over the items whose `sides` name them a query, a document or both.
+Each loss and the schedule start from the C defaults, so `Choices(weight: 1, brierWeight: 0)` trains the soft cross-entropy alone.
+`Contrastive(pairLoss:)` takes its `PairLossForm` at creation, as its starting temperature and bias follow it, `LateInteraction` takes one as a property, and a positive `LateInteraction.weight` trains the token head over the items whose `sides` name them a query, a document or both.
 A positive `Choices.weight` trains calibrated choices, which needs `BatchShape.maxChoicesPerItem`, over the legal bytes each step's `choices` names, as `textChoose` takes them, and their `choiceTargets`.
 A step given a `TrainerStepStats` overwrites it with its losses, both terms among them as `lateInteractionLoss` and `choicesLoss`, and one given none skips their readback.
 A step over arrays of items gathers each into one tape, its one copy, while a step over `(data, offsets)` tapes has the library read their storage in place.

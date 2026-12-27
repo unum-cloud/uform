@@ -189,7 +189,8 @@ Loads always block, and `Close` waits for every deferred call naming the model.
 ## Training
 
 Training is GPU-only.
-The configuration arrives as structs mirroring the C ones field by field, so a field left at zero is derived by the library:
+The configuration arrives as structs mirroring the C ones field by field, and Go zero-fills what a literal leaves out.
+A count or width left at zero is derived, but a loss or schedule not started from its function trains with zeros or is refused:
 
 ```go
 executor, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0, 1}})
@@ -199,6 +200,8 @@ mesh, err := uform.MeshBootstrap(executor, &uform.MeshOptions{
 	Directory:       "/shared/exchange",
 	Job:             "run-17",
 })
+schedule := uform.ScheduleDefaults()
+schedule.Steps = 100_000
 trainer, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{
 	Mesh:      mesh,
 	Depth:     12,
@@ -206,8 +209,12 @@ trainer, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{
 	Objective: uform.ObjectiveJoint,
 	Batch: uform.BatchShape{MaxRowsPerDevice: 64, MaxSegmentsPerDevice: 256, MaxColumnsPerRow: 1024,
 		MaxBagsPerDevice: 128, Image: uform.ImageShape{PatchSide: 16}},
-	Schedule: uform.Schedule{Steps: 100_000},
-	Seed:     42,
+	Masking:         uform.MaskingDefaults(),
+	Contrastive:     uform.ContrastiveDefaults(uform.PairLossFormDerived),
+	LateInteraction: uform.LateInteractionDefaults(),
+	Choices:         uform.ChoicesDefaults(),
+	Schedule:        schedule,
+	Seed:            42,
 })
 
 stats := new(uform.TrainerStepStats)
@@ -218,6 +225,7 @@ err = trainer.On(executor).Save("checkpoint.safetensors", nil)
 ```
 
 `BatchShape` nests an `ImageShape`, a `VideoShape` and an `AudioShape`, while `Masking`, `Contrastive`, `LateInteraction`, `Choices` and `Schedule` configure the objectives, and `PairLossForm` picks each contrastive term's pair loss.
+A `BrierWeight` of zero in `Choices` leaves the soft cross-entropy alone, and changing `PairLoss` after `ContrastiveDefaults` keeps the earlier form's temperature and bias.
 `Relations` holds three `Edges` sets as compressed sparse rows, whose offsets and weights the binding checks against the step's items before the call.
 A step's `Sides` give each item a `LateInteractionSide`, and its `Choices` and `ChoiceTargets` give each choice item its legal bytes and their target probabilities as tapes, the shapes `TextChoose` takes and answers.
 `Step` answers the pooled embeddings the loss scored when its config names an `Arena`, and `Rows` of zero `Count` otherwise.
@@ -268,7 +276,7 @@ var local *uform.Executor                                                       
 err = threads.Drain(uform.MoodSpinning) // waits until no call holds it, then keeps spinning
 ```
 
-A nil config derives every field, as a field left at zero does.
+A nil executor config derives every field, as a field left at zero does.
 `CPUClassCeiling` and `GPUClassCeiling` cap dispatch at the best class under them the hardware runs.
 Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
 `ExecutorForVram` opens one stream per device, or adopts the caller's `Streams`, one per named device, and `Close` destroys them; naming no devices drives every listed device of the first vendor with a known class.

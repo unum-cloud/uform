@@ -9,6 +9,7 @@
  *  Calls on a null handle answer @c uform_status_uninitialized_k, and the frees stay callable.
  */
 #include "lib.hpp"
+#include "train_defaults.hpp" // `uform_masking_defaults` & kin, the engine's own
 
 using namespace unum::uform;
 

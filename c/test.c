@@ -1859,6 +1859,22 @@ static void test_refusals(uform_scalar_t quantization) {
     uform_mesh_bootstrap(&(uform_mesh_bootstrap_t) {.mesh = &mesh, .executor = executor, .outcome = &outcome});
     expect_(outcome.status == training_refusal);
     expect_(mesh == NULL);
+    // The library hands out its defaults whether or not it trains
+    uform_contrastive_t sigmoid, balanced;
+    uform_contrastive_defaults(uform_pair_loss_form_derived_k, &sigmoid);
+    uform_contrastive_defaults(uform_pair_loss_form_balanced_k, &balanced);
+    expect_(sigmoid.inverse_temperature == 10.0f && sigmoid.bias == -10.0f);
+    expect_(balanced.inverse_temperature == 1.0f && balanced.bias == 0.0f);
+    expect_(balanced.pair_loss == uform_pair_loss_form_balanced_k);
+    uform_masking_t masking;
+    uform_late_interaction_t late_interaction;
+    uform_choices_t choices;
+    uform_schedule_t schedule;
+    uform_masking_defaults(&masking), uform_late_interaction_defaults(&late_interaction);
+    uform_choices_defaults(&choices), uform_schedule_defaults(&schedule);
+    expect_(masking.audio_weight == 1.0f && choices.brier_weight == 0.5f);
+    expect_(late_interaction.weight == 0.0f && late_interaction.inverse_temperature == 1.0f);
+    expect_(schedule.learning_rate == 5.0e-4f && schedule.steps == 0);
     uform_trainer_t trainer = NULL;
     uform_trainer_init_vram(&(uform_trainer_init_vram_t) {.trainer = &trainer,
                                                           .executor = executor,

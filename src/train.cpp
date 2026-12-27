@@ -20,6 +20,7 @@
 
 #include "lib.hpp"
 #include "train/numerics.hpp" // `gpu_numerics_of`
+#include "train_defaults.hpp" // `uform_masking_defaults` & kin
 
 namespace util = unum::uform::utilities;
 
@@ -255,6 +256,30 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
     }
 }
 
+/** Names the rate, span, ratio or temperature the run reads that is not positive, or null. */
+[[nodiscard]] static char const* refusal_of_zeros(uform_trainer_init_vram_t const& arguments) noexcept {
+    // Negated, so NaN is refused too
+    if (!(arguments.schedule.learning_rate > 0.0f)) return "The learning rate must be positive";
+    if (arguments.objective != uform_objective_contrastive_k) {
+        uform_masking_t const& masking = arguments.masking;
+        if (!(masking.token_mean_span > 0.0f)) return "The mean span of masked text must be positive";
+        if ((masking.text_weight != 0.0f && !(masking.token_mask_probability > 0.0f)) ||
+            (masking.image_weight != 0.0f && !(masking.image_mask_ratio > 0.0f)) ||
+            (masking.video_weight != 0.0f && !(masking.video_mask_ratio > 0.0f)) ||
+            (masking.audio_weight != 0.0f && !(masking.audio_mask_ratio > 0.0f)))
+            return "A head with a weight must mask some of its inputs";
+    }
+    if (arguments.objective != uform_objective_masked_k) {
+        uform_contrastive_t const& contrastive = arguments.contrastive;
+        if (!(contrastive.inverse_temperature > 0.0f)) return "The contrastive inverse temperature must be positive";
+        if (contrastive.negatives == uform_negatives_ambient_k && !(contrastive.ambient_repulsion_weight > 0.0f))
+            return "Ambient negatives need a positive weight, and named ones repel no unnamed pair";
+    }
+    if (arguments.late_interaction.weight > 0.0f && !(arguments.late_interaction.inverse_temperature > 0.0f))
+        return "The late-interaction inverse temperature must be positive";
+    return nullptr;
+}
+
 /** Fold every field of @p arguments into the engine's run description, or answer
  *  the refusal's message. */
 [[nodiscard]] static char const* configure(uform_trainer_init_vram_t const& arguments,
@@ -278,6 +303,7 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
         return "The negatives are not ones the engine draws";
     if (arguments.choices.weight > 0.0f && !batch.max_choices_per_item)
         return "Choices need the batch's max_choices_per_item";
+    if (char const* refused = refusal_of_zeros(arguments)) return refused;
 
     config.depth = static_cast<u32_t>(arguments.depth);
     config.hidden = static_cast<u32_t>(arguments.hidden);
@@ -299,19 +325,18 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
                               batch.audio.sample_rate ? static_cast<u32_t>(batch.audio.sample_rate) : 16000u};
     config.objective = static_cast<ut::objective_t>(arguments.objective);
 
-    auto chosen = [](float value, float fallback) noexcept { return value != 0.0f ? value : fallback; };
     uform_masking_t const& masking = arguments.masking;
-    config.masking.token_mask_probability = chosen(masking.token_mask_probability, 0.15f);
-    config.masking.token_mean_span = chosen(masking.token_mean_span, 16.0f);
-    config.masking.replace_fraction = chosen(masking.replace_fraction, 0.8f);
-    config.masking.random_fraction = chosen(masking.random_fraction, 0.1f);
-    config.image_mask_ratio = chosen(masking.image_mask_ratio, 0.75f);
-    config.video_mask_ratio = chosen(masking.video_mask_ratio, 0.75f);
-    config.audio_mask_ratio = chosen(masking.audio_mask_ratio, 0.75f);
-    config.text_weight = chosen(masking.text_weight, 1.0f);
-    config.image_weight = chosen(masking.image_weight, 1.0f);
-    config.video_weight = chosen(masking.video_weight, 1.0f);
-    config.audio_weight = chosen(masking.audio_weight, 1.0f);
+    config.masking.token_mask_probability = masking.token_mask_probability;
+    config.masking.token_mean_span = masking.token_mean_span;
+    config.masking.replace_fraction = masking.replace_fraction;
+    config.masking.random_fraction = masking.random_fraction;
+    config.image_mask_ratio = masking.image_mask_ratio;
+    config.video_mask_ratio = masking.video_mask_ratio;
+    config.audio_mask_ratio = masking.audio_mask_ratio;
+    config.text_weight = masking.text_weight;
+    config.image_weight = masking.image_weight;
+    config.video_weight = masking.video_weight;
+    config.audio_weight = masking.audio_weight;
 
     uform_contrastive_t const& contrastive = arguments.contrastive;
     config.contrastive.matryoshka_count = static_cast<u32_t>(contrastive.matryoshka_dimensions_count);
@@ -321,19 +346,17 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
                                                 ? static_cast<u32_t>(contrastive.temperature_groups)
                                                 : 1u;
     config.contrastive.pair_loss = pair_loss_of(contrastive.pair_loss, ut::contrastive_pair_loss_form_t::sigmoid_k);
-    // Each form starts at its own logit scale: the sigmoid sum at SigLIP's β=10, b=−10.
-    bool const sigmoid = config.contrastive.pair_loss == ut::contrastive_pair_loss_form_t::sigmoid_k;
-    config.contrastive.inverse_temperature = chosen(contrastive.inverse_temperature, sigmoid ? 10.0f : 1.0f);
-    config.contrastive.bias = chosen(contrastive.bias, sigmoid ? -10.0f : 0.0f);
+    config.contrastive.inverse_temperature = contrastive.inverse_temperature;
+    config.contrastive.bias = contrastive.bias;
     config.contrastive.ambient_repulsion_weight = contrastive.negatives == uform_negatives_named_k
                                                       ? 0.0f
-                                                      : chosen(contrastive.ambient_repulsion_weight, 1.0f);
+                                                      : contrastive.ambient_repulsion_weight;
     config.contrastive.max_edges_per_gpu = static_cast<u32_t>(contrastive.max_edges_per_device);
 
     uform_late_interaction_t const& late_interaction = arguments.late_interaction;
     config.late_interaction.weight = late_interaction.weight;
     config.late_interaction.width = late_interaction.width ? static_cast<u32_t>(late_interaction.width) : 128u;
-    config.late_interaction.inverse_temperature = chosen(late_interaction.inverse_temperature, 1.0f);
+    config.late_interaction.inverse_temperature = late_interaction.inverse_temperature;
     config.late_interaction.bias = late_interaction.bias;
     if (late_interaction.max_query_span)
         config.late_interaction.max_query_span = static_cast<u32_t>(late_interaction.max_query_span);
@@ -344,10 +367,10 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
     config.late_interaction.pair_loss = pair_loss_of(late_interaction.pair_loss,
                                                      ut::contrastive_pair_loss_form_t::ranked_k);
     config.choices.weight = arguments.choices.weight;
-    config.choices.brier_weight = chosen(arguments.choices.brier_weight, 0.5f);
+    config.choices.brier_weight = arguments.choices.brier_weight;
 
-    config.learning_rate = chosen(arguments.schedule.learning_rate, 5.0e-4f);
-    config.min_learning_rate = chosen(arguments.schedule.min_learning_rate, 1.0e-5f);
+    config.learning_rate = arguments.schedule.learning_rate;
+    config.min_learning_rate = arguments.schedule.min_learning_rate;
     config.warmup_steps = static_cast<u32_t>(arguments.schedule.warmup_steps);
     config.steps = static_cast<u32_t>(arguments.schedule.steps);
     config.seed = arguments.seed;
@@ -577,16 +600,17 @@ static prepared_call_t trainer_step_(uform_trainer_step_t* arguments) noexcept {
         return {train_failure(drained, held->mesh, step_failures_k)};
     if (arguments->stats) {
         ut::telemetry_t const telemetry = trainer.telemetry(optimizer_step);
+        auto const unweighted = [](f32_t loss, f32_t weight) noexcept { return weight != 0.0f ? loss / weight : 0.0f; };
         *arguments->stats = {optimizer_step.ordinal + 1u,
                              report.learning_rate,
                              telemetry.composite(),
                              telemetry.contrastive,
-                             telemetry.token_ce / config.text_weight,
-                             telemetry.image_mse / config.image_weight,
-                             telemetry.video_mse / config.video_weight,
-                             telemetry.audio_mse / config.audio_weight,
+                             unweighted(telemetry.token_ce, config.text_weight),
+                             unweighted(telemetry.image_mse, config.image_weight),
+                             unweighted(telemetry.video_mse, config.video_weight),
+                             unweighted(telemetry.audio_mse, config.audio_weight),
                              telemetry.late_interaction,
-                             config.chooses() ? telemetry.choices / config.choices.weight : 0.0f,
+                             unweighted(telemetry.choices, config.choices.weight),
                              report.truncated,
                              telemetry.dropped};
     }

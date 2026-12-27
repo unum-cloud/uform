@@ -446,13 +446,16 @@ static void test_training_refusals(fixture_t& fixture) {
     auto [gpu, gpu_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
     auto [second, second_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
     if (!uf::training_compiled() || gpu_status.failed() || second_status.failed()) return;
-    auto [run, run_status] = uf::trainer_t::init_vram(
-        {.executor = gpu.handle(),
-         .depth = 2,
-         .hidden = 128,
-         .batch = {.max_rows_per_device = 4, .max_segments_per_device = 8, .max_columns_per_row = 64},
-         .objective = uform_objective_masked_k,
-         .schedule = {.steps = 10}});
+    uform_trainer_init_vram_t init {
+        .executor = gpu.handle(),
+        .depth = 2,
+        .hidden = 128,
+        .batch = {.max_rows_per_device = 4, .max_segments_per_device = 8, .max_columns_per_row = 64},
+        .objective = uform_objective_masked_k};
+    uform_masking_defaults(&init.masking);
+    uform_schedule_defaults(&init.schedule);
+    init.schedule.steps = 10;
+    auto [run, run_status] = uf::trainer_t::init_vram(init);
     expect_true(!run_status.failed());
     if (run_status.failed()) return;
     auto [host_arena, host_arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);

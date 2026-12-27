@@ -163,7 +163,8 @@ Blocks run in `uform_scalar_bf16_k`, as the checkpoint stores them, or `uform_sc
 ## Training
 
 Training is GPU-only.
-The configuration arrives as the C structs themselves, so a field left out is zero, which the library derives:
+The configuration arrives as the C structs themselves.
+Each loss and the schedule start from their `uform_*_defaults`, as zero is a value there, while a count or width left at zero is derived:
 
 ```cpp
 auto [executor, executor_status] = uf::executor_t::for_vram({.vram = {.devices = devices, .devices_count = 2}});
@@ -172,17 +173,21 @@ auto [mesh, mesh_status] = uf::mesh_t::bootstrap({
     .options = {.host_domain_index = rank, .host_domain_count = nodes,
                 .directory = uf::bytes_view("/shared/exchange"), .job = uf::bytes_view("run-17")},
 });
-auto [trainer, trainer_status] = uf::trainer_t::init_vram({
+uform_trainer_init_vram_t init {
     .executor = executor.handle(),
     .depth = 12,
     .hidden = 512,
     .batch = {.max_rows_per_device = 64, .max_segments_per_device = 256, .max_columns_per_row = 1024,
               .max_bags_per_device = 128, .image = {.patch_side = 16}},
     .objective = uform_objective_joint_k,
-    .schedule = {.steps = 100000},
     .mesh = mesh.handle(),
     .seed = 42,
-});
+};
+uform_masking_defaults(&init.masking);
+uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
+uform_schedule_defaults(&init.schedule);
+init.schedule.steps = 100000;
+auto [trainer, trainer_status] = uf::trainer_t::init_vram(init);
 
 std::size_t const attract_offsets[] = {0, 1, 2, 3, 4};
 std::uint32_t const attract_ids[] = {1, 0, 3, 2}, bags[] = {0, 0, 1, 1};
@@ -265,7 +270,7 @@ uf::executor_t local;                                                   // owns 
 uf::status_t const drained = threads.drain(uform_mood_spinning_k);     // waits until no call holds it, then keeps spinning
 ```
 
-Every factory takes the C argument struct by designator, so a field left out is zero, which the library derives.
+Every factory takes the C argument struct by designator, so a field left out is zero, which the library derives everywhere but in the training losses and schedule.
 Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
 `for_vram` opens one stream per device, or adopts the caller's `streams`, one per named device, and the executor destroys them; naming no devices drives every listed device of the first vendor with a known class.
 `executor.residency()` answers `uform_residency_vram_k` when the executor drives GPUs, else `uform_residency_ram_k`.

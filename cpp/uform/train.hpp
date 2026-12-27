@@ -6,13 +6,18 @@
  *      owning one replica per device, and the receivers stepping and saving it.
  *
  *  Training is GPU-only, so a mesh and a trainer are made over a VRAM executor. Every
- *  configuration crosses as the C struct it mirrors, and a field left out is zero, derived.
+ *  configuration crosses as the C struct it mirrors: a loss or the schedule starts from its
+ *  @c uform_*_defaults , and a count or width left at zero is derived.
  *
  *  @code{.cpp}
  *  auto [mesh, mesh_status] = uf::mesh_t::bootstrap({.executor = executor.handle(), .options = options});
- *  auto [trainer, trainer_status] = uf::trainer_t::init_vram({.executor = executor.handle(), .depth = 12,
- *      .hidden = 512, .batch = batch, .objective = uform_objective_joint_k, .schedule = {.steps = 100000},
- *      .mesh = mesh.handle(), .seed = 42});
+ *  uform_trainer_init_vram_t init {.executor = executor.handle(), .depth = 12, .hidden = 512, .batch = batch,
+ *      .objective = uform_objective_joint_k, .mesh = mesh.handle(), .seed = 42};
+ *  uform_masking_defaults(&init.masking);
+ *  uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
+ *  uform_schedule_defaults(&init.schedule);
+ *  init.schedule.steps = 100000;
+ *  auto [trainer, trainer_status] = uf::trainer_t::init_vram(init);
  *  auto [embeddings, step_status] = trainer.on(executor).step(modalities, contents, {.relations = relations});
  *  @endcode
  */

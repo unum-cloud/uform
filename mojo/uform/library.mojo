@@ -35,14 +35,20 @@ from uform.model import (
     ModelLoadVramBuffer,
 )
 from uform.train import (
-    MeshBootstrap,
+    Choices,
+    Contrastive,
+    ContrastiveArguments,
+    LateInteraction,
     LateInteractionSide,
+    Masking,
+    MeshBootstrap,
     MeshDescribe,
     Modality,
     MultimemTier,
     Negatives,
     Objective,
     PairLossForm,
+    Schedule,
     TrainerInitVram,
     TrainerSave,
     TrainerStep,
@@ -91,6 +97,12 @@ comptime StaticText = def() thin abi("C") -> CString
 
 comptime TrainingCompiled = def() thin abi("C") -> c_int
 """`uform_training_compiled`: 1 when training is compiled, 0 otherwise."""
+
+comptime DefaultsOf[Config: AnyType] = def(Pointer[Config, MutAnyOrigin]) thin abi("C") -> None
+"""The `uform_*_defaults` family: writes one training configuration whole."""
+
+comptime ContrastiveDefaultsOf = def(c_int, Pointer[ContrastiveArguments, MutAnyOrigin]) thin abi("C") -> None
+"""`uform_contrastive_defaults`: writes the configuration a pair-loss form starts from."""
 
 comptime StaticMask = def() thin abi("C") -> UInt64
 """`uform_encoder_dtypes_compiled`: a mask returned by value."""
@@ -234,6 +246,16 @@ struct Symbols:
     var audio_encode_samples: AudioEncodeSamples
     """`uform_audio_encode_samples`."""
 
+    var masking_defaults: DefaultsOf[Masking]
+    """`uform_masking_defaults`."""
+    var late_interaction_defaults: DefaultsOf[LateInteraction]
+    """`uform_late_interaction_defaults`."""
+    var choices_defaults: DefaultsOf[Choices]
+    """`uform_choices_defaults`."""
+    var schedule_defaults: DefaultsOf[Schedule]
+    """`uform_schedule_defaults`."""
+    var contrastive_defaults: ContrastiveDefaultsOf
+    """`uform_contrastive_defaults`."""
     var modality_name: NameOf
     """`uform_modality_name`."""
     var modality_from_name: FromName
@@ -333,6 +355,13 @@ struct Symbols:
         self.audio_encode = _resolve[AudioEncode](handle, "uform_audio_encode")
         self.audio_encode_samples = _resolve[AudioEncodeSamples](handle, "uform_audio_encode_samples")
 
+        self.masking_defaults = _resolve[DefaultsOf[Masking]](handle, "uform_masking_defaults")
+        self.late_interaction_defaults = _resolve[DefaultsOf[LateInteraction]](
+            handle, "uform_late_interaction_defaults"
+        )
+        self.choices_defaults = _resolve[DefaultsOf[Choices]](handle, "uform_choices_defaults")
+        self.schedule_defaults = _resolve[DefaultsOf[Schedule]](handle, "uform_schedule_defaults")
+        self.contrastive_defaults = _resolve[ContrastiveDefaultsOf](handle, "uform_contrastive_defaults")
         self.modality_name = _resolve[NameOf](handle, "uform_modality_name")
         self.modality_from_name = _resolve[FromName](handle, "uform_modality_from_name")
         self.objective_name = _resolve[NameOf](handle, "uform_objective_name")
@@ -525,6 +554,51 @@ struct Library(ImplicitlyCopyable):
     def modality_from_name(self, name: StringSpan) raises Error -> Modality:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_modality_from_name`."""
         return Modality(self._from_name(self.symbols().modality_from_name, name, "uform_modality_from_name"))
+
+    def masking_defaults(self) -> Masking:
+        """The default of every field of the masked objective's corruption. Calls `uform_masking_defaults`."""
+        var masking = Masking()
+        self.symbols().masking_defaults(Pointer(to=masking).unsafe_origin_cast[MutAnyOrigin]())
+        return masking
+
+    def contrastive_defaults(self, pair_loss: PairLossForm) -> Contrastive:
+        """The default of every field of the contrastive loss under `pair_loss`, chosen first as its form decides the
+        starting temperature and bias: changing the field afterwards keeps those of the earlier form.
+        Calls `uform_contrastive_defaults`.
+        """
+        var defaults = Contrastive()._arguments()
+        self.symbols().contrastive_defaults(pair_loss.code, Pointer(to=defaults).unsafe_origin_cast[MutAnyOrigin]())
+        return Contrastive(
+            List[c_size_t](),
+            Int(defaults.temperature_groups),
+            defaults.inverse_temperature,
+            defaults.bias,
+            defaults.negatives,
+            defaults.ambient_repulsion_weight,
+            Int(defaults.max_edges_per_device),
+            defaults.pair_loss,
+        )
+
+    def late_interaction_defaults(self) -> LateInteraction:
+        """The default of every field of the late-interaction loss, whose zero weight trains no token head.
+        Calls `uform_late_interaction_defaults`."""
+        var late_interaction = LateInteraction()
+        self.symbols().late_interaction_defaults(Pointer(to=late_interaction).unsafe_origin_cast[MutAnyOrigin]())
+        return late_interaction
+
+    def choices_defaults(self) -> Choices:
+        """The default of every field of the calibrated choices, whose zero weight trains none.
+        Calls `uform_choices_defaults`."""
+        var choices = Choices()
+        self.symbols().choices_defaults(Pointer(to=choices).unsafe_origin_cast[MutAnyOrigin]())
+        return choices
+
+    def schedule_defaults(self) -> Schedule:
+        """The default of every field of the schedule but `steps`, which a run must name.
+        Calls `uform_schedule_defaults`."""
+        var schedule = Schedule()
+        self.symbols().schedule_defaults(Pointer(to=schedule).unsafe_origin_cast[MutAnyOrigin]())
+        return schedule
 
     def objective_name(self, objective: Objective) -> String:
         """The engine's spelling of an objective, as `JOINT` spells "joint". Calls `uform_objective_name`."""

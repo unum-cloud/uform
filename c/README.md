@@ -181,12 +181,20 @@ uform_mesh_bootstrap(&(uform_mesh_bootstrap_t){.mesh = &mesh, .executor = execut
     .options = {.host_domain_index = node, .host_domain_count = nodes, .directory = {exchange, exchange_length},
                 .job = {job, job_length}}});
 uform_trainer_t trainer = NULL;
-uform_trainer_init_vram(&(uform_trainer_init_vram_t){
+uform_trainer_init_vram_t init = {
     .trainer = &trainer, .executor = executor, .outcome = &outcome, .mesh = mesh, .depth = 12, .hidden = 512,
     .batch = {.max_rows_per_device = 64, .max_segments_per_device = 256, .max_columns_per_row = 1024,
               .max_bags_per_device = 128, .image = {.patch_side = 16}},
-    .objective = uform_objective_joint_k, .schedule = {.steps = 100000}, .seed = 42});
+    .objective = uform_objective_joint_k, .seed = 42};
+uform_masking_defaults(&init.masking);
+uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
+uform_schedule_defaults(&init.schedule);
+init.schedule.steps = 100000;
+uform_trainer_init_vram(&init);
 ```
+
+Each loss and the schedule start from their `uform_*_defaults`, as zero is a value there: a `brier_weight` of zero trains the soft cross-entropy alone, and a learning rate of zero is refused.
+Counts and widths left at zero are still derived.
 
 ## Receivers & Deferred Calls
 

@@ -610,6 +610,25 @@ def test_a_gpu_writes_where_its_arena_is() raises:
     assert_true(status == (Status.SUCCESS if listed[0].vendor == GPUVendor.APPLE else Status.DEVICE))
 
 
+def test_training_defaults_are_the_librarys() raises:
+    """The library writes every default, those of the contrastive loss following its form."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var library = Library()
+    var sigmoid = library.contrastive_defaults(PairLossForm.DERIVED)
+    var balanced = library.contrastive_defaults(PairLossForm.BALANCED)
+    assert_equal(sigmoid.inverse_temperature, 10)
+    assert_equal(sigmoid.bias, -10)
+    assert_equal(balanced.inverse_temperature, 1)
+    assert_equal(balanced.bias, 0)
+    assert_true(balanced.pair_loss == PairLossForm.BALANCED)
+    assert_equal(library.masking_defaults().audio_weight, 1)
+    assert_equal(library.late_interaction_defaults().inverse_temperature, 1)
+    assert_equal(library.choices_defaults().brier_weight, 0.5)
+    assert_equal(library.schedule_defaults().learning_rate, 5e-4)
+
+
 def test_a_deferred_step_counts_in_the_next_report() raises:
     """A deferred step its GPU's stream finishes answers once final, and the next step's report counts it."""
     if not _library_is_present():
@@ -628,6 +647,8 @@ def test_a_deferred_step_counts_in_the_next_report() raises:
     config.batch.max_rows_per_device = 4
     config.batch.max_segments_per_device = 8
     config.batch.max_columns_per_row = 64
+    config.masking = library.masking_defaults()
+    config.schedule = library.schedule_defaults()
     config.schedule.steps = 2
     var trainer = Trainer.init_vram(gpu, config)
     var modalities: List[Modality] = [Modality.TEXT]
@@ -1202,6 +1223,7 @@ def main() raises:
     suite.test[test_undecodable_bytes_are_refused]()
     suite.test[test_a_device_executor_needs_a_device]()
     suite.test[test_training_verbs_refuse_a_host_executor]()
+    suite.test[test_training_defaults_are_the_librarys]()
     suite.test[test_a_deferred_step_counts_in_the_next_report]()
     suite.test[test_a_loaded_model_describes_itself_on_every_receiver]()
     suite.test[test_a_ceiling_loads_the_best_class_under_it]()

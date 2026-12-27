@@ -726,6 +726,7 @@ AMD compiles one code object per listed target either way.
 
 Binaries take long kebab-case flags with no short forms, as `uform_bench_encoder --checkpoint model.safetensors --cpu-class-ceiling intel-haswell` does, and spell classes, scalars and statuses as the C name tables do.
 A namespace-scope `_k` constant names an invariant or the default a zero field derives, as `default_progress_steps_k` in `src/lib.hpp` does, while a size a caller may want otherwise is a field of an argument structure.
+The training configurations are the exception: a zero rate, span, ratio, temperature or weight there is a value or a refusal, never a request for the default, and `src/train_defaults.hpp` holds the numbers their `uform_*_defaults` hand out.
 
 ## Data Scripts
 

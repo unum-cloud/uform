@@ -107,7 +107,7 @@ export interface BatchShape {
 }
 
 /** How the masked objective corrupts a batch and weighs its heads. Mirrors `uform_masking_t`;
- *  absent fields derive. */
+ *  an absent field takes the C default, and a zero weight switches its head off. */
 export interface Masking {
   tokenMaskProbability?: number;
   tokenMeanSpan?: number;
@@ -123,7 +123,7 @@ export interface Masking {
 }
 
 /** How the contrastive loss scores the pooled embeddings. Mirrors `uform_contrastive_t`;
- *  absent fields derive. */
+ *  an absent field takes the C default under `pairLoss`. */
 export interface Contrastive {
   matryoshkaDimensions?: number[];
   temperatureGroups?: number;
@@ -137,7 +137,7 @@ export interface Contrastive {
 }
 
 /** How the late-interaction loss scores token vectors. Mirrors `uform_late_interaction_t`;
- *  absent fields derive. */
+ *  an absent real takes the C default, and an absent size derives. */
 export interface LateInteraction {
   /** The loss weight; absent trains no token head. */
   weight?: number;
@@ -154,17 +154,20 @@ export interface LateInteraction {
 }
 
 /** The calibrated choices over the byte decoder. Mirrors `uform_choices_t`;
- *  absent fields derive. */
+ *  an absent field takes the C default. */
 export interface Choices {
   /** The loss weight; absent trains no choices. */
   weight?: number;
-  /** The Brier term's weight beside the soft cross-entropy; absent derives 0.5. */
+  /** The Brier term's weight beside the soft cross-entropy; absent takes 0.5, and zero leaves the
+   *  cross-entropy alone. */
   brierWeight?: number;
 }
 
 /** The learning-rate schedule. Mirrors `uform_schedule_t`. */
 export interface Schedule {
+  /** The peak learning rate; absent takes 5e-4, and zero is refused. */
   learningRate?: number;
+  /** The floor the cosine settles at; absent takes 1e-5, and zero decays the rate to nothing. */
   minLearningRate?: number;
   warmupSteps?: number;
   /** Steps the run takes, which the cosine spans; required. */

@@ -825,7 +825,7 @@ class BatchShape(_Fields):
 
 @final
 class Masking(_Fields):
-    """How the masked objective corrupts a batch and weighs its heads; every zero derives."""
+    """How the masked objective corrupts a batch and weighs its heads; a field left out takes the C default."""
 
     token_mask_probability: Final[float]
     token_mean_span: Final[float]
@@ -841,22 +841,22 @@ class Masking(_Fields):
     def __new__(
         cls,
         *,
-        token_mask_probability: float = 0.0,
-        token_mean_span: float = 0.0,
-        replace_fraction: float = 0.0,
-        random_fraction: float = 0.0,
-        image_mask_ratio: float = 0.0,
-        video_mask_ratio: float = 0.0,
-        audio_mask_ratio: float = 0.0,
-        text_weight: float = 0.0,
-        image_weight: float = 0.0,
-        video_weight: float = 0.0,
-        audio_weight: float = 0.0,
+        token_mask_probability: float = ...,
+        token_mean_span: float = ...,
+        replace_fraction: float = ...,
+        random_fraction: float = ...,
+        image_mask_ratio: float = ...,
+        video_mask_ratio: float = ...,
+        audio_mask_ratio: float = ...,
+        text_weight: float = ...,
+        image_weight: float = ...,
+        video_weight: float = ...,
+        audio_weight: float = ...,
     ) -> Self: ...
 
 @final
 class Contrastive(_Fields):
-    """How the contrastive loss scores the pooled embeddings; every zero derives."""
+    """How the contrastive loss scores the pooled embeddings; a field left out takes the C default under `pair_loss`."""
 
     matryoshka_dimensions: Final[Sequence[int] | None]
     temperature_groups: Final[int]
@@ -871,17 +871,17 @@ class Contrastive(_Fields):
         *,
         matryoshka_dimensions: Sequence[int] | None = None,
         temperature_groups: int = 0,
-        inverse_temperature: float = 0.0,
-        bias: float = 0.0,
+        inverse_temperature: float = ...,
+        bias: float = ...,
         negatives: Negatives = ...,
-        ambient_repulsion_weight: float = 0.0,
+        ambient_repulsion_weight: float = ...,
         max_edges_per_device: int = 0,
         pair_loss: PairLossForm = ...,
     ) -> Self: ...
 
 @final
 class LateInteraction(_Fields):
-    """How the late-interaction loss scores the token vectors of queries and documents; every zero derives."""
+    """How the late-interaction loss scores the token vectors of queries and documents; every size of zero derives."""
 
     weight: Final[float]
     width: Final[int]
@@ -895,10 +895,10 @@ class LateInteraction(_Fields):
     def __new__(
         cls,
         *,
-        weight: float = 0.0,
+        weight: float = ...,
         width: int = 0,
-        inverse_temperature: float = 0.0,
-        bias: float = 0.0,
+        inverse_temperature: float = ...,
+        bias: float = ...,
         max_query_span: int = 0,
         max_query_tokens_per_device: int = 0,
         max_documents_per_device: int = 0,
@@ -908,11 +908,11 @@ class LateInteraction(_Fields):
 
 @final
 class Choices(_Fields):
-    """Calibrated choices over the byte decoder, read when the weight is positive; every zero derives."""
+    """Calibrated choices over the byte decoder, read when the weight is positive."""
 
     weight: Final[float]
     brier_weight: Final[float]
-    def __new__(cls, *, weight: float = 0.0, brier_weight: float = 0.0) -> Self: ...
+    def __new__(cls, *, weight: float = ..., brier_weight: float = ...) -> Self: ...
 
 @final
 class Schedule(_Fields):
@@ -923,7 +923,7 @@ class Schedule(_Fields):
     warmup_steps: Final[int]
     steps: Final[int]
     def __new__(
-        cls, *, learning_rate: float = 0.0, min_learning_rate: float = 0.0, warmup_steps: int = 0, steps: int = 0
+        cls, *, learning_rate: float = ..., min_learning_rate: float = ..., warmup_steps: int = 0, steps: int = 0
     ) -> Self: ...
 
 @final

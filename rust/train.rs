@@ -20,6 +20,7 @@ use core::borrow::BorrowMut;
 use core::ffi::{c_char, c_int, c_void};
 use core::fmt;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr;
 use core::str::FromStr;
 use std::path::Path;
@@ -190,6 +191,12 @@ unsafe extern "C" {
         name: uform_bytes_view_t,
         side: *mut uform_late_interaction_side_t,
     ) -> uform_status_t;
+
+    pub fn uform_masking_defaults(masking: *mut Masking);
+    pub fn uform_contrastive_defaults(pair_loss: uform_pair_loss_form_t, contrastive: *mut uform_contrastive_t);
+    pub fn uform_late_interaction_defaults(late_interaction: *mut LateInteraction);
+    pub fn uform_choices_defaults(choices: *mut Choices);
+    pub fn uform_schedule_defaults(schedule: *mut Schedule);
 
     pub fn uform_mesh_bootstrap(arguments: *mut uform_mesh_bootstrap_t);
     pub fn uform_mesh_describe(arguments: *mut uform_mesh_describe_t);
@@ -530,65 +537,102 @@ pub struct BatchShape {
     pub audio: AudioShape,
 }
 
-/// How the masked objective corrupts a batch and weighs its heads; every zero derives the default
-/// the C header names.
+/// How the masked objective corrupts a batch and weighs its heads; its `Default` is the C one,
+/// and zero is a value.
 ///
 /// Mirrors `uform_masking_t`.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(C)]
 pub struct Masking {
-    /// Fraction of text positions covered by spans; 0.15.
+    /// Fraction of text positions covered by spans; 0.15. Zero is refused beside a text weight.
     pub token_mask_probability: f32,
-    /// Mean geometric span length in bytes; 16.
+    /// Mean geometric span length in bytes; 16. Zero is refused.
     pub token_mean_span: f32,
     /// Of covered positions, the share shown as MASK; 0.8.
     pub replace_fraction: f32,
     /// Of covered positions, the share replaced by a random byte, the rest kept clean; 0.1.
     pub random_fraction: f32,
-    /// Fraction of image patches masked; 0.75.
+    /// Fraction of image patches masked; 0.75. Zero is refused beside an image weight.
     pub image_mask_ratio: f32,
-    /// Fraction of video tubes masked, tubed across time; 0.75.
+    /// Fraction of video tubes masked, tubed across time; 0.75. Zero is refused beside
+    /// a video weight.
     pub video_mask_ratio: f32,
-    /// Fraction of audio frames masked; 0.75.
+    /// Fraction of audio frames masked; 0.75. Zero is refused beside an audio weight.
     pub audio_mask_ratio: f32,
-    /// The weight of the text head; 1.
+    /// The weight of the text head; 1. Zero switches it off.
     pub text_weight: f32,
-    /// The weight of the image head; 1.
+    /// The weight of the image head; 1. Zero switches it off.
     pub image_weight: f32,
-    /// The weight of the video head; 1.
+    /// The weight of the video head; 1. Zero switches it off.
     pub video_weight: f32,
-    /// The weight of the audio head; 1.
+    /// The weight of the audio head; 1. Zero switches it off.
     pub audio_weight: f32,
 }
 
-/// How the contrastive loss scores the pooled embeddings; every zero derives the default the
-/// C header names.
+impl Default for Masking {
+    /// Calls `uform_masking_defaults`.
+    fn default() -> Self {
+        let mut masking = MaybeUninit::uninit();
+        unsafe {
+            uform_masking_defaults(masking.as_mut_ptr());
+            masking.assume_init()
+        }
+    }
+}
+
+/// How the contrastive loss scores the pooled embeddings, starting from
+/// [`Contrastive::defaults`]; it has no `Default`, as its numbers depend on the pair loss.
 ///
 /// Mirrors `uform_contrastive_t`.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Contrastive<'config> {
     /// Matryoshka prefix widths, strictly ascending, each a multiple of 8, at most 8 of them, every
     /// one scored; empty scores the full width alone. Copied at creation, so the caller may free it
     /// once the call returns.
     pub matryoshka_dimensions: &'config [usize],
-    /// Learnable inverse temperature and bias pairs, one per group a step's items select; one.
+    /// Learnable inverse temperature and bias pairs, one per group a step's items select;
+    /// zero derives one.
     pub temperature_groups: usize,
     /// The starting inverse temperature of every group; 10 under the sigmoid form,
-    /// SigLIP's, else 1.
+    /// SigLIP's, else 1. Zero is refused.
     pub inverse_temperature: f32,
     /// The starting logit bias of every group; −10 under the sigmoid form, SigLIP's, else zero.
     pub bias: f32,
     /// Which pairs repel.
     pub negatives: Negatives,
-    /// The weight of every pair no edge names, under [`Negatives::Ambient`]; 1.
+    /// The weight of every pair no edge names, under [`Negatives::Ambient`]; 1. Zero is refused
+    /// there, as [`Negatives::Named`] says it.
     pub ambient_repulsion_weight: f32,
-    /// Edges one device's step names per edge set at most; `max_segments_per_device`.
+    /// Edges one device's step names per edge set at most; zero derives
+    /// `max_segments_per_device`.
     pub max_edges_per_device: usize,
     /// The pair loss over each anchor's row; sigmoid.
     pub pair_loss: PairLossForm,
 }
 
 impl Contrastive<'_> {
+    /// The default of every field under `pair_loss`, whose form decides the starting
+    /// temperature and bias.
+    ///
+    /// Calls `uform_contrastive_defaults`.
+    pub fn defaults(pair_loss: PairLossForm) -> Self {
+        let mut contrastive = MaybeUninit::uninit();
+        let defaults = unsafe {
+            uform_contrastive_defaults(pair_loss as uform_pair_loss_form_t, contrastive.as_mut_ptr());
+            contrastive.assume_init()
+        };
+        Contrastive {
+            matryoshka_dimensions: &[],
+            temperature_groups: defaults.temperature_groups,
+            inverse_temperature: defaults.inverse_temperature,
+            bias: defaults.bias,
+            negatives: Negatives::Ambient,
+            ambient_repulsion_weight: defaults.ambient_repulsion_weight,
+            max_edges_per_device: defaults.max_edges_per_device,
+            pair_loss,
+        }
+    }
+
     fn lower(&self) -> uform_contrastive_t {
         uform_contrastive_t {
             matryoshka_dimensions: match self.matryoshka_dimensions.is_empty() {
@@ -607,20 +651,21 @@ impl Contrastive<'_> {
     }
 }
 
-/// How the late-interaction loss scores the per-token vectors of query and document items; every
-/// zero derives the default the C header names.
+/// How the late-interaction loss scores the per-token vectors of query and document items; its
+/// `Default` is the C one, and every size left at zero derives the one its field names.
 ///
 /// Mirrors `uform_late_interaction_t`.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(C)]
 pub struct LateInteraction {
     /// The loss weight; zero trains no token head.
     pub weight: f32,
     /// The token vectors' width, a multiple of 8; 128.
     pub width: usize,
-    /// The starting inverse temperature of every contrastive group; 1.
+    /// The starting inverse temperature of every contrastive group; 1. Zero is refused
+    /// beside a weight.
     pub inverse_temperature: f32,
-    /// The starting logit bias of every contrastive group; zero is zero.
+    /// The starting logit bias of every contrastive group; zero.
     pub bias: f32,
     /// Tokens one query item contributes at most, its first past the prefix; 64.
     pub max_query_span: usize,
@@ -634,34 +679,68 @@ pub struct LateInteraction {
     pub pair_loss: PairLossForm,
 }
 
+impl Default for LateInteraction {
+    /// Trains no token head. Calls `uform_late_interaction_defaults`.
+    fn default() -> Self {
+        let mut late_interaction = MaybeUninit::uninit();
+        unsafe {
+            uform_late_interaction_defaults(late_interaction.as_mut_ptr());
+            late_interaction.assume_init()
+        }
+    }
+}
+
 /// SearchJev's calibrated choices over the byte decoder: the masked head's byte logits read at a
 /// mask byte appended to a state, restricted to the item's legal bytes. Each choice item scores
 /// `−Σ t·log(p) + brier_weight·Σ (p − t)²`, with `p` that restricted softmax and `t` its targets.
 ///
 /// Mirrors `uform_choices_t`.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(C)]
 pub struct Choices {
     /// The loss weight; zero trains no choices.
     pub weight: f32,
-    /// The Brier term's weight beside the soft cross-entropy; 0.5.
+    /// The Brier term's weight beside the soft cross-entropy; 0.5. Zero leaves the
+    /// cross-entropy alone.
     pub brier_weight: f32,
+}
+
+impl Default for Choices {
+    /// Trains no choices. Calls `uform_choices_defaults`.
+    fn default() -> Self {
+        let mut choices = MaybeUninit::uninit();
+        unsafe {
+            uform_choices_defaults(choices.as_mut_ptr());
+            choices.assume_init()
+        }
+    }
 }
 
 /// The learning-rate schedule: a linear warmup to the peak, then a cosine decay to the floor.
 ///
 /// Mirrors `uform_schedule_t`.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(C)]
 pub struct Schedule {
-    /// The peak learning rate; zero derives 5e-4.
+    /// The peak learning rate; 5e-4. Zero is refused.
     pub learning_rate: f32,
-    /// The floor the cosine settles at; zero derives 1e-5.
+    /// The floor the cosine settles at; 1e-5. Zero decays the rate to nothing.
     pub min_learning_rate: f32,
     /// Steps from zero to the peak; zero derives a tenth of `steps`, at most 400.
     pub warmup_steps: usize,
     /// Steps the run takes across resumes, which the cosine spans; zero is refused.
     pub steps: usize,
+}
+
+impl Default for Schedule {
+    /// Names no `steps`, which a run must. Calls `uform_schedule_defaults`.
+    fn default() -> Self {
+        let mut schedule = MaybeUninit::uninit();
+        unsafe {
+            uform_schedule_defaults(schedule.as_mut_ptr());
+            schedule.assume_init()
+        }
+    }
 }
 
 /// Where this process sits among the processes training one model, and how they meet.
@@ -723,7 +802,6 @@ pub struct MeshDescription {
 /// The geometry, objective and starting point of a run; see [`Trainer::init_vram`].
 ///
 /// Mirrors `uform_trainer_init_vram_t`.
-#[derive(Default)]
 pub struct TrainerInitVramConfig<'config, 'mesh> {
     /// The checkpoint to continue from, at its saved step; `None` starts from `seed`.
     pub resume: Option<&'config Path>,
@@ -756,6 +834,27 @@ pub struct TrainerInitVramConfig<'config, 'mesh> {
     pub progress: Option<Progress<'config>>,
     /// Reports the call makes at most, the last at completion; zero derives to ten.
     pub progress_steps: usize,
+}
+
+impl Default for TrainerInitVramConfig<'_, '_> {
+    fn default() -> Self {
+        TrainerInitVramConfig {
+            resume: None,
+            depth: 0,
+            hidden: 0,
+            batch: BatchShape::default(),
+            objective: Objective::default(),
+            masking: Masking::default(),
+            contrastive: Contrastive::defaults(PairLossForm::Derived),
+            late_interaction: LateInteraction::default(),
+            choices: Choices::default(),
+            schedule: Schedule::default(),
+            mesh: None,
+            seed: 0,
+            progress: None,
+            progress_steps: 0,
+        }
+    }
 }
 
 /// One edge set over a step's items, as compressed sparse rows; empty offsets name no edges.
@@ -1428,6 +1527,17 @@ mod tests {
         assert!("all".parse::<Negatives>().is_err());
     }
 
+    /// The defaults are the library's own, those of the contrastive loss following its form.
+    #[test]
+    fn training_defaults_are_the_librarys() {
+        let [sigmoid, balanced] = [PairLossForm::Derived, PairLossForm::Balanced].map(Contrastive::defaults);
+        assert_eq!((sigmoid.inverse_temperature, sigmoid.bias), (10.0, -10.0));
+        assert_eq!((balanced.inverse_temperature, balanced.bias), (1.0, 0.0));
+        assert_eq!((Choices::default().brier_weight, Schedule::default().learning_rate), (0.5, 5e-4));
+        assert_eq!(LateInteraction::default().pair_loss, PairLossForm::Derived);
+        assert_eq!(Masking::default().audio_weight, 1.0);
+    }
+
     /// Training constructors refuse a RAM executor, with the status depending on the build.
     #[test]
     fn training_constructors_refuse_a_ram_executor() {
@@ -1447,7 +1557,10 @@ mod tests {
             depth: 2,
             hidden: 128,
             schedule: Schedule { steps: 10, ..Schedule::default() },
-            contrastive: Contrastive { matryoshka_dimensions: &[64, 128], ..Contrastive::default() },
+            contrastive: Contrastive {
+                matryoshka_dimensions: &[64, 128],
+                ..Contrastive::defaults(PairLossForm::Balanced)
+            },
             ..TrainerInitVramConfig::default()
         };
         assert_eq!(status_of(Trainer::init_vram(&executor, config)), Some(training_refusal));

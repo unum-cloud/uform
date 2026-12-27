@@ -157,10 +157,13 @@ static bool uform_js_size_field(napi_env env, napi_value object, char const* nam
     return uform_js_size_from_value(env, uform_js_property(env, object, name), name, result);
 }
 
-/** Reads a named real of an options object into a single-precision field. */
+/** Reads a named real of an options object into a single-precision field, whose default an absent
+ *  one keeps. */
 static bool uform_js_float_field(napi_env env, napi_value object, char const* name, float* result) {
+    napi_value const value = uform_js_property(env, object, name);
+    if (uform_js_value_absent(env, value)) return true;
     double wide = 0;
-    if (!uform_js_double_from_value(env, uform_js_property(env, object, name), name, &wide)) return false;
+    if (!uform_js_double_from_value(env, value, name, &wide)) return false;
     *result = (float)wide;
     return true;
 }
@@ -186,8 +189,9 @@ static bool uform_js_batch_from_value(napi_env env, napi_value value, uform_batc
            uform_js_size_field(env, audio, "sampleRate", &batch->audio.sample_rate);
 }
 
-/** Reads the masked objective's corruption and head weights. */
+/** Reads the masked objective's corruption and head weights over their defaults. */
 static bool uform_js_masking_from_value(napi_env env, napi_value value, uform_masking_t* masking) {
+    uform_masking_defaults(masking);
     return uform_js_float_field(env, value, "tokenMaskProbability", &masking->token_mask_probability) &&
            uform_js_float_field(env, value, "tokenMeanSpan", &masking->token_mean_span) &&
            uform_js_float_field(env, value, "replaceFraction", &masking->replace_fraction) &&
@@ -229,17 +233,20 @@ static bool uform_js_sides_from_value(napi_env env, napi_value value, uform_js_c
     return true;
 }
 
-/** Reads the contrastive loss's scoring; the Matryoshka widths land in a block the caller frees. */
+/** Reads the contrastive loss's scoring over the defaults of its pair loss; the Matryoshka widths
+ *  land in a block the caller frees. */
 static bool uform_js_contrastive_from_value(napi_env env, napi_value value, uform_contrastive_t* contrastive,
                                             size_t** widths) {
     size_t negatives = 0;
+    uform_pair_loss_form_t pair_loss = uform_pair_loss_form_derived_k;
+    if (!uform_js_pair_loss_field(env, value, &pair_loss)) return false;
+    uform_contrastive_defaults(pair_loss, contrastive);
     if (!uform_js_size_field(env, value, "temperatureGroups", &contrastive->temperature_groups) ||
         !uform_js_float_field(env, value, "inverseTemperature", &contrastive->inverse_temperature) ||
         !uform_js_float_field(env, value, "bias", &contrastive->bias) ||
         !uform_js_size_field(env, value, "negatives", &negatives) ||
         !uform_js_float_field(env, value, "ambientRepulsionWeight", &contrastive->ambient_repulsion_weight) ||
-        !uform_js_size_field(env, value, "maxEdgesPerDevice", &contrastive->max_edges_per_device) ||
-        !uform_js_pair_loss_field(env, value, &contrastive->pair_loss))
+        !uform_js_size_field(env, value, "maxEdgesPerDevice", &contrastive->max_edges_per_device))
         return false;
     contrastive->negatives = (uform_negatives_t)negatives;
     int32_t* ordinals = NULL;
@@ -262,6 +269,7 @@ static bool uform_js_contrastive_from_value(napi_env env, napi_value value, ufor
 /** Reads the late-interaction loss's scoring of the per-token vectors. */
 static bool uform_js_late_interaction_from_value(napi_env env, napi_value value,
                                                  uform_late_interaction_t* late_interaction) {
+    uform_late_interaction_defaults(late_interaction);
     return uform_js_float_field(env, value, "weight", &late_interaction->weight) &&
            uform_js_size_field(env, value, "width", &late_interaction->width) &&
            uform_js_float_field(env, value, "inverseTemperature", &late_interaction->inverse_temperature) &&
@@ -281,6 +289,8 @@ static napi_value uform_js_trainer_init_vram(napi_env env, napi_callback_info in
     uform_outcome_t outcome = {uform_status_success_k, NULL};
     uform_trainer_t handle = NULL;
     uform_trainer_init_vram_t init = {.trainer = &handle, .outcome = &outcome};
+    uform_choices_defaults(&init.choices);
+    uform_schedule_defaults(&init.schedule);
     uform_js_addon_t* const addon = uform_js_addon(env);
     if (!addon || !uform_js_arguments(env, info, 3, arguments, NULL) ||
         !uform_js_executor_from_value(env, arguments[0], &init.executor))

@@ -108,7 +108,8 @@ A model frees its weights when Mojo destroys it, which waits for every deferred 
 Training is GPU-only.
 A run joins its processes with `Mesh.bootstrap` over a device executor, through files in a directory every host sees, then steps one `Trainer` per process.
 Each `step` is one optimizer step over this process's share of the global batch: forward, the losses, backward, the world gradient reduction and the update.
-Items arrive as a tape of contents tagged with their `Modality`, and `Relations` mark which items attract, repel or ignore each other:
+Items arrive as a tape of contents tagged with their `Modality`, and `Relations` mark which items attract, repel or ignore each other.
+A `TrainerInitVramConfig` starts zeroed, so a loss or schedule not started from the library's defaults trains with zeros or is refused:
 
 ```mojo
 var executor = Executor.for_vram(library, VramOptions.on(devices))
@@ -116,6 +117,16 @@ var mesh = Mesh.bootstrap(executor, options)
 var config = TrainerInitVramConfig[origin_of(mesh, executor)]()
 config.depth = 12
 config.hidden = 768
+config.objective = Objective.JOINT
+config.batch.max_rows_per_device = 64
+config.batch.max_segments_per_device = 256
+config.batch.max_columns_per_row = 1024
+config.masking = library.masking_defaults()
+config.contrastive = library.contrastive_defaults(PairLossForm.DERIVED)
+config.late_interaction = library.late_interaction_defaults()
+config.choices = library.choices_defaults()
+config.schedule = library.schedule_defaults()
+config.schedule.steps = 100_000
 config.mesh = mesh.pointer()
 var trainer = Trainer.init_vram(executor, config)
 var stats = TrainerStepStats()
@@ -125,6 +136,7 @@ trainer.on(executor).save("checkpoint.safetensors")
 ```
 
 `TrainerStepConfig` also holds the `sides` that make items queries or documents for the late-interaction term and the `choices` and `choice_targets` tapes the byte decoder trains on, each read when the trainer's weight for it is positive.
+A `brier_weight` of zero in `config.choices` leaves the soft cross-entropy alone, and changing `pair_loss` after `contrastive_defaults` keeps the earlier form's temperature and bias.
 `save` writes the safetensors checkpoint the model loads read, and every process of the run bootstraps with the same count, directory and job, or `Mesh.bootstrap` raises `Status.CONFIG_MISMATCH`.
 
 ## Receivers & Deferred Calls

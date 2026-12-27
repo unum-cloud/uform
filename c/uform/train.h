@@ -28,6 +28,14 @@
  *  the whole mesh: every item of the step repels every unnamed item of every process, while each
  *  device moves only its own embeddings and their forces.
  *
+ *  @section train_defaults Defaults
+ *
+ *  Each loss and the schedule is a configuration of rates, spans and weights, where zero is a value
+ *  and not a request for the default: a Brier weight of zero trains cross-entropy alone. So each
+ *  starts from its @c uform_*_defaults, and a field is then set to what the run wants otherwise.
+ *  Where zero could not train, like a learning rate, it is refused. Counts and widths, impossible
+ *  at zero, derive from it, as everywhere in this interface.
+ *
  *  @section train_batches Batches
  *
  *  A step takes this process's share of the global batch as items: one encoded file or UTF-8 text
@@ -48,11 +56,16 @@
  *                  .job = {job, job_length}}});
  *
  *  uform_trainer_t trainer = NULL;
- *  uform_trainer_init_vram(&(uform_trainer_init_vram_t){
+ *  uform_trainer_init_vram_t init = {
  *      .trainer = &trainer, .executor = executor, .outcome = &outcome, .mesh = mesh, .depth = 12, .hidden = 512,
  *      .batch = {.max_rows_per_device = 64, .max_segments_per_device = 256, .max_columns_per_row = 1024,
  *                .max_bags_per_device = 128, .image = {.patch_side = 16}},
- *      .objective = uform_objective_joint_k, .schedule = {.steps = 100000}, .seed = 42});
+ *      .objective = uform_objective_joint_k, .seed = 42};
+ *  uform_masking_defaults(&init.masking);
+ *  uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
+ *  uform_schedule_defaults(&init.schedule);
+ *  init.schedule.steps = 100000;
+ *  uform_trainer_init_vram(&init);
  *
  *  // A caption and its image per bag, each attracting the other.
  *  size_t const attract_offsets[] = {0, 1, 2, 3, 4};
@@ -192,43 +205,51 @@ UFORM_EXPORT char const* uform_objective_name(uform_objective_t objective);
  *  @c uform_status_invalid_argument_k. */
 UFORM_EXPORT uform_status_t uform_objective_from_name(uform_bytes_view_t name, uform_objective_t* objective);
 
-/** How the masked objective corrupts a batch and weighs its heads; every zero derives
- *  the default named. */
+/** How the masked objective corrupts a batch and weighs its heads; @c uform_masking_defaults hands
+ *  out the default each field names. */
 typedef struct uform_masking_t {
 
-    /** Fraction of text positions covered by spans; 0.15. */
+    /** Fraction of text positions covered by spans; 0.15. Zero is refused beside a text weight. */
     float token_mask_probability;
 
-    /** Mean geometric span length in bytes; 16. */
+    /** Mean geometric span length in bytes; 16. Zero is refused. */
     float token_mean_span;
 
-    /** Of covered positions, the share shown as MASK; 0.8. */
+    /** Of covered positions, the share shown as MASK; 0.8. Zero shows none. */
     float replace_fraction;
 
-    /** Of covered positions, the share replaced by a random byte, the rest kept clean; 0.1. */
+    /** Of covered positions, the share replaced by a random byte, the rest kept clean; 0.1. Zero
+     *  replaces none. */
     float random_fraction;
 
-    /** Fraction of image patches masked; 0.75. */
+    /** Fraction of image patches masked; 0.75. Zero is refused beside an image weight. */
     float image_mask_ratio;
 
-    /** Fraction of video tubes masked, tubed across time; 0.75. */
+    /** Fraction of video tubes masked, tubed across time; 0.75. Zero is refused beside a
+     *  video weight. */
     float video_mask_ratio;
 
-    /** Fraction of audio frames masked; 0.75. */
+    /** Fraction of audio frames masked; 0.75. Zero is refused beside an audio weight. */
     float audio_mask_ratio;
 
-    /** The weight λ of the text head; 1. */
+    /** The weight λ of the text head; 1. Zero switches the head off. */
     float text_weight;
 
-    /** The weight λ of the image head; 1. */
+    /** The weight λ of the image head; 1. Zero switches the head off. */
     float image_weight;
 
-    /** The weight λ of the video head; 1. */
+    /** The weight λ of the video head; 1. Zero switches the head off. */
     float video_weight;
 
-    /** The weight λ of the audio head; 1. */
+    /** The weight λ of the audio head; 1. Zero switches the head off. */
     float audio_weight;
 } uform_masking_t;
+
+/**
+ *  @brief Writes the default of every field of @c uform_masking_t.
+ *  @param[out] masking The configuration, overwritten whole, which may not be @c NULL.
+ */
+UFORM_EXPORT void uform_masking_defaults(uform_masking_t* masking);
 
 /** Which pairs the contrastive loss pushes apart. */
 typedef enum uform_negatives_t {
@@ -265,7 +286,8 @@ typedef enum uform_pair_loss_form_t {
     uform_pair_loss_form_sigmoid_k = 3,
 } uform_pair_loss_form_t;
 
-/** How the contrastive loss scores the pooled embeddings; every zero derives the default named. */
+/** How the contrastive loss scores the pooled embeddings; @c uform_contrastive_defaults hands
+ *  out the default each field names. */
 typedef struct uform_contrastive_t {
 
     /** The @b optional Matryoshka prefix widths, strictly ascending, each a multiple of 8, at most
@@ -276,11 +298,12 @@ typedef struct uform_contrastive_t {
     /** Entries in @c matryoshka_dimensions. */
     size_t matryoshka_dimensions_count;
 
-    /** Learnable (inverse temperature, bias) pairs, one per group a step's items select; one. */
+    /** Learnable (inverse temperature, bias) pairs, one per group a step's items select; zero
+     *  derives one. */
     size_t temperature_groups;
 
     /** The starting inverse temperature of every group; 10 under the sigmoid form,
-     *  SigLIP's, else 1. */
+     *  SigLIP's, else 1. Zero is refused. */
     float inverse_temperature;
 
     /** The starting logit bias of every group; −10 under the sigmoid form, SigLIP's, else zero. */
@@ -289,7 +312,8 @@ typedef struct uform_contrastive_t {
     /** Which pairs repel. */
     uform_negatives_t negatives;
 
-    /** The weight of every pair no edge names, under @c uform_negatives_ambient_k; 1. */
+    /** The weight of every pair no edge names, under @c uform_negatives_ambient_k; 1. Zero is
+     *  refused there, as @c uform_negatives_named_k says it. */
     float ambient_repulsion_weight;
 
     /** Edges one device's step names per edge set at most; zero derives it from the segments and
@@ -300,8 +324,17 @@ typedef struct uform_contrastive_t {
     uform_pair_loss_form_t pair_loss;
 } uform_contrastive_t;
 
-/** How the late-interaction loss scores the per-token vectors of query and document segments; every
- *  zero derives the default named. */
+/**
+ *  @brief Writes the default of every field of @c uform_contrastive_t under one pair-loss form.
+ *  @param[in] pair_loss The form, chosen first as it decides the starting temperature and bias:
+ *      changing the field afterwards keeps the temperature and bias of the earlier form.
+ *  @param[out] contrastive The configuration, overwritten whole, which may not be @c NULL.
+ */
+UFORM_EXPORT void uform_contrastive_defaults(uform_pair_loss_form_t pair_loss, uform_contrastive_t* contrastive);
+
+/** How the late-interaction loss scores the per-token vectors of query and document segments;
+ *  @c uform_late_interaction_defaults hands out the defaults of its weight, temperature and bias,
+ *  and every count or width left at zero derives the one its field names. */
 typedef struct uform_late_interaction_t {
 
     /** The loss weight; zero trains no token head. */
@@ -310,10 +343,11 @@ typedef struct uform_late_interaction_t {
     /** The token vectors' width, a multiple of 8; 128. */
     size_t width;
 
-    /** The starting inverse temperature of every contrastive group; 1. */
+    /** The starting inverse temperature of every contrastive group; 1. Zero is refused beside
+     *  a weight. */
     float inverse_temperature;
 
-    /** The starting logit bias of every contrastive group; zero is zero. */
+    /** The starting logit bias of every contrastive group; zero. */
     float bias;
 
     /** Tokens one query segment contributes at most, its first past the prefix; 64. */
@@ -331,6 +365,13 @@ typedef struct uform_late_interaction_t {
     /** The pair loss over each query's row of hard MaxSim scores; ranked. */
     uform_pair_loss_form_t pair_loss;
 } uform_late_interaction_t;
+
+/**
+ *  @brief Writes the default of every field of @c uform_late_interaction_t, whose zero weight
+ *      trains no token head.
+ *  @param[out] late_interaction The configuration, overwritten whole, which may not be @c NULL.
+ */
+UFORM_EXPORT void uform_late_interaction_defaults(uform_late_interaction_t* late_interaction);
 
 /** Which side of a late-interaction score an item takes, mirroring the trainer's sides: a query's
  *  tokens score a document's, and a symmetric pair plays both. */
@@ -358,17 +399,24 @@ typedef struct uform_choices_t {
     /** The loss weight; zero trains no choices. */
     float weight;
 
-    /** The Brier term's weight beside the soft cross-entropy; 0.5. */
+    /** The Brier term's weight beside the soft cross-entropy; 0.5. Zero leaves the
+     *  cross-entropy alone. */
     float brier_weight;
 } uform_choices_t;
+
+/**
+ *  @brief Writes the default of every field of @c uform_choices_t, whose zero weight trains none.
+ *  @param[out] choices The configuration, overwritten whole, which may not be @c NULL.
+ */
+UFORM_EXPORT void uform_choices_defaults(uform_choices_t* choices);
 
 /** The learning-rate schedule: a linear warmup to the peak, then a cosine decay to the floor. */
 typedef struct uform_schedule_t {
 
-    /** The peak learning rate; zero derives 5e-4. */
+    /** The peak learning rate; 5e-4. Zero is refused. */
     float learning_rate;
 
-    /** The floor the cosine settles at; zero derives 1e-5. */
+    /** The floor the cosine settles at; 1e-5. Zero decays the rate to nothing. */
     float min_learning_rate;
 
     /** Steps from zero to the peak; zero derives a tenth of @c steps, at most 400. */
@@ -377,6 +425,13 @@ typedef struct uform_schedule_t {
     /** Steps the run takes across resumes, which the cosine spans; zero is refused. */
     size_t steps;
 } uform_schedule_t;
+
+/**
+ *  @brief Writes the default of every field of @c uform_schedule_t but @c steps, which it leaves at
+ *      zero for the run to name.
+ *  @param[out] schedule The configuration, overwritten whole, which may not be @c NULL.
+ */
+UFORM_EXPORT void uform_schedule_defaults(uform_schedule_t* schedule);
 
 /** Where this process sits among the processes training one model, and how they meet. */
 typedef struct uform_mesh_options_t {
@@ -640,16 +695,16 @@ typedef struct uform_trainer_step_stats_t {
     /** The contrastive term; zero when the objective is masked alone. */
     float contrastive_loss;
 
-    /** The text reconstruction term, before its weight; zero when absent. */
+    /** The text reconstruction term, before its weight; zero when absent or switched off. */
     float masked_text_loss;
 
-    /** The image reconstruction term, before its weight; zero when absent. */
+    /** The image reconstruction term, before its weight; zero when absent or switched off. */
     float masked_image_loss;
 
-    /** The video reconstruction term, before its weight; zero when absent. */
+    /** The video reconstruction term, before its weight; zero when absent or switched off. */
     float masked_video_loss;
 
-    /** The audio reconstruction term, before its weight; zero when absent. */
+    /** The audio reconstruction term, before its weight; zero when absent or switched off. */
     float masked_audio_loss;
 
     /** The late-interaction term, weighted; zero when absent. */

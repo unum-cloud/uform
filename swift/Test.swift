@@ -626,6 +626,16 @@ struct DeferredTests {
 @Suite("Training")
 struct TrainTests {
 
+    /// The defaults are the library's own, those of the contrastive loss following its form.
+    @Test func defaultsAreTheLibrarys() {
+        let (sigmoid, balanced) = (Contrastive(), Contrastive(pairLoss: .balanced))
+        #expect(sigmoid.inverseTemperature == 10 && sigmoid.bias == -10)
+        #expect(balanced.inverseTemperature == 1 && balanced.bias == 0)
+        #expect(Choices().brierWeight == 0.5 && Choices(brierWeight: 0).brierWeight == 0)
+        #expect(Schedule().learningRate == 5e-4 && Masking().audioWeight == 1)
+        #expect(LateInteraction().inverseTemperature == 1)
+    }
+
     /// Training constructors refuse a RAM executor, with the status depending on the build.
     @Test func constructorsRefuseRamExecutor() throws {
         let executor = try Executor.forRam()

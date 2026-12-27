@@ -274,6 +274,10 @@ typedef struct uform_py_fields_t {
     uform_py_field_t const* fields;
     size_t count;
 
+    /** Writes the C defaults into the zeroed @p target, choosing by the values @p given, one per
+     *  field and NULL where the caller left it out; NULL when every field defaults to zero. */
+    void (*defaults)(PyObject* const* given, void* target);
+
     /** The type @c uform_py_fields_ready made, kept apart as the stable ABI embeds none. */
     PyTypeObject* type;
 
@@ -297,7 +301,7 @@ int uform_py_fields_ready(uform_py_fields_t* fields);
 
 /**
  *  @brief Writes every field of @p object but its object fields into the C structure at @p target,
- *      nested structures included; @c None or a NULL @p object leaves @p target zeroed.
+ *      nested structures included; @c None or a NULL @p object leaves @p target as it was.
  *  @return 0 on success, -1 with a @c TypeError set when @p object is not of @p fields.
  */
 int uform_py_fields_write(PyObject* object, char const* field, uform_py_fields_t const* fields, void* target);

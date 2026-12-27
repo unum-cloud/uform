@@ -22,7 +22,9 @@ func TestTrainingRefusals(t *testing.T) {
 	if _, err := uform.MeshBootstrap(executor, nil); !errors.Is(err, trainingRefusal) {
 		t.Fatalf("a mesh over a RAM executor answers %v", err)
 	}
-	if _, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{Depth: 2, Hidden: 256, Schedule: uform.Schedule{Steps: 1}}); !errors.Is(err, trainingRefusal) {
+	schedule := uform.ScheduleDefaults()
+	schedule.Steps = 1
+	if _, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{Depth: 2, Hidden: 256, Schedule: schedule}); !errors.Is(err, trainingRefusal) {
 		t.Fatalf("a trainer over a RAM executor answers %v", err)
 	}
 	if _, err := (*uform.Mesh)(nil).Describe(); !errors.Is(err, uform.StatusUninitialized) {
@@ -51,6 +53,18 @@ func TestTrainingRefusals(t *testing.T) {
 	}
 }
 
+// The defaults are the library's own, those of the contrastive loss following its form.
+func TestTrainingDefaultsAreTheLibrarys(t *testing.T) {
+	sigmoid, balanced := uform.ContrastiveDefaults(uform.PairLossFormDerived), uform.ContrastiveDefaults(uform.PairLossFormBalanced)
+	if sigmoid.InverseTemperature != 10 || sigmoid.Bias != -10 || balanced.InverseTemperature != 1 || balanced.Bias != 0 {
+		t.Fatalf("the contrastive defaults are %+v and %+v", sigmoid, balanced)
+	}
+	masking, late, choices, schedule := uform.MaskingDefaults(), uform.LateInteractionDefaults(), uform.ChoicesDefaults(), uform.ScheduleDefaults()
+	if masking.AudioWeight != 1 || late.InverseTemperature != 1 || choices.BrierWeight != 0.5 || schedule.LearningRate != 5e-4 {
+		t.Fatalf("the defaults are %+v, %+v, %+v and %+v", masking, late, choices, schedule)
+	}
+}
+
 // A deferred step returns before its GPU ends, and the next one's report counts it.
 func TestADeferredStepReturnsBeforeItsGPUEnds(t *testing.T) {
 	gpu, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0}})
@@ -58,12 +72,15 @@ func TestADeferredStepReturnsBeforeItsGPUEnds(t *testing.T) {
 		t.Skip("needs training and a GPU")
 	}
 	defer gpu.Close()
+	schedule := uform.ScheduleDefaults()
+	schedule.Steps = 2
 	trainer, err := uform.TrainerInitVram(gpu, &uform.TrainerInitVramConfig{
 		Depth:     4,
 		Hidden:    512,
 		Batch:     uform.BatchShape{MaxRowsPerDevice: 32, MaxSegmentsPerDevice: 64, MaxColumnsPerRow: 1024},
 		Objective: uform.ObjectiveMasked,
-		Schedule:  uform.Schedule{Steps: 2},
+		Masking:   uform.MaskingDefaults(),
+		Schedule:  schedule,
 	})
 	if err != nil {
 		t.Fatal(err)

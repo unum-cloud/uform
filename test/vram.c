@@ -564,11 +564,20 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
             .hidden = 128,
             .batch = {.max_rows_per_device = 2, .max_segments_per_device = 4, .max_columns_per_row = 64},
             .objective = (uform_objective_t)-1,
-            .schedule = {.steps = 1},
             .mesh = mesh};
+        uform_masking_defaults(&init.masking);
+        uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
+        uform_schedule_defaults(&init.schedule);
+        init.schedule.steps = 1;
+        float const learning_rate = init.schedule.learning_rate;
         uform_trainer_init_vram(&init);
         expect_(outcome.status == uform_status_invalid_argument_k && trainer == NULL);
         init.objective = uform_objective_joint_k;
+        // Zero is no request for the default, so a rate that cannot train is refused
+        init.schedule.learning_rate = 0.0f;
+        uform_trainer_init_vram(&init);
+        expect_(outcome.status == uform_status_invalid_argument_k && trainer == NULL);
+        init.schedule.learning_rate = learning_rate;
         uform_trainer_init_vram(&init);
         if (expect_success_at(&outcome, __FILE__, __LINE__)) {
             size_t const attract_offsets[] = {0, 1, 2};
@@ -666,15 +675,19 @@ static char const* test_deferred_step_returns_before_its_gpu(void) {
         &(uform_executor_for_vram_t) {.executor = &executor, .outcome = &outcome, .vram = {&device, 1}});
     if (!expect_success_at(&outcome, __FILE__, __LINE__)) return NULL;
     // Wide enough that the device still works long after the host queued a step
-    uform_trainer_init_vram(&(uform_trainer_init_vram_t) {
+    uform_trainer_init_vram_t init = {
         .trainer = &trainer,
         .executor = executor,
         .outcome = &outcome,
         .depth = 4,
         .hidden = 512,
         .batch = {.max_rows_per_device = 32, .max_segments_per_device = 64, .max_columns_per_row = 1024},
-        .objective = uform_objective_joint_k,
-        .schedule = {.steps = 8}});
+        .objective = uform_objective_joint_k};
+    uform_masking_defaults(&init.masking);
+    uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
+    uform_schedule_defaults(&init.schedule);
+    init.schedule.steps = 8;
+    uform_trainer_init_vram(&init);
     if (outcome.status == uform_status_unsupported_k)
         return uform_executor_free(executor), "built without UFORM_BUILD_TRAIN";
     if (!expect_success_at(&outcome, __FILE__, __LINE__)) return uform_executor_free(executor), NULL;
@@ -742,6 +755,62 @@ static char const* test_deferred_step_returns_before_its_gpu(void) {
     uform_trainer_close(trainer);
     expect_(uform_outcome_status(&outcome) == uform_status_success_k);
     uform_trainer_free(trainer);
+    uform_executor_free(executor);
+    return NULL;
+}
+
+/** The choices loss of the first step of a run whose Brier term weighs @p brier_weight. */
+static float choices_loss_of(uform_executor_t executor, float brier_weight, uform_outcome_t* outcome) {
+    char const state[] = "Is the sky blue?";
+    size_t const offsets[] = {0, sizeof(state) - 1}, answers_offsets[] = {0, 2};
+    float const targets[] = {0.9f, 0.1f};
+    uform_modality_t const modality = uform_modality_text_k;
+    uform_trainer_step_stats_t stats = {0};
+    uform_trainer_t trainer = NULL;
+    uform_trainer_init_vram_t init = {.trainer = &trainer,
+                                      .executor = executor,
+                                      .outcome = outcome,
+                                      .depth = 2,
+                                      .hidden = 128,
+                                      .batch = {.max_rows_per_device = 2, // choices need as many tokens as the width
+                                                .max_segments_per_device = 2,
+                                                .max_columns_per_row = 64,
+                                                .max_choices_per_item = 2},
+                                      .objective = uform_objective_masked_k,
+                                      .choices = {.weight = 1.0f, .brier_weight = brier_weight}};
+    uform_masking_defaults(&init.masking);
+    uform_schedule_defaults(&init.schedule);
+    init.schedule.steps = 1;
+    uform_trainer_init_vram(&init);
+    if (outcome->status != uform_status_success_k) return 0.0f;
+    uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer,
+                                                .executor = executor,
+                                                .outcome = outcome,
+                                                .count = 1,
+                                                .modalities = &modality,
+                                                .contents = {state, offsets, uform_scalar_u8_k},
+                                                .choices = {"yn", answers_offsets, uform_scalar_u8_k},
+                                                .choice_targets = {targets, answers_offsets, uform_scalar_f32_k},
+                                                .stats = &stats});
+    uform_trainer_free(trainer);
+    return stats.choices_loss;
+}
+
+/** A Brier weight of zero trains the soft cross-entropy alone, never the default. */
+static char const* test_zero_brier_weight_drops_its_term(void) {
+    if (!uform_training_compiled()) return "built without UFORM_BUILD_TRAIN";
+    int32_t const device = 0;
+    uform_outcome_t outcome = {0};
+    uform_executor_t executor = NULL;
+    uform_executor_for_vram(
+        &(uform_executor_for_vram_t) {.executor = &executor, .outcome = &outcome, .vram = {&device, 1}});
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return NULL;
+    float const alone = choices_loss_of(executor, 0.0f, &outcome);
+    expect_success_at(&outcome, __FILE__, __LINE__);
+    float const both = choices_loss_of(executor, 0.5f, &outcome);
+    expect_success_at(&outcome, __FILE__, __LINE__);
+    expect_(alone > 0.0f && both > alone);
+    printf("- Choices loss: %.4f with a Brier weight of 0, %.4f with 0.5\n", alone, both);
     uform_executor_free(executor);
     return NULL;
 }
@@ -1155,6 +1224,7 @@ int main(int argc, char* argv[]) {
     start_test_case("test_mesh_dispatches_as_a_known_class"), finish_test_case(test_mesh_dispatches_as_a_known_class());
     start_test_case("test_deferred_step_returns_before_its_gpu"),
         finish_test_case(test_deferred_step_returns_before_its_gpu());
+    start_test_case("test_zero_brier_weight_drops_its_term"), finish_test_case(test_zero_brier_weight_drops_its_term());
 
     // A build without BFloat16 blocks refuses the BFloat16 model, and the cases needing it skip
     int const is_bf16_compiled = (int)((uform_encoder_dtypes_compiled() >> uform_scalar_bf16_k) & 1u);

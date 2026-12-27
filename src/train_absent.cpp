@@ -10,6 +10,7 @@
  *  The frees stay callable.
  */
 #include "lib.hpp"
+#include "train_defaults.hpp" // `uform_masking_defaults` & kin
 
 using namespace unum::uform;
 

@@ -83,7 +83,7 @@ const STUB: Implementation = Implementation {
     library: "uform_static",
     dependencies: &[],
     frameworks: &[],
-    sources: &["src_stub"],
+    sources: &["src_stub", "src/train_defaults.hpp"],
 };
 
 /// The tree a sibling crate reports through its `links` metadata.

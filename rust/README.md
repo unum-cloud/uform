@@ -141,7 +141,8 @@ A description reports the `cpu_class` or `gpu_class` the model dispatched as, an
 ## Training
 
 Training is GPU-only.
-The configuration arrives as structs mirroring the C ones field by field, so a field left at its default is zero, which the library derives:
+The configuration arrives as structs mirroring the C ones field by field.
+Each loss and the schedule take the C defaults, so `Choices { weight: 1.0, brier_weight: 0.0 }` trains the soft cross-entropy alone, while a count or width left at zero is derived:
 
 ```rust
 let executor = Executor::for_vram(ExecutorForVramConfig { devices: &[0, 1], ..ExecutorForVramConfig::default() })?;
@@ -174,6 +175,7 @@ trainer.on(&executor).save("checkpoint.safetensors")?;
 ```
 
 `BatchShape` nests an `ImageShape`, a `VideoShape` and an `AudioShape`, while `Masking`, `Contrastive`, `LateInteraction`, `Choices` and `Schedule` configure the objectives, and `PairLossForm` picks each contrastive term's pair loss.
+`Contrastive::defaults(form)` starts from that form's temperature and bias, which is why `Contrastive` has no `Default`.
 `Relations` holds three `Edges` sets as compressed sparse rows, which the binding checks against the step's items before the call.
 A step's `sides` give each item a `LateInteractionSide`, and its `choices` and `choice_targets` give each choice item its legal bytes and their target probabilities as `(data, offsets)` tapes, the shapes `text_choose` takes and answers, checked the same way.
 Paths cross as the OS's bytes on Unix, not necessarily UTF-8, while the mesh's `job` is a name and a `&str`.

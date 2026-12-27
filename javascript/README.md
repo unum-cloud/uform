@@ -154,6 +154,7 @@ trainer.step(
 await trainer.deferred().save("checkpoint.safetensors"); // or: call.wait()
 ```
 
+Every loss and the schedule take the C defaults for the fields left out, so `choices: { weight: 1, brierWeight: 0 }` trains the soft cross-entropy alone.
 A `lateInteraction` term trains the token head over items whose `sides` name them queries or documents, and a `choices` term trains the byte decoder on each item's legal bytes and their target probabilities:
 
 ```js

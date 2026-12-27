@@ -250,7 +250,9 @@ type BatchShape struct {
 	Audio AudioShape
 }
 
-// Masking is how the masked objective corrupts a batch and weighs its heads; every zero derives.
+// Masking is how the masked objective corrupts a batch and weighs its heads. Start from
+// MaskingDefaults, as zero is a value: a zero weight switches its head off, and a zero ratio or
+// span is refused while its head has a weight.
 //
 // Mirrors uform_masking_t field for field.
 type Masking struct {
@@ -267,7 +269,17 @@ type Masking struct {
 	AudioWeight          float32
 }
 
-// Contrastive is how the contrastive loss scores the pooled embeddings; every zero derives.
+// MaskingDefaults answers the default of every field of Masking.
+//
+// Calls uform_masking_defaults.
+func MaskingDefaults() Masking {
+	var defaults Masking
+	C.uform_masking_defaults((*C.uform_masking_t)(unsafe.Pointer(&defaults)))
+	return defaults
+}
+
+// Contrastive is how the contrastive loss scores the pooled embeddings. Start from
+// ContrastiveDefaults, as a zero InverseTemperature or ambient weight is refused.
 //
 // Mirrors uform_contrastive_t.
 type Contrastive struct {
@@ -291,7 +303,28 @@ type Contrastive struct {
 	PairLoss PairLossForm
 }
 
-// LateInteraction is how the late-interaction loss scores per-token vectors; every zero derives.
+// ContrastiveDefaults answers the default of every field of Contrastive under pairLoss, chosen
+// first as its form decides the starting temperature and bias: changing PairLoss afterwards keeps
+// those of the earlier form.
+//
+// Calls uform_contrastive_defaults.
+func ContrastiveDefaults(pairLoss PairLossForm) Contrastive {
+	var defaults C.uform_contrastive_t
+	C.uform_contrastive_defaults(C.uform_pair_loss_form_t(pairLoss), &defaults)
+	return Contrastive{
+		TemperatureGroups:      uint(defaults.temperature_groups),
+		InverseTemperature:     float32(defaults.inverse_temperature),
+		Bias:                   float32(defaults.bias),
+		Negatives:              Negatives(defaults.negatives),
+		AmbientRepulsionWeight: float32(defaults.ambient_repulsion_weight),
+		MaxEdgesPerDevice:      uint(defaults.max_edges_per_device),
+		PairLoss:               pairLoss,
+	}
+}
+
+// LateInteraction is how the late-interaction loss scores per-token vectors. Start from
+// LateInteractionDefaults, as a zero InverseTemperature is refused beside a Weight, while every
+// size left at zero is derived.
 //
 // Mirrors uform_late_interaction_t field for field.
 type LateInteraction struct {
@@ -306,7 +339,18 @@ type LateInteraction struct {
 	PairLoss                   PairLossForm
 }
 
-// Choices is the calibrated choices term over the byte decoder; a zero Weight trains none.
+// LateInteractionDefaults answers the default of every field of LateInteraction, whose zero
+// Weight trains no token head.
+//
+// Calls uform_late_interaction_defaults.
+func LateInteractionDefaults() LateInteraction {
+	var defaults LateInteraction
+	C.uform_late_interaction_defaults((*C.uform_late_interaction_t)(unsafe.Pointer(&defaults)))
+	return defaults
+}
+
+// Choices is the calibrated choices term over the byte decoder; a zero Weight trains none, and
+// a zero BrierWeight leaves the soft cross-entropy alone.
 //
 // Mirrors uform_choices_t field for field.
 type Choices struct {
@@ -314,7 +358,18 @@ type Choices struct {
 	BrierWeight float32
 }
 
+// ChoicesDefaults answers the default of every field of Choices, whose zero Weight trains none.
+//
+// Calls uform_choices_defaults.
+func ChoicesDefaults() Choices {
+	var defaults Choices
+	C.uform_choices_defaults((*C.uform_choices_t)(unsafe.Pointer(&defaults)))
+	return defaults
+}
+
 // Schedule is the learning-rate schedule: a linear warmup to the peak, then a cosine decay.
+// Start from ScheduleDefaults, as a zero LearningRate is refused and a zero MinLearningRate decays
+// the rate to nothing, while zero WarmupSteps are derived.
 //
 // Mirrors uform_schedule_t field for field.
 type Schedule struct {
@@ -322,6 +377,16 @@ type Schedule struct {
 	MinLearningRate float32
 	WarmupSteps     uint
 	Steps           uint
+}
+
+// ScheduleDefaults answers the default of every field of Schedule but Steps, which a run
+// must name.
+//
+// Calls uform_schedule_defaults.
+func ScheduleDefaults() Schedule {
+	var defaults Schedule
+	C.uform_schedule_defaults((*C.uform_schedule_t)(unsafe.Pointer(&defaults)))
+	return defaults
 }
 
 // MeshOptions is where this process sits among the processes of a run, and how they meet.
@@ -355,7 +420,9 @@ type MeshDescription struct {
 	GPUClass               GPUClass
 }
 
-// TrainerInitVramConfig is the geometry, objectives and schedule of a run; zero fields derive.
+// TrainerInitVramConfig is the geometry, objectives and schedule of a run. A size left at zero is
+// derived, while Masking, Contrastive, LateInteraction, Choices and Schedule each start from their
+// Defaults function: one left out trains with zeros or is refused.
 //
 // Mirrors uform_trainer_init_vram_t.
 type TrainerInitVramConfig struct {

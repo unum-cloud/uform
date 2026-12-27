@@ -18,17 +18,22 @@ import pytest
 import uform
 
 
-def test_structures_default_to_zero():
-    """A field left out is zero, which the library derives as its header documents."""
+def test_structures_default_as_c_does():
+    """A size left out is zero, which the library derives, and a rate, span or weight takes the C default."""
     batch = uform.BatchShape(max_rows_per_device=64)
     assert batch.max_rows_per_device == 64
     assert batch.max_columns_per_row == 0
     assert batch.image is None
-    assert uform.Masking().token_mask_probability == 0.0
+    assert (uform.Masking().token_mean_span, uform.Masking(text_weight=0).text_weight) == (16.0, 0.0)
     assert uform.Contrastive().negatives is uform.Negatives.AMBIENT
     assert uform.Contrastive().pair_loss is uform.PairLossForm.DERIVED
+    assert (uform.Contrastive().inverse_temperature, uform.Contrastive().bias) == (10.0, -10.0)
+    balanced = uform.Contrastive(pair_loss=uform.PairLossForm.BALANCED)
+    assert (balanced.inverse_temperature, balanced.bias) == (1.0, 0.0)
     assert uform.LateInteraction(weight=0.5).pair_loss is uform.PairLossForm.DERIVED
-    assert (uform.Choices().weight, uform.Choices().brier_weight) == (0.0, 0.0)
+    assert (uform.Choices().weight, uform.Choices().brier_weight) == (0.0, 0.5)
+    assert uform.Choices(brier_weight=0).brier_weight == 0.0
+    assert uform.Schedule().learning_rate == pytest.approx(5e-4)
     assert batch.max_choices_per_item == 0
     assert uform.MeshOptions().directory is None
 

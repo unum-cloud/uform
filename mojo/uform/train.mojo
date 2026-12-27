@@ -246,48 +246,48 @@ struct BatchShape(ImplicitlyCopyable):
 
 @fieldwise_init
 struct Masking(Defaultable, ImplicitlyCopyable):
-    """How the masked objective corrupts a batch and weighs its heads, `uform_masking_t`; every zero
-    derives the default its field names."""
+    """How the masked objective corrupts a batch and weighs its heads, `uform_masking_t`; start from
+    `Library.masking_defaults`, as zero is a value."""
 
     var token_mask_probability: Float32
-    """Fraction of text positions covered by spans; 0.15."""
+    """Fraction of text positions covered by spans; 0.15. Zero is refused beside a text weight."""
     var token_mean_span: Float32
-    """Mean geometric span length in bytes; 16."""
+    """Mean geometric span length in bytes; 16. Zero is refused."""
     var replace_fraction: Float32
     """Of covered positions, the share shown as MASK; 0.8."""
     var random_fraction: Float32
     """Of covered positions, the share replaced by a random byte; 0.1."""
     var image_mask_ratio: Float32
-    """Fraction of image patches masked; 0.75."""
+    """Fraction of image patches masked; 0.75. Zero is refused beside an image weight."""
     var video_mask_ratio: Float32
-    """Fraction of video tubes masked; 0.75."""
+    """Fraction of video tubes masked; 0.75. Zero is refused beside a video weight."""
     var audio_mask_ratio: Float32
-    """Fraction of audio frames masked; 0.75."""
+    """Fraction of audio frames masked; 0.75. Zero is refused beside an audio weight."""
     var text_weight: Float32
-    """The weight of the text head; 1."""
+    """The weight of the text head; 1. Zero switches it off."""
     var image_weight: Float32
-    """The weight of the image head; 1."""
+    """The weight of the image head; 1. Zero switches it off."""
     var video_weight: Float32
-    """The weight of the video head; 1."""
+    """The weight of the video head; 1. Zero switches it off."""
     var audio_weight: Float32
-    """The weight of the audio head; 1."""
+    """The weight of the audio head; 1. Zero switches it off."""
 
     def __init__(out self):
-        """Derives every default."""
+        """Zeroes every field, which switches every head off."""
         self = Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 
 @fieldwise_init
 struct LateInteraction(Defaultable, ImplicitlyCopyable):
-    """How the late-interaction loss scores per-token vectors, `uform_late_interaction_t`; every zero
-    derives the default its field names."""
+    """How the late-interaction loss scores per-token vectors, `uform_late_interaction_t`; start from
+    `Library.late_interaction_defaults`, while every size left at zero derives."""
 
     var weight: Float32
     """The loss weight; zero trains no token head."""
     var width: c_size_t
     """The token vectors' width, a multiple of 8; 128."""
     var inverse_temperature: Float32
-    """The starting inverse temperature of every contrastive group; 1."""
+    """The starting inverse temperature of every contrastive group; 1. Zero is refused beside a weight."""
     var bias: Float32
     """The starting logit bias of every contrastive group; zero."""
     var max_query_span: c_size_t
@@ -302,39 +302,41 @@ struct LateInteraction(Defaultable, ImplicitlyCopyable):
     """The pair loss over each query's row of hard MaxSim scores; ranked."""
 
     def __init__(out self):
-        """Trains no token head."""
+        """Zeroes every field, which trains no token head."""
         self = Self(0, 0, 0, 0, 0, 0, 0, 0, PairLossForm.DERIVED)
 
 
 @fieldwise_init
 struct Choices(Defaultable, ImplicitlyCopyable):
-    """The calibrated choices over the byte decoder, `uform_choices_t`."""
+    """The calibrated choices over the byte decoder, `uform_choices_t`; start from
+    `Library.choices_defaults`."""
 
     var weight: Float32
     """The loss weight; zero trains no choices."""
     var brier_weight: Float32
-    """The Brier term's weight beside the soft cross-entropy; zero derives 0.5."""
+    """The Brier term's weight beside the soft cross-entropy; 0.5. Zero leaves the cross-entropy alone."""
 
     def __init__(out self):
-        """Trains no choices."""
+        """Zeroes every field, which trains no choices."""
         self = Self(0, 0)
 
 
 @fieldwise_init
 struct Schedule(Defaultable, ImplicitlyCopyable):
-    """The learning-rate schedule, a linear warmup then a cosine decay, `uform_schedule_t`."""
+    """The learning-rate schedule, a linear warmup then a cosine decay, `uform_schedule_t`; start from
+    `Library.schedule_defaults`."""
 
     var learning_rate: Float32
-    """The peak learning rate; zero derives 5e-4."""
+    """The peak learning rate; 5e-4. Zero is refused."""
     var min_learning_rate: Float32
-    """The floor the cosine settles at; zero derives 1e-5."""
+    """The floor the cosine settles at; 1e-5. Zero decays the rate to nothing."""
     var warmup_steps: c_size_t
     """Steps from zero to the peak; zero derives a tenth of `steps`, at most 400."""
     var steps: c_size_t
     """Steps the run takes across resumes, which the cosine spans; zero is refused."""
 
     def __init__(out self):
-        """Derives every default but `steps`, which a run must name."""
+        """Zeroes every field, which a run is refused with."""
         self = Self(0, 0, 0, 0)
 
 
@@ -423,8 +425,8 @@ struct ContrastiveArguments(ImplicitlyCopyable):
 
 @fieldwise_init
 struct Contrastive(Copyable, Defaultable, Movable):
-    """How the contrastive loss scores the pooled embeddings, `uform_contrastive_t`; every zero derives
-    the default its field names."""
+    """How the contrastive loss scores the pooled embeddings, `uform_contrastive_t`; start from
+    `Library.contrastive_defaults`."""
 
     var matryoshka_dimensions: List[c_size_t]
     """Matryoshka prefix widths, strictly ascending, each a multiple of 8, at most 8; empty scores the
@@ -432,20 +434,20 @@ struct Contrastive(Copyable, Defaultable, Movable):
     var temperature_groups: Int
     """Learnable inverse temperature and bias pairs, one per group a step's items select; one."""
     var inverse_temperature: Float32
-    """The starting inverse temperature of every group; 10 under the sigmoid form, else 1."""
+    """The starting inverse temperature of every group; 10 under the sigmoid form, else 1. Zero is refused."""
     var bias: Float32
     """The starting logit bias of every group; -10 under the sigmoid form, else zero."""
     var negatives: Negatives
     """Which pairs repel."""
     var ambient_repulsion_weight: Float32
-    """The weight of every pair no edge names, under `Negatives.AMBIENT`; 1."""
+    """The weight of every pair no edge names, under `Negatives.AMBIENT`; 1. Zero is refused there."""
     var max_edges_per_device: Int
     """Edges one device's step names per edge set at most; zero derives it."""
     var pair_loss: PairLossForm
     """The pair loss over each anchor's row; sigmoid."""
 
     def __init__(out self):
-        """Derives every default."""
+        """Zeroes every field, which a run that contrasts is refused with."""
         self = Self(List[c_size_t](), 0, 0, 0, Negatives.AMBIENT, 0, 0, PairLossForm.DERIVED)
 
     def _arguments(self) -> ContrastiveArguments:
@@ -537,7 +539,7 @@ struct TrainerInitVramConfig[
     """Reports the tensors placed on a resume, and stops the call where it says to."""
 
     def __init__(out self):
-        """Every field zeroed or derived, which a run then overrides by name."""
+        """Zeroes every field, so a run starts each loss and the schedule from the `Library`'s defaults."""
         self = Self(
             String(),
             0,
