@@ -605,6 +605,12 @@ struct cpu_ladder {};
 template <gpu_class_t... classes_>
 struct gpu_ladder {};
 
+/** The GPU classes of one vendor, however many it lists. */
+template <typename ladder_type_>
+concept a_gpu_ladder = requires(ladder_type_ ladder) {
+    []<gpu_class_t... classes_>(gpu_ladder<classes_...>) {}(ladder);
+};
+
 /** Every class carrying variants, each lineage newest first and the serial floor last, or the one
  *  class of a monoversioned build; the walk skips a rung the build left out, the list keeps it. */
 #if UFORM_TARGET_MONOVERSIONED
@@ -951,6 +957,10 @@ host_verbs_t const& host_verbs() noexcept;
 
 #pragma region Outcomes
 
+/** A failure the steps of a call report before it is final, with its static message: the outcome
+ *  it finishes with. */
+using failure_t = uform_outcome_t;
+
 /** The C status a failure of the engine's own vocabulary crosses into, whose values it shares. */
 [[nodiscard]] inline uform_status_t status_of(util::status_t status) noexcept {
     return static_cast<uform_status_t>(status.code);
@@ -987,11 +997,17 @@ inline bool propagate_error(uform_status_t status, uform_outcome_t* outcome,
     return succeeded;
 }
 
-/** An engine failure crosses with its own note, else with the boundary's static @p note , else
- *  names itself. */
-inline bool propagate_error(util::status_t status, uform_outcome_t* outcome, char const* note = nullptr) noexcept {
+/** A failure of the engine's own vocabulary, with its note, else the boundary's static @p note ,
+ *  else its status's name. */
+inline failure_t failure_of(util::status_t status, char const* note = nullptr) noexcept {
     uform_status_t const code = status_of(status);
-    return propagate_error(code, outcome, status.note ? status.note : note ? note : uform_status_name(code));
+    return {code, status.note ? status.note : note ? note : uform_status_name(code)};
+}
+
+/** The final write of an engine failure, as @ref failure_of names it. */
+inline bool propagate_error(util::status_t status, uform_outcome_t* outcome, char const* note = nullptr) noexcept {
+    failure_t const failure = failure_of(status, note);
+    return propagate_error(failure.status, outcome, failure.message);
 }
 
 #pragma endregion Outcomes
@@ -1363,11 +1379,6 @@ struct holding_call_t {
      *  left at its end. */
     std::array<fu::lifetime_t*, 4> named_calls {};
 
-    /** The GPU executor's own claim an encode took, released at the end its stream may reach. */
-    std::variant<std::monostate, util::cuda_executor_t::claim_t, util::hip_executor_t::claim_t,
-                 util::metal_executor_t::claim_t>
-        device_claim;
-
     /** The identity of the thread running the body: the submitting thread, or the pool's first
      *  thread for a call handed to the pool; zero outside the body. */
     alignas(sizeof(util::u64_t)) util::u64_t body_thread = 0;
@@ -1404,12 +1415,15 @@ class lifetime_call_t {
 /** Takes @p executor for one call; false while another call holds it. */
 bool take_call_claim(uform_executor_handle_t& executor) noexcept;
 
+/** Lets go of @p executor , which a waiter may free at once, so nothing of it is read after. */
+void release_call_claim(uform_executor_handle_t& executor) noexcept;
+
 /** Whether a caller-exclusive pool backs @p executor , so a deferred call is handed to the pool's
  *  first thread. */
 bool delegates(uform_executor_handle_t& executor) noexcept;
 
-/** Finishes the call holding @p executor : the device claim, the arena, the named counts, the
- *  executor's claim, then the status. */
+/** Finishes the call holding @p executor : the arena, the named counts, the executor's claim, then
+ *  the status. */
 void end_call(uform_executor_handle_t& executor) noexcept;
 
 /**
@@ -1595,18 +1609,18 @@ void route(call_type_* call) noexcept {
     if (!take_call_claim(*executor))
         return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
     if (closed(executor->lifetime)) {
-        fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
+        release_call_claim(*executor);
         return propagate_error(uform_status_uninitialized_k, outcome, "The executor was closed"), void();
     }
     if (!raise_named_calls(*call, holding.named_calls)) {
         call_type_ refused = without_closed_handles(*call);
         uform_outcome_t const answered = serve_(refused).outcome;
-        fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
+        release_call_claim(*executor);
         return propagate_error(answered.status, outcome, answered.message), void();
     }
     if (uform_outcome_t const refused = hold_arena(arena); refused.status != uform_status_success_k) {
         lower_named_calls(std::exchange(holding.named_calls, {}));
-        fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
+        release_call_claim(*executor);
         return propagate_error(refused.status, outcome, refused.message), void();
     }
     // The last call's first thread may still be leaving the slice it finished that call in

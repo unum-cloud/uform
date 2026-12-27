@@ -54,6 +54,11 @@ bool uf::take_call_claim(uform_executor_handle_t& executor) noexcept {
     return claim.exchange(call_claim_t::held_k, std::memory_order_acquire) == call_claim_t::free_k;
 }
 
+void uf::release_call_claim(uform_executor_handle_t& executor) noexcept {
+    fu::standard_atomic_ref<call_claim_t> {executor.holding_call.claim}.store(call_claim_t::free_k,
+                                                                              std::memory_order_release);
+}
+
 bool uf::delegates(uform_executor_handle_t& executor) noexcept {
     return executor.threads.caller_exclusivity() == fu::caller_exclusive_k;
 }
@@ -62,13 +67,12 @@ void uf::end_call(uform_executor_handle_t& executor) noexcept {
     holding_call_t& call = executor.holding_call;
     uform_outcome_t* const outcome = call.outcome;
     uform_outcome_t const recorded = call.recorded;
-    call.device_claim = std::monostate {};
     release_arena(std::exchange(call.arena, nullptr));
     std::array<fu::lifetime_t*, 4> const named = std::exchange(call.named_calls, {});
     fu::standard_atomic_ref<util::u64_t>(call.body_thread).store(0, std::memory_order_relaxed);
     call.delegated_arguments.emplace<std::monostate>();
     // ! Past this store a waiter may free the executor; only the outcome and named lifetimes follow
-    fu::standard_atomic_ref<call_claim_t> {call.claim}.store(call_claim_t::free_k, std::memory_order_release);
+    release_call_claim(executor);
     propagate_error(recorded.status, outcome, recorded.message);
     // Last, so a close waiting on a named handle returns only once the outcome is final
     lower_named_calls(named);
@@ -457,8 +461,7 @@ static void leave_executor(uform_executor_handle_t& executor) noexcept {
     if (!executor.lifetime.leave_child<floor_waiter_t, floor_atomic_ref>()) return;
     take_idle_claim(executor);
     executor.release();
-    fu::standard_atomic_ref<call_claim_t> {executor.holding_call.claim}.store(call_claim_t::free_k,
-                                                                              std::memory_order_release);
+    release_call_claim(executor);
     executor.lifetime.settle<floor_waiter_t, floor_atomic_ref>();
 }
 
@@ -624,8 +627,7 @@ UFORM_EXPORT void uform_executor_drain(uform_executor_drain_t* arguments) {
     util::status_t const drained = drain_streams(executor);
     // Only the claim holder parks the pool, so no submitter's dispatch races the sleep
     if (drained.succeeded() && arguments->mood == uform_mood_parked_k) executor.threads.sleep();
-    fu::standard_atomic_ref<call_claim_t> {executor.holding_call.claim}.store(call_claim_t::free_k,
-                                                                              std::memory_order_release);
+    release_call_claim(executor);
     if (drained.failed()) return propagate_error(drained, outcome, "A device failed the work queued on it"), void();
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
@@ -639,8 +641,7 @@ UFORM_EXPORT void uform_executor_close(uform_executor_t executor) {
         executor->release();
         executor->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
     }
-    fu::standard_atomic_ref<call_claim_t> {executor->holding_call.claim}.store(call_claim_t::free_k,
-                                                                               std::memory_order_release);
+    release_call_claim(*executor);
 }
 
 UFORM_EXPORT void uform_executor_free(uform_executor_t executor) {
@@ -764,16 +765,12 @@ UFORM_EXPORT void uform_executor_follow(uform_executor_follow_t* arguments) {
             if constexpr (std::is_same_v<executor_type_, std::monostate>) return uform_status_unsupported_k;
             else {
                 if (arguments->position >= gpus.size()) return uform_status_invalid_argument_k;
-                // Queueing on the executor's stream drives it, as a call does
-                auto [claim, claim_status] = gpus.claim();
-                if (claim_status.failed()) return uform_status_contended_k;
                 [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), gpus);
                 return follow_foreign_(gpus.stream(arguments->position), arguments->event, arguments->stream);
             }
         },
         executor.device);
-    fu::standard_atomic_ref<call_claim_t> {executor.holding_call.claim}.store(call_claim_t::free_k,
-                                                                              std::memory_order_release);
+    release_call_claim(executor);
     propagate_error(followed, outcome, followed == uform_status_success_k ? nullptr : "The stream could not follow");
 }
 

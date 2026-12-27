@@ -195,7 +195,7 @@ The binary's root spawns one pool and passes it to every loader and data source,
 KvikIO is set up at one site, sized from the cores the root's pools left idle.
 An executor spawns its threads near the memory domain the caller names, and the library never names cores of its own.
 A VRAM executor owns one stream per device, opened with it or adopted from the caller's `streams` as its last step, so a refused creation leaves them the caller's, and destroyed by it; every per-device step makes its device current first.
-Code that holds an executor and drives its streams takes the executor's `claim()` once, at its top, in `include/` or `src/`, and answers `contended_k` while another call holds it; code handed only a stream takes none, and a verb calling a claimed verb never claims again.
+A C verb holds its executor through `take_call_claim` alone; code in `include/` driving an executor of its own takes `claim()` once, at its top, and answers `contended_k` while another call holds it; code handed only a stream takes none.
 Freeing an arena is the one exception: it takes no claim, since it first waits out every call naming the arena, so its chunks belong to no running call, and a stream accepts their frees from any thread.
 Those streams are the shared `cuda_stream_t`, `hip_stream_t` and `metal_stream_t` inside the vendor executors, which wait on their events; `gpu_runtime_t` lists the devices once, and the entries kits launch and copy through UForm's own driver tables, never through NumKong.
 Naming no devices drives every listed device of the first vendor with a known class.

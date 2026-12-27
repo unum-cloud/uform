@@ -204,11 +204,11 @@ static constexpr failure_messages_t save_failures_k {
 /** Whether @p path holds a NUL byte, which no path can and a C string would cut it short at. */
 [[nodiscard]] static bool holds_nul(uform_bytes_view_t path) noexcept { return sz::contains(text_of(path), '\0'); }
 
-/** Publish a training @p failure with the message of @p messages naming its status, or, when
+/** What a training @p failure answers, with the message of @p messages naming its status, or, when
  *  the device failed, with the first fault a GPU of @p mesh recorded before it trapped; a null
  *  @p mesh , one that dies with the call, has none. */
-static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t* mesh, uform_outcome_t* outcome,
-                                  failure_messages_t const& messages) noexcept {
+static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* mesh,
+                               failure_messages_t const& messages) noexcept {
     char const* message = message_of(failure, messages);
     if (failure.status_ == status_code_t::device_k && mesh)
         for (gpu_fault_t const& fault : mesh->engine.topology.faults())
@@ -216,18 +216,16 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
                 message = recorded;
                 break;
             }
-    return propagate_error(train_status_of(failure), outcome, message);
+    return {train_status_of(failure), message};
 }
 
-/** Bootstrap a mesh over @p executor 's devices from @p options into @p handle ; false once
- *  @p outcome records why not. */
-[[nodiscard]] static bool bootstrap(uform_mesh_handle_t& handle, uform_executor_t executor,
-                                    uform_mesh_options_t const& options, uform_outcome_t* outcome) noexcept {
+/** Bootstrap a mesh over @p executor 's devices from @p options into @p handle . */
+[[nodiscard]] static failure_t bootstrap(uform_mesh_handle_t& handle, uform_executor_t executor,
+                                         uform_mesh_options_t const& options) noexcept {
     if (holds_nul(options.directory) || holds_nul(options.job))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The directory and the job hold no NUL byte");
+        return {uform_status_invalid_argument_k, "The directory and the job hold no NUL byte"};
     st::basic_vector<i32_t> devices;
-    if (!devices_of(executor, devices))
-        return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to list the devices");
+    if (!devices_of(executor, devices)) return {uform_status_out_of_memory_k, "Failed to list the devices"};
     ut::mesh_options_t engine;
     engine.host_domain_index = static_cast<u32_t>(options.host_domain_index);
     engine.host_domain_count = options.host_domain_count ? static_cast<u32_t>(options.host_domain_count) : 1u;
@@ -240,10 +238,10 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
         // The engine refuses a world its processes disagree on, as unsupported.
         uform_status_t const status = joined.status_ == status_code_t::unsupported_k ? uform_status_config_mismatch_k
                                                                                      : train_status_of(joined);
-        return propagate_error(status, outcome, message_of(joined, bootstrap_failures_k));
+        return {status, message_of(joined, bootstrap_failures_k)};
     }
     handle.executor = executor;
-    return true;
+    return {};
 }
 
 /** The engine's pair-loss form @p form names, or @p derived for its zero. */
@@ -373,13 +371,12 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
 }
 
 /** Land the pooled vertex of every item of the last step in @p memory as rows of a @p scalar that
- *  @ref output_bytes sizes, zero for items without tokens. False once @p outcome records why. */
-[[nodiscard]] static bool land_embeddings(trainer_contents_t& held, std::size_t count, uform_scalar_t scalar,
-                                          uform_arena_handle_t& memory, uform_rows_view_t& rows,
-                                          uform_outcome_t* outcome) noexcept {
+ *  @ref output_bytes sizes, zero for items without tokens. */
+[[nodiscard]] static failure_t land_embeddings(trainer_contents_t& held, std::size_t count, uform_scalar_t scalar,
+                                               uform_arena_handle_t& memory, uform_rows_view_t& rows) noexcept {
     std::size_t const bytes_per_value = output_bytes(scalar);
     auto [vertices, status] = held.items.pooled(held.run);
-    if (!status) return propagate_error(status.status_, outcome, "The pooled vertices could not be read");
+    if (!status) return failure_of(status.status_, "The pooled vertices could not be read");
     std::size_t const hidden = vertices.extent(1), bytes = count * hidden * bytes_per_value;
     b8_t* const staging = held.embeddings.data();
     bytes_span_t const landing {staging, bytes};
@@ -397,9 +394,9 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
     }
     std::size_t const wanted = bytes ? bytes : 1;
     if (util::status_t const reserved = reserve_arena(memory, chunked_arena_t::footprint(wanted)); reserved.failed())
-        return propagate_error(reserved, outcome, "Failed to allocate the embeddings");
+        return failure_of(reserved, "Failed to allocate the embeddings");
     void* const landed = memory.chunks.allocate(wanted);
-    if (!landed) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the embeddings");
+    if (!landed) return {uform_status_out_of_memory_k, "Failed to allocate the embeddings"};
     util::executor_stream_t& stream = held.run.streams->stream(0);
     [[maybe_unused]] status_t const gpu_scope = stream.bind();
     // The caller reads the rows as soon as this returns, so the copy must land first.
@@ -407,179 +404,151 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
         cuMemcpyAsync(util::device_address(landed), util::device_address(staging), bytes,
                       util::native_stream(stream)) != CUDA_SUCCESS ||
         cuStreamSynchronize(util::native_stream(stream)) != CUDA_SUCCESS)
-        return propagate_error(uform_status_device_k, outcome, "The embeddings could not land in the arena");
+        return {uform_status_device_k, "The embeddings could not land in the arena"};
     rows = {landed, hidden * bytes_per_value, hidden, scalar};
-    return true;
+    return {};
 }
 
 /** The body of @c uform_mesh_bootstrap , which its entry runs inside the caller's context. */
-static void mesh_bootstrap_(uform_mesh_bootstrap_t* arguments, prepared_call_t& prepared) noexcept {
-    uform_outcome_t* const outcome = &prepared.outcome;
-    if (!arguments->mesh)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The mesh output must not be null"), void();
+static prepared_call_t mesh_bootstrap_(uform_mesh_bootstrap_t* arguments) noexcept {
+    if (!arguments->mesh) return {{uform_status_invalid_argument_k, "The mesh output must not be null"}};
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
-    if (!drives_vram(arguments->executor))
-        return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
+        return {{uform_status_invalid_argument_k, "The completion names no value"}};
+    if (!drives_vram(arguments->executor)) return {{uform_status_device_k, "The verb needs a VRAM executor"}};
     util::allocated_pointer<uform_mesh_handle_t, st::default_allocator_t> mesh =
         util::allocate_unique<uform_mesh_handle_t>(st::default_allocator_t {});
-    if (!mesh) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the mesh"), void();
-    if (!bootstrap(*mesh, arguments->executor, arguments->options, outcome)) return;
+    if (!mesh) return {{uform_status_out_of_memory_k, "Failed to allocate the mesh"}};
+    if (failure_t const failed = bootstrap(*mesh, arguments->executor, arguments->options); failed.message)
+        return {failed};
     *arguments->mesh = mesh.release();
-    propagate_error(uform_status_success_k, outcome, nullptr);
+    return {{uform_status_success_k, nullptr}};
 }
 
 /** The body of @c uform_trainer_init_vram , which its entry runs inside the caller's context. */
-static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, prepared_call_t& prepared) noexcept {
-    uform_outcome_t* const outcome = &prepared.outcome;
-    if (!arguments->trainer)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The trainer output must not be null"), void();
+static prepared_call_t trainer_init_vram_(uform_trainer_init_vram_t* arguments) noexcept {
+    if (!arguments->trainer) return {{uform_status_invalid_argument_k, "The trainer output must not be null"}};
     // The router nulls no closed mesh, as a null one asks for a mesh of the trainer's own
     if (arguments->mesh && closed(arguments->mesh->lifetime))
-        return propagate_error(uform_status_uninitialized_k, outcome, "The mesh was closed"), void();
+        return {{uform_status_uninitialized_k, "The mesh was closed"}};
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
+        return {{uform_status_invalid_argument_k, "The completion names no value"}};
     uform_executor_t const executor = arguments->executor;
-    if (!drives_vram(executor))
-        return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
-    // Training drives the executor's streams, so a second call on it answers contended
-    auto [claim, claim_status] = std::get<util::cuda_executor_t>(executor->device).claim();
-    if (claim_status.failed())
-        return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
+    if (!drives_vram(executor)) return {{uform_status_device_k, "The verb needs a VRAM executor"}};
     ut::trainer_config_t config;
-    if (char const* refused = configure(*arguments, config))
-        return propagate_error(uform_status_invalid_argument_k, outcome, refused), void();
-    if (holds_nul(arguments->resume))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The resume path holds a NUL byte"), void();
+    if (char const* refused = configure(*arguments, config)) return {{uform_status_invalid_argument_k, refused}};
+    if (holds_nul(arguments->resume)) return {{uform_status_invalid_argument_k, "The resume path holds a NUL byte"}};
 
     util::allocated_pointer<trainer_contents_t, st::default_allocator_t> held =
         util::allocate_unique<trainer_contents_t>(st::default_allocator_t {});
-    if (!held) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the trainer"), void();
+    if (!held) return {{uform_status_out_of_memory_k, "Failed to allocate the trainer"}};
     if (!arguments->mesh) {
         held->owned_mesh = util::allocate_unique<uform_mesh_handle_t>(st::default_allocator_t {});
-        if (!held->owned_mesh)
-            return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the mesh"), void();
-        if (!bootstrap(*held->owned_mesh, executor, uform_mesh_options_t {}, outcome)) return;
+        if (!held->owned_mesh) return {{uform_status_out_of_memory_k, "Failed to allocate the mesh"}};
+        if (failure_t const failed = bootstrap(*held->owned_mesh, executor, uform_mesh_options_t {}); failed.message)
+            return {failed};
     }
     held->mesh = arguments->mesh ? arguments->mesh : held->owned_mesh.get();
     st::basic_vector<i32_t> devices;
-    if (!devices_of(executor, devices))
-        return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the trainer"), void();
+    if (!devices_of(executor, devices)) return {{uform_status_out_of_memory_k, "Failed to allocate the trainer"}};
     if (expected_t const built = ut::trainer_t::make(held->run, held->mesh->engine,
                                                      std::get<util::cuda_executor_t>(executor->device), config, devices,
                                                      ut::gpu_numerics_of(capabilities_of(executor)));
         !built)
-        return propagate_train_error(built, arguments->mesh, outcome, build_failures_k), void();
+        return {train_failure(built, arguments->mesh, build_failures_k)};
     if (arguments->resume.length) {
         if (expected_t const resumed = held->run.resume(text_of(arguments->resume)); !resumed)
-            return propagate_error(resume_status_of(resumed), outcome, message_of(resumed, resume_failures_k)), void();
+            return {{resume_status_of(resumed), message_of(resumed, resume_failures_k)}};
         std::size_t const tensors = held->run.replicas[0].weights.size();
         progress_ticks_t ticks(arguments->progress, tensors);
         if (ticks(tensors) == continuation_t::cancel_k)
-            return propagate_error(uform_status_cancelled_k, outcome, "The handler cancelled the resume"), void();
+            return {{uform_status_cancelled_k, "The handler cancelled the resume"}};
     }
     if (expected_t const sourced = ut::items_source_t::make(held->items, held->run); !sourced)
-        return propagate_train_error(sourced, arguments->mesh, outcome, source_failures_k), void();
+        return {train_failure(sourced, arguments->mesh, source_failures_k)};
     std::size_t const segments = devices.size() * config.batch.max_segments_per_gpu;
     if (st::failed(held->modalities.resize(segments)) || st::failed(held->sides.resize(segments)) ||
         st::failed(held->embeddings.resize(segments * config.hidden * sizeof(f32_t))))
-        return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the step columns"), void();
+        return {{uform_status_out_of_memory_k, "Failed to allocate the step columns"}};
     util::allocated_pointer<uform_trainer_handle_t, st::default_allocator_t> trainer =
         util::allocate_unique<uform_trainer_handle_t>(st::default_allocator_t {});
-    if (!trainer)
-        return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the trainer"), void();
+    if (!trainer) return {{uform_status_out_of_memory_k, "Failed to allocate the trainer"}};
     trainer->contents = std::move(held);
     *arguments->trainer = trainer.release();
-    propagate_error(uform_status_success_k, outcome, nullptr);
+    return {{uform_status_success_k, nullptr}};
 }
 
 /** The body of @c uform_trainer_step , which its entry runs inside the caller's context. */
-static void trainer_step_(uform_trainer_step_t* arguments, prepared_call_t& prepared) noexcept {
-    uform_outcome_t* const outcome = &prepared.outcome;
-    if (!arguments->trainer)
-        return propagate_error(uform_status_uninitialized_k, outcome, "The trainer is null or closed"), void();
+static prepared_call_t trainer_step_(uform_trainer_step_t* arguments) noexcept {
+    if (!arguments->trainer) return {{uform_status_uninitialized_k, "The trainer is null or closed"}};
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
-    if (!drives_vram(arguments->executor))
-        return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
-    holding_call_t& holding = arguments->executor->holding_call;
+        return {{uform_status_invalid_argument_k, "The completion names no value"}};
+    if (!drives_vram(arguments->executor)) return {{uform_status_device_k, "The verb needs a VRAM executor"}};
     // The router enters no handle's lifetime when one of them was closed
-    if (!holding.named_calls[0])
-        return propagate_error(uform_status_uninitialized_k, outcome, "The arena was closed"), void();
+    if (!arguments->executor->holding_call.named_calls[0])
+        return {{uform_status_uninitialized_k, "The arena was closed"}};
     trainer_contents_t* const held = arguments->trainer->contents.get();
-    // Training drives the executor's streams, so a second call on it answers contended
-    auto [claim, claim_status] = std::get<util::cuda_executor_t>(arguments->executor->device).claim();
-    if (claim_status.failed())
-        return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
-    holding.device_claim = std::move(claim);
     ut::trainer_t& trainer = held->run;
     ut::trainer_config_t const& config = trainer.config;
     std::size_t const count = arguments->count;
     uform_tape_view_t const& contents = arguments->contents;
     if (count > held->modalities.size())
-        return propagate_error(uform_status_shape_mismatch_k, outcome, "More items than the devices' envelopes hold"),
-               void();
+        return {{uform_status_shape_mismatch_k, "More items than the devices' envelopes hold"}};
     if (count && (!arguments->modalities || !contents.data || !contents.offsets))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The items need modalities and contents"),
-               void();
+        return {{uform_status_invalid_argument_k, "The items need modalities and contents"}};
     if (!offsets_ascend(contents, count) || !offsets_ascend(arguments->choices, count) ||
         !offsets_ascend(arguments->choice_targets, count) || !offsets_ascend(arguments->relations.attract, count) ||
         !offsets_ascend(arguments->relations.repel, count))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "A tape's offsets descend"), void();
+        return {{uform_status_invalid_argument_k, "A tape's offsets descend"}};
     if (count && util::stored_enum_value(contents.scalar) != uform_scalar_u8_k)
-        return propagate_error(uform_status_unsupported_layout_k, outcome, "Training items are bytes"), void();
+        return {{uform_status_unsupported_layout_k, "Training items are bytes"}};
     for (std::size_t item = 0; item != count; ++item) {
         if (util::past_last_enumerator(arguments->modalities[item], uform_modality_audio_k))
-            return propagate_error(uform_status_invalid_argument_k, outcome, "An item's modality is unrecognized"),
-                   void();
+            return {{uform_status_invalid_argument_k, "An item's modality is unrecognized"}};
         held->modalities[item] = static_cast<modality_t>(arguments->modalities[item]);
     }
     if (arguments->bags && !config.batch.max_bags_per_gpu)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "Bags need the batch's bag budget"), void();
+        return {{uform_status_invalid_argument_k, "Bags need the batch's bag budget"}};
     for (std::size_t item = 0; arguments->sides && item != count; ++item) {
         if (util::past_last_enumerator(arguments->sides[item], uform_late_interaction_side_query_and_document_k))
-            return propagate_error(uform_status_invalid_argument_k, outcome, "An item's side is unrecognized"), void();
+            return {{uform_status_invalid_argument_k, "An item's side is unrecognized"}};
         held->sides[item] = static_cast<encoder::late_interaction_side_t>(arguments->sides[item]);
     }
     uform_tape_view_t const &choices = arguments->choices, &targets = arguments->choice_targets;
-    if (choices.offsets && !config.chooses())
-        return propagate_error(uform_status_unsupported_k, outcome, "The run trains no choices"), void();
+    if (choices.offsets && !config.chooses()) return {{uform_status_unsupported_k, "The run trains no choices"}};
     if (choices.offsets && count && (!choices.data || !targets.data || !targets.offsets))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "Choices need bytes and targets"), void();
+        return {{uform_status_invalid_argument_k, "Choices need bytes and targets"}};
     if (choices.offsets && count &&
         (util::stored_enum_value(choices.scalar) != uform_scalar_u8_k ||
          util::stored_enum_value(targets.scalar) != uform_scalar_f32_k))
-        return propagate_error(uform_status_unsupported_layout_k, outcome, "Choices are bytes, their targets f32"),
-               void();
+        return {{uform_status_unsupported_layout_k, "Choices are bytes, their targets f32"}};
     for (std::size_t item = 0; choices.offsets && item != count; ++item) {
         std::size_t const offered = choices.offsets[item + 1] - choices.offsets[item];
         if (targets.offsets[item + 1] - targets.offsets[item] != offered)
-            return propagate_error(uform_status_shape_mismatch_k, outcome, "Every choice needs one target"), void();
+            return {{uform_status_shape_mismatch_k, "Every choice needs one target"}};
     }
     uform_edges_view_t const& attract = arguments->relations.attract;
     if (config.contrasts() && (!attract.offsets || attract.offsets[count] == attract.offsets[0]))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "A contrastive step names attract edges"),
-               void();
+        return {{uform_status_invalid_argument_k, "A contrastive step names attract edges"}};
     if (arguments->embeddings && !config.contrasts())
-        return propagate_error(uform_status_unsupported_k, outcome, "Only a contrastive objective pools items"), void();
+        return {{uform_status_unsupported_k, "Only a contrastive objective pools items"}};
     if (arguments->embeddings && !listed_in(scalars_k, arguments->outputs_scalar))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The outputs scalar names no value"), void();
+        return {{uform_status_invalid_argument_k, "The outputs scalar names no value"}};
     if (arguments->embeddings && !output_bytes(arguments->outputs_scalar))
-        return propagate_error(uform_status_unsupported_k, outcome, "Outputs land as f32, f16 or bf16 only"), void();
+        return {{uform_status_unsupported_k, "Outputs land as f32, f16 or bf16 only"}};
     if (arguments->embeddings && !arguments->arena)
-        return propagate_error(uform_status_uninitialized_k, outcome, "The arena must not be null"), void();
+        return {{uform_status_uninitialized_k, "The arena must not be null"}};
     uform_relations_view_t const& relations = arguments->relations;
     if (arguments->embeddings && !drives_vram(arguments->arena->executor))
-        return propagate_error(uform_status_device_k, outcome, "The GPU cannot write the arena's memory"), void();
+        return {{uform_status_device_k, "The GPU cannot write the arena's memory"}};
     if (arguments->embeddings)
-        if (uform_outcome_t const refused = rewind_arena(
+        if (failure_t const refused = rewind_arena(
                 *arguments->arena,
                 {contents.data, contents.offsets, arguments->modalities, arguments->bags, arguments->temperature_groups,
                  choices.data, choices.offsets, targets.data, targets.offsets, relations.attract.offsets,
                  relations.attract.ids, relations.attract.weights, relations.repel.offsets, relations.repel.ids,
                  relations.repel.weights, relations.ignore.offsets, relations.ignore.ids, relations.ignore.weights});
-            refused.status != uform_status_success_k)
-            return propagate_error(refused.status, outcome, refused.message), void();
+            refused.message)
+            return {refused};
 
     ut::items_source_t& source = held->items;
     source.items = {{held->modalities.data(), count},
@@ -595,20 +564,17 @@ static void trainer_step_(uform_trainer_step_t* arguments, prepared_call_t& prep
     ut::step_report_t report;
     if (expected_t const stepped = trainer.step(ut::batch_source_of(source), optimizer_step, report); !stepped) {
         // Recorded before the drain, in which a GPU waiting for the failed one may trap
-        propagate_train_error(stepped, held->mesh, outcome, step_failures_k);
+        failure_t const failed = train_failure(stepped, held->mesh, step_failures_k);
         // Copies queued before the failure still read the pinned batch, which a close frees
         [[maybe_unused]] expected_t const drained = trainer.synchronize();
-        return;
+        return {failed};
     }
     // A lone GPU's stream finishes a deferred step, but outputs and a mesh's faults need the host
     if (arguments->completion == uform_completion_deferred_k &&
-        held->mesh->engine.topology.shape.gpus_per_colocated_domain == 1 && !arguments->stats &&
-        !arguments->embeddings) {
-        prepared = {{uform_status_success_k, nullptr}, &trainer.streams->stream(0)};
-        return;
-    }
+        held->mesh->engine.topology.shape.gpus_per_colocated_domain == 1 && !arguments->stats && !arguments->embeddings)
+        return {{uform_status_success_k, nullptr}, &trainer.streams->stream(0)};
     if (expected_t const drained = trainer.synchronize(); !drained)
-        return propagate_train_error(drained, held->mesh, outcome, step_failures_k), void();
+        return {train_failure(drained, held->mesh, step_failures_k)};
     if (arguments->stats) {
         ut::telemetry_t const telemetry = trainer.telemetry(optimizer_step);
         *arguments->stats = {optimizer_step.ordinal + 1u,
@@ -624,48 +590,34 @@ static void trainer_step_(uform_trainer_step_t* arguments, prepared_call_t& prep
                              report.truncated,
                              telemetry.dropped};
     }
-    if (arguments->embeddings) {
-        if (!land_embeddings(*held, count, arguments->outputs_scalar, *arguments->arena, *arguments->embeddings,
-                             outcome))
-            return;
-    }
-    propagate_error(uform_status_success_k, outcome, nullptr);
+    if (arguments->embeddings)
+        return {land_embeddings(*held, count, arguments->outputs_scalar, *arguments->arena, *arguments->embeddings)};
+    return {{uform_status_success_k, nullptr}};
 }
 
 /** The body of @c uform_trainer_save , which its entry runs inside the caller's context. */
-static void trainer_save_(uform_trainer_save_t* arguments, prepared_call_t& prepared) noexcept {
-    uform_outcome_t* const outcome = &prepared.outcome;
-    if (!arguments->trainer)
-        return propagate_error(uform_status_uninitialized_k, outcome, "The trainer is null or closed"), void();
+static prepared_call_t trainer_save_(uform_trainer_save_t* arguments) noexcept {
+    if (!arguments->trainer) return {{uform_status_uninitialized_k, "The trainer is null or closed"}};
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
+        return {{uform_status_invalid_argument_k, "The completion names no value"}};
     trainer_contents_t* const held = arguments->trainer->contents.get();
-    if (!arguments->path.length)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The trainer saves to a path"), void();
-    if (holds_nul(arguments->path))
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The path holds a NUL byte"), void();
-    if (!drives_vram(arguments->executor))
-        return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
-    // Training drives the executor's streams, so a second call on it answers contended
-    auto [claim, claim_status] = std::get<util::cuda_executor_t>(arguments->executor->device).claim();
-    if (claim_status.failed())
-        return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
+    if (!arguments->path.length) return {{uform_status_invalid_argument_k, "The trainer saves to a path"}};
+    if (holds_nul(arguments->path)) return {{uform_status_invalid_argument_k, "The path holds a NUL byte"}};
+    if (!drives_vram(arguments->executor)) return {{uform_status_device_k, "The verb needs a VRAM executor"}};
     if (expected_t const saved = held->run.save(text_of(arguments->path)); !saved)
-        return propagate_train_error(saved, held->mesh, outcome, save_failures_k), void();
+        return {train_failure(saved, held->mesh, save_failures_k)};
     std::size_t const tensors = held->run.replicas[0].weights.size();
     progress_ticks_t ticks(arguments->progress, tensors);
     [[maybe_unused]] continuation_t const reported = ticks(tensors);
-    propagate_error(uform_status_success_k, outcome, nullptr);
+    return {{uform_status_success_k, nullptr}};
 }
 
 /** Serves @p arguments through @p body_ , bringing the caller's context back before the call
  *  finishes, whichever device the body selected. */
-template <auto body_, typename arguments_type_>
+template <auto body_, a_routed_call arguments_type_>
 static prepared_call_t serve_in_callers_context(arguments_type_& arguments) noexcept {
     util::cuda_caller_context_t const caller {gpu_drivers().cuda};
-    prepared_call_t prepared;
-    body_(&arguments, prepared);
-    return prepared;
+    return body_(&arguments);
 }
 
 extern "C" {

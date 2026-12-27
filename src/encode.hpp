@@ -39,10 +39,6 @@ using encoder::modality_t;
 
 #pragma region Plans
 
-/** A failure the steps of a call report before it is final, with its static message: the outcome
- *  it finishes with. */
-using failure_t = uform_outcome_t;
-
 /** The C failure a media decoder's @p status crosses into, with the decoder's note or else the
  *  static @p note : whatever the bytes do not decode to is malformed. */
 inline failure_t media_failure(util::status_t status, char const* note) noexcept {
@@ -137,11 +133,6 @@ view_type_ rebased(view_type_ view, void const* data) noexcept {
 inline ue::rows_span_t rebased(ue::rows_span_t rows, util::bytes_span_t staging) noexcept {
     if (rows.empty()) return rows;
     return {nk::tensor_span<util::b8_t, 2> {staging.data(), rows.bytes.extent(0), rows.bytes.extent(1)}, rows.dtype};
-}
-
-/** A failure of the engine's own vocabulary, with its note or else the static @p note . */
-inline failure_t failure_of(util::status_t status, char const* note) noexcept {
-    return {status_of(status), status.note ? status.note : note};
 }
 
 /** What a choice's items offer and where their probabilities land: item @c i the bytes
@@ -895,19 +886,15 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
 }
 
 /** A VRAM call through @p verbs : one shard per stream of @p gpus whose device holds one of
- *  @p replicas , planned on the threads and staging pages of @p executor , holding the GPU
- *  executor's claim in its holding call until the call's end, which its stream may reach. Rewinds
- *  @p arena , holding none of @p inputs , once nothing about the placement can refuse the call. */
+ *  @p replicas , planned on the threads and staging pages of @p executor , which the call holds
+ *  until its end. Rewinds @p arena , holding none of @p inputs , once nothing about the placement
+ *  can refuse the call. */
 template <vendored_residency_t residency_, an_encode_call arguments_type_, a_packer packer_type_>
 prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& packer,
                                   encoder_verbs<residency_> const& verbs,
                                   util::per_gpu_array<vram_replica_t> const& replicas, executor_of<residency_>& gpus,
                                   uform_executor_handle_t& executor, uform_arena_handle_t& arena,
                                   std::initializer_list<void const*> inputs) noexcept {
-    // The executor serializes its streams, so a second call on it answers contended
-    auto [claim, claim_status] = gpus.claim();
-    if (claim_status.failed()) return {{uform_status_contended_k, "Another call holds the executor"}};
-    executor.holding_call.device_claim = std::move(claim);
     [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), gpus);
     auto& lead = gpus.stream(0);
     executor.staging.rewind();

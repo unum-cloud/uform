@@ -35,7 +35,7 @@ UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&ser
   Each body checks its own arguments, as the verbs check different fields and the engine below already refuses some values.
 - A blocking call, or any call on a caller-inclusive pool, runs its body on the submitting thread; a deferred one on a caller-exclusive pool is handed to the pool, whose first thread runs `serve_delegated` over the copy of the arguments in the executor's `holding_call`.
 - A body answers a `prepared_call_t`: a final outcome, or a lead stream that `hand_to_stream` arms once the body unwound, so the stream's callback finishes the call and clears the held copy's outputs on failure.
-- `end_call` releases the device claim and the arena, frees the executor, and only then stores the status, so a path that forgot to report finishes `uform_status_internal_k` rather than hanging its waiters.
+- `end_call` releases the arena, frees the executor, and only then stores the status, so a path that forgot to report finishes `uform_status_internal_k` rather than hanging its waiters.
   It lowers the named handles' counts last, so a close waiting on one returns once the outcome is final.
 - A call without an executor runs alone: `run_alone` enters the named handles' counts, holds its arena, serves it, lets go of the arena, stores the status, then lets go of the counts.
 - Only the claim holder joins or parks the pool: the router joins the slice the last call's first thread may still be leaving after it holds the arena, and `uform_executor_drain`, `uform_executor_free` and the last arena's free of a closed executor take the claim through `take_idle_claim`, which joins it too.
@@ -86,7 +86,7 @@ A monoversioned build keeps one class per vendor, and `compiled_rungs` asserts e
 - A rung fits when its two masks are subsets of the ceiling's, so a ceiling the machine runs behaves as running on a machine of that class.
 - A device's GPU class is picked by what its loader runs: `pick_gpu_class` walks its vendor's ladder for the newest class at or under the ceiling that `gpu_class_serves`, whose NumKong kits `nk_capabilities_compiled_cuda`, `nk_capabilities_compiled_rocm` or `nk_capabilities_compiled_metal` all report running on the device.
 - `uform_model_load_vram` lets `visit_vram_residency` pick the vendor's residency and ladder from the devices' capabilities.
-  After claiming the executor, `load_replicas` calls `pick_gpu_variant` once under the load's `gpu_class_ceiling` and packs every selected replica with the same table.
+  `load_replicas` calls `pick_gpu_variant` once under the load's `gpu_class_ceiling` and packs every selected replica with the same table.
 - `cpu_class_compiled`, `gpu_class_compiled` and `gpu_vendor_compiled` read the `UFORM_TARGET_<CLASS>`, `UFORM_ARCH_CUDA_`, `UFORM_ARCH_ROCM_` and `UFORM_ARCH_METAL_` definitions `src/CMakeLists.txt` passes as 1 for every unit it compiled and 0 otherwise, so a ladder never asks for a table the build lacks.
 
 ## Waiters and Atomics
