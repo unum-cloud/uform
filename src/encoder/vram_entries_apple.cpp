@@ -388,7 +388,7 @@ static_assert(sizeof(swiglu_product_arguments_t) == 232 && sizeof(residual_produ
               "The fused products' records travel as their kernels read them");
 
 /** @p view as its kernel's record holds it. */
-template <typename view_type_>
+template <nk::a_tensor_layout view_type_>
 [[nodiscard]] static metal_view_t view_of_(view_type_ const& view) noexcept {
     metal_view_t described;
     if (view.empty()) return described;
@@ -401,7 +401,7 @@ template <typename view_type_>
 }
 
 /** The first byte of @p view , null for an empty one, which its kernel reads nothing of. */
-template <typename view_type_>
+template <nk::a_readable_tensor view_type_>
 [[nodiscard]] static void const* first_of_(view_type_ const& view) noexcept {
     return view.empty() ? nullptr : static_cast<void const*>(view.byte_data());
 }
@@ -524,7 +524,7 @@ struct metal_call_t {
     }
 
     /** Binds @p arguments as the record every kernel reads at buffer zero. */
-    template <typename arguments_type_>
+    template <a_trivially_copyable arguments_type_>
     void bind(arguments_type_ const& arguments) noexcept {
         launch.bind_bytes(&arguments, sizeof(arguments), 0);
     }
@@ -537,6 +537,12 @@ struct metal_call_t {
     }
 };
 
+/** The record a kernel reads at buffer zero, opening with its operands' GPU addresses. */
+template <typename arguments_type_>
+concept a_kernel_record = a_trivially_copyable<arguments_type_> && requires(arguments_type_& arguments) {
+    { arguments.addresses[0] } -> std::same_as<u64_t&>;
+};
+
 /**
  *  @brief Launches UForm's @p kernel over @p groups threadgroups of @p threads on @p stream , the
  *      GPU addresses of @p operands opening @p arguments .
@@ -545,7 +551,7 @@ struct metal_call_t {
  *  outside every buffer refuses the launch with @c nk_device_memory_mismatch_k , and an empty grid
  *  queues no work at all.
  */
-template <typename arguments_type_, std::size_t count_>
+template <a_kernel_record arguments_type_, std::size_t count_>
 [[nodiscard]] static nk_status_t launch_(kernel_t kernel, std::size_t groups, std::size_t threads, nk_stream_t stream,
                                          void const* const (&operands)[count_], arguments_type_& arguments) noexcept {
     static_assert(sizeof(arguments.addresses) / sizeof(u64_t) == count_,
@@ -709,7 +715,7 @@ struct metal_products_launches<nk_cap_apple10_k> {
 #endif
 
 /** C = A × Bᵀ over a pack of @p kit_type_ , whose size its own helper checks first. */
-template <typename kit_type_, typename value_type_>
+template <a_products_kit kit_type_, a_product_scalar value_type_>
 [[nodiscard]] static nk_status_t multiply_(value_type_ const* a, void const* packed, f32_t* c,
                                            std::size_t rows, // vendor-boundary: NumKong's C signature
                                            std::size_t columns, std::size_t depth, std::size_t a_stride,
@@ -728,7 +734,7 @@ template <typename kit_type_, typename value_type_>
 }
 
 /** The pack of @p kit_type_ , through the generic pack kernel of its value type. */
-template <typename kit_type_, typename value_type_>
+template <a_products_kit kit_type_, a_product_scalar value_type_>
 [[nodiscard]] static nk_status_t pack_(value_type_ const* b,
                                        std::size_t columns, // vendor-boundary: NumKong's C signature
                                        std::size_t depth,   // vendor-boundary: NumKong's C signature
@@ -744,7 +750,7 @@ template <typename kit_type_, typename value_type_>
 }
 
 /** The upper triangle of the Gram matrix of @p vectors , rows @c [rows_begin,rows_end) . */
-template <typename kit_type_>
+template <a_products_kit kit_type_>
 [[nodiscard]] static nk_status_t symmetric_(nk_bf16_t const* vectors,
                                             std::size_t count, // vendor-boundary: NumKong's C signature
                                             std::size_t depth, // vendor-boundary: NumKong's C signature
@@ -898,7 +904,7 @@ static constexpr std::size_t product_head_k = 128;
  *  Every tile runs whole, one threadgroup each, as each product needs whole tiles of columns and
  *  never splits its depth.
  */
-template <typename kit_type_, typename scalar_type_, typename arguments_type_, std::size_t count_>
+template <a_products_kit kit_type_, a_product_scalar scalar_type_, a_kernel_record arguments_type_, std::size_t count_>
 [[nodiscard]] static nk_status_t launch_product_(char const* kernel, scaled_rows_view<scalar_type_> a,
                                                  b8r1_view_t packed, std::size_t columns, std::size_t tile_columns,
                                                  void const* const (&operands)[count_], arguments_type_& arguments,
@@ -947,7 +953,7 @@ template <typename kit_type_, typename scalar_type_, typename arguments_type_, s
 
 /** SwiGLU of @c a · Bᵀ over the gate and up rows @p packed holds interleaved into @p silu_up , on
  *  @p kit_type_ 's family; a stash in @p gate_up is refused, as only NVIDIA trains. */
-template <typename kit_type_>
+template <a_products_kit kit_type_>
 [[nodiscard]] static nk_status_t swiglu_product_(scaled_rows_view<nk_bf16_t> a, scaled_pack_view_t packed,
                                                  bf16r2_span_t silu_up, f32r2_span_t gate_up,
                                                  vram_apple_entries_kit_t::stream_t& record) noexcept {
@@ -963,7 +969,7 @@ template <typename kit_type_>
 }
 
 /** @c a · Bᵀ plus @p residual into the Float32 @p output , on @p kit_type_ 's family. */
-template <typename kit_type_>
+template <a_products_kit kit_type_>
 [[nodiscard]] static nk_status_t residual_product_(scaled_rows_view<nk_bf16_t> a, scaled_pack_view_t packed,
                                                    f32r2_view_t residual, f32r2_span_t output,
                                                    vram_apple_entries_kit_t::stream_t& record) noexcept {
@@ -980,7 +986,7 @@ template <typename kit_type_>
 /** The Q|K|V product into @p qkv over the paired pack @p packed on @p kit_type_ 's family, every
  *  Q and K head normalized and turned; a stash in @p inverse_rms is refused, as NVIDIA alone
  *  trains, so no other family keeps one. */
-template <typename kit_type_>
+template <a_products_kit kit_type_>
 [[nodiscard]] static nk_status_t qk_norm_rope_product_(scaled_rows_view<nk_bf16_t> a, scaled_pack_view_t packed,
                                                        f32r2_view_t temporal_angles, f32r2_view_t height_angles,
                                                        f32r2_view_t width_angles, i16r2_view_t coords, f32_t epsilon,
@@ -1004,7 +1010,7 @@ template <typename kit_type_>
 
 /** As @ref swiglu_product_ over E4M3 rows, each sum first rescaled by its token's scale and the
  *  pack's descale. */
-template <typename kit_type_>
+template <a_products_kit kit_type_>
 [[nodiscard]] static nk_status_t swiglu_product_e4m3_(scaled_rows_view<nk_e4m3_t> a, scaled_pack_view_t packed,
                                                       bf16r2_span_t silu_up, f32r2_span_t gate_up,
                                                       vram_apple_entries_kit_t::stream_t& record) noexcept {
@@ -1022,7 +1028,7 @@ template <typename kit_type_>
 
 /** The E4M3 @c a · Bᵀ rescaled as @ref swiglu_product_e4m3_ rescales it, plus the BFloat16
  *  @p residual , into the BFloat16 @p output , rounded once. */
-template <typename kit_type_>
+template <a_products_kit kit_type_>
 [[nodiscard]] static nk_status_t residual_product_e4m3_(scaled_rows_view<nk_e4m3_t> a, scaled_pack_view_t packed,
                                                         bf16r2_view_t residual, bf16r2_span_t output,
                                                         vram_apple_entries_kit_t::stream_t& record) noexcept {
@@ -1040,7 +1046,7 @@ template <typename kit_type_>
 
 /** As @ref qk_norm_rope_product_ over E4M3 rows, every sum rescaled as @ref swiglu_product_e4m3_
  *  rescales it, each channel rounded once to E4M3. */
-template <typename kit_type_>
+template <a_products_kit kit_type_>
 [[nodiscard]] static nk_status_t qk_norm_rope_product_e4m3_(scaled_rows_view<nk_e4m3_t> a, scaled_pack_view_t packed,
                                                             f32r2_view_t temporal_angles, f32r2_view_t height_angles,
                                                             f32r2_view_t width_angles, i16r2_view_t coords,
@@ -1325,7 +1331,7 @@ struct metal_attention_launches<nk_cap_apple10_k> {
 /** Encodes the attention of @p kit_type_ over @p element_bytes values: its tile kernel over the
  *  window, or for calls of up to four query rows against long keys, given a @p workspace , the
  *  generic split passes and their merge. */
-template <typename kit_type_>
+template <an_attention_kit kit_type_>
 [[nodiscard]] static nk_status_t attend_(std::size_t element_bytes, char const* kernel, char const* split_kernel,
                                          char const* merge_kernel, std::size_t heads, std::size_t kv_heads,
                                          std::size_t depth, u32_t const* query_offsets,
@@ -1391,7 +1397,7 @@ template <typename kit_type_>
 
 /** Encodes the gradients of @p kit_type_ 's attention: the key and value gradients, then the query
  *  ones, each threadgroup taking a tile of keys or of folded query rows. */
-template <typename kit_type_>
+template <an_attention_kit kit_type_>
 [[nodiscard]] static nk_status_t attend_gradients_(
     std::size_t heads, std::size_t kv_heads, std::size_t depth, u32_t const* query_offsets,
     std::size_t query_tokens, // vendor-boundary: NumKong's C signature

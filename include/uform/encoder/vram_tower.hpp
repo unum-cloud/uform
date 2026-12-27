@@ -37,7 +37,7 @@ struct vram_placer {
     stream_t* stream_record = nullptr;
 
     /** Copy @p values into @p target , a fresh array in device memory. */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     [[nodiscard]] expected_t place(std::span<value_type_ const> values, placed_array<value_type_>& target,
                                    sz::string_view_t what) const noexcept {
         target = placed_array<value_type_> {nk::allocator<value_type_> {allocator}};
@@ -143,6 +143,7 @@ struct vram_steps {
     }
 
     template <typename values_type_>
+        requires std::same_as<values_type_, f32r2_view_t> || std::same_as<values_type_, bf16r2_view_t>
     [[nodiscard]] expected_t quantize(values_type_ values, e4m3r2_span_t shadow, f32r1_span_t token_scales) noexcept {
         return checked(entries_kit_t::quantize_tokens_e4m3(values, shadow, token_scales, *stream_record),
                        "quantization");

@@ -50,10 +50,20 @@ struct class_kits<residency_, class_, precision_> {
     using elementwise_t = vram_elementwise_kit_of<class_>;
 };
 
+/** The five kits of one class, @ref encoder::uncompiled_kit_t where the class has no rung. */
+template <typename kits_type_>
+concept a_class_kits = requires {
+    typename kits_type_::products_t;
+    typename kits_type_::attention_t;
+    typename kits_type_::block_products_t;
+    typename kits_type_::block_attention_t;
+    typename kits_type_::elementwise_t;
+};
+
 /** The host tower one CPU class runs in @p precision_ , over its @ref class_kits and its own
  *  atomic reference. */
 template <encoder::a_block_precision precision_, cpu_class_t cpu_class_,
-          typename kits_type_ = class_kits<vendored_residency_t::ram_k, cpu_class_, precision_>>
+          a_class_kits kits_type_ = class_kits<vendored_residency_t::ram_k, cpu_class_, precision_>>
 using ram_tower_of =
     encoder::ram_tower<typename kits_type_::products_t, typename kits_type_::attention_t,
                        typename kits_type_::block_products_t, typename kits_type_::block_attention_t,
@@ -63,7 +73,7 @@ using ram_tower_of =
  *  stages through the element-wise kit of the build's CPU floor, so a monoversioned build links
  *  no other host kit. */
 template <encoder::a_block_precision precision_, vendored_residency_t residency_, gpu_class_t gpu_class_,
-          typename kits_type_ = class_kits<residency_, gpu_class_, precision_>>
+          a_class_kits kits_type_ = class_kits<residency_, gpu_class_, precision_>>
 using vram_tower_of = encoder::vram_tower<typename kits_type_::products_t, typename kits_type_::attention_t,
                                           typename kits_type_::block_products_t, typename kits_type_::block_attention_t,
                                           typename kits_type_::elementwise_t, entries_kit_of<residency_>,
@@ -79,7 +89,7 @@ consteval cpu_class_t compiled_parent_of(cpu_class_t cpu_class) noexcept {
 }
 
 /** Whether any kit of @p kits_type_ differs from the one of @p parent_type_ . */
-template <typename kits_type_, typename parent_type_>
+template <a_class_kits kits_type_, a_class_kits parent_type_>
 consteval bool kits_differ() noexcept {
     return !std::is_same_v<typename kits_type_::products_t, typename parent_type_::products_t> ||
            !std::is_same_v<typename kits_type_::attention_t, typename parent_type_::attention_t> ||
@@ -292,7 +302,7 @@ util::expected<encoder_verbs<residency_> const*> encoder_class_tables<residency_
 
 /** Returns @p word as soon as it differs from @p seen , reading it through the atomic reference of
  *  @p cpu_class_ and waiting between reads through its waiter. */
-template <cpu_class_t cpu_class_, typename value_type_>
+template <cpu_class_t cpu_class_, util::an_enumeration value_type_>
 value_type_ wait_while_holds(value_type_ const& word, value_type_ seen) noexcept {
     typename atomic_ref_for_cpu_class<cpu_class_>::template type<value_type_ const> const watched {word};
     value_type_ read = watched.load(std::memory_order_acquire);

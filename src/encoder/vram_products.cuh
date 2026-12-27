@@ -28,6 +28,7 @@
 #pragma once
 #include <cstring> // `std::memcpy`
 
+#include <concepts>    // `std::same_as`, `std::convertible_to`
 #include <memory>      // `std::assume_aligned`
 #include <type_traits> // `std::is_same_v` — whether a product stashes
 
@@ -45,8 +46,41 @@ static __device__ constexpr nk_diagonal_band_t whole_band_k = {NUMKONG_SIZE_MAX,
  *  stores to this one compile away. */
 struct no_stash_t {};
 
-/** Whether @p stash_type_ is a real stash a product writes. */
+/** What a product takes as its stash: training's Float32 span, or none. */
 template <typename stash_type_>
+concept a_stash = std::same_as<stash_type_, no_stash_t> || std::same_as<stash_type_, f32r2_span_t>;
+
+/** One vendor's conversions and math, named rather than called, as they run on the device alone. */
+template <typename scalars_type_>
+concept a_vendor_scalars = requires {
+    scalars_type_::narrow;
+    scalars_type_::widen;
+    scalars_type_::narrow_e4m3;
+    scalars_type_::swiglu;
+    scalars_type_::sincos;
+    scalars_type_::fma;
+    scalars_type_::frexp;
+    scalars_type_::power_of_two;
+};
+
+/** One GPU generation's tile: the mainloop, its shared record and accumulators, its shape. */
+template <typename tier_type_>
+concept a_product_tier = requires {
+    typename tier_type_::shared_t;
+    typename tier_type_::accumulators_t;
+    typename tier_type_::scalars_t;
+    { tier_type_::tile_k } -> std::convertible_to<unsigned>;
+    { tier_type_::threads_k } -> std::convertible_to<unsigned>;
+    { tier_type_::step_bytes_k } -> std::convertible_to<unsigned>;
+    tier_type_::mainloop;
+} && a_vendor_scalars<typename tier_type_::scalars_t>;
+
+/** What a product passes its sums through, built once per row by its @c for_row . */
+template <typename prepare_type_>
+concept a_row_prepare = requires { &prepare_type_::for_row; };
+
+/** Whether @p stash_type_ is a real stash a product writes. */
+template <a_stash stash_type_>
 inline constexpr bool stashes = !std::is_same_v<stash_type_, no_stash_t>;
 
 /** Columns of one attention head, every tier's tile width, so each tile of a Q|K|V product is one
@@ -89,7 +123,7 @@ template <std::size_t alignment_>
 
 /** The launch of @c a · Bᵀ over all of its depth in @p tier_type_ 's tiles, B the @p columns rows
  *  NumKong packed into @p packed , whose header gives their padded stride. */
-template <typename tier_type_, typename scalar_type_>
+template <a_product_tier tier_type_, a_product_scalar scalar_type_>
 [[nodiscard]] static __device__ nk_cross_tile_arguments_t product_arguments(nk::tensor_view<scalar_type_, 2> a,
                                                                             b8r1_view_t packed,
                                                                             std::size_t columns) noexcept {
@@ -111,10 +145,10 @@ template <typename tier_type_, typename scalar_type_>
 
 /** A tier whose sums live in tensor memory, its kernels taking a host-built @c record_t . */
 template <typename tier_type_>
-concept a_tensor_memory_tier = requires { typename tier_type_::record_t; };
+concept a_tensor_memory_tier = a_product_tier<tier_type_> && requires { typename tier_type_::record_t; };
 
 /** The packed B operand a product of @p tier_type_ takes: the pack, or the record that maps it. */
-template <typename tier_type_>
+template <a_product_tier tier_type_>
 struct packed_operand {
     using type = b8r1_view_t;
 };
@@ -124,12 +158,12 @@ struct packed_operand<tier_type_> {
     using type = typename tier_type_::record_t const*;
 };
 
-template <typename tier_type_>
+template <a_product_tier tier_type_>
 using packed_operand_t = typename packed_operand<tier_type_>::type;
 
 /** The tile arguments of a product over @p columns rows of @p packed : a tensor-memory tier's
  *  record carries them as the host built it. */
-template <typename tier_type_, typename scalar_type_>
+template <a_product_tier tier_type_, a_product_scalar scalar_type_>
 [[nodiscard]] static __device__ nk_cross_tile_arguments_t tile_arguments(nk::tensor_view<scalar_type_, 2> a,
                                                                          packed_operand_t<tier_type_> packed,
                                                                          std::size_t columns) noexcept {
@@ -138,7 +172,7 @@ template <typename tier_type_, typename scalar_type_>
 }
 
 /** A thread's accumulators, which for a tensor-memory tier keep @p packed 's record. */
-template <typename tier_type_>
+template <a_product_tier tier_type_>
 [[nodiscard]] static __device__ typename tier_type_::accumulators_t opened_accumulators(
     packed_operand_t<tier_type_> packed) noexcept {
     if constexpr (a_tensor_memory_tier<tier_type_>) return typename tier_type_::accumulators_t {packed};
@@ -147,7 +181,7 @@ template <typename tier_type_>
 
 /** The bytes the epilogues stage their sums through: the shared record, or a tensor-memory tier's
  *  ring of stages, idle once a tile's sums are in tensor memory. */
-template <typename tier_type_>
+template <a_product_tier tier_type_>
 [[nodiscard]] static __device__ __forceinline__ unsigned char* staging_ring(
     typename tier_type_::shared_t* shared, typename tier_type_::accumulators_t const& accumulators) noexcept {
     if constexpr (a_tensor_memory_tier<tier_type_>) return accumulators.ring();
@@ -156,7 +190,7 @@ template <typename tier_type_>
 
 /** Walks every whole tile this block takes of @p arguments through @p tier_type_ 's mainloop into
  *  @p accumulators , calling @p tile with the position of each. */
-template <typename tier_type_, typename tile_type_>
+template <a_product_tier tier_type_, typename tile_type_>
 static __device__ __forceinline__ void for_each_tile(typename tier_type_::shared_t* shared,
                                                      nk_cross_tile_arguments_t const& arguments,
                                                      typename tier_type_::accumulators_t& accumulators,
@@ -183,7 +217,7 @@ static __device__ __forceinline__ void for_each_tile(typename tier_type_::shared
  *  @ref strip_columns_k columns at a time, calling @p drain with each @ref unit_sums_k
  *  consecutive sums this thread takes of a row below @p rows : the token, the tile row, the tile
  *  column of the first sum, and the sums. */
-template <typename tier_type_, typename drain_type_>
+template <a_product_tier tier_type_, typename drain_type_>
 static __device__ __forceinline__ void drain_sums(typename tier_type_::shared_t* shared,
                                                   typename tier_type_::accumulators_t const& accumulators,
                                                   nk_cross_tile_position_t const& position, std::size_t rows,
@@ -254,7 +288,7 @@ static __device__ __forceinline__ void rebase_row(head_rows_t const& head, unsig
  *  with its token, so a row's normalized values are its sums times its scale times its factor. A
  *  row rebases on the first pass alone, as its rebased squares stay inside Float32's range, so a
  *  second pass runs only where one did. */
-template <typename tier_type_, typename prepare_type_>
+template <a_product_tier tier_type_, a_row_prepare prepare_type_>
 [[nodiscard]] static __device__ __forceinline__ head_rows_t head_inverse_rms(
     typename tier_type_::shared_t* shared, typename tier_type_::accumulators_t const& accumulators,
     nk_cross_tile_position_t const& position, std::size_t rows, f32_t epsilon, prepare_type_ const& prepare) noexcept {
@@ -294,7 +328,7 @@ struct unscaled_t {
 
 /** The rescale of an E4M3 product's sums: each token's scale, the weight's descale and the power
  *  of two the tier's multiply leaves. */
-template <typename scalars_type_>
+template <a_vendor_scalars scalars_type_>
 struct token_rescale {
     f32r1_view_t token_scales;
     f32_t descale;
@@ -309,7 +343,7 @@ struct token_rescale {
 /** SwiGLU over @c a · Bᵀ , B the gate and up rows interleaved: @p silu_up @b [tokens,ffn] takes
  *  SiLU of each gate times its up, each first passed through @p prepare , rounded once to BFloat16;
  *  where training stashes them, @p gate_up takes the Float32 gate then up products. */
-template <typename tier_type_, typename scalar_type_, typename prepare_type_, typename stash_type_>
+template <a_product_tier tier_type_, a_product_scalar scalar_type_, a_row_prepare prepare_type_, a_stash stash_type_>
 static __device__ __forceinline__ void swiglu_product(nk::tensor_view<scalar_type_, 2> a,
                                                       packed_operand_t<tier_type_> packed, prepare_type_ const& prepare,
                                                       bf16r2_span_t silu_up, stash_type_ gate_up) noexcept {
@@ -343,7 +377,7 @@ static __device__ __forceinline__ void swiglu_product(nk::tensor_view<scalar_typ
 
 /** The Float32 @p output @b [tokens,columns] of the BFloat16 @c a · Bᵀ plus @p residual of the
  *  same shape, added once to each sum. */
-template <typename tier_type_>
+template <a_product_tier tier_type_>
 static __device__ __forceinline__ void residual_product(bf16r2_view_t a, packed_operand_t<tier_type_> packed,
                                                         f32r2_view_t residual, f32r2_span_t output) noexcept {
     __shared__ __attribute__((aligned(128))) typename tier_type_::shared_t shared;
@@ -364,7 +398,7 @@ static __device__ __forceinline__ void residual_product(bf16r2_view_t a, packed_
 
 /** The E4M3 @c a · Bᵀ rescaled by @p rescaled , plus the BFloat16 @p residual , into the BFloat16
  *  @p output of the same shape, rounded once. */
-template <typename tier_type_>
+template <a_product_tier tier_type_>
 static __device__ __forceinline__ void residual_product_e4m3(e4m3r2_view_t a, packed_operand_t<tier_type_> packed,
                                                              token_rescale<typename tier_type_::scalars_t> rescaled,
                                                              bf16r2_view_t residual, bf16r2_span_t output) noexcept {
@@ -397,7 +431,7 @@ static __device__ __forceinline__ void residual_product_e4m3(e4m3r2_view_t a, pa
  *  channels a thread holds. Each Q and K head's Float32 inverse RMS lands in @p inverse_rms
  *  @b [tokens,2·heads] where training stashes it, which the backward reads.
  */
-template <typename tier_type_, typename scalar_type_, typename prepare_type_, typename stash_type_,
+template <a_product_tier tier_type_, a_product_scalar scalar_type_, a_row_prepare prepare_type_, a_stash stash_type_,
           typename store_type_>
 static __device__ __forceinline__ void qk_norm_rope_product(nk::tensor_view<scalar_type_, 2> a,
                                                             packed_operand_t<tier_type_> packed,
@@ -455,7 +489,7 @@ static __device__ __forceinline__ void qk_norm_rope_product(nk::tensor_view<scal
 /** The SwiGLU backward over @c a · Bᵀ , the gradient of @c SiLU(gate) · up , against the Float32
  *  @p gate_up the forward stashed: the gate then the up gradients into @p gate_up_grad
  *  @b [tokens,2·ffn] , each rounded once. */
-template <typename tier_type_>
+template <a_product_tier tier_type_>
 static __device__ __forceinline__ void swiglu_backward_product(bf16r2_view_t a, packed_operand_t<tier_type_> packed,
                                                                f32r2_view_t gate_up,
                                                                bf16r2_span_t gate_up_grad) noexcept {
@@ -488,7 +522,7 @@ static __device__ __forceinline__ void swiglu_backward_product(bf16r2_view_t a, 
 
 /** Stores the BFloat16 channels a QK-norm product's thread takes into @p qkv , each rounded once:
  *  the eight low ones from @p column and the eight high ones half a head after. */
-template <typename scalars_type_>
+template <a_vendor_scalars scalars_type_>
 struct bf16_heads_store {
     bf16r2_span_t qkv;
 
@@ -505,7 +539,7 @@ struct bf16_heads_store {
 };
 
 /** Stores the E4M3 channels a QK-norm product's thread takes into @p qkv , each rounded once. */
-template <typename scalars_type_>
+template <a_vendor_scalars scalars_type_>
 struct e4m3_heads_store {
     e4m3r2_span_t qkv;
 

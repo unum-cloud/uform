@@ -105,7 +105,7 @@ struct webp_library_t {
 
 /** Load a big-endian unsigned integer from @p bytes — one unaligned load, then a byte swap on
  *  a little-endian host. */
-template <typename integer_type_>
+template <std::unsigned_integral integer_type_>
 [[nodiscard]] static integer_type_ load_big_endian_(b8_t const* bytes) noexcept {
     integer_type_ value;
     std::memcpy(&value, bytes, sizeof(value));

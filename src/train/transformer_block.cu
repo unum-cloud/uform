@@ -430,6 +430,7 @@ static __global__ void transformer_quantize_e4m3_kernel_(util::bf16r1_view_t val
  *  __grid_size__ @c [tokens,1,1] , one CTA per token; no dynamic shared memory.
  */
 template <typename value_type_>
+    requires std::same_as<value_type_, util::f32_t> || std::same_as<value_type_, util::bf16_t>
 static __global__ void transformer_token_quantize_kernel_(nk::tensor_view<value_type_, 2> values,
                                                           util::e4m3r2_span_t shadow, util::f32r1_span_t token_scales) {
     std::size_t const token = blockIdx.x;

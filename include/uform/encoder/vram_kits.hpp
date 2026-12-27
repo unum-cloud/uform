@@ -875,7 +875,7 @@ using e4m3_apple10_products_kit_t = uncompiled_kit_t;
 
 /** The products kit for one scalar and one device mask, its vendor's generic kit the last rung; a
  *  generation without products of the scalar falls to an older rung. */
-template <typename scalar_type_, nk_capability_t caps_>
+template <a_product_scalar scalar_type_, nk_capability_t caps_>
 struct vram_products_ladder;
 
 template <nk_capability_t caps_>
@@ -1281,7 +1281,7 @@ using e4m3_apple10_attention_kit_t = uncompiled_kit_t;
 
 /** The attention kit for one scalar and one device mask, its vendor's generic kit the last rung;
  *  a generation without attention over the scalar falls to an older rung. */
-template <typename scalar_type_, nk_capability_t caps_>
+template <a_product_scalar scalar_type_, nk_capability_t caps_>
 struct vram_attention_ladder;
 
 template <nk_capability_t caps_>

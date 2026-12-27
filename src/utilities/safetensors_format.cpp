@@ -209,7 +209,7 @@ util::expected_t util::checkpoint_to_save_t::insert(sz::string_view_t name,
     return insert_(name, util::checkpoint_dtype_t::f32_k, data);
 }
 
-template <typename scalar_type_>
+template <util::a_trivially_copyable scalar_type_>
 util::expected_t util::checkpoint_to_save_t::insert_(sz::string_view_t name, util::checkpoint_dtype_t dtype,
                                                      nk::tensor_view<scalar_type_, 2> data) noexcept {
     std::size_t const rows = data.extent(0);

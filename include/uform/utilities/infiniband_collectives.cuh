@@ -656,7 +656,7 @@ struct infiniband_endpoint_t {
 
     /** Poll until a completion is reaped or @p timeout_seconds elapse, calling the ForkUnion
      *  @p waiter after each empty poll, which finds no queue word to watch and waits its cap. */
-    template <typename waiter_type_>
+    template <st::a_waiting_policy<u32_t const*, u32_t> waiter_type_>
     [[nodiscard]] expected_t poll_completion(f64_t timeout_seconds, waiter_type_ waiter) noexcept {
         auto const deadline = std::chrono::steady_clock::now() + std::chrono::duration<f64_t>(timeout_seconds);
         u32_t const unwatched = 0;
@@ -1062,15 +1062,15 @@ struct infiniband_reach_t {
     friend struct colocated_domain_t;
 
     /** The typed handles set each layout's payload and landing bytes at their @c make . */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     friend struct infiniband_all_reduce;
 
     /** @copydoc infiniband_all_reduce */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     friend struct infiniband_all_gather;
 
     /** @copydoc infiniband_all_reduce */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     friend struct infiniband_all_to_all;
 
     /**
@@ -1264,15 +1264,15 @@ struct colocated_domain_t {
 
     /** The typed collective handles are the only wiring consumers — the handle's type
      *  is the role. */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     friend struct infiniband_all_reduce;
 
     /** @copydoc infiniband_all_reduce */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     friend struct infiniband_all_gather;
 
     /** @copydoc infiniband_all_reduce */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     friend struct infiniband_all_to_all;
 
     /**
@@ -1313,7 +1313,7 @@ struct colocated_domain_t {
  *  . Wires one endpoint per recursive-doubling round at @ref make (no lazy-init), auto-keys its
  *  rendezvous, and exposes the shard as a typed @c nk::tensor_span the caller stages before each
  *  step. @c operator() folds @c advance and the reduce into one enqueue. */
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 struct infiniband_all_reduce {
     using value_type = value_type_;
 
@@ -1359,7 +1359,7 @@ struct infiniband_all_reduce {
 
 /** Cross-domain all-gather of domain-major blocks — the typed op-handle. This domain's block sits
  *  at @ref own_block before @c operator() ; after, every domain's block fills @ref payload . */
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 struct infiniband_all_gather {
     using value_type = value_type_;
 
@@ -1406,7 +1406,7 @@ struct infiniband_all_gather {
  *  @ref send_block before @c operator() ; after, each @ref recv_block holds its round-partner's
  *  block, and this domain's own block stays in place. Two domains today (a pairwise exchange);
  *  beyond two fails loud. */
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 struct infiniband_all_to_all {
     using value_type = value_type_;
 
@@ -1509,7 +1509,7 @@ struct colocated_domain_t {
 /** Build-gate stubs of the typed collective handles — the zero-round identity: @c make
  *  succeeds with a no-op handle, the payload accessors return empty spans, and
  *  @c operator() enqueues nothing. */
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 struct infiniband_all_reduce {
     using value_type = value_type_;
     [[nodiscard]] static expected<infiniband_all_reduce> make(colocated_domain_t&, u32_t, gpu_arena_t&, std::size_t,
@@ -1521,7 +1521,7 @@ struct infiniband_all_reduce {
     [[nodiscard]] bool identity() const noexcept { return true; }
     [[nodiscard]] u32_t multimem_domain_count() const noexcept { return 1; }
 };
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 struct infiniband_all_gather {
     using value_type = value_type_;
     [[nodiscard]] static expected<infiniband_all_gather> make(colocated_domain_t&, u32_t, gpu_arena_t&, std::size_t,
@@ -1532,7 +1532,7 @@ struct infiniband_all_gather {
     [[nodiscard]] nk::tensor_span<value_type_, 1> own_block() noexcept { return {}; }
     [[nodiscard]] expected_t operator()(executor_stream_t&) noexcept { return {}; }
 };
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 struct infiniband_all_to_all {
     using value_type = value_type_;
     [[nodiscard]] static expected<infiniband_all_to_all> make(colocated_domain_t&, u32_t, gpu_arena_t&, std::size_t,

@@ -28,7 +28,7 @@ using namespace ue;
 /** The conversions the bodies take; templates, so a host pass never instantiates the device-only
  *  casts. */
 struct vram_scalars_t {
-    template <typename value_type_>
+    template <an_unscaled_scalar value_type_>
     __host__ __device__ f32_t widen(value_type_ value) const noexcept {
         if constexpr (std::is_same_v<value_type_, f32_t>) return value;
         else {
@@ -37,19 +37,19 @@ struct vram_scalars_t {
             return wide;
         }
     }
-    template <typename value_type_>
+    template <std::same_as<f32_t> value_type_>
     __host__ __device__ nk_bf16_t narrow(value_type_ value) const noexcept {
         nk_bf16_t narrow {};
         nk_f32_to_bf16_simt_(&value, &narrow);
         return narrow;
     }
-    template <typename value_type_>
+    template <std::same_as<f32_t> value_type_>
     __host__ __device__ nk_e4m3_t narrow_e4m3(value_type_ value) const noexcept {
         nk_e4m3_t narrow {};
         nk_f32_to_e4m3_simt_(&value, &narrow);
         return narrow;
     }
-    template <typename value_type_>
+    template <std::same_as<f32_t> value_type_>
     __host__ __device__ void sincos(value_type_ angle, f32_t* sine, f32_t* cosine) const noexcept {
         sincosf(angle, sine, cosine);
     }

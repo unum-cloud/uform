@@ -27,26 +27,26 @@ using namespace unum::uform::utilities;
 
 /** NumKong's per-capability kernel shapes the training engine calls, where they
  *  take typed scalars. */
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using dots_pack_kernel = nk_status_t (*)(scalar_ const* b, nk_size_t columns, nk_size_t depth, nk_size_t b_stride,
                                          void* b_packed, nk_size_t columns_begin, nk_size_t columns_end,
                                          nk_stream_t stream);
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using dots_packed_kernel = nk_status_t (*)(scalar_ const* a, void const* b_packed, nk_f32_t* c, nk_size_t rows,
                                            nk_size_t columns, nk_size_t depth, nk_size_t a_stride, nk_size_t c_stride,
                                            void* workspace, nk_size_t workspace_bytes, nk_stream_t stream);
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using dots_symmetric_kernel = nk_status_t (*)(scalar_ const* vectors, nk_size_t vector_count, nk_size_t depth,
                                               nk_size_t stride, nk_f32_t* result, nk_size_t result_stride,
                                               nk_size_t rows_begin, nk_size_t rows_end, void* workspace,
                                               nk_size_t workspace_bytes, nk_stream_t stream);
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using attention_pack_kernel = nk_status_t (*)(nk_size_t key_value_head_count, nk_size_t depth,
                                               nk_u32_t const* key_offsets, nk_u32_t const* key_lengths,
                                               nk_size_t segment_count, scalar_ const* keys, nk_size_t key_stride,
                                               scalar_ const* values, nk_size_t value_stride, void* key_value_packed,
                                               nk_size_t tasks_begin, nk_size_t tasks_end, nk_stream_t stream);
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using attention_packed_kernel = nk_status_t (*)(nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth,
                                                 nk_u32_t const* query_offsets, nk_size_t query_token_count,
                                                 nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after,
@@ -54,7 +54,7 @@ using attention_packed_kernel = nk_status_t (*)(nk_size_t head_count, nk_size_t 
                                                 void const* key_value_packed, nk_f32_t* output, nk_size_t output_stride,
                                                 nk_f32_t* log_sum_exp, nk_size_t tasks_begin, nk_size_t tasks_end,
                                                 void* workspace, nk_size_t workspace_bytes, nk_stream_t stream);
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using attention_packed_gradients_kernel = nk_status_t (*)(
     nk_size_t head_count, nk_size_t key_value_head_count, nk_size_t depth, nk_u32_t const* query_offsets,
     nk_size_t query_token_count, nk_f32_t scale, nk_size_t keys_before, nk_size_t keys_after, scalar_ const* queries,
@@ -92,7 +92,7 @@ using each_swiglu_bf16_kernel_t = nk_status_t (*)(nk_bf16_t const* gate, nk_bf16
 /** One owner's loaded fused product kernels. */
 using products_t = encoder::vram_nvidia_entries_kit_t::products_t;
 using load_products_kernel_t = nk_status_t (*)(products_t& products, executor_stream_t const& stream);
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using swiglu_product_kernel = nk_status_t (*)(products_t const& products, encoder::scaled_rows_view<scalar_> a,
                                               encoder::scaled_pack_view_t packed, nk::tensor_span<nk_bf16_t, 2> silu_up,
                                               f32r2_span_t gate_up, executor_stream_t& stream);
@@ -103,13 +103,13 @@ using residual_product_kernel = nk_status_t (*)(products_t const& products,
                                                 nk::tensor_view<typename precision_::residual_t, 2> residual,
                                                 nk::tensor_span<typename precision_::residual_t, 2> output,
                                                 executor_stream_t& stream);
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using qk_norm_rope_product_kernel = nk_status_t (*)(products_t const& products, encoder::scaled_rows_view<scalar_> a,
                                                     encoder::scaled_pack_view_t packed, f32r2_view_t temporal_angles,
                                                     f32r2_view_t height_angles, f32r2_view_t width_angles,
                                                     i16r2_view_t coords, f32_t epsilon, nk::tensor_span<scalar_, 2> qkv,
                                                     f32r2_span_t inverse_rms, executor_stream_t& stream);
-template <typename scalar_>
+template <encoder::a_product_scalar scalar_>
 using swiglu_backward_product_kernel = nk_status_t (*)(products_t const& products, encoder::scaled_rows_view<scalar_> a,
                                                        encoder::scaled_pack_view_t packed, f32r2_view_t gate_up,
                                                        nk::tensor_span<nk_bf16_t, 2> gate_up_grad,

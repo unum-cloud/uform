@@ -156,7 +156,7 @@ struct tower_scalars_t {
     __host__ __device__ e4m3_t narrow_e4m3(f32_t value) const noexcept { return __nv_fp8_e4m3 {value}; }
 
     /** A template, so the host pass never instantiates the device-only @c __sincosf . */
-    template <typename angle_type_>
+    template <std::same_as<f32_t> angle_type_>
     __host__ __device__ void sincos(angle_type_ angle, f32_t* sine, f32_t* cosine) const noexcept {
         __sincosf(angle, sine, cosine);
     }

@@ -26,6 +26,7 @@
  */
 #pragma once
 
+#include <concepts>    // `std::same_as`, `std::convertible_to`
 #include <span>        // `std::span` — the angles a tower copies
 #include <type_traits> // `std::conditional_t`, `std::type_identity`, `std::is_same_v`
 
@@ -143,14 +144,20 @@ struct uncompiled_kit_t {
     static constexpr nk_capability_t capability_k = 0;
 };
 
+/** A rung of a kit ladder, @ref uncompiled_kit_t included: it names the capabilities it needs. */
+template <typename kit_type_>
+concept a_ladder_rung = requires {
+    { kit_type_::capability_k } -> std::convertible_to<nk_capability_t>;
+};
+
 /** The first of @p kits_ whose every capability bit @p caps_ holds and whose kernels this build
  *  compiled, else @p floor_ . Reading order is the priority order. */
-template <nk_capability_t caps_, typename floor_, typename... kits_>
+template <nk_capability_t caps_, a_ladder_rung floor_, a_ladder_rung... kits_>
 struct highest_kit {
     using type = floor_;
 };
 
-template <nk_capability_t caps_, typename floor_, typename head_, typename... tail_>
+template <nk_capability_t caps_, a_ladder_rung floor_, a_ladder_rung head_, a_ladder_rung... tail_>
 struct highest_kit<caps_, floor_, head_, tail_...> {
     using type = std::conditional_t<head_::capability_k != 0 && (caps_ & head_::capability_k) == head_::capability_k,
                                     head_, typename highest_kit<caps_, floor_, tail_...>::type>;
@@ -158,8 +165,17 @@ struct highest_kit<caps_, floor_, head_, tail_...> {
 
 /** The floor of a products or attention ladder: @p serial_kit_ on the serial class's mask alone,
  *  so no hardware class runs a @c _serial kernel in place of a missing rung. */
-template <nk_capability_t caps_, typename serial_kit_>
+template <nk_capability_t caps_, a_ladder_rung serial_kit_>
 using serial_floor = std::conditional_t<caps_ == nk_cap_serial_k, serial_kit_, uncompiled_kit_t>;
+
+/** The scalars NumKong's packed products and attention multiply. */
+template <typename scalar_>
+concept a_product_scalar = std::same_as<scalar_, nk_bf16_t> || std::same_as<scalar_, nk_e4m3_t>;
+
+/** The scalars whose values carry their own range, so they travel with no scale, as residual
+ *  streams do. */
+template <typename scalar_>
+concept an_unscaled_scalar = std::same_as<scalar_, nk_f32_t> || std::same_as<scalar_, nk_bf16_t>;
 
 /** A kit of packed products: NumKong's pack size, pack and multiply for one scalar. */
 template <typename kit_type_>
@@ -206,7 +222,7 @@ concept a_host_elementwise_kit = an_elementwise_kit<kit_type_> && requires {
 
 /** Rows of @p scalar_ values beside the per-row @c scales they were quantized with, which stay
  *  empty where the rows carry their own range, as BFloat16 ones do. */
-template <typename scalar_>
+template <a_product_scalar scalar_>
 struct scaled_rows_view {
     nk::tensor_view<scalar_, 2> values {};
     f32r1_view_t scales {};
@@ -221,7 +237,7 @@ struct scaled_pack_view_t {
 
 /** The numerics of a block stack: the @p scalar_ its products and attention multiply, and the
  *  @p residual_ its residual stream keeps between blocks. */
-template <typename scalar_, typename residual_>
+template <a_product_scalar scalar_, an_unscaled_scalar residual_>
 struct block_precision {
     using scalar_t = scalar_;
     using residual_t = residual_;

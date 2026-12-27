@@ -130,7 +130,7 @@ struct checkpoint_to_save_t {
   private:
 
     /** The shared body of both @ref insert overloads. */
-    template <typename scalar_type_>
+    template <a_trivially_copyable scalar_type_>
     [[nodiscard]] expected_t insert_(sz::string_view_t name, checkpoint_dtype_t dtype,
                                      nk::tensor_view<scalar_type_, 2> data) noexcept;
 

@@ -23,13 +23,42 @@
 #include <cmath>   // `std::fmax`, `std::fabs`, `std::exp`, `std::isinf`
 #include <cstddef> // `std::size_t`
 
-#include <limits> // `std::numeric_limits` — the peak a softmax starts from
+#include <concepts> // `std::same_as`, `std::convertible_to`
+#include <limits>   // `std::numeric_limits` — the peak a softmax starts from
 
 #include "uform/encoder/multimodal_batch.hpp" // `modality_t`
 #include "uform/utilities/types.hpp"          // the scalar aliases and the rank-tagged views
 
 namespace unum::uform::encoder {
 using namespace unum::uform::utilities;
+
+/** A strided handle of @p rank_ axes, which a body measures by @c extent and reads or writes by
+ *  subscript. */
+template <typename view_type_, std::size_t rank_>
+concept a_grid_of_rank = nk::a_tensor_layout<view_type_> && view_type_::max_rank == rank_;
+
+/** A run a body only subscripts, a rank-1 view or a bare pointer. */
+template <typename run_type_>
+concept an_indexed_run = requires(run_type_ const& run, std::size_t index) { run[index]; };
+
+/** The three rotary angle grids, by axis. */
+template <typename angles_type_>
+concept a_rope_grid_set = requires(angles_type_ const& angles, std::size_t index) {
+    { angles.temporal[index, index] } -> std::convertible_to<f32_t>;
+    { angles.height[index, index] } -> std::convertible_to<f32_t>;
+    { angles.width[index, index] } -> std::convertible_to<f32_t>;
+    { angles.temporal.extent(index) } -> std::convertible_to<std::size_t>;
+    { angles.height.extent(index) } -> std::convertible_to<std::size_t>;
+};
+
+/** The conversions of one vendor, as this file's header lists them. */
+template <typename scalars_type_>
+concept a_tower_scalars = requires(scalars_type_ const& scalars, f32_t value, f32_t* result) {
+    { scalars.widen(value) } -> std::same_as<f32_t>;
+    { scalars.widen(scalars.narrow(value)) } -> std::same_as<f32_t>;
+    scalars.narrow_e4m3(value);
+    scalars.sincos(value, result, result);
+};
 
 /** E4M3's largest normal magnitude — the quantisation range max_abs maps onto. */
 inline constexpr f32_t e4m3_range_k = 240.0f;
@@ -39,7 +68,7 @@ inline constexpr f32_t e4m3_descale_floor_k = 1.0e-12f;
 
 /** One text segment's rows @c target[target_first+k,:]=table[tokens[source_first+k],:]
  *  , channels striped. */
-template <typename tokens_type_, typename table_type_, typename rows_type_>
+template <an_indexed_run tokens_type_, a_grid_of_rank<2> table_type_, a_grid_of_rank<2> rows_type_>
 constexpr void gather_bytes_segment(tokens_type_ tokens, table_type_ table, std::size_t source_first,
                                     std::size_t target_first, u32_t length, rows_type_ target, u32_t thread,
                                     u32_t threads) noexcept {
@@ -53,7 +82,8 @@ constexpr void gather_bytes_segment(tokens_type_ tokens, table_type_ table, std:
 
 /** One pixel segment's cells @b [length,spatial,channels] as @c (byte/255−mean)·inverse_std , the
  *  @c length·spatial positions striped. */
-template <typename pixels_type_, typename statistics_type_, typename patches_type_, typename scalars_type_>
+template <a_grid_of_rank<3> pixels_type_, an_indexed_run statistics_type_, a_grid_of_rank<3> patches_type_,
+          a_tower_scalars scalars_type_>
 constexpr void stage_patches_segment(pixels_type_ pixels, std::size_t source_first, std::size_t target_first,
                                      u32_t length, statistics_type_ mean, statistics_type_ inverse_std,
                                      patches_type_ patches, u32_t thread, u32_t threads,
@@ -76,7 +106,7 @@ constexpr void stage_patches_segment(pixels_type_ pixels, std::size_t source_fir
 
 /** One audio segment's raw frames @b [length,samples] narrowed, the
  *  @c length · samples cells striped. */
-template <typename samples_type_, typename frames_type_, typename scalars_type_>
+template <a_grid_of_rank<2> samples_type_, a_grid_of_rank<2> frames_type_, a_tower_scalars scalars_type_>
 constexpr void stage_frames_segment(samples_type_ samples, std::size_t source_first, std::size_t target_first,
                                     u32_t length, frames_type_ frames, u32_t thread, u32_t threads,
                                     scalars_type_ const& scalars) noexcept {
@@ -103,7 +133,7 @@ constexpr void swiglu_gradients(f32_t grad, f32_t gate, f32_t up, f32_t& gate_gr
 
 /** The angle of within-head pair @p pair for row @p token , from @p angles ' temporal, height and
  *  width grids @b [positions,pairs] , temporal pairs first. */
-template <typename coords_type_, typename angles_type_>
+template <a_grid_of_rank<2> coords_type_, a_rope_grid_set angles_type_>
 [[nodiscard]] constexpr f32_t rope_angle(u32_t pair, coords_type_ coords, std::size_t token,
                                          angles_type_ const& angles) noexcept {
     u32_t const temporal_pairs = static_cast<u32_t>(angles.temporal.extent(1));
@@ -118,7 +148,8 @@ template <typename coords_type_, typename angles_type_>
  *  place: each pair's sine and cosine, of @p angle_sign times its angle, turn the NeoX
  *  split-half pair @c (k,k+head_width/2) of all @p heads heads from @p role_offset ; a sign of
  *  @c -1 is the inverse rotation. */
-template <typename values_type_, typename coords_type_, typename angles_type_, typename scalars_type_>
+template <a_grid_of_rank<2> values_type_, a_grid_of_rank<2> coords_type_, a_rope_grid_set angles_type_,
+          a_tower_scalars scalars_type_>
 constexpr void rope_rotate(values_type_ values, angles_type_ const& angles, coords_type_ coords, u32_t heads,
                            u32_t head_width, u32_t role_offset, f32_t angle_sign, std::size_t first, std::size_t stride,
                            scalars_type_ const& scalars) noexcept {
@@ -140,7 +171,7 @@ constexpr void rope_rotate(values_type_ values, angles_type_ const& angles, coor
 }
 
 /** This thread's share of row @p token 's largest magnitude, over its striped channels. */
-template <typename values_type_, typename scalars_type_>
+template <a_grid_of_rank<2> values_type_, a_tower_scalars scalars_type_>
 [[nodiscard]] constexpr f32_t token_largest(values_type_ values, std::size_t token, u32_t thread, u32_t threads,
                                             scalars_type_ const& scalars) noexcept {
     u32_t const width = static_cast<u32_t>(values.extent(1));
@@ -152,7 +183,7 @@ template <typename values_type_, typename scalars_type_>
 
 /** Quantize row @p token by its own @c max(largest/240,floor) into @p shadow , channels striped,
  *  and return that scale. */
-template <typename values_type_, typename shadow_type_, typename scalars_type_>
+template <a_grid_of_rank<2> values_type_, a_grid_of_rank<2> shadow_type_, a_tower_scalars scalars_type_>
 constexpr f32_t quantize_token(values_type_ values, shadow_type_ shadow, std::size_t token, f32_t largest, u32_t thread,
                                u32_t threads, scalars_type_ const& scalars) noexcept {
     u32_t const width = static_cast<u32_t>(values.extent(1));
@@ -165,8 +196,8 @@ constexpr f32_t quantize_token(values_type_ values, shadow_type_ shadow, std::si
 
 /** The cells @c [first,…) every @p stride of @c values=products·descale·token_scales+residual , an empty
  *  @p token_scales or @p residual dropping its term. */
-template <typename products_type_, typename scales_type_, typename residual_type_, typename values_type_,
-          typename scalars_type_>
+template <a_grid_of_rank<2> products_type_, a_grid_of_rank<1> scales_type_, a_grid_of_rank<2> residual_type_,
+          a_grid_of_rank<2> values_type_, a_tower_scalars scalars_type_>
 constexpr void rescale_tokens_cells(products_type_ products, scales_type_ token_scales, f32_t descale,
                                     residual_type_ residual, values_type_ values, std::size_t first, std::size_t stride,
                                     scalars_type_ const& scalars) noexcept {
@@ -184,7 +215,7 @@ constexpr void rescale_tokens_cells(products_type_ products, scales_type_ token_
 
 /** The probabilities of the choices @c [first,last) one item offers, the softmax of its row of
  *  @p logits at their bytes alone, less the largest of them, at @p inverse_temperature . */
-template <typename logits_type_, typename choices_type_, typename probabilities_type_>
+template <a_grid_of_rank<2> logits_type_, an_indexed_run choices_type_, an_indexed_run probabilities_type_>
 constexpr void choose_bytes_item(logits_type_ logits, std::size_t item, choices_type_ choices, std::size_t first,
                                  std::size_t last, f32_t inverse_temperature,
                                  probabilities_type_ probabilities) noexcept {
@@ -202,7 +233,7 @@ constexpr void choose_bytes_item(logits_type_ logits, std::size_t item, choices_
 
 /** The packed rows' layout, serially: @c packed_offsets prefix sums of @p lengths , and
  *  @c pool_offsets[s]=s , both @b [segments+1] . */
-template <typename lengths_type_, typename offsets_type_>
+template <a_grid_of_rank<1> lengths_type_, an_indexed_run offsets_type_>
 constexpr void fill_packed_layout(lengths_type_ lengths, offsets_type_ packed_offsets,
                                   offsets_type_ pool_offsets) noexcept {
     std::size_t const segments = lengths.extent(0);
@@ -216,7 +247,7 @@ constexpr void fill_packed_layout(lengths_type_ lengths, offsets_type_ packed_of
 
 /** One segment's packed coordinates @c (t,h,w) , cells striped: text and audio @c (k,0,0) , image
  *  @c (0,k/cols,k%cols) , video <tt>(group · tube_frames,r,c)</tt> , each clamped below @p positions . */
-template <typename shapes_type_, typename coords_type_>
+template <a_grid_of_rank<2> shapes_type_, a_grid_of_rank<2> coords_type_>
 constexpr void fill_coords_segment(modality_t modality, std::size_t segment, std::size_t target_first, u32_t length,
                                    shapes_type_ image_shapes, shapes_type_ video_shapes, u32_t tube_frames,
                                    u32_t positions, coords_type_ coords, u32_t thread, u32_t threads) noexcept {

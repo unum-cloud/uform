@@ -314,7 +314,7 @@ struct gpu_arena_t {
 
     /** Allocate @p count elements of @c value_type_ off the bump cursor — the typed sibling of
      *  @ref allocate_bytes , mirroring @c std::pmr::polymorphic_allocator::allocate_object . */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     [[nodiscard]] value_type_* allocate_object(std::size_t count = 1,
                                                std::size_t alignment = arena_alignment_k) noexcept {
         std::size_t const bytes = count * sizeof(value_type_);
@@ -343,7 +343,7 @@ struct gpu_arena_t {
 
     /** Allocate @p count elements of @c value_type_ inside one physical chunk — the typed sibling
      *  of @ref allocate_registrable_bytes . */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     [[nodiscard]] value_type_* allocate_registrable_object(std::size_t count) noexcept {
         std::size_t const bytes = count * sizeof(value_type_);
         std::size_t const chunk_start = mapped_bytes_;

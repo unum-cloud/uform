@@ -122,7 +122,7 @@ template <typename enqueue_type_>
 
 /** Launch @p kernel over @p blocks blocks of @p threads on @p stream ; each argument is passed as
  *  the exact type of the kernel's parameter, as the driver copies its bytes. */
-template <typename... argument_types_>
+template <a_trivially_copyable... argument_types_>
 [[nodiscard]] static nk_status_t launch_(kernel_t kernel, unsigned blocks, unsigned threads, stream_t& stream,
                                          argument_types_... arguments) noexcept {
     void* addresses[] = {static_cast<void*>(&arguments)...}; // vendor-boundary: the launch takes argument addresses
@@ -197,7 +197,7 @@ static constexpr unsigned ampere_threads_k = 128, hopper_threads_k = 256;
 
 /** Whether a packed B operand of @p packed bytes holds at least NumKong's header, and every one of
  *  @p views starts and strides its rows on 16 bytes, as the products' copies need. */
-template <typename... view_types_>
+template <nk::a_readable_tensor... view_types_>
 [[nodiscard]] static nk_status_t product_operands_(util::b8r1_view_t packed, view_types_ const&... views) noexcept {
     if (packed.extent(0) < sizeof(nk_cross_packed_buffer_header_t)) return nk_unexpected_dimensions_k;
     std::uintptr_t const addresses = (std::bit_cast<std::uintptr_t>(packed.data()) | ... |
@@ -208,7 +208,7 @@ template <typename... view_types_>
 /** Launch @p function on @p stream 's device over @p blocks blocks of @p threads , with
  *  @p shared_bytes of dynamic shared memory, each argument passed as the exact type of its
  *  kernel parameter, whose bytes the driver copies. */
-template <typename... argument_types_>
+template <a_trivially_copyable... argument_types_>
 [[nodiscard]] static nk_status_t launch_function_(cuda_function_handle_t function, unsigned blocks, unsigned threads,
                                                   unsigned shared_bytes, stream_t& stream,
                                                   argument_types_... arguments) noexcept {
@@ -225,7 +225,7 @@ template <typename... argument_types_>
  *  one block per output tile, then @p arguments : its datacenter Blackwell @c tcgen05 twin where
  *  the table holds one, its record built by the host with the maps of both operands, else the
  *  Ampere tile, which also takes an empty depth, as the twin would commit no sums to drain. */
-template <typename scalar_type_, typename... argument_types_>
+template <a_product_scalar scalar_type_, a_trivially_copyable... argument_types_>
 [[nodiscard]] static nk_status_t launch_product_(vram_nvidia_entries_kit_t::products_t const& products,
                                                  product_t product, std::size_t columns, stream_t& stream,
                                                  nk::tensor_view<scalar_type_, 2> a, util::b8r1_view_t packed,

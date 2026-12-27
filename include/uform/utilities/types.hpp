@@ -73,7 +73,17 @@ using i64_t = std::int64_t;
 using f32_t = float;
 using f64_t = double;
 
+/** A value whose bytes are its state, so a device copy, a kernel launch or a
+ *  network write may carry it. */
+template <typename value_type_>
+concept a_trivially_copyable = std::is_trivially_copyable_v<value_type_>;
+
+/** An enum, scoped or not, whose underlying integer a caller may have stored. */
+template <typename enum_type_>
+concept an_enumeration = std::is_enum_v<enum_type_>;
+
 template <typename value_type_, typename allocator_type_>
+    requires st::an_allocator<allocator_type_, typename allocator_type_::value_type>
 struct allocator_delete {
     using allocator_t = typename std::allocator_traits<allocator_type_>::template rebind_alloc<value_type_>;
     [[no_unique_address]] allocator_t allocator {};
@@ -87,9 +97,11 @@ struct allocator_delete {
 };
 
 template <typename value_type_, typename allocator_type_>
+    requires st::an_allocator<allocator_type_, typename allocator_type_::value_type>
 using allocated_pointer = std::unique_ptr<value_type_, allocator_delete<value_type_, allocator_type_>>;
 
 template <typename value_type_, typename allocator_type_, typename... arguments_types_>
+    requires st::an_allocator<allocator_type_, typename allocator_type_::value_type>
 allocated_pointer<value_type_, allocator_type_> allocate_unique(allocator_type_ const& allocator,
                                                                 arguments_types_&&... arguments) noexcept {
     static_assert(std::is_nothrow_constructible_v<value_type_, arguments_types_...>,
@@ -153,14 +165,14 @@ using bytes_span_t = std::span<b8_t>;
 
 /** @p value as its C caller stored it, which may lie past its enumerators and outside the C++
  *  enum's range, so reading it this way loads no out-of-range enum. */
-template <typename enum_type_>
+template <an_enumeration enum_type_>
 constexpr std::underlying_type_t<enum_type_> stored_enum_value(enum_type_ const& value) noexcept {
     return std::bit_cast<std::underlying_type_t<enum_type_>>(value);
 }
 
 /** Whether @p value, read as stored, lies outside @b [0,last], which a negative value does even
  *  where comparing the enums themselves would promote it to a small signed integer. */
-template <typename enum_type_>
+template <an_enumeration enum_type_>
 constexpr bool past_last_enumerator(enum_type_ const& value, enum_type_ last) noexcept {
     std::underlying_type_t<enum_type_> const stored = stored_enum_value(value);
     return std::cmp_less(stored, 0) || std::cmp_greater(stored, std::to_underlying(last));
@@ -333,7 +345,7 @@ struct splitmix64_hash_t {
     }
 
     /** Fold three or more values left to right by recursing on the two-argument step. */
-    template <typename... rest_>
+    template <std::convertible_to<u64_t>... rest_>
         requires(sizeof...(rest_) >= 1)
     [[nodiscard]] static constexpr u64_t operator()(u64_t key, u64_t value, rest_... rest) noexcept {
         return operator()(operator()(key, value), static_cast<u64_t>(rest)...);
@@ -482,7 +494,7 @@ template <typename... arg_types_>
 
 /** Allocate @p tensor as @c tensor_type_::uninitialized builds it from @p extents and
  *  @p allocator , reporting whether NumKong succeeded; on failure @p tensor is left empty. */
-template <typename tensor_type_>
+template <nk::a_tensor_layout tensor_type_>
 [[nodiscard]] bool allocate_uninitialized(tensor_type_& tensor, std::initializer_list<std::size_t> extents,
                                           typename tensor_type_::allocator_type allocator) noexcept {
     auto [allocated, allocate_status] = tensor_type_::uninitialized(extents, allocator);

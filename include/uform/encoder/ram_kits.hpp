@@ -380,7 +380,7 @@ using e4m3_powermma_products_kit_t = uncompiled_kit_t;
 
 /** The products kit for one scalar and one capability ceiling; a capability without products of
  *  the scalar falls to an older rung, and a hardware mask with none to @ref uncompiled_kit_t . */
-template <typename scalar_type_, nk_capability_t caps_>
+template <a_product_scalar scalar_type_, nk_capability_t caps_>
 struct products_ladder;
 
 template <nk_capability_t caps_>
@@ -819,7 +819,7 @@ using bf16_loongsonasx_attention_kit_t = uncompiled_kit_t;
 
 /** The attention kit for one scalar and one capability ceiling; a capability without attention over
  *  the scalar falls to an older rung, and a hardware mask with none to @ref uncompiled_kit_t . */
-template <typename scalar_type_, nk_capability_t caps_>
+template <a_product_scalar scalar_type_, nk_capability_t caps_>
 struct attention_ladder;
 
 template <nk_capability_t caps_>
@@ -1042,7 +1042,7 @@ struct composed_norms {
     }
 
   private:
-    template <typename input_type_, typename output_type_>
+    template <an_unscaled_scalar input_type_, an_unscaled_scalar output_type_>
     static nk_status_t normalize_(input_type_ const* x, nk_dtype_t dtype, nk_f32_t const* gamma, output_type_* y,
                                   nk_size_t rows, nk_size_t groups, nk_size_t columns, nk_size_t x_stride,
                                   nk_size_t y_stride, nk_f32_t epsilon, nk_stream_t stream) noexcept {
@@ -1062,7 +1062,7 @@ struct composed_norms {
     }
 
     /** Normalizes one group of @p columns from @p source into @p target , a chunk at a time. */
-    template <typename input_type_, typename output_type_>
+    template <an_unscaled_scalar input_type_, an_unscaled_scalar output_type_>
     static nk_status_t normalize_group_(input_type_ const* source, nk_dtype_t dtype, nk_f32_t const* gamma,
                                         output_type_* target, nk_size_t columns, nk_f32_t epsilon,
                                         nk_stream_t stream) noexcept {
@@ -1440,7 +1440,7 @@ template <a_host_elementwise_kit elementwise_kit_type_>
 /** Quantize row @p row of @p values by its own @c max_abs/240 into @p shadow , keeping the scale in
  *  @p token_scales : a BFloat16 row widens into @p wide first, a Float32 one is read in place, and
  *  the scaled row lands in @p wide before it narrows. */
-template <a_host_elementwise_kit elementwise_kit_type_, typename value_type_>
+template <a_host_elementwise_kit elementwise_kit_type_, an_unscaled_scalar value_type_>
 [[nodiscard]] inline static nk_status_t quantize_tokens_e4m3(nk::tensor_view<value_type_, 2> values, std::size_t row,
                                                              e4m3r2_span_t shadow, f32r1_span_t token_scales,
                                                              f32r1_span_t wide) noexcept {
@@ -1589,7 +1589,8 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_
 /** Rows @c [first,first+count) of the residual product, @c a · Bᵀ plus @p residual : a BFloat16
  *  product adds its Float32 residual into Float32 @p output , an E4M3 one widens its BFloat16
  *  residual into @p wide , folds it into the rescale and rounds once into BFloat16 @p output . */
-template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_, typename residual_type_>
+template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_,
+          an_unscaled_scalar residual_type_>
 [[nodiscard]] inline static nk_status_t residual_product_tile(scaled_rows_view<typename products_kit_type_::scalar_t> a,
                                                               scaled_pack_view_t packed, std::size_t first,
                                                               std::size_t count, f32r2_span_t tile,
@@ -1631,8 +1632,7 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_
  *  RMS-normalized with @p epsilon and turned by M-RoPE at the row's coordinates, in Float32, then
  *  the whole row rounded once into @p qkv , BFloat16 or E4M3; @p wide holds one row's angles and,
  *  for a kit without NumKong's Float32 rotation, its turned halves. */
-template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_, typename qkv_type_>
-    requires std::same_as<qkv_type_, nk_bf16_t> || std::same_as<qkv_type_, nk_e4m3_t>
+template <a_products_kit products_kit_type_, a_host_elementwise_kit elementwise_kit_type_, a_product_scalar qkv_type_>
 [[nodiscard]] inline static nk_status_t qk_norm_rope_product_tile(
     scaled_rows_view<typename products_kit_type_::scalar_t> a, scaled_pack_view_t packed, std::size_t first,
     std::size_t count, f32r2_span_t tile, rope_grids_t angles, i16r2_view_t coords, std::size_t head_width,

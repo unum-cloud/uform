@@ -60,7 +60,7 @@
 
 #include <utility>     // `std::exchange`, `std::forward`
 #include <span>        // `std::span` — the multi-stream capture rank list
-#include <type_traits> // `std::type_identity_t`, `std::is_trivially_copyable_v` — kernels take arguments by bytes
+#include <type_traits> // `std::type_identity_t`
 
 #include <cuda.h>      // `CUstream`, `CUgraph`, `CUgraphExec`, `CUevent`
 #include <cuda_bf16.h> // `__nv_bfloat16` — the training-currency scalar of the rank-1 aliases
@@ -126,7 +126,7 @@ struct differentiable_weights_t {
  *  hand-multiplied @c sizeof operands. The device side names the scalar type, so a host
  *  @c std::span converts. An empty @p host_source is a no-op; a source longer than the destination
  *  is a loud failure. */
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 [[nodiscard]] inline expected_t copy_host_to_device(std::type_identity_t<nk::tensor_view<value_type_, 1>> host_source,
                                                     nk::tensor_span<value_type_, 1> device_destination,
                                                     executor_stream_t& stream) noexcept {
@@ -147,7 +147,7 @@ template <typename value_type_>
  *  source first, host destination second, which converts from a @c std::span as the source names
  *  the type. An empty @p device_source is a no-op; a source longer than the destination is a loud
  *  failure. The host span must stay alive until the stream reaches the copy. */
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 [[nodiscard]] inline expected_t copy_device_to_host(
     nk::tensor_view<value_type_, 1> device_source,
     std::type_identity_t<nk::tensor_span<value_type_, 1>> host_destination, executor_stream_t& stream) noexcept {
@@ -166,7 +166,7 @@ template <typename value_type_>
 /** The device-only sibling of @c util::copy_host_to_device : enqueue a device → device copy of a
  *  rank-1 view into a same-typed device span on @p stream , which names the type, so a span source
  *  converts. An empty @p source is a no-op; a source longer than the destination fails loudly. */
-template <typename value_type_>
+template <a_trivially_copyable value_type_>
 [[nodiscard]] inline expected_t copy_device_to_device(std::type_identity_t<nk::tensor_view<value_type_, 1>> source,
                                                       nk::tensor_span<value_type_, 1> destination,
                                                       executor_stream_t& stream) noexcept {
@@ -184,7 +184,7 @@ template <typename value_type_>
 
 /** Enqueue zeroing every scalar of the contiguous device @p destination on @p stream — the typed
  *  spelling of @c cuMemsetD8Async . A strided @p destination is a loud failure. */
-template <typename value_type_, std::size_t rank_>
+template <a_trivially_copyable value_type_, std::size_t rank_>
 [[nodiscard]] inline expected_t zero_async(nk::tensor_span<value_type_, rank_> destination,
                                            executor_stream_t& stream) noexcept {
     if (destination.empty()) return {};
@@ -221,11 +221,10 @@ inline constexpr unsigned band_loads_in_flight_k = 16u;
 /** Launch @p function , a kernel resolved from a loaded module or by @ref launch_kernel , as one
  *  checked @c cuLaunchKernel ; each argument's type must match its parameter's exactly, as the
  *  driver copies raw bytes. */
-template <typename... arg_types_>
+template <a_trivially_copyable... arg_types_>
 [[nodiscard]] inline expected_t launch_function(CUfunction function, dim3 grid_size, dim3 block_size,
                                                 executor_stream_t& stream, arg_types_... args) noexcept {
     static_assert(sizeof...(arg_types_) != 0, "a kernel without arguments has nothing to compute");
-    static_assert((std::is_trivially_copyable_v<arg_types_> && ...), "kernels take their arguments by bytes");
     if (function == nullptr) return expected_t::fail(status_code_t::invalid_argument_k, "No kernel to launch");
     void* argument_addresses[] = {&args...};
     if (CUresult result = cuLaunchKernel(function, grid_size.x, grid_size.y, grid_size.z, block_size.x, block_size.y,
@@ -254,7 +253,7 @@ template <typename... arg_types_>
  *  not apply — convert spans to views at the call site. @ref launch_function launches what a
  *  loaded module resolved.
  */
-template <typename... arg_types_>
+template <a_trivially_copyable... arg_types_>
 [[nodiscard]] inline expected_t launch_kernel(void const* kernel_symbol, dim3 grid_size, dim3 block_size,
                                               executor_stream_t& stream, arg_types_ const&... args) noexcept {
     CUfunction function = nullptr;
@@ -266,7 +265,7 @@ template <typename... arg_types_>
 /** The typed spelling of @ref launch_kernel : takes the @c __global__ function itself, so every
  *  argument converts to its parameter's exact type before the driver copies its bytes — spans
  *  become views, and an argument no parameter accepts fails to compile. */
-template <typename... parameter_types_>
+template <a_trivially_copyable... parameter_types_>
 [[nodiscard]] inline expected_t launch_kernel(void (*kernel)(parameter_types_...), dim3 grid_size, dim3 block_size,
                                               executor_stream_t& stream,
                                               std::type_identity_t<parameter_types_> const&... arguments) noexcept {

@@ -9,7 +9,7 @@
 #include "encoder/vram_kernels_amd.cuh" // the kernels every build shares
 
 /** The body of both quantize kernels: one block of @ref entries_block_threads_k per token. */
-template <typename value_type_>
+template <an_unscaled_scalar value_type_>
 static __device__ void quantize_tokens_(nk::tensor_view<value_type_, 2> values, e4m3r2_span_t shadow,
                                         f32r1_span_t token_scales) noexcept {
     __shared__ f32_t partials[entries_block_threads_k];

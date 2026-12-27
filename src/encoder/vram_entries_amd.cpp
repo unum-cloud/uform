@@ -107,7 +107,7 @@ template <typename enqueue_type_>
 
 /** Launch @p kernel over @p blocks blocks of @p threads on @p stream ; each argument is passed as
  *  the exact type of the kernel's parameter, as the runtime copies its bytes. */
-template <typename... argument_types_>
+template <a_trivially_copyable... argument_types_>
 [[nodiscard]] static nk_status_t launch_(kernel_t kernel, unsigned blocks, unsigned threads, stream_t& stream,
                                          argument_types_... arguments) noexcept {
     void* addresses[] = {static_cast<void*>(&arguments)...}; // vendor-boundary: the launch takes argument addresses
@@ -266,7 +266,7 @@ static constexpr unsigned product_threads_k = 256;
 
 /** Whether a packed B operand of @p packed bytes holds at least NumKong's header, and every one of
  *  @p views starts and strides its rows on 16 bytes, as the products' copies need. */
-template <typename... view_types_>
+template <nk::a_readable_tensor... view_types_>
 [[nodiscard]] static nk_status_t product_operands_(util::b8r1_view_t packed, view_types_ const&... views) noexcept {
     if (packed.extent(0) < sizeof(nk_cross_packed_buffer_header_t)) return nk_unexpected_dimensions_k;
     std::uintptr_t const addresses = (std::bit_cast<std::uintptr_t>(packed.data()) | ... |
@@ -276,7 +276,7 @@ template <typename... view_types_>
 
 /** Launch product @p product of @p products on @p stream 's device over @p blocks blocks; each
  *  argument is passed as the exact type of the kernel's parameter. */
-template <typename... argument_types_>
+template <a_trivially_copyable... argument_types_>
 [[nodiscard]] static nk_status_t launch_product_(vram_amd_entries_kit_t::products_t const& products, product_t product,
                                                  unsigned blocks, stream_t& stream,
                                                  argument_types_... arguments) noexcept {

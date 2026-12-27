@@ -14,17 +14,17 @@
 
 namespace unum::uform {
 
-template <typename scalar_, cpu_class_t cpu_class_>
+template <encoder::a_product_scalar scalar_, cpu_class_t cpu_class_>
 using products_kit_of = typename encoder::products_ladder<scalar_, numkong_capabilities_of(cpu_class_)>::kit_t;
-template <typename scalar_, cpu_class_t cpu_class_>
+template <encoder::a_product_scalar scalar_, cpu_class_t cpu_class_>
 using attention_kit_of = typename encoder::attention_ladder<scalar_, numkong_capabilities_of(cpu_class_)>::kit_t;
 template <cpu_class_t cpu_class_>
 using elementwise_kit_of = typename encoder::elementwise_ladder<numkong_capabilities_of(cpu_class_)>::kit_t;
 
-template <typename scalar_, gpu_class_t gpu_class_>
+template <encoder::a_product_scalar scalar_, gpu_class_t gpu_class_>
 using vram_products_kit_of =
     typename encoder::vram_products_ladder<scalar_, numkong_capabilities_of(gpu_class_)>::kit_t;
-template <typename scalar_, gpu_class_t gpu_class_>
+template <encoder::a_product_scalar scalar_, gpu_class_t gpu_class_>
 using vram_attention_kit_of =
     typename encoder::vram_attention_ladder<scalar_, numkong_capabilities_of(gpu_class_)>::kit_t;
 template <gpu_class_t gpu_class_>

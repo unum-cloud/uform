@@ -84,7 +84,7 @@ struct rows_span_t {
     nk_dtype_t dtype = nk_f32_k;
 
     rows_span_t() = default;
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     rows_span_t(nk::tensor_span<value_type_, 2> typed, nk_dtype_t dtype) noexcept
         : bytes(nk::as_writable_bytes(typed)), dtype(dtype) {}
 
@@ -261,7 +261,7 @@ struct scratch_cursor_t {
     std::size_t used = 0;
 
     /** The next @p count values of @p value_type_ . */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     [[nodiscard]] nk::tensor_span<value_type_, 1> take(std::size_t count) noexcept {
         std::size_t const offset = used;
         used += util::round_up_to_multiple(count * sizeof(value_type_), nk_default_alignment_k);
@@ -270,7 +270,7 @@ struct scratch_cursor_t {
     }
 
     /** The next @b [rows,columns] values of @p value_type_ . */
-    template <typename value_type_>
+    template <a_trivially_copyable value_type_>
     [[nodiscard]] nk::tensor_span<value_type_, 2> take(std::size_t rows, std::size_t columns) noexcept {
         return {take<value_type_>(rows * columns).data(), rows, columns};
     }
@@ -370,6 +370,17 @@ template <an_attention_kit attention_kit_type_, an_attention_kit block_attention
 
 #pragma region Packing
 
+/** Places the arrays of a load in the memory its tower runs from, and names the row order that
+ *  memory's products read. */
+template <typename placer_type_>
+concept a_weight_placer = requires(placer_type_ const& placer, std::span<f32_t const> values,
+                                   placed_array<f32_t>& target, sz::string_view_t what) {
+    { placer_type_::pack_order_k } -> std::convertible_to<pack_order_t>;
+    { placer.place(values, target, what) } -> std::same_as<expected_t>;
+    { placer.stream } -> std::convertible_to<nk_stream_t>;
+    packed_bytes_t {placer.allocator};
+};
+
 /** Every scalar of the contiguous @p tensor , rows back to back. */
 [[nodiscard]] inline static std::span<nk_bf16_t const> scalars_of(bf16r2_view_t tensor) noexcept {
     nk_bf16_t const* const first = tensor.data();
@@ -389,7 +400,7 @@ template <an_attention_kit attention_kit_type_, an_attention_kit block_attention
 
 /** Widen the checkpoint gain @p name of @p width scalars on the host through @p staging_kit_type_
  *  and place it into @p gain . */
-template <a_host_elementwise_kit staging_kit_type_, typename placer_type_>
+template <a_host_elementwise_kit staging_kit_type_, a_weight_placer placer_type_>
 [[nodiscard]] static expected_t widen_gain(util::checkpoint_to_load_t const& checkpoint, sz::string_view_t name,
                                            std::size_t width, placer_type_ const& placer,
                                            placed_array<f32_t>& gain) noexcept {
@@ -409,7 +420,7 @@ template <a_host_elementwise_kit staging_kit_type_, typename placer_type_>
  *  each group of @p paired_rows where it is not zero: row @c 2k of a group takes row @c k of its
  *  first half, and row @c 2k+1 row @c k of its second. Each operand is placed beside its pack
  *  first, as a device pack reads device memory. */
-template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_type_, typename placer_type_>
+template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_type_, a_weight_placer placer_type_>
 [[nodiscard]] static expected_t pack_product(bf16r2_view_t weight, placer_type_ const& placer, packed_weight_t& packed,
                                              std::size_t paired_rows = 0) noexcept {
     using scalar_t = typename products_kit_type_::scalar_t;
@@ -466,7 +477,7 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_
 }
 
 /** Look up @p name as @b [rows,columns] and pack it. */
-template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_type_, typename placer_type_>
+template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_type_, a_weight_placer placer_type_>
 [[nodiscard]] static expected_t load_product(util::checkpoint_to_load_t const& checkpoint, sz::string_view_t name,
                                              std::size_t rows, std::size_t columns, placer_type_ const& placer,
                                              packed_weight_t& packed, std::size_t paired_rows = 0) noexcept {
@@ -485,7 +496,7 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_
  *  - @c status_code_t::invalid_argument_k A tensor is missing or misshapen.
  */
 template <a_products_kit products_kit_type_, a_products_kit block_products_kit_type_,
-          a_host_elementwise_kit staging_kit_type_, typename placer_type_>
+          a_host_elementwise_kit staging_kit_type_, a_weight_placer placer_type_>
 [[nodiscard]] static expected<tower_weights_t> pack_weights(util::checkpoint_to_load_t const& checkpoint,
                                                             geometry_t const& geometry,
                                                             placer_type_ const& placer) noexcept {
@@ -830,7 +841,8 @@ template <a_tower_steps steps_type_>
     };
 
     // Templates, so a tower instantiates only its own precision's recipe
-    auto run_fused_bf16_block = [&]<typename block_type_>(block_type_ const& block, auto& fused) noexcept {
+    auto run_fused_bf16_block = [&]<std::same_as<block_weights_t> block_type_>(
+                                    block_type_ const& block, a_fused_tower_steps auto& fused) noexcept {
         packed_weight_t const* const products = block.products;
         staged = rmscast(a.wide_residual, block.pre_norm, a.normalized, 1, hidden);
         if (staged)
@@ -848,7 +860,8 @@ template <a_tower_steps steps_type_>
             staged = fused.residual_product(bf16_rows(a.narrow_activated), products[product_down_k],
                                             f32r2_view_t {a.wide_joined}, a.wide_residual);
     };
-    auto run_fused_e4m3_block = [&]<typename block_type_>(block_type_ const& block, auto& fused) noexcept {
+    auto run_fused_e4m3_block = [&]<std::same_as<block_weights_t> block_type_>(
+                                    block_type_ const& block, a_fused_tower_steps auto& fused) noexcept {
         packed_weight_t const* const products = block.products;
         staged = rmsnorm(a.narrow_residual, block.pre_norm, a.normalized, 1, hidden);
         if (staged) staged = quantize(a.normalized);
@@ -870,7 +883,7 @@ template <a_tower_steps steps_type_>
             staged = fused.residual_product(e4m3_rows(ffn), products[product_down_k], bf16r2_view_t {a.narrow_joined},
                                             a.narrow_residual);
     };
-    auto run_bf16_block = [&]<typename block_type_>(block_type_ const& block) noexcept {
+    auto run_bf16_block = [&]<std::same_as<block_weights_t> block_type_>(block_type_ const& block) noexcept {
         packed_weight_t const* const products = block.products;
         f32r2_span_t const qkv_products = products_of(tokens, 3 * hidden);
         f32r2_span_t const gate_up_products = products_of(tokens, 2 * ffn);
@@ -896,7 +909,7 @@ template <a_tower_steps steps_type_>
         if (staged) staged = project(products[product_down_k], {a.narrow_activated, nk_bf16_k}, a.wide_residual);
         if (staged) staged = add(a.wide_residual, a.wide_joined);
     };
-    auto run_e4m3_block = [&]<typename block_type_>(block_type_ const& block) noexcept {
+    auto run_e4m3_block = [&]<std::same_as<block_weights_t> block_type_>(block_type_ const& block) noexcept {
         packed_weight_t const* const products = block.products;
         staged = rmsnorm(a.narrow_residual, block.pre_norm, a.normalized, 1, hidden);
         if (staged) staged = quantize(a.normalized);
