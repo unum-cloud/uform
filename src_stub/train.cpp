@@ -111,13 +111,12 @@ uform_status_t uform_late_interaction_side_from_name(uform_bytes_view_t name, uf
 void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) {
     if (through_executor<uform_mesh_bootstrap>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
-    if (arguments->mesh) *arguments->mesh = nullptr;
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 void uform_mesh_describe(uform_mesh_describe_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
-    if (arguments->description) *arguments->description = {};
+    clear_outputs(*arguments);
     if (reject_if(!arguments->mesh, uform_status_uninitialized_k, "The mesh must not be null", outcome)) return;
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
@@ -130,15 +129,12 @@ void uform_mesh_free(uform_mesh_t mesh) {
 void uform_trainer_init_vram(uform_trainer_init_vram_t* arguments) {
     if (through_executor<uform_trainer_init_vram>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
-    if (arguments->trainer) *arguments->trainer = nullptr;
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 void uform_trainer_step(uform_trainer_step_t* arguments) {
     if (through_executor<uform_trainer_step>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
-    if (arguments->embeddings) *arguments->embeddings = {};
-    if (arguments->stats) *arguments->stats = {};
     if (reject_if(!arguments->trainer, uform_status_uninitialized_k, "The trainer must not be null", outcome)) return;
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }

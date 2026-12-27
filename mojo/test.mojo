@@ -18,9 +18,11 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from uform import (
     Arena,
     BytesView,
+    Completion,
     Continuation,
     Contrastive,
     CPUClass,
+    Deferred,
     Edges,
     EncodeConfig,
     EncodeStats,
@@ -54,7 +56,7 @@ from uform import (
     TrainerStepStats,
     VramOptions,
 )
-from uform.types import NULL_ADDRESS
+from uform.types import NULL_ADDRESS, Address, Call, Outcome, Unwritten, _block
 
 
 # region Shared Testing
@@ -661,6 +663,49 @@ def test_a_later_call_retires_earlier_rows() raises:
     assert_true(refused == Status.CONTENDED, "a rewound arena's rows must be refused")
 
 
+struct _StampedCall(Call):
+    """A call whose generation moves as it is submitted, as an engine thread rewinding its arena at once does."""
+
+    comptime Outputs = Unwritten
+    comptime Result = Int
+    comptime symbol = StaticString("stamped")
+    var submitted: Bool
+
+    def __init__(out self):
+        self.submitted = False
+
+    def submit(
+        mut self,
+        library: Library,
+        handle: Address,
+        executor: Address,
+        completion: Completion,
+        outcome: Pointer[Outcome, MutUntrackedOrigin],
+        outputs: Pointer[Unwritten, MutUntrackedOrigin],
+    ):
+        self.submitted = True
+        outcome.unsafe_origin_cast[MutAnyOrigin]()[] = Outcome(c_int(Status.SUCCESS.code), None)
+
+    def served(self) -> Int:
+        return 2 if self.submitted else 1
+
+    def conclude(deinit self, outputs: Unwritten, generation: Int) -> Int:
+        return generation
+
+
+def test_results_are_stamped_before_their_call_is_submitted() raises:
+    """A blocking and a deferred call both read their arena's generation before the engine can move it."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var library = Library()
+    assert_equal(_block(library, _StampedCall(), NULL_ADDRESS, NULL_ADDRESS, NULL_ADDRESS), 1)
+    var deferred = Deferred[_StampedCall, ImmStaticOrigin](
+        library, _StampedCall(), NULL_ADDRESS, NULL_ADDRESS, NULL_ADDRESS
+    )
+    assert_equal(deferred.wait(), 1)
+
+
 def test_deferred_encoding_matches_the_blocking_one() raises:
     """A deferred call reads `DEFERRED` or final, and its waited rows equal a blocking call's."""
     if not _library_is_present():
@@ -1158,6 +1203,7 @@ def main() raises:
     suite.test[test_a_ceiling_loads_the_best_class_under_it]()
     suite.test[test_texts_land_one_embedding_per_item_and_one_state_per_byte]()
     suite.test[test_a_later_call_retires_earlier_rows]()
+    suite.test[test_results_are_stamped_before_their_call_is_submitted]()
     suite.test[test_deferred_encoding_matches_the_blocking_one]()
     suite.test[test_awaited_fan_out_answers_both_models]()
     suite.test[test_awaited_failures_raise]()

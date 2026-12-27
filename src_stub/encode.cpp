@@ -18,6 +18,7 @@
  *
  *  An item spanning more than 512 tokens keeps its first 512 and counts as truncated.
  */
+#include <concepts>         // `std::same_as`
 #include <initializer_list> // `std::initializer_list`
 
 #include "lib.hpp"
@@ -37,15 +38,6 @@ static item_t entry_of(uform_tape_view_t tape, std::size_t item, std::size_t ele
     std::size_t const begin = tape.offsets[item], end = tape.offsets[item + 1];
     return {static_cast<std::byte const*>(tape.data) + begin * element_bytes, (end - begin) * element_bytes,
             end - begin};
-}
-
-/** Zeroes every output and report, so a call refused before it lands leaves them null. */
-template <typename arguments_>
-static void clear_outputs(arguments_& arguments) {
-    if (arguments.embeddings) *arguments.embeddings = {};
-    if (arguments.states) *arguments.states = {};
-    if (arguments.token_vectors) *arguments.token_vectors = {};
-    if (arguments.stats) *arguments.stats = {};
 }
 
 /** The refusals every encode verb shares: no model or a closed one, a completion or an output
@@ -138,10 +130,15 @@ static void encode(arguments_& arguments, std::initializer_list<void const*> inp
     if (arguments.stats) *arguments.stats = {truncated, tokens};
 }
 
-/** Encodes a verb whose items are encoded files, a token per 16 of their bytes. */
+/** The arguments of a verb whose items are encoded files. */
 template <typename arguments_>
+concept a_file_encoding_call = std::same_as<arguments_, uform_image_encode_t> ||
+                               std::same_as<arguments_, uform_video_encode_t> ||
+                               std::same_as<arguments_, uform_audio_encode_t>;
+
+/** Encodes a verb whose items are encoded files, a token per 16 of their bytes. */
+template <a_file_encoding_call arguments_>
 static void encode_files(arguments_& arguments, uform_tape_view_t files, uform_outcome_t* outcome) {
-    clear_outputs(arguments);
     if (reject_call(arguments, files, uform_scalar_u8_k, outcome)) return;
     encode(
         arguments, {files.data, files.offsets},
@@ -158,7 +155,6 @@ extern "C" {
 void uform_text_encode(uform_text_encode_t* arguments) {
     if (through_executor<uform_text_encode>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
-    clear_outputs(*arguments);
     uform_tape_view_t const texts = arguments->texts;
     if (reject_call(*arguments, texts, uform_scalar_u8_k, outcome)) return;
     encode(
@@ -168,8 +164,6 @@ void uform_text_encode(uform_text_encode_t* arguments) {
 void uform_text_choose(uform_text_choose_t* arguments) {
     if (through_executor<uform_text_choose>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
-    if (arguments->probabilities) *arguments->probabilities = {};
-    if (arguments->stats) *arguments->stats = {};
     if (reject_if(missing(arguments->model), uform_status_uninitialized_k, "The model is null or closed", outcome))
         return;
     reject_if(true, uform_status_unsupported_k, "The model has no byte decoder", outcome);
@@ -184,7 +178,6 @@ void uform_image_encode(uform_image_encode_t* arguments) {
 void uform_image_encode_pixels(uform_image_encode_pixels_t* arguments) {
     if (through_executor<uform_image_encode_pixels>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
-    clear_outputs(*arguments);
     uform_tape_view_t const pixels = arguments->pixels;
     if (reject_call(*arguments, pixels, uform_scalar_u8_k, outcome)) return;
     std::size_t const count = arguments->count;
@@ -222,7 +215,6 @@ void uform_audio_encode(uform_audio_encode_t* arguments) {
 void uform_audio_encode_samples(uform_audio_encode_samples_t* arguments) {
     if (through_executor<uform_audio_encode_samples>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
-    clear_outputs(*arguments);
     uform_tape_view_t const samples = arguments->samples;
     if (reject_call(*arguments, samples, uform_scalar_f32_k, outcome)) return;
     if (reject_if(!arguments->sample_rate, uform_status_invalid_argument_k, "The sample rate must not be zero",

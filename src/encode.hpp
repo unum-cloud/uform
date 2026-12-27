@@ -19,6 +19,7 @@
 
 #include <cstring> // `std::memcpy`, `std::memset`
 
+#include <concepts>         // `std::same_as`, `std::convertible_to` - a call's arguments and packer
 #include <initializer_list> // `std::initializer_list` - the inputs a call checks against its arena
 #include <limits>           // `std::numeric_limits` - the most tokens a slice's 32-bit offsets reach
 #include <span>             // `std::span` - an item's bytes as the decoders take them
@@ -71,16 +72,6 @@ struct item_plan_t {
  *  text, else its media cells. */
 inline std::size_t item_cells(modality_t modality, util::u32_t columns) noexcept {
     return modality == modality_t::text_k ? columns : ue::media_cells(modality, columns);
-}
-
-/** Bytes one value of an output @p scalar spans, zero for the scalars outputs never land as. */
-inline std::size_t output_bytes(uform_scalar_t scalar) noexcept {
-    switch (scalar) {
-    case uform_scalar_f32_k: return 4;
-    case uform_scalar_f16_k:
-    case uform_scalar_bf16_k: return 2;
-    default: return 0;
-    }
 }
 
 inline nk_dtype_t output_dtype(uform_scalar_t scalar) noexcept {
@@ -536,6 +527,24 @@ struct vram_site {
 template <typename arguments_type_>
 concept a_choice_call = requires(arguments_type_& arguments) { arguments.probabilities; };
 
+/** The arguments of the encode verbs. */
+template <typename arguments_type_>
+concept an_encode_call =
+    std::same_as<arguments_type_, uform_text_encode_t> || std::same_as<arguments_type_, uform_text_choose_t> ||
+    std::same_as<arguments_type_, uform_image_encode_t> || std::same_as<arguments_type_, uform_image_encode_pixels_t> ||
+    std::same_as<arguments_type_, uform_video_encode_t> || std::same_as<arguments_type_, uform_audio_encode_t> ||
+    std::same_as<arguments_type_, uform_audio_encode_samples_t>;
+
+/** What plans each item of a verb's tape and stages its cells. */
+template <typename packer_type_>
+concept a_packer = requires(packer_type_& packer, ue::geometry_t const& geometry, item_plan_t& plan,
+                            util::bytes_span_t cells, std::size_t index) {
+    { packer_type_::modality_k } -> std::convertible_to<modality_t>;
+    { packer.cell_bytes(geometry) } -> std::same_as<std::size_t>;
+    { packer.validate(geometry) } -> std::same_as<failure_t>;
+    { packer.plan_and_stage(index, plan, cells, geometry, index) } -> std::same_as<failure_t>;
+};
+
 /** The surfaces a call's arguments name, and the scalar they land as. */
 struct requested_t {
     uform_rows_view_t* embeddings = nullptr;
@@ -549,21 +558,6 @@ template <typename arguments_type_>
 requested_t requested_of(arguments_type_ const& arguments) noexcept {
     if constexpr (a_choice_call<arguments_type_>) return {};
     else return {arguments.embeddings, arguments.states, arguments.token_vectors, arguments.outputs_scalar};
-}
-
-/** Zeroes every output and report, so a call refused or failing before it lands
- *  leaves them null. */
-template <typename arguments_type_>
-void clear_outputs(arguments_type_& arguments) noexcept {
-    if constexpr (a_choice_call<arguments_type_>) {
-        if (arguments.probabilities) *arguments.probabilities = {};
-    }
-    else {
-        if (arguments.embeddings) *arguments.embeddings = {};
-        if (arguments.states) *arguments.states = {};
-        if (arguments.token_vectors) *arguments.token_vectors = {};
-    }
-    if (arguments.stats) *arguments.stats = {};
 }
 
 /** The refusals @p tape shares with every tape a call reads: storage, ascending offsets and
@@ -901,13 +895,15 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
 }
 
 /** A VRAM call through @p verbs : one shard per stream of @p gpus whose device holds one of
- *  @p replicas , planned on @p decoders into @p staging , holding the GPU executor's claim in
- *  @p executor 's holding call until the call's end, which its stream may reach. */
-template <vendored_residency_t residency_, typename arguments_type_, typename packer_type_>
+ *  @p replicas , planned on the threads and staging pages of @p executor , holding the GPU
+ *  executor's claim in its holding call until the call's end, which its stream may reach. Rewinds
+ *  @p arena , holding none of @p inputs , once nothing about the placement can refuse the call. */
+template <vendored_residency_t residency_, an_encode_call arguments_type_, a_packer packer_type_>
 prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& packer,
                                   encoder_verbs<residency_> const& verbs,
                                   util::per_gpu_array<vram_replica_t> const& replicas, executor_of<residency_>& gpus,
-                                  uform_executor_handle_t& executor, uform_arena_handle_t& arena) noexcept {
+                                  uform_executor_handle_t& executor, uform_arena_handle_t& arena,
+                                  std::initializer_list<void const*> inputs) noexcept {
     // The executor serializes its streams, so a second call on it answers contended
     auto [claim, claim_status] = gpus.claim();
     if (claim_status.failed()) return {{uform_status_contended_k, "Another call holds the executor"}};
@@ -928,6 +924,7 @@ prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& pack
                 return {{uform_status_internal_k, "More devices than one process drives"}};
     }
     if (!site.shards.size()) return {{uform_status_device_k, "The model holds no replica on the executor"}};
+    if (failure_t const refused = rewind_arena(arena, inputs); refused.message) return {refused};
     prepared_call_t const prepared = encode_items(arguments, packer, site, arena);
     if (!std::holds_alternative<std::monostate>(prepared.lead)) return prepared;
     // A failed slice leaves work submitted, which drains before the next call reuses what it reads
@@ -935,26 +932,25 @@ prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& pack
     return prepared.outcome.status == uform_status_success_k && drained.message ? prepared_call_t {drained} : prepared;
 }
 
-/** Every encode verb's body: refuse, rewind the arena, pick where the call computes, and encode,
- *  leaving the outputs null whenever the body fails. */
-template <typename arguments_type_, typename packer_type_>
+/** Every encode verb's body: refuse, pick where the call computes, rewind the arena, and encode. */
+template <an_encode_call arguments_type_, a_packer packer_type_>
 prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uform_tape_view_t const& tape,
                             uform_scalar_t element, std::initializer_list<void const*> inputs) noexcept {
-    clear_outputs(arguments);
     if (failure_t const refused = validate_call(arguments, tape, element); refused.message) return {refused};
     if (failure_t const refused = packer.validate(arguments.model->geometry); refused.message) return {refused};
-    if (failure_t const refused = rewind_arena(arguments.arena, inputs); refused.message) return {refused};
+    if (!arguments.arena) return {{uform_status_uninitialized_k, "The arena must not be null"}};
     uform_arena_t const arena = arguments.arena;
     uform_executor_t const executor = arguments.executor;
     uform_model_handle_t const& model = *arguments.model;
 
-    prepared_call_t const prepared = std::visit(
+    return std::visit(
         [&]<vendored_residency_t residency_>(encoder_verbs<residency_> const* verbs) noexcept -> prepared_call_t {
             if constexpr (residency_ == vendored_residency_t::ram_k) {
                 if (executor && !std::holds_alternative<std::monostate>(executor->device))
                     return {{uform_status_device_k, "A RAM model computes on a RAM executor or none"}};
                 if (arena->executor && !std::holds_alternative<std::monostate>(arena->executor->device))
                     return {{uform_status_device_k, "The host cannot write a GPU executor's arena"}};
+                if (failure_t const refused = rewind_arena(*arena, inputs); refused.message) return {refused};
                 fu::pool_t caller; // empty, so it runs every dispatch on the calling thread
                 ram_site_t site {executor ? executor->threads : caller,
                                  *arena,
@@ -972,12 +968,10 @@ prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uf
                 if (!gpus) return {{uform_status_device_k, "A VRAM model computes on a VRAM executor of its vendor"}};
                 if (!arena->executor || !std::holds_alternative<executor_of<residency_>>(arena->executor->device))
                     return {{uform_status_device_k, "The GPU cannot write the arena's memory"}};
-                return encode_on_devices(arguments, packer, *verbs, model.towers, *gpus, *executor, *arena);
+                return encode_on_devices(arguments, packer, *verbs, model.towers, *gpus, *executor, *arena, inputs);
             }
         },
         model.tables);
-    if (prepared.outcome.status != uform_status_success_k) clear_outputs(arguments);
-    return prepared;
 }
 
 #pragma endregion Calls

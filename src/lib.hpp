@@ -27,6 +27,7 @@
 #include <cstddef> // `std::size_t`
 
 #include <array>            // `std::array` - the handles a call names
+#include <concepts>         // `std::same_as` - a routed call's members
 #include <initializer_list> // `std::initializer_list` - the inputs a call checks against its arena
 #include <limits>           // `std::numeric_limits` - the overflow guard of a typed allocation
 #include <type_traits>      // `std::is_trivially_copyable_v`, `std::underlying_type_t`
@@ -1218,6 +1219,94 @@ struct vram_replica_t {
 
 #pragma endregion Models
 
+#pragma region Outputs
+
+/** Bytes one value of an output @p scalar spans, zero for the scalars outputs never land as. */
+inline std::size_t output_bytes(uform_scalar_t scalar) noexcept {
+    switch (scalar) {
+    case uform_scalar_f32_k: return 4;
+    case uform_scalar_f16_k:
+    case uform_scalar_bf16_k: return 2;
+    default: return 0;
+    }
+}
+
+/** Nulls or zeroes every output @p call names, so a call refused or failing leaves none. */
+inline void clear_outputs(uform_text_encode_t& call) noexcept {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_image_encode_t& call) noexcept {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_image_encode_pixels_t& call) noexcept {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_video_encode_t& call) noexcept {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_audio_encode_t& call) noexcept {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_audio_encode_samples_t& call) noexcept {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_text_choose_t& call) noexcept {
+    if (call.probabilities) *call.probabilities = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_model_load_ram_t& call) noexcept {
+    if (call.model) *call.model = {};
+}
+inline void clear_outputs(uform_model_load_ram_buffer_t& call) noexcept {
+    if (call.model) *call.model = {};
+}
+inline void clear_outputs(uform_model_load_vram_t& call) noexcept {
+    if (call.model) *call.model = {};
+}
+inline void clear_outputs(uform_model_load_vram_buffer_t& call) noexcept {
+    if (call.model) *call.model = {};
+}
+inline void clear_outputs(uform_model_describe_t& call) noexcept {
+    if (call.description) *call.description = {};
+}
+inline void clear_outputs(uform_trainer_init_vram_t& call) noexcept {
+    if (call.trainer) *call.trainer = {};
+}
+inline void clear_outputs(uform_trainer_step_t& call) noexcept {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_mesh_bootstrap_t& call) noexcept {
+    if (call.mesh) *call.mesh = {};
+}
+inline void clear_outputs(uform_mesh_describe_t& call) noexcept {
+    if (call.description) *call.description = {};
+}
+
+/** A call with outputs, which the router clears before anything can refuse the call. */
+template <typename call_type_>
+concept a_call_clearing_outputs = requires(call_type_& call) { clear_outputs(call); };
+
+#pragma endregion Outputs
+
 #pragma region Deferred Calls
 
 /** Every argument structure that names an executor, so a delegated call runs a copy its caller's
@@ -1290,8 +1379,8 @@ void release_arena(uform_arena_t arena) noexcept;
 /** Whether an export of @p arena 's outputs is open; a null arena has none. */
 bool exported(uform_arena_t arena) noexcept;
 
-/** Holds @p arena for the calling call and advances it once, or refuses it while another call
- *  holds it or an export opened since the router's check; the verb refuses a null arena. */
+/** Holds @p arena for the calling call, or refuses it while another call holds it or an export
+ *  opened since the router's check; the verb refuses a null arena. */
 uform_outcome_t hold_arena(uform_arena_t arena) noexcept;
 
 /** A call inside a handle's lifetime from its construction to the end of its scope; refused once
@@ -1333,9 +1422,13 @@ void end_call(uform_executor_handle_t& executor) noexcept;
  */
 uform_outcome_t hand_to_stream(prepared_call_t const& prepared, uform_executor_handle_t& executor) noexcept;
 
-/** Clears the outputs of the call holding @p call through its held copy, as a stream finishing it
- *  with a failure must, the caller's structure having died since. */
-void clear_held_outputs(holding_call_t& call) noexcept;
+/** The arguments of a verb the router serves. */
+template <typename call_type_>
+concept a_routed_call = requires(call_type_& call) {
+    { call.executor } -> std::same_as<uform_executor_t&>;
+    { call.outcome } -> std::same_as<uform_outcome_t*&>;
+    { call.completion } -> std::same_as<uform_completion_t&>;
+};
 
 /** Arguments naming a model, an arena, a mesh or a trainer whose lifetime the call enters; outputs
  *  for handles a call creates, and handles this build never defines, enter none. */
@@ -1356,14 +1449,13 @@ bool runs_holding_call(uform_executor_handle_t& executor) noexcept;
 void take_idle_claim(uform_executor_handle_t& executor) noexcept;
 
 /**
- *  @brief Checks that @p arena , which the router holds, holds none of @p inputs , and rewinds it,
- *      freeing the previous call's outputs.
+ *  @brief Checks that @p arena , which the router holds, holds none of @p inputs , then rewinds it,
+ *      freeing the previous call's outputs, and advances its generation.
  *
- *  Refuses a null arena as @c uform_status_uninitialized_k , and an input of @p inputs still inside
- *  it; memory the call cannot write is its verb's to refuse, and an arena of another executor than
- *  the call's is undefined behavior.
+ *  Refuses an input of @p inputs still inside it. The verb first refuses a null arena and one in
+ *  memory it cannot write; an arena of another executor than the call's is undefined behavior.
  */
-uform_outcome_t rewind_arena(uform_arena_t arena, std::initializer_list<void const*> inputs) noexcept;
+uform_outcome_t rewind_arena(uform_arena_handle_t& arena, std::initializer_list<void const*> inputs) noexcept;
 
 /**
  *  @brief Makes room in @p arena for allocations of @p bytes , as their footprints sum: host
@@ -1419,7 +1511,7 @@ bool raise_named_calls(call_type_ const& call, std::array<fu::lifetime_t*, 4>& n
 }
 
 /** A copy of @p call naming none of its models, trainers or arenas that were closed, so the body
- *  refuses each as a null one and clears the outputs it names. */
+ *  refuses each as a null one; a verb whose mesh may be null refuses a closed one by itself. */
 template <typename call_type_>
 call_type_ without_closed_handles(call_type_ call) noexcept {
     if constexpr (a_model_naming_call<call_type_>)
@@ -1431,9 +1523,18 @@ call_type_ without_closed_handles(call_type_ call) noexcept {
     return call;
 }
 
+/** Serves @p call through @p serve_ , clearing again what a failing body wrote before it failed. */
+template <auto serve_, a_routed_call call_type_>
+prepared_call_t serve_or_clear(call_type_& call) noexcept {
+    prepared_call_t const prepared = serve_(call);
+    if constexpr (a_call_clearing_outputs<call_type_>)
+        if (prepared.outcome.status != uform_status_success_k) clear_outputs(call);
+    return prepared;
+}
+
 /** Runs @p call on the submitting thread without an executor: enters the named counts, holds its
  *  arena, serves it, lets go of the arena, publishes, then lets go of the named counts. */
-template <auto serve_, typename call_type_>
+template <auto serve_, a_routed_call call_type_>
 void run_alone(call_type_* call) noexcept {
     uform_outcome_t* const outcome = call->outcome;
     uform_arena_t const arena = arena_of(*call);
@@ -1448,7 +1549,7 @@ void run_alone(call_type_* call) noexcept {
         return propagate_error(refused.status, outcome, refused.message), void();
     }
     publish_deferred(outcome);
-    uform_outcome_t const served = serve_(*call).outcome;
+    uform_outcome_t const served = serve_or_clear<serve_>(*call).outcome;
     release_arena(arena);
     propagate_error(served.status, outcome, served.message);
     lower_named_calls(named);
@@ -1457,13 +1558,14 @@ void run_alone(call_type_* call) noexcept {
 /** Serves on the pool's first thread the copy of the call holding the executor at @p context ,
  *  then finishes it, unless its stream does; the other threads return at once, free for the forks
  *  the call makes. */
-template <auto serve_, typename call_type_, typename executor_handle_type_ = uform_executor_handle_t>
+template <auto serve_, a_routed_call call_type_,
+          std::same_as<uform_executor_handle_t> executor_handle_type_ = uform_executor_handle_t>
 void serve_delegated(fu_lambda_context_t context, std::size_t thread, std::size_t) noexcept {
     if (thread) return;
     executor_handle_type_& executor = *static_cast<executor_handle_type_*>(context);
     holding_call_t& holding = executor.holding_call;
     fu::standard_atomic_ref<util::u64_t>(holding.body_thread).store(fu::current_thread_id(), std::memory_order_relaxed);
-    prepared_call_t const prepared = serve_(*std::get_if<call_type_>(&holding.delegated_arguments));
+    prepared_call_t const prepared = serve_or_clear<serve_>(*std::get_if<call_type_>(&holding.delegated_arguments));
     uform_outcome_t const served = hand_to_stream(prepared, executor);
     if (served.status == uform_status_deferred_k) return;
     holding.recorded = served;
@@ -1471,16 +1573,18 @@ void serve_delegated(fu_lambda_context_t context, std::size_t thread, std::size_
 }
 
 /**
- *  @brief Every verb's entry: claims the executor and arena of @p call , then runs it inline, hands
- *      it to the pool, or hands it to the stream its body names.
+ *  @brief Every verb's entry: clears the outputs of @p call , claims its executor and arena, then
+ *      runs it inline, hands it to the pool, or hands it to the stream its body names.
  *
  *  A blocking call, or one on an executor whose threads need their caller, runs its body on the
  *  submitting thread; a deferred one on a caller-exclusive pool is handed to the pool's first
  *  thread. A call without an executor runs alone and is final when it returns. The executor's
  *  handle is a parameter only so its members, defined past this namespace, resolve on use.
  */
-template <auto serve_, typename call_type_, typename executor_handle_type_ = uform_executor_handle_t>
+template <auto serve_, a_routed_call call_type_,
+          std::same_as<uform_executor_handle_t> executor_handle_type_ = uform_executor_handle_t>
 void route(call_type_* call) noexcept {
+    if constexpr (a_call_clearing_outputs<call_type_>) clear_outputs(*call);
     uform_outcome_t* const outcome = call->outcome;
     uform_arena_t const arena = arena_of(*call);
     if (exported(arena))
@@ -1516,7 +1620,7 @@ void route(call_type_* call) noexcept {
     if (completion != uform_completion_deferred_k || !delegates(*executor)) {
         fu::standard_atomic_ref<util::u64_t>(holding.body_thread)
             .store(fu::current_thread_id(), std::memory_order_relaxed);
-        prepared_call_t const prepared = serve_(*call);
+        prepared_call_t const prepared = serve_or_clear<serve_>(*call);
         // A failing stream clears the outputs through this copy, as the caller's structure may die
         if (!std::holds_alternative<std::monostate>(prepared.lead))
             holding.delegated_arguments.template emplace<call_type_>(*call);
@@ -1622,8 +1726,8 @@ struct uform_arena_handle_t {
      *  through the standard reference, as a consumer closes one from any thread. */
     util::u64_t exports = 0;
 
-    /** Calls that took the arena and found no export open, each advancing it once before it
-     *  writes, through the standard reference; @c uform_arena_generation reads it. */
+    /** Rewinds of @ref chunks , each counted before its call writes, through the standard
+     *  reference; @c uform_arena_generation reads it. */
     util::u64_t generation = 0;
 };
 

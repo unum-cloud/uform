@@ -31,7 +31,7 @@ static prepared_call_t serve_text_encode(uform_text_encode_t& arguments) noexcep
 UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&serve_text_encode>(arguments); }
 ```
 
-- `route<serve>` refuses an arena with an open export, then claims the executor, enters the named handles' counts and holds the arena, advancing its generation once.
+- `route<serve>` clears the call's outputs through the `clear_outputs` overload of its arguments, refuses an arena with an open export, then claims the executor, enters the named handles' counts and holds the arena.
   Each body checks its own arguments, as the verbs check different fields and the engine below already refuses some values.
 - A blocking call, or any call on a caller-inclusive pool, runs its body on the submitting thread; a deferred one on a caller-exclusive pool is handed to the pool, whose first thread runs `serve_delegated` over the copy of the arguments in the executor's `holding_call`.
 - A body answers a `prepared_call_t`: a final outcome, or a lead stream that `hand_to_stream` arms once the body unwound, so the stream's callback finishes the call and clears the held copy's outputs on failure.
@@ -39,7 +39,7 @@ UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&ser
   It lowers the named handles' counts last, so a close waiting on one returns once the outcome is final.
 - A call without an executor runs alone: `run_alone` enters the named handles' counts, holds its arena, serves it, lets go of the arena, stores the status, then lets go of the counts.
 - Only the claim holder joins or parks the pool: the router joins the slice the last call's first thread may still be leaving after it holds the arena, and `uform_executor_drain`, `uform_executor_free` and the last arena's free of a closed executor take the claim through `take_idle_claim`, which joins it too.
-- `rewind_arena` refuses a null arena and inputs inside it, then rewinds it for the call's outputs; each verb refuses an arena in memory it cannot write, and one of another executor is the caller's undefined behavior.
+- `rewind_arena` refuses inputs inside the arena, then rewinds it for the call's outputs and advances its generation once; each verb first refuses a null arena and one in memory it cannot write, and one of another executor is the caller's undefined behavior.
 
 A verb runs the variant its model picked at load through that variant's table, and never asks which residency or vendor the model holds.
 The tables are where the dispatch unit and the class units meet:

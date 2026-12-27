@@ -13,21 +13,13 @@
 
 using namespace unum::uform;
 
-/** A verb creating a mesh or a trainer, whose output this build leaves null. */
-template <typename arguments_type_>
-concept a_mesh_creating_call = requires(arguments_type_& arguments) { *arguments.mesh = nullptr; };
-template <typename arguments_type_>
-concept a_trainer_creating_call = requires(arguments_type_& arguments) { *arguments.trainer = nullptr; };
+/** A verb over a trainer, which this build never creates. */
 template <typename arguments_type_>
 concept a_trainer_stepping_call = std::same_as<decltype(arguments_type_::trainer), uform_trainer_t>;
 
-/** Finish a training verb this build cannot run, leaving every handle it would create null. */
-template <typename arguments_type_>
+/** Finish a training verb this build cannot run. */
+template <a_routed_call arguments_type_>
 static prepared_call_t refuse(arguments_type_& arguments) noexcept {
-    if constexpr (a_mesh_creating_call<arguments_type_>)
-        if (arguments.mesh) *arguments.mesh = nullptr;
-    if constexpr (a_trainer_creating_call<arguments_type_>)
-        if (arguments.trainer) *arguments.trainer = nullptr;
     if constexpr (a_trainer_stepping_call<arguments_type_>)
         if (!arguments.trainer) return {{uform_status_uninitialized_k, "The trainer must not be null"}};
     return {{uform_status_unsupported_k, "This build trains on no GPU"}};
@@ -42,6 +34,7 @@ UFORM_EXPORT void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) {
 }
 
 UFORM_EXPORT void uform_mesh_describe(uform_mesh_describe_t* arguments) {
+    clear_outputs(*arguments);
     if (!arguments->mesh)
         return propagate_error(uform_status_uninitialized_k, arguments->outcome, "The mesh must not be null"), void();
     propagate_error(uform_status_unsupported_k, arguments->outcome, "This build trains on no GPU");

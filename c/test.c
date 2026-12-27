@@ -536,10 +536,7 @@ static void test_executors(void) {
                                                           .outcome = &outcome,
                                                           .vram = {.devices = device_twice, .devices_count = 1},
                                                           .streams = null_streams});
-    uform_status_t const null_refusal = !listed_count ? uform_status_device_k
-                                        : first_listed[0].gpu_class == uform_gpu_class_unknown_k
-                                            ? uform_status_unsupported_k
-                                            : uform_status_invalid_argument_k;
+    uform_status_t const null_refusal = !listed_count ? uform_status_device_k : uform_status_invalid_argument_k;
     expect_(outcome.status == null_refusal && gpu == NULL);
     uform_executor_for_vram(&(uform_executor_for_vram_t) {.executor = &gpu,
                                                           .outcome = &outcome,
@@ -1232,7 +1229,8 @@ static void drain(uform_executor_t executor) {
 }
 
 /** Every successful call naming an arena advances its generation once, on an executor or without,
- *  deferred or blocking; a call refused over an open export leaves it, and @c NULL answers 0. */
+ *  deferred or blocking; one refused over an open export leaves it and nulls its own outputs, and
+ *  @c NULL answers 0. */
 static void test_arena_generation(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
@@ -1254,6 +1252,7 @@ static void test_arena_generation(uform_scalar_t quantization) {
     expect_(uform_arena_export_open(outputs.arena) == uform_status_success_k);
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
     expect_(outputs.outcome.status == uform_status_contended_k && uform_arena_generation(outputs.arena) == 3);
+    expect_(outputs.embeddings.data == NULL && outputs.states.offsets == NULL);
     uform_arena_export_close(outputs.arena);
 
     uform_arena_free(outputs.arena);
@@ -1375,8 +1374,11 @@ static void test_held_calls(uform_scalar_t quantization) {
     expect_(uform_outcome_status(&deferred.outcome) == uform_status_deferred_k);
 
     text_outputs_t contender = {.arena = blocking.arena};
+    uint64_t const generation = uform_arena_generation(contender.arena);
+    contender.embeddings.data = &gate; // anything but NULL
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &contender, silent);
-    expect_(contender.outcome.status == uform_status_contended_k);
+    expect_(contender.outcome.status == uform_status_contended_k && contender.embeddings.data == NULL);
+    expect_(uform_arena_generation(contender.arena) == generation);
     encode_texts(model, executor, uform_completion_deferred_k, &texts, &contender, silent);
     expect_(contender.outcome.status == uform_status_contended_k);
     text_outputs_t same_arena = {.arena = deferred.arena};
@@ -1727,7 +1729,8 @@ static void test_refusals(uform_scalar_t quantization) {
     expect_(embeddings.data == NULL && states.offsets == NULL);
 
     // An enum field outside its enumeration is refused before any work, its outputs left null; a
-    // declared scalar no output lands as is unsupported; and a drain checks its mood first
+    // declared scalar no output lands as is unsupported, and the arena keeps what it holds; and a
+    // drain checks its mood first
     encode.arena = arena, encode.completion = (uform_completion_t)-1;
     embeddings.data = &outcome;
     uform_text_encode(&encode);
@@ -1736,8 +1739,10 @@ static void test_refusals(uform_scalar_t quantization) {
     uform_text_encode(&encode);
     expect_(outcome.status == uform_status_invalid_argument_k);
     encode.outputs_scalar = uform_scalar_i8_k;
+    embeddings.data = &outcome;
     uform_text_encode(&encode);
-    expect_(outcome.status == uform_status_unsupported_k);
+    expect_(outcome.status == uform_status_unsupported_k && embeddings.data == NULL);
+    expect_(uform_arena_generation(arena) == 0);
     encode.outputs_scalar = uform_scalar_f32_k;
     uform_executor_drain(&(uform_executor_drain_t) {.executor = NULL, .outcome = &outcome, .mood = (uform_mood_t)-1});
     expect_(outcome.status == uform_status_invalid_argument_k);
@@ -1758,7 +1763,7 @@ static void test_refusals(uform_scalar_t quantization) {
                                                     .outcome = &outcome,
                                                     .completion = (uform_completion_t)-1,
                                                     .description = &description});
-    expect_(outcome.status == uform_status_invalid_argument_k);
+    expect_(outcome.status == uform_status_invalid_argument_k && description.dimensions == 0);
 
     encode.arena = arena, encode.embeddings = NULL, encode.states = NULL;
     uform_text_encode(&encode);
@@ -1842,8 +1847,9 @@ static void test_refusals(uform_scalar_t quantization) {
     expect_(outcome.status == uform_status_uninitialized_k);
     uform_trainer_save(&(uform_trainer_save_t) {.trainer = NULL, .executor = executor, .outcome = &outcome});
     expect_(outcome.status == uform_status_uninitialized_k);
-    uform_mesh_describe(&(uform_mesh_describe_t) {.mesh = NULL, .outcome = &outcome, .description = NULL});
-    expect_(outcome.status == uform_status_uninitialized_k);
+    uform_mesh_description_t mesh_description = {.gpus_per_host_domain = 7};
+    uform_mesh_describe(&(uform_mesh_describe_t) {.mesh = NULL, .outcome = &outcome, .description = &mesh_description});
+    expect_(outcome.status == uform_status_uninitialized_k && mesh_description.gpus_per_host_domain == 0);
     uform_model_describe(&(uform_model_describe_t) {.model = NULL, .executor = executor, .outcome = &outcome});
     expect_(outcome.status == uform_status_uninitialized_k);
 

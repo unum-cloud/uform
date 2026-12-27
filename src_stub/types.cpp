@@ -45,8 +45,6 @@ bool uf::hold_arena(uform_arena_t arena, uform_outcome_t const* call) {
     if (!arena) return true;
     std::lock_guard<std::mutex> lock(calls.guard);
     if (arena->exports || (arena->holder && arena->holder != call)) return false;
-    if (arena->holder != call)
-        serial_atomic_ref<std::uint64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
     arena->holder = call;
     return true;
 }

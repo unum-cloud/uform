@@ -541,7 +541,7 @@ comptime StatusRelease = def(Address) thin abi("C") -> c_int
 """`uform_arena_export_open`: `contended`, with nothing opened, while a call holds the arena."""
 
 comptime ArenaGeneration = def(Address) thin abi("C") -> UInt64
-"""`uform_arena_generation`: the calls the engine took on an arena, advanced once by each that names it."""
+"""`uform_arena_generation`: the calls that landed outputs in an arena, advanced once by each as it rewinds it."""
 
 comptime ArenaResidency = def(Address) thin abi("C") -> c_int
 """`uform_arena_residency`: the residency an arena was made with."""
@@ -1383,9 +1383,9 @@ struct Arena[origin: ImmOrigin]:
 
 
 def _served[origin: ImmOrigin](arena: Pointer[Arena[ImmUntrackedOrigin], origin]) -> Int:
-    """The engine's generation of the arena, which every call that took it advanced once, so a result
-    stamped with it reads current until a later call takes the arena."""
-    return Int(arena[]._library.symbols().arena_generation(arena[]._address))
+    """The generation a call about to be submitted brings the arena to, so a result stamped with it reads
+    current until a later call rewinds the arena."""
+    return Int(arena[]._library.symbols().arena_generation(arena[]._address)) + 1
 
 
 def _open_read[
@@ -1470,8 +1470,8 @@ trait Call(Deinitable, Movable):
         ...
 
     def served(self) -> Int:
-        """Answers the generation the engine's arena stands at, which stamps the call's result; arena-free
-        calls keep none."""
+        """Answers the generation the call brings its arena to, read before it is submitted, which stamps the
+        call's result; arena-free calls keep none."""
         return 0
 
     def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
@@ -1499,6 +1499,7 @@ def _block[
     var slots = stack_allocation[1, CallSlots[C.Outputs]]()
     slots[unsafe_offset=0] = CallSlots[C.Outputs]()
     var mutable_slots = slots.unsafe_origin_cast[MutAnyOrigin]()
+    var generation = call.served()
     if case .some(status) = call.refusal(executor, vram_executor):
         _refuse(Pointer(to=mutable_slots[unsafe_offset=0].outcome).unsafe_origin_cast[MutUntrackedOrigin](), status)
     else:
@@ -1511,7 +1512,6 @@ def _block[
             Pointer(to=mutable_slots[unsafe_offset=0].outputs).unsafe_origin_cast[MutUntrackedOrigin](),
         )
     ref written = mutable_slots[unsafe_offset=0]
-    var generation = call.served()
     var result = call^.conclude(written.outputs, generation)
     library._check(written.outcome, C.symbol)
     return result^
@@ -1552,7 +1552,7 @@ struct Deferred[C: Call, origin: ImmOrigin]:
     var state: _DeferredState[Self.C]
     """The submitted call until its first wait, then the cached result or error."""
     var generation: Int
-    """The stamp `served` answered at submission, so a result waited on late still reads as stale."""
+    """The stamp `served` answered before submission, so a result waited on late still reads as stale."""
 
     def __init__(
         out self, library: Library, var call: Self.C, handle: Address, executor: Address, vram_executor: Address
@@ -1569,6 +1569,8 @@ struct Deferred[C: Call, origin: ImmOrigin]:
         if case .some(status) = pending.value().refusal(executor, vram_executor):
             _refuse(Pointer(to=slots[].outcome).unsafe_origin_cast[MutUntrackedOrigin](), status)
             return
+        # Read before the submission, after which the engine's own thread may rewind the arena
+        self.generation = pending.value().served()
         pending.value().submit(
             self.library,
             handle,
@@ -1577,7 +1579,6 @@ struct Deferred[C: Call, origin: ImmOrigin]:
             Pointer(to=slots[].outcome).unsafe_origin_cast[MutUntrackedOrigin](),
             Pointer(to=slots[].outputs).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        self.generation = pending.value().served()
 
     def __deinit__(deinit self):
         """Waits until the call is final, then frees the inputs it kept alive for the call. Calls `uform_outcome_wait`.

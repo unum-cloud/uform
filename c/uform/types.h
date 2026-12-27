@@ -1068,7 +1068,9 @@ UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments);
  *    another executor than the arena's is undefined behavior.
  *  - A blocking call uses the caller's arena until it returns, and a deferred one until it is
  *    final.
- *  - A call that fails or is cancelled leaves its outputs @c NULL.
+ *  - An output structure belongs to its call until that call is final, as another call naming it
+ *    clears it even when refused.
+ *  - A call that fails, is cancelled, or has nothing to report leaves its outputs @c NULL.
  *
  *  @note An arena of a VRAM executor grows and frees through its first device, page-locked pages
  *      included, so it serves no other GPU executor.
@@ -1166,9 +1168,9 @@ UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena);
  *  a @c NULL arena or one with no open export is left as it is. */
 UFORM_EXPORT void uform_arena_export_close(uform_arena_t arena);
 
-/** The arena's generation: every successful call naming the arena advances it exactly once, when
- *  it takes the arena and finds no export open, before it writes. An output made under @c g is
- *  current while this answers @c g. @c NULL answers 0. */
+/** The arena's generation: every call landing outputs in the arena advances it exactly once, as it
+ *  rewinds the arena and before it writes, and a call refused before that leaves it. An output made
+ *  under @c g is current while this answers @c g. @c NULL answers 0. */
 UFORM_EXPORT uint64_t uform_arena_generation(uform_arena_t arena);
 
 /** The residency @p arena was made with, also while a call holds it and once it is closed, or

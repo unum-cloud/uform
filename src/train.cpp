@@ -372,14 +372,12 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
     return {{{view.ids, edges}, {view.offsets, count + 1}}, {view.weights, view.weights ? edges : 0}};
 }
 
-/** Land the pooled vertex of every item of the last step in @p memory as @p scalar rows, zero for
- *  items that had no tokens. False once @p outcome records why not. */
+/** Land the pooled vertex of every item of the last step in @p memory as rows of a @p scalar that
+ *  @ref output_bytes sizes, zero for items without tokens. False once @p outcome records why. */
 [[nodiscard]] static bool land_embeddings(trainer_contents_t& held, std::size_t count, uform_scalar_t scalar,
                                           uform_arena_handle_t& memory, uform_rows_view_t& rows,
                                           uform_outcome_t* outcome) noexcept {
-    std::size_t const bytes_per_value = scalar == uform_scalar_f32_k ? 4 : 2;
-    if (scalar != uform_scalar_f32_k && scalar != uform_scalar_f16_k && scalar != uform_scalar_bf16_k)
-        return propagate_error(uform_status_unsupported_layout_k, outcome, "Embeddings land as f32, f16 or bf16");
+    std::size_t const bytes_per_value = output_bytes(scalar);
     auto [vertices, status] = held.items.pooled(held.run);
     if (!status) return propagate_error(status.status_, outcome, "The pooled vertices could not be read");
     std::size_t const hidden = vertices.extent(1), bytes = count * hidden * bytes_per_value;
@@ -419,7 +417,6 @@ static void mesh_bootstrap_(uform_mesh_bootstrap_t* arguments, prepared_call_t& 
     uform_outcome_t* const outcome = &prepared.outcome;
     if (!arguments->mesh)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The mesh output must not be null"), void();
-    *arguments->mesh = nullptr;
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
     if (!drives_vram(arguments->executor))
@@ -437,7 +434,9 @@ static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, prepared_ca
     uform_outcome_t* const outcome = &prepared.outcome;
     if (!arguments->trainer)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The trainer output must not be null"), void();
-    *arguments->trainer = nullptr;
+    // The router nulls no closed mesh, as a null one asks for a mesh of the trainer's own
+    if (arguments->mesh && closed(arguments->mesh->lifetime))
+        return propagate_error(uform_status_uninitialized_k, outcome, "The mesh was closed"), void();
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
     uform_executor_t const executor = arguments->executor;
@@ -497,9 +496,6 @@ static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, prepared_ca
 /** The body of @c uform_trainer_step , which its entry runs inside the caller's context. */
 static void trainer_step_(uform_trainer_step_t* arguments, prepared_call_t& prepared) noexcept {
     uform_outcome_t* const outcome = &prepared.outcome;
-    uform_arena_t const requested = arguments->embeddings ? arguments->arena : nullptr;
-    if (arguments->embeddings) *arguments->embeddings = {};
-    if (arguments->stats) *arguments->stats = {};
     if (!arguments->trainer)
         return propagate_error(uform_status_uninitialized_k, outcome, "The trainer is null or closed"), void();
     if (util::past_last_enumerator(arguments->completion, uform_completion_deferred_k))
@@ -568,19 +564,22 @@ static void trainer_step_(uform_trainer_step_t* arguments, prepared_call_t& prep
         return propagate_error(uform_status_unsupported_k, outcome, "Only a contrastive objective pools items"), void();
     if (arguments->embeddings && !listed_in(scalars_k, arguments->outputs_scalar))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The outputs scalar names no value"), void();
+    if (arguments->embeddings && !output_bytes(arguments->outputs_scalar))
+        return propagate_error(uform_status_unsupported_k, outcome, "Outputs land as f32, f16 or bf16 only"), void();
+    if (arguments->embeddings && !arguments->arena)
+        return propagate_error(uform_status_uninitialized_k, outcome, "The arena must not be null"), void();
     uform_relations_view_t const& relations = arguments->relations;
-    if (arguments->embeddings && arguments->arena && !drives_vram(arguments->arena->executor))
+    if (arguments->embeddings && !drives_vram(arguments->arena->executor))
         return propagate_error(uform_status_device_k, outcome, "The GPU cannot write the arena's memory"), void();
     if (arguments->embeddings)
         if (uform_outcome_t const refused = rewind_arena(
-                requested,
+                *arguments->arena,
                 {contents.data, contents.offsets, arguments->modalities, arguments->bags, arguments->temperature_groups,
                  choices.data, choices.offsets, targets.data, targets.offsets, relations.attract.offsets,
                  relations.attract.ids, relations.attract.weights, relations.repel.offsets, relations.repel.ids,
                  relations.repel.weights, relations.ignore.offsets, relations.ignore.ids, relations.ignore.weights});
             refused.status != uform_status_success_k)
             return propagate_error(refused.status, outcome, refused.message), void();
-    uform_arena_t const arena = requested;
 
     ut::items_source_t& source = held->items;
     source.items = {{held->modalities.data(), count},
@@ -626,7 +625,9 @@ static void trainer_step_(uform_trainer_step_t* arguments, prepared_call_t& prep
                              telemetry.dropped};
     }
     if (arguments->embeddings) {
-        if (!land_embeddings(*held, count, arguments->outputs_scalar, *arena, *arguments->embeddings, outcome)) return;
+        if (!land_embeddings(*held, count, arguments->outputs_scalar, *arguments->arena, *arguments->embeddings,
+                             outcome))
+            return;
     }
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
@@ -676,6 +677,7 @@ UFORM_EXPORT void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) {
 }
 
 UFORM_EXPORT void uform_mesh_describe(uform_mesh_describe_t* arguments) {
+    clear_outputs(*arguments);
     uform_outcome_t* const outcome = arguments->outcome;
     if (!arguments->mesh)
         return propagate_error(uform_status_uninitialized_k, outcome, "The mesh must not be null"), void();

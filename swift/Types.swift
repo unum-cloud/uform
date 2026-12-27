@@ -513,7 +513,7 @@ final class Landing {
     }
 
     /// Answers the stamp the views of `arena`, which the caller owns, hold: the engine's generation
-    /// once the call takes the arena, so every later call that takes it makes them stop reading.
+    /// once the call rewinds the arena, so every later rewind makes them stop reading.
     func write(_ arena: Arena) -> ArenaWrite {
         ArenaWrite(arena: arena, generation: uform_arena_generation(arena.raw) &+ 1)
     }

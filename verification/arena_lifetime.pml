@@ -6,18 +6,19 @@
  *      outputs under an export, an exporter, and the frees of the arena and of its executor.
  *
  *  A call takes the arena's claim, a holder word it exchanges to held, re-reads the export count,
- *  takes the executor's claim, advances the arena's generation once, and writes outputs tagged with
- *  that generation. An export raises the count, then reads the holder. The binding stamps a result
- *  with the generation it read before submitting plus one, and copies it under an export only while
- *  the generation reads that stamp. The frees follow the order the caller keeps: the owner frees
- *  the arena once the binding dropped its result and every export closed, then its executor. The
- *  executor may close before the arena's free: its pool and devices are released once, by the close
- *  when no arena is left or by the last arena's free after it, each under the executor's claim, and
- *  the shell is deleted apart from that release.
+ *  takes the executor's claim, and its body, unless it refuses, rewinds the arena, which advances
+ *  the generation once, and writes outputs tagged with that generation. An export raises the count,
+ *  then reads the holder. The binding stamps a result with the generation it read before submitting
+ *  plus one, and copies it under an export only while the generation reads that stamp. The frees
+ *  follow the order the caller keeps: the owner frees the arena once the binding dropped its result
+ *  and every export closed, then its executor. The executor may close before the arena's free: its
+ *  pool and devices are released once, by the close when no arena is left or by the last arena's
+ *  free after it, each under the executor's claim, and the shell is deleted apart from it.
  *
  *  - No call writes while an export holds, and no export holds while a call may write.
  *  - A copy whose check passed reads outputs of its stamp: never falsely current.
- *  - A call refused at its take or at its claims never advances; a served one advances once.
+ *  - A call refused at its take, at its claims, by the pool or by its body never advances; one that
+ *    lands outputs advances once.
  *  - Freed in that order, the arena frees nothing a call writes, and nothing touches the executor
  *    after its free.
  *  - No call drives the executor's pool and devices after their release.
@@ -30,6 +31,8 @@
  *      and rewinds it before the copy, which reads the next call's outputs as current
  *  @verify fail sc bump_site=at_take: advanced at the take, a call the export count refuses has
  *      advanced the generation anyway
+ *  @verify fail sc bump_site=after_claims: advanced before the body ran, a call its body refuses
+ *      has made the previous outputs read as stale
  *  @verify fail sc bump_on_retake=true: the call's body re-holding its own arena advances it twice
  *  @verify fail sc release_claim=false: the last arena's free releases a closed executor while a
  *      call on another arena still holds its claim and drives its pool
@@ -64,16 +67,15 @@
 #define owner_call 0
 #define binding_call 1
 
-/** How a call ended: refused at its take or at one of its claims, refused by the pool after it took
- *  everything, or served. */
+/** How a call was submitted: refused at its take or at one of its claims, or admitted. */
 #define refused 0
-#define pool_refused 1
-#define served 2
+#define admitted 1
 
-/** The values of @c bump_site: a call advances the generation once it took both claims and read no
- *  export, or right at its take. */
-#define after_claims 0
-#define at_take 1
+/** The values of @c bump_site: a call advances the generation as its body rewinds the arena, once
+ *  it took both claims, or right at its take. */
+#define at_rewind 0
+#define after_claims 1
+#define at_take 2
 
 /** The knobs: the engines' choices, each overridden by a <tt>@verify</tt> line. */
 #ifndef handshake_fence
@@ -83,10 +85,10 @@
 #define copy_bracket true
 #endif
 #ifndef bump_site
-#define bump_site after_claims
+#define bump_site at_rewind
 #endif
-#if bump_site != after_claims && bump_site != at_take
-#error "bump_site is after_claims or at_take"
+#if bump_site != at_rewind && bump_site != after_claims && bump_site != at_take
+#error "bump_site is at_rewind, after_claims or at_take"
 #endif
 #ifndef bump_on_retake
 #define bump_on_retake false
@@ -167,7 +169,7 @@ inline export_close(t, seen) {
 }
 
 /** Submits @p call: the arena's holder taken, the export count read, the executor's claim taken,
- *  the generation advanced and the call counted, or a refusal that let go of what it took. */
+ *  and the call counted, or a refusal that let go of what it took. */
 inline submit(t, call, outcome, seen, taken) {
     read_modify_write(t, holder, order_acq_rel, seen, 1);
     taken = (seen == 0);
@@ -199,7 +201,7 @@ inline submit(t, call, outcome, seen, taken) {
                 :: else
                 fi;
                 read_modify_write(t, named_calls, order_relaxed, seen, seen + 1);
-                outcome = served
+                outcome = admitted
             fi
         fi
     fi
@@ -242,8 +244,8 @@ inline release_executor(t, seen, taken) {
     fi
 }
 
-/** A submitted call's body: re-holds its own arena, which advances nothing, writes its outputs, and
- *  ends. */
+/** A submitted call's body: re-holds its own arena, which advances nothing, then either refuses the
+ *  call, leaving the generation, or rewinds the arena, advancing it, and writes its outputs. */
 inline body(t, call, seen, taken) {
     read_modify_write(t, holder, order_acq_rel, seen, 1);
     taken = (seen == 0);
@@ -252,12 +254,19 @@ inline body(t, call, seen, taken) {
     :: bump_on_retake -> advance(t, call, seen)
     :: else
     fi;
-    atomic {
-        store(t, outputs, order_relaxed, tag[call]);
-        assert(exporting == 0 && !arena_freed && !executor_released)
-    };
-    end_call(t, call, seen);
-    assert(advances[call] == 1)
+    if
+    :: end_call(t, call, seen); assert(advances[call] == 0)
+    :: if
+       :: bump_site == at_rewind -> advance(t, call, seen)
+       :: else
+       fi;
+       atomic {
+           store(t, outputs, order_relaxed, tag[call]);
+           assert(exporting == 0 && !arena_freed && !executor_released)
+       };
+       end_call(t, call, seen);
+       assert(advances[call] == 1)
+    fi
 }
 
 /** The arena's free, which cannot fail: the calls naming it waited out, its memory given back
@@ -295,7 +304,7 @@ proctype pool(byte t) {
 }
 
 /** Reads the generation, submits its call and runs it, stamps its result, and copies it under an
- *  export while the generation reads the stamp. */
+ *  export while the generation reads the stamp; a call its body refused has no result to copy. */
 proctype binding(byte t) {
     int seen, before, stamped, copied;
     bool taken, opened;
@@ -303,11 +312,12 @@ proctype binding(byte t) {
     load(t, generation, order_relaxed, before);
     submit(t, binding_call, outcome, seen, taken);
     if
-    :: outcome == served ->
+    :: outcome == admitted ->
         body(t, binding_call, seen, taken);
         stamped = before + 1;
         if
-        :: copy_bracket ->
+        :: advances[binding_call] == 0
+        :: advances[binding_call] != 0 && copy_bracket ->
             raise_exports(t, seen);
             read_holder(t, opened, seen);
             if
@@ -320,7 +330,7 @@ proctype binding(byte t) {
                 export_close(t, seen)
             :: else
             fi
-        :: else ->
+        :: advances[binding_call] != 0 && !copy_bracket ->
             load(t, generation, order_relaxed, seen);
             if
             :: seen == stamped -> load(t, outputs, order_relaxed, copied); assert(copied == stamped)
@@ -369,10 +379,10 @@ proctype owner(byte t) {
     byte outcome;
     submit(t, owner_call, outcome, seen, taken);
     if
-    :: outcome == served ->
+    :: outcome == admitted ->
         if
         :: atomic { merge_view(t, pool_thread); dispatched = 1 }
-        :: end_call(t, owner_call, seen); assert(advances[owner_call] == 1); dispatched = 2
+        :: end_call(t, owner_call, seen); assert(advances[owner_call] == 0); dispatched = 2
         fi
     :: else -> dispatched = 2
     fi;

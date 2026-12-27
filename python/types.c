@@ -741,7 +741,7 @@ static void call_release(uform_py_verb_t const* verb, void* call) {
 }
 
 PyObject* uform_py_call_run(uform_py_receiver_t const* receiver, uform_py_verb_t const* verb, void* call) {
-    // The call's take makes the next generation; a racing take can only make the result read stale
+    // The call's rewind makes the next generation; a racing one can only make the result read stale
     uform_py_call_t* const header = (uform_py_call_t*)call;
     if (header->arena) header->generation = uform_arena_generation(((Arena*)header->arena)->handle) + 1;
     Py_BEGIN_ALLOW_THREADS;
@@ -1935,7 +1935,7 @@ typedef struct RowsTape {
 static int uform_py_view_export_open(ArenaBuffer const* buffer) {
     uform_arena_t const arena = ((Arena*)buffer->arena)->handle;
     uform_status_t const opened = uform_arena_export_open(arena);
-    // A call holding the arena has already moved it past every earlier result
+    // A call holding the arena may rewind it at any moment
     if (opened == uform_status_contended_k) return result_stale();
     if (opened != uform_status_success_k) return uform_py_raise(opened, "the arena could not count another export");
     if (buffer->generation == uform_arena_generation(arena)) return 0;

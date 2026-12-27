@@ -71,7 +71,6 @@ void uform_model_load_ram(uform_model_load_ram_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
     if (reject_if(!arguments->model, uform_status_invalid_argument_k, "The model output must not be null", outcome))
         return;
-    *arguments->model = nullptr;
     if (reject_completion(arguments->completion, outcome)) return;
     if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
         return;
@@ -91,7 +90,6 @@ void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
     if (reject_if(!arguments->model, uform_status_invalid_argument_k, "The model output must not be null", outcome))
         return;
-    *arguments->model = nullptr;
     if (reject_completion(arguments->completion, outcome)) return;
     if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
         return;
@@ -104,14 +102,12 @@ void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
 void uform_model_load_vram(uform_model_load_vram_t* arguments) {
     if (through_executor<uform_model_load_vram>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
-    if (arguments->model) *arguments->model = nullptr;
     propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
 }
 
 void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* arguments) {
     if (through_executor<uform_model_load_vram_buffer>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
-    if (arguments->model) *arguments->model = nullptr;
     propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
 }
 

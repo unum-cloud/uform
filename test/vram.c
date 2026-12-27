@@ -34,7 +34,8 @@
 #include "uform/uform.h"
 
 #if UFORM_OS_LINUX_
-#include <sched.h> // `sched_getaffinity`, `CPU_COUNT`
+#include <pthread.h> // `pthread_create`
+#include <sched.h>   // `sched_getaffinity`, `CPU_COUNT`
 #endif
 #if UFORM_OS_WINDOWS_
 #include <io.h> // `_write`
@@ -491,6 +492,42 @@ static void test_executor_leaves_its_creator_cores(void) {
     uform_executor_free(executor);
 }
 
+#if UFORM_OS_LINUX_
+
+/** A mesh freed while a call names it, and what a trainer over it answered last. */
+typedef struct {
+    uform_mesh_t mesh;
+    pthread_t closer;
+    bool started;
+    size_t completed, total;
+    uform_status_t refusal;
+} mesh_closing_t;
+
+static void* free_mesh(void* mesh) {
+    uform_mesh_free((uform_mesh_t)mesh);
+    return NULL;
+}
+
+/** Frees the mesh of the resume reporting here from another thread, which waits for the resume,
+ *  and asks for trainers over it until the close is seen or ten seconds pass. */
+static uform_continuation_t close_mesh_midway(size_t completed, size_t total, void* state) {
+    mesh_closing_t* const closing = (mesh_closing_t*)state;
+    closing->completed = completed, closing->total = total;
+    if (closing->started) return uform_cancel_k;
+    closing->started = pthread_create(&closing->closer, NULL, free_mesh, closing->mesh) == 0;
+    uform_trainer_t trainer = NULL;
+    uform_outcome_t outcome = {0};
+    time_t const deadline = time(NULL) + 10;
+    // Without an executor an open mesh answers "device" before any GPU work
+    do
+        uform_trainer_init_vram(
+            &(uform_trainer_init_vram_t) {.trainer = &trainer, .outcome = &outcome, .mesh = closing->mesh});
+    while (closing->started && outcome.status == uform_status_device_k && time(NULL) < deadline);
+    closing->refusal = outcome.status;
+    return uform_cancel_k;
+}
+#endif
+
 /** A mesh spans every visible GPU, so it gets an executor of its own over all of them; a build
  *  without the trainer has no mesh and refuses one as unsupported. */
 static char const* test_mesh_dispatches_as_a_known_class(void) {
@@ -591,11 +628,27 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
             uform_trainer_step(&step);
             expect_(outcome.status == uform_status_uninitialized_k);
             uform_arena_free(step.arena);
+            char const saved[] = "uform_test_vram_mesh.safetensors";
+            init.resume = (uform_bytes_view_t) {(uint8_t const*)saved, sizeof(saved) - 1};
+            uform_trainer_save(
+                &(uform_trainer_save_t) {.trainer = trainer, .executor = box, .outcome = &made, .path = init.resume});
+            expect_success_at(&made, __FILE__, __LINE__);
             uform_trainer_close(trainer);
             uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer, .executor = box, .outcome = &outcome});
             expect_(outcome.status == uform_status_uninitialized_k);
             uform_trainer_close(trainer);
             uform_trainer_free(trainer);
+#if UFORM_OS_LINUX_
+            // A closed mesh is refused by name rather than replaced by a mesh of the trainer's own
+            mesh_closing_t closing = {.mesh = mesh};
+            init.progress = (uform_progress_t) {close_mesh_midway, &closing, 1};
+            uform_trainer_init_vram(&init);
+            expect_(outcome.status == uform_status_cancelled_k && trainer == NULL);
+            expect_(closing.started && closing.completed == closing.total);
+            expect_(closing.refusal == uform_status_uninitialized_k);
+            if (closing.started) pthread_join(closing.closer, NULL), mesh = NULL;
+#endif
+            remove(saved);
         }
         uform_mesh_free(mesh);
     }
@@ -665,6 +718,22 @@ static char const* test_deferred_step_returns_before_its_gpu(void) {
     expect_(refused.status == uform_status_contended_k);
     expect_(cuStreamQuery((CUstream)stream) == CUDA_ERROR_NOT_READY);
     expect_(uform_outcome_wait(&outcome) == uform_status_success_k);
+
+    // Embeddings in a scalar none land as are refused before the weights move, so the count holds
+    uform_arena_t arena = NULL;
+    uform_arena_init(&(uform_arena_init_t) {.arena = &arena,
+                                            .executor = executor,
+                                            .residency = uform_residency_vram_k,
+                                            .outcome = &refused});
+    expect_success_at(&refused, __FILE__, __LINE__);
+    uform_rows_view_t embeddings = {.data = &refused};
+    uform_trainer_step_t unlandable = step;
+    unlandable.outcome = &refused, unlandable.completion = uform_completion_blocking_k;
+    unlandable.arena = arena, unlandable.embeddings = &embeddings, unlandable.outputs_scalar = uform_scalar_i8_k;
+    uform_trainer_step(&unlandable);
+    expect_(refused.status == uform_status_unsupported_k && embeddings.data == NULL);
+    expect_(uform_arena_generation(arena) == 0);
+    uform_arena_free(arena);
 
     step.stats = &stats;
     uform_trainer_step(&step);

@@ -572,6 +572,25 @@ static case_result_t test_arena_refuses_past_reserve() {
     return {};
 }
 
+/** A step that reported its stats before its embeddings failed to land. */
+static prepared_call_t fail_after_stats(uform_trainer_step_t& step) noexcept {
+    step.stats->step = 7;
+    return {{uform_status_out_of_memory_k, "Failed to allocate the embeddings"}};
+}
+
+/** The router clears what a body wrote before it failed, so no output of a failed call reads as
+ *  landed. */
+static case_result_t test_failed_step_leaves_no_stats() {
+    uform_outcome_t outcome {};
+    uform_trainer_step_stats_t stats {};
+    uform_trainer_step_t step {};
+    step.outcome = &outcome, step.stats = &stats;
+    route<&fail_after_stats>(&step);
+    expect_true(outcome.status == uform_status_out_of_memory_k, "the body's failure reaches the caller");
+    expect_true(stats.step == 0, "the stats of a failed step read zero");
+    return {};
+}
+
 /** Compares the serial floor's BFloat16 @p reference with the Rust crate's dumps at @p states_path
  *  and @p embeddings_path , which skips without them. */
 static case_result_t test_rust_parity(char const* states_path, char const* embeddings_path, encoded_t const& reference,
@@ -1127,6 +1146,7 @@ int main(int argc, char** argv) {
     run_test_case("test_large_file_offsets", test_large_file_offsets, std::string {path} + ".sparse");
     run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
+    run_test_case("test_failed_step_leaves_no_stats", test_failed_step_leaves_no_stats);
     run_test_case("test_checkup", test_checkup, path, setting_text(argc, argv, "UFORM_TEST_CPU_CLASS", "--cpu-class"));
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
     run_test_case("test_fused_products(uform_scalar_bf16_k)", test_fused_products<bf16_serial_products_kit_t>);

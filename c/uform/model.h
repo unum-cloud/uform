@@ -250,11 +250,18 @@ typedef struct uform_model_describe_t {
     /** Whether the call blocks or returns once queued; zero blocks. */
     uform_completion_t completion;
 
-    /** Output, filled whole. */
+    /** Output, filled whole; zeroed on failure. */
     uform_model_description_t* description;
 } uform_model_describe_t;
 
-/** Reports a model's geometry and placement in one call. */
+/**
+ *  @brief Reports a model's geometry and placement in one call.
+ *
+ *  @par Statuses:
+ *  - @c uform_status_uninitialized_k A @c NULL or closed model.
+ *  - @c uform_status_invalid_argument_k A completion that names no value, or a @c NULL description.
+ *  - @c uform_status_contended_k Another call holds the executor.
+ */
 UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments);
 
 /**

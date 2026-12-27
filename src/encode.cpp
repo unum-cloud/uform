@@ -27,22 +27,6 @@
 
 using namespace unum::uform;
 
-/** The arguments of the encode verbs, the only calls a stream finishes that name outputs. */
-template <typename arguments_type_>
-concept an_encode_call =
-    std::same_as<arguments_type_, uform_text_encode_t> || std::same_as<arguments_type_, uform_text_choose_t> ||
-    std::same_as<arguments_type_, uform_image_encode_t> || std::same_as<arguments_type_, uform_image_encode_pixels_t> ||
-    std::same_as<arguments_type_, uform_video_encode_t> || std::same_as<arguments_type_, uform_audio_encode_t> ||
-    std::same_as<arguments_type_, uform_audio_encode_samples_t>;
-
-void uf::clear_held_outputs(holding_call_t& call) noexcept {
-    std::visit(
-        []<typename arguments_type_>(arguments_type_& arguments) noexcept {
-            if constexpr (an_encode_call<arguments_type_>) clear_outputs(arguments);
-        },
-        call.delegated_arguments);
-}
-
 #pragma region Packers
 
 /** UTF-8 bytes, each a token, cut at the context. */

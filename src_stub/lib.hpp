@@ -20,6 +20,7 @@
 
 #include <array>            // `std::array` - a token's position as bytes
 #include <bit>              // `std::bit_cast`
+#include <concepts>         // `std::same_as`
 #include <initializer_list> // `std::initializer_list`
 #include <memory>           // `std::unique_ptr`
 #include <new>              // `std::nothrow`
@@ -59,8 +60,8 @@ struct uform_arena_handle_t {
      *  and written under the running calls' lock. */
     std::uint32_t exports = 0;
 
-    /** Calls that took the arena and found no export open, each advancing it once before writing;
-     *  written under the running calls' lock, read through @c serial_atomic_ref . */
+    /** Calls that rewound the arena, each advancing it once before writing, through
+     *  @c serial_atomic_ref . */
     std::uint64_t generation = 0;
 
     /** Closed by @c uform_arena_close , after which calls naming the arena refuse. */
@@ -261,15 +262,98 @@ bool missing(handle_type_* handle) {
     return !handle || handle->lifetime.template closed<serial_atomic_ref>();
 }
 
+/** Nulls or zeroes every output @p call names, so a call refused or failing leaves none. */
+inline void clear_outputs(uform_text_encode_t& call) {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_image_encode_t& call) {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_image_encode_pixels_t& call) {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_video_encode_t& call) {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_audio_encode_t& call) {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_audio_encode_samples_t& call) {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.states) *call.states = {};
+    if (call.token_vectors) *call.token_vectors = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_text_choose_t& call) {
+    if (call.probabilities) *call.probabilities = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_model_load_ram_t& call) {
+    if (call.model) *call.model = {};
+}
+inline void clear_outputs(uform_model_load_ram_buffer_t& call) {
+    if (call.model) *call.model = {};
+}
+inline void clear_outputs(uform_model_load_vram_t& call) {
+    if (call.model) *call.model = {};
+}
+inline void clear_outputs(uform_model_load_vram_buffer_t& call) {
+    if (call.model) *call.model = {};
+}
+inline void clear_outputs(uform_model_describe_t& call) {
+    if (call.description) *call.description = {};
+}
+inline void clear_outputs(uform_trainer_init_vram_t& call) {
+    if (call.trainer) *call.trainer = {};
+}
+inline void clear_outputs(uform_trainer_step_t& call) {
+    if (call.embeddings) *call.embeddings = {};
+    if (call.stats) *call.stats = {};
+}
+inline void clear_outputs(uform_mesh_bootstrap_t& call) {
+    if (call.mesh) *call.mesh = {};
+}
+inline void clear_outputs(uform_mesh_describe_t& call) {
+    if (call.description) *call.description = {};
+}
+
+/** A call with outputs, cleared before anything can refuse the call. */
+template <typename call_type_>
+concept a_call_clearing_outputs = requires(call_type_& call) { clear_outputs(call); };
+
+/** The arguments of a verb that takes an executor. */
+template <typename call_type_>
+concept a_routed_call = requires(call_type_& call) {
+    { call.executor } -> std::same_as<uform_executor_t&>;
+    { call.outcome } -> std::same_as<uform_outcome_t*&>;
+    { call.completion } -> std::same_as<uform_completion_t&>;
+};
+
 /**
- *  @brief Every verb's first act. A call without an executor answers false and runs the verb's
- *      body in place.
+ *  @brief Every verb's first act, clearing its outputs. A call without an executor answers false
+ *      and runs the verb's body in place.
  *
  *  A call with one is copied without it and answers true once it ran on the calling thread, holding
  *  its executor, whatever its completion, as a caller-inclusive executor of the engine runs it.
  */
-template <auto verb_, typename arguments_>
+template <auto verb_, a_routed_call arguments_>
 bool through_executor(arguments_* arguments) {
+    if constexpr (a_call_clearing_outputs<arguments_>) clear_outputs(*arguments);
     uform_executor_handle_t* const executor = arguments->executor;
     if (!executor) return false;
     if (executor->lifetime.closed<serial_atomic_ref>()) {
@@ -285,7 +369,7 @@ bool through_executor(arguments_* arguments) {
 }
 
 /** Claims @p arena for the call whose outcome is @p call, refusing a null arena, one another call
- *  holds, and any of @p inputs inside the memory the call is about to rewind. */
+ *  holds, and any of @p inputs inside the memory the call rewinds, then advances its generation. */
 inline uform_arena_handle_t* claim_arena(uform_arena_t arena, uform_outcome_t const* call,
                                          std::initializer_list<void const*> inputs, uform_outcome_t* outcome) {
     if (reject_if(!arena || arena->lifetime.closed<serial_atomic_ref>(), uform_status_uninitialized_k,
@@ -301,6 +385,7 @@ inline uform_arena_handle_t* claim_arena(uform_arena_t arena, uform_outcome_t co
                       "An input lies inside the arena the call rewinds", outcome))
             return nullptr;
     }
+    serial_atomic_ref<std::uint64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
     return arena;
 }
 

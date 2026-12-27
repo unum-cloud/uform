@@ -12,6 +12,8 @@
  */
 #include <cstring> // `std::memchr` - a NUL inside a checkpoint path
 
+#include <concepts> // `std::same_as`, `std::convertible_to` - the arguments every load names
+
 #include "encoder_punned.hpp" // `encoder_verbs`, `pick_cpu_variant`, `pick_gpu_variant`
 
 using namespace unum::uform;
@@ -287,13 +289,19 @@ static util::expected<util::checkpoint_to_load_t> view_checkpoint(uform_bytes_vi
 template <typename arguments_type_>
 concept a_path_naming_load = requires(arguments_type_ const& arguments) { arguments.path; };
 
-/** The refusals every load shares, clearing the output first so a refused load leaves no model. */
+/** The arguments of a verb loading a model. */
 template <typename arguments_type_>
+concept a_load_call = requires(arguments_type_ const& arguments) {
+    { *arguments.model } -> std::same_as<uform_model_t&>;
+    { arguments.quantization } -> std::convertible_to<uform_scalar_t>;
+};
+
+/** The refusals every load shares. */
+template <a_load_call arguments_type_>
 static bool rejects_load(arguments_type_ const& arguments, uform_bytes_view_t source,
                          uform_outcome_t* outcome) noexcept {
     if (!arguments.model)
         return !propagate_error(uform_status_invalid_argument_k, outcome, "The model output must not be null");
-    *arguments.model = nullptr;
     if (util::past_last_enumerator(arguments.completion, uform_completion_deferred_k))
         return !propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value");
     if (!source.data || !source.length)

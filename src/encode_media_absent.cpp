@@ -15,10 +15,9 @@
 
 using namespace unum::uform;
 
-/** Finishes a verb over encoded files as unsupported, its outputs null. */
-template <typename arguments_type_>
+/** Refuses a verb over encoded files as unsupported. */
+template <an_encode_call arguments_type_>
 static prepared_call_t refuse_files(arguments_type_& arguments) noexcept {
-    clear_outputs(arguments);
     if (!arguments.model) return {{uform_status_uninitialized_k, "The model is null or closed"}};
     return {{uform_status_unsupported_k, "This build decodes no files; pass decoded pixels or samples"}};
 }

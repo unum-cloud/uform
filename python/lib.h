@@ -374,8 +374,8 @@ typedef struct uform_py_call_t {
     /** The @c Arena the call's outputs land in, held, or NULL for a verb with none. */
     PyObject* arena;
 
-    /** The generation the call advances @c arena to as it takes it, which its results carry, so a
-     *  later call's take marks them stale however late they are built. */
+    /** The generation the call advances @c arena to as it rewinds it, which its results carry, so a
+     *  later call's rewind marks them stale however late they are built. */
     uint64_t generation;
 
     /** The report the library writes into and the call answers, held, or NULL for a verb whose
@@ -615,7 +615,7 @@ int uform_py_words_from_object(PyObject* object, char const* field, size_t count
 void uform_py_words_release(uform_py_words_t* words);
 
 /**
- *  @brief Holds the @c Arena @p object as the one @p call writes into, whose take advances its
+ *  @brief Holds the @c Arena @p object as the one @p call writes into, whose rewind advances its
  *      generation so results of earlier calls on it read as stale; the library refuses an arena
  *      another call holds with @c uform_status_contended_k.
  *  @param[in] object The caller's arena; NULL or @c None makes a fresh one in host memory on the

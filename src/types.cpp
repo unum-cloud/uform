@@ -37,8 +37,6 @@ uform_outcome_t uf::hold_arena(uform_arena_t arena) noexcept {
     if (fu::standard_atomic_ref<util::u64_t> {arena->exports}.load())
         return release_arena(arena),
                uform_outcome_t {uform_status_contended_k, "An export of the arena's outputs is open"};
-    // Relaxed, as the arena hold's release and the export handshake order it for readers
-    fu::standard_atomic_ref<util::u64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
     return {uform_status_success_k, nullptr};
 }
 
@@ -74,6 +72,16 @@ void uf::end_call(uform_executor_handle_t& executor) noexcept {
     propagate_error(recorded.status, outcome, recorded.message);
     // Last, so a close waiting on a named handle returns only once the outcome is final
     lower_named_calls(named);
+}
+
+/** Clears the outputs of the call holding @p call through its held copy, as a stream finishing it
+ *  with a failure must, the caller's structure having died since. */
+static void clear_held_outputs(holding_call_t& call) noexcept {
+    std::visit(
+        []<typename arguments_type_>(arguments_type_& arguments) noexcept {
+            if constexpr (a_call_clearing_outputs<arguments_type_>) clear_outputs(arguments);
+        },
+        call.delegated_arguments);
 }
 
 /** Finishes the call holding the executor at @p context once its stream ran everything submitted,
@@ -208,12 +216,13 @@ static bool free_chunk(util::metal_executor_t::stream_t& stream, uform_residency
     return stream.free_async(reinterpret_cast<std::uintptr_t>(chunk.data())), true;
 }
 
-uform_outcome_t uf::rewind_arena(uform_arena_t arena, std::initializer_list<void const*> inputs) noexcept {
-    if (!arena) return {uform_status_uninitialized_k, "The arena must not be null"};
+uform_outcome_t uf::rewind_arena(uform_arena_handle_t& arena, std::initializer_list<void const*> inputs) noexcept {
     for (void const* input : inputs)
-        if (input && arena->chunks.contains(input))
+        if (input && arena.chunks.contains(input))
             return {uform_status_invalid_argument_k, "An input lies inside the arena it rewinds"};
-    arena->chunks.rewind();
+    arena.chunks.rewind();
+    // Relaxed, as the arena hold's release and the export handshake order it for readers
+    fu::standard_atomic_ref<util::u64_t> {arena.generation}.fetch_add(1, std::memory_order_relaxed);
     return {uform_status_success_k, nullptr};
 }
 

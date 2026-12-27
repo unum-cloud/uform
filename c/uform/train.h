@@ -487,7 +487,7 @@ typedef struct uform_mesh_describe_t {
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
     uform_outcome_t* outcome;
 
-    /** Output, filled whole. */
+    /** Output, filled whole; zeroed on failure. */
     uform_mesh_description_t* description;
 } uform_mesh_describe_t;
 

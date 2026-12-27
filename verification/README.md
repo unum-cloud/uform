@@ -28,10 +28,10 @@ Each finding names the rule a model enforces and the model that fails without it
 - Every peer reads the gateway's world mean after the optimizer's second barrier, and the mixer's barrier already orders the gateway's restage after those reads, which the first barrier alone must do in a step with no mixer and no contrasts: [`gateway_ordering.pml`](gateway_ordering.pml).
 - A host destroys a probe's queue pair only after a host barrier, since its NIC may acknowledge the partner's last write after the host saw it land, and the barrier suffices because every post kernel drains its own write's completion: [`probe_teardown.pml`](probe_teardown.pml).
 - An arena's free waits out the calls naming it, or a deferred call writes outputs the free deleted; with every export closed first and the executor freed after the arena, as the frees document, nothing touches either after its free: [`arena_lifetime.pml`](arena_lifetime.pml).
-- A call advances its arena's generation once, after the export count and the executor's claim admitted it and never on its body's re-hold, and a binding copies an output only under an export, re-reading the generation inside it, or a copy reads the next call's outputs as current: [`arena_lifetime.pml`](arena_lifetime.pml).
+- A call advances its arena's generation once, as its body rewinds the arena and never on its body's re-hold, and a binding stamps its result with the generation it read before submitting plus one and copies an output only under an export, re-reading the generation inside it, or a copy reads the next call's outputs as current: [`arena_lifetime.pml`](arena_lifetime.pml).
 - The last arena's free releases a closed executor's pool and devices under the executor's claim, as the close does, or a call on another arena that took the claim before the close drives them after their release: [`arena_lifetime.pml`](arena_lifetime.pml).
 - A call takes the arena and an export raises the count each with a sequentially consistent read-modify-write before reading the other's word, or both read the other's from before and the call rewinds outputs the export holds: [`arena_lifetime.pml`](arena_lifetime.pml).
-- A call the pool refuses after its claims has advanced the generation without rewinding, which reads earlier results as stale and never as current: [`arena_lifetime.pml`](arena_lifetime.pml).
+- A call the pool or its own body refuses after its claims leaves the generation, or the earlier outputs it never touched read as stale: [`arena_lifetime.pml`](arena_lifetime.pml).
 
 ## What Is Not Covered
 
