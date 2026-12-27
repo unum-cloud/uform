@@ -155,7 +155,7 @@ struct VocabularyTests {
     /// Every listed device has a vendor, and a machine without GPUs lists none
     /// rather than failing.
     @Test func gpuDevicesListWhatTheProcessDrives() throws {
-        #expect(try gpuDevices().allSatisfy { $0.vendor != .unknown && $0.gpuClass != nil })
+        #expect(try gpuDevices.allSatisfy { $0.vendor != .unknown && $0.gpuClass != nil })
         #expect(failureStatus(of: try device(named: "cuda")) == .invalidArgument)
         #expect(failureStatus(of: try device(named: "cuda:4096")) == .device)
     }
@@ -174,8 +174,9 @@ struct VocabularyTests {
     }
 
     @Test func theLibraryNamesItsCapabilities() {
-        #expect(!capabilitiesCompiled().isEmpty)
-        #expect(!capabilitiesAvailable().isEmpty)
+        #expect(version.hasPrefix("4."))
+        #expect(!capabilitiesCompiled.isEmpty)
+        #expect(!capabilitiesAvailable.isEmpty)
     }
 }
 
@@ -187,21 +188,24 @@ struct ExecutorTests {
         try executor.drain(mood: .spinning)
         let arena = try Arena(on: executor, residency: .ram)
         #expect(try arena.residency == .ram && Arena().residency == .ram)
+        #expect(executor.residency == .ram)
         #expect(failureStatus(of: try Arena(on: executor, residency: .vram)) == .device)
-        if try gpuDevices().isEmpty { #expect(failureStatus(of: try Executor.forVram(devices: [0])) == .device) }
+        if try gpuDevices.isEmpty { #expect(failureStatus(of: try Executor.forVram(devices: [0])) == .device) }
         // The streams cross behind a pointer that has no count, so the binding counts them.
         #expect(failureStatus(of: try Executor.forVram(devices: [0, 1], streams: [nil])) == .shapeMismatch)
     }
 
     /// A GPU's rows match the host's in an arena in RAM, and stay on the GPU in one in VRAM, which
     /// this test never reads.
-    @Test(.enabled(if: try !gpuDevices().isEmpty, "needs a GPU"))
+    @Test(.enabled(if: try !gpuDevices.isEmpty, "needs a GPU"))
     func aGPUWritesWhereItsArenaIs() throws {
         let gpu = try Executor.forVram(devices: [0])
+        #expect(gpu.residency == .vram)
         let path = try checkpoint()
         let texts = ["a caption", "another, longer caption"]
         let expected = try #require(try Model.loadRam(path: path).textEncode(texts, arena: Arena()).embeddings)
         let onGPU = try Model.loadVram(path: path, executor: gpu).on(gpu)
+        #expect(failureStatus(of: try onGPU.textEncode(texts, arena: Arena())) == .device)
         for residency in [Residency.ram, .vram] {
             let arena = try Arena(on: gpu, residency: residency)
             let rows = try #require(try onGPU.textEncode(texts, arena: arena).embeddings)
@@ -387,6 +391,10 @@ struct EncodeTests {
         )
         #expect(encoded.states?.map(\.count) == [context, 5])
         #expect(stats.truncated == 1 && stats.tokens == context + 5)
+        // One report serves every modality, each call overwriting the last one's counts.
+        let config = EncodeConfig(stats: stats)
+        let images = try model.imageEncode([png()], outputs: .states, arena: try Arena(), config: config)
+        #expect(images.states?.map(\.count) == [stats.tokens] && stats.truncated == 0)
     }
 
     /// Every verb lowers its inputs into the tape its C structure reads, and equal items
@@ -411,7 +419,8 @@ struct EncodeTests {
             outputs: .states,
             arena: arena
         )
-        #expect(try #require(pixels.states)[0].count > 0)
+        let pixelStates = try #require(pixels.states)
+        #expect(pixelStates[0].count > 0)
 
         let stats = EncodeStats()
         let samples = try model.audioEncodeSamples(
@@ -571,7 +580,8 @@ struct DeferredTests {
             arena: try Arena(on: executor, residency: .ram)
         )
         let encoded = try await call.value
-        #expect(try #require(encoded.states)[0].count > 0 && encoded.embeddings?.count == 1)
+        let states = try #require(encoded.states)
+        #expect(states[0].count > 0 && encoded.embeddings?.count == 1)
     }
 
     /// A failure the library catches arrives through the call's status and wait.
@@ -619,7 +629,7 @@ struct TrainTests {
     /// Training constructors refuse a RAM executor, with the status depending on the build.
     @Test func constructorsRefuseRamExecutor() throws {
         let executor = try Executor.forRam()
-        let trainingRefusal: UForm.Status = trainingCompiled() ? .device : .unsupported
+        let trainingRefusal: UForm.Status = trainingCompiled ? .device : .unsupported
         #expect(failureStatus(of: try Mesh.bootstrap(executor: executor)) == trainingRefusal)
         let refused = failureStatus(
             of: try Trainer.initVram(
@@ -652,7 +662,7 @@ struct TrainTests {
 
     /// A deferred step returns before its GPU ends, and only a step given stats reports, counting
     /// those before it.
-    @Test(.enabled(if: try trainingCompiled() && !gpuDevices().isEmpty, "needs training and a GPU"))
+    @Test(.enabled(if: try trainingCompiled && !gpuDevices.isEmpty, "needs training and a GPU"))
     func aDeferredStepReturnsBeforeItsGPUEnds() throws {
         let gpu = try Executor.forVram(devices: [0])
         let trainer = try Trainer.initVram(
@@ -691,7 +701,8 @@ struct QuickstartTests {
         let captions = ["a cat on a mat", "a sunrise over the bay"]
         let photo = [UInt8](try Data(contentsOf: photoPath))
         let texts = try model.on(executor).textEncode(captions, arena: textsArena).embeddings!
-        let image = Array(try model.on(executor).imageEncode([photo], arena: imagesArena).embeddings![0])
+        let photos = try model.on(executor).imageEncode([photo], arena: imagesArena).embeddings!
+        let image = Array(photos[0])
 
         func cosine(_ text: Rows.Row) -> Float {
             let dot = zip(text, image).reduce(Float(0)) { $0 + $1.0 * $1.1 }

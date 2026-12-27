@@ -16,8 +16,6 @@ use crate::types::{
 pub struct Handles {
     pub handle: *mut c_void,
     pub executor: uform_executor_t,
-    /// The executor when it computes on GPUs, else null, which an arena's own must equal.
-    pub vram_executor: uform_executor_t,
     /// The executor a trainer was made on, which the call's must be; null for a model.
     pub made_on: uform_executor_t,
 }

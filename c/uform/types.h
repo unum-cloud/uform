@@ -1177,6 +1177,11 @@ UFORM_EXPORT uint64_t uform_arena_generation(uform_arena_t arena);
  *  @c uform_residency_unknown_k for @c NULL. */
 UFORM_EXPORT uform_residency_t uform_arena_residency(uform_arena_t arena);
 
+/** Where the calls of @p executor compute: @c uform_residency_vram_k when it drives GPUs, or
+ *  @c uform_residency_ram_k for a RAM executor and for @c NULL, the calling thread. Fixed at
+ *  creation, so it also answers while a call holds the executor and once it is closed. */
+UFORM_EXPORT uform_residency_t uform_executor_residency(uform_executor_t executor);
+
 /**
  *  @brief Where an export of @p arena 's outputs says they are: Arrow's device type and the
  *      vendor's ordinal, with -1 for plain host pages and Apple's RAM.

@@ -975,7 +975,7 @@ impl<Location> Accepts<TrainerSaveConfig<'static, Location>> for Deferring where
 /// ```compile_fail,E0505
 /// use uform::*;
 ///
-/// let executor = unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0)? };
+/// let executor = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })?;
 /// let mesh = Mesh::bootstrap(&executor, &MeshOptions::default())?;
 /// drop(executor);
 /// let _ = mesh.describe();
@@ -1067,7 +1067,7 @@ impl<'executor> Mesh<'executor> {
 /// ```no_run
 /// use uform::*;
 ///
-/// let executor = unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0)? };
+/// let executor = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })?;
 /// let trainer = Trainer::init_vram(&executor, TrainerInitVramConfig {
 ///     depth: 12,
 ///     hidden: 512,
@@ -1230,12 +1230,7 @@ impl<'trainer, Completion: crate::types::Completion> TrainVerbs<'trainer> for On
     type Completion = Completion;
 
     fn handles(&self) -> Handles {
-        Handles {
-            handle: self.handle.handle,
-            executor: self.executor.handle,
-            vram_executor: self.executor.vram_handle(),
-            made_on: self.handle.executor,
-        }
+        Handles { handle: self.handle.handle, executor: self.executor.handle, made_on: self.handle.executor }
     }
 }
 
@@ -1383,8 +1378,8 @@ impl<'config, Location: AsRef<Path>> Calling for TrainerSave<'config, Location> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Residency;
     use crate::testing;
+    use crate::{ExecutorForVramConfig, Residency};
 
     /// A trainer whose handle is null, which every verb refuses past the binding's own checks.
     fn null_trainer() -> Trainer<'static> {
@@ -1523,7 +1518,8 @@ mod tests {
     /// A deferred step polls pending while its GPU works, and the next one's report counts it.
     #[test]
     fn a_deferred_step_returns_before_its_gpu_ends() {
-        let gpu = match unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) } {
+        let gpu = match Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })
+        {
             Ok(gpu) if crate::training_compiled() => gpu,
             _ => return testing::skipped("needs training and a GPU"),
         };

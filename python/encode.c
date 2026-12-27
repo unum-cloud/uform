@@ -57,7 +57,7 @@ static int outputs_from_object(PyObject* object, int* outputs) {
 }
 
 static PyStructSequence_Field Encoded_fields[] = {
-    {"embeddings", "The (count, dimensions) `ArenaBuffer` of pooled embeddings, or None when not asked for."},
+    {"embeddings", "The (count, dimensions) `Rows` of pooled embeddings, or None when not asked for."},
     {"states", "The (tokens, dimensions) `RowsTape` of final-norm states and its offsets, or None when not asked for."},
     {"token_vectors",
      "The (tokens, token_width) `RowsTape` of the token head's unit vectors, offset as states, or None if unasked."},
@@ -76,19 +76,11 @@ PyTypeObject* EncodedType;
 
 #pragma region Reports
 
-/** What an encoding of any modality reports, the layouts sharing their leading counters. */
-typedef union encode_stats_t {
-    uform_text_encode_stats_t text;
-    uform_image_encode_stats_t image;
-    uform_video_encode_stats_t video;
-    uform_audio_encode_stats_t audio;
-} encode_stats_t;
-
-/** What an encoding reports beside its outputs, one layout for every modality's own type, and the
- *  slot the call it is passed to writes into. */
+/** What an encoding of any modality reports beside its outputs, which the call it is passed to
+ *  writes into. */
 typedef struct EncodeStats {
     PyObject ob_base;
-    encode_stats_t stats;
+    uform_encode_stats_t stats;
 } EncodeStats;
 
 static PyObject* EncodeStats_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
@@ -109,8 +101,8 @@ static void EncodeStats_dealloc(EncodeStats* self) {
 
 static PyObject* EncodeStats_repr(EncodeStats* self) {
     PyObject* const name = PyType_GetName(Py_TYPE((PyObject*)self));
-    PyObject* const repr = name ? PyUnicode_FromFormat("%U(truncated=%zu, tokens=%zu)", name,
-                                                       self->stats.text.truncated, self->stats.text.tokens)
+    PyObject* const repr = name ? PyUnicode_FromFormat("%U(truncated=%zu, tokens=%zu)", name, self->stats.truncated,
+                                                       self->stats.tokens)
                                 : NULL;
     Py_XDECREF(name);
     return repr;
@@ -118,95 +110,40 @@ static PyObject* EncodeStats_repr(EncodeStats* self) {
 
 static PyGetSetDef EncodeStats_getset[] = {
     {"truncated", uform_py_size_getter, NULL, "Items cut at the model's context.",
-     (void*)offsetof(EncodeStats, stats.text.truncated)},
-    {"tokens", uform_py_size_getter, NULL, "Tokens the call encoded, after truncation.",
-     (void*)offsetof(EncodeStats, stats.text.tokens)},
+     (void*)offsetof(EncodeStats, stats.truncated)},
+    {"tokens", uform_py_size_getter, NULL,
+     "Tokens the call encoded, after truncation: bytes, patches, tubes or frames.",
+     (void*)offsetof(EncodeStats, stats.tokens)},
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-static char const doc_TextEncodeStats[] =                                                       //
-    "TextEncodeStats()\n"                                                                       //
-    "\n"                                                                                        //
-    "What `text_encode` and `text_choose` report, overwritten by every call it is passed to:\n" //
-    "`truncated` items and `tokens` bytes encoded.";
+static char const doc_EncodeStats[] =                                                   //
+    "EncodeStats()\n"                                                                   //
+    "\n"                                                                                //
+    "What a call of any modality reports, overwritten by every call it is passed to:\n" //
+    "`truncated` items and the `tokens` encoded, as bytes, patches, tubes or frames.";
 
-static PyType_Slot TextEncodeStats_slots[] = {
-    {Py_tp_doc, (void*)doc_TextEncodeStats},     {Py_tp_new, (void*)EncodeStats_tp_new},
+static PyType_Slot EncodeStats_slots[] = {
+    {Py_tp_doc, (void*)doc_EncodeStats},         {Py_tp_new, (void*)EncodeStats_tp_new},
     {Py_tp_dealloc, (void*)EncodeStats_dealloc}, {Py_tp_repr, (void*)EncodeStats_repr},
     {Py_tp_getset, EncodeStats_getset},          {0, NULL},
 };
 
-PyType_Spec TextEncodeStatsSpec = {
-    .name = "uform.TextEncodeStats",
+PyType_Spec EncodeStatsSpec = {
+    .name = "uform.EncodeStats",
     .basicsize = sizeof(EncodeStats),
     .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = TextEncodeStats_slots,
+    .slots = EncodeStats_slots,
 };
 
-PyTypeObject* TextEncodeStatsType;
+PyTypeObject* EncodeStatsType;
 
-static char const doc_ImageEncodeStats[] =                                                               //
-    "ImageEncodeStats()\n"                                                                               //
-    "\n"                                                                                                 //
-    "What `image_encode` and `image_encode_pixels` report, overwritten by every call it is passed to:\n" //
-    "`truncated` items and `tokens` patches encoded.";
-
-static PyType_Slot ImageEncodeStats_slots[] = {
-    {Py_tp_doc, (void*)doc_ImageEncodeStats},    {Py_tp_new, (void*)EncodeStats_tp_new},
-    {Py_tp_dealloc, (void*)EncodeStats_dealloc}, {Py_tp_repr, (void*)EncodeStats_repr},
-    {Py_tp_getset, EncodeStats_getset},          {0, NULL},
-};
-
-PyType_Spec ImageEncodeStatsSpec = {
-    .name = "uform.ImageEncodeStats",
-    .basicsize = sizeof(EncodeStats),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = ImageEncodeStats_slots,
-};
-
-PyTypeObject* ImageEncodeStatsType;
-
-static char const doc_VideoEncodeStats[] =                                      //
-    "VideoEncodeStats()\n"                                                      //
-    "\n"                                                                        //
-    "What `video_encode` reports, overwritten by every call it is passed to:\n" //
-    "`truncated` items and `tokens` tubes encoded.";
-
-static PyType_Slot VideoEncodeStats_slots[] = {
-    {Py_tp_doc, (void*)doc_VideoEncodeStats},    {Py_tp_new, (void*)EncodeStats_tp_new},
-    {Py_tp_dealloc, (void*)EncodeStats_dealloc}, {Py_tp_repr, (void*)EncodeStats_repr},
-    {Py_tp_getset, EncodeStats_getset},          {0, NULL},
-};
-
-PyType_Spec VideoEncodeStatsSpec = {
-    .name = "uform.VideoEncodeStats",
-    .basicsize = sizeof(EncodeStats),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = VideoEncodeStats_slots,
-};
-
-PyTypeObject* VideoEncodeStatsType;
-
-static char const doc_AudioEncodeStats[] =                                                                //
-    "AudioEncodeStats()\n"                                                                                //
-    "\n"                                                                                                  //
-    "What `audio_encode` and `audio_encode_samples` report, overwritten by every call it is passed to:\n" //
-    "`truncated` items and `tokens` frames encoded.";
-
-static PyType_Slot AudioEncodeStats_slots[] = {
-    {Py_tp_doc, (void*)doc_AudioEncodeStats},    {Py_tp_new, (void*)EncodeStats_tp_new},
-    {Py_tp_dealloc, (void*)EncodeStats_dealloc}, {Py_tp_repr, (void*)EncodeStats_repr},
-    {Py_tp_getset, EncodeStats_getset},          {0, NULL},
-};
-
-PyType_Spec AudioEncodeStatsSpec = {
-    .name = "uform.AudioEncodeStats",
-    .basicsize = sizeof(EncodeStats),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = AudioEncodeStats_slots,
-};
-
-PyTypeObject* AudioEncodeStatsType;
+/** Checks @p object is a report, @c NULL or @c None ; returns 0 or -1 with an exception set. */
+static int stats_check(PyObject* object) {
+    if (!object || object == Py_None || Py_IS_TYPE(object, EncodeStatsType)) return 0;
+    PyErr_Format(PyExc_TypeError, "the 'stats' option must be an EncodeStats or None, got %S", Py_TYPE(object));
+    return -1;
+}
 
 #pragma endregion Reports
 
@@ -230,8 +167,8 @@ typedef struct encode_call_t {
     /** The report the library writes into: the caller's, or this one when the caller passed none.
      *  Always passed, since its @c tokens counts the rows of the states and token vectors wherever
      *  the arena lives. */
-    encode_stats_t* stats;
-    encode_stats_t own_stats;
+    uform_encode_stats_t* stats;
+    uform_encode_stats_t own_stats;
 
     /** The caller's report, held, or NULL. */
     PyObject* stats_object;
@@ -243,11 +180,10 @@ typedef struct encode_call_t {
 
 static PyObject* encode_answer(void* erased) {
     encode_call_t* const call = (encode_call_t*)erased;
-    size_t const count = call->inputs.count, tokens = call->stats->text.tokens;
+    size_t const count = call->inputs.count, tokens = call->stats->tokens;
     PyObject* fields[3] = {NULL, NULL, NULL};
-    fields[0] = call->outputs & outputs_embeddings_k
-                    ? uform_py_rows_answer(ArenaBufferType, erased, &call->embeddings, count)
-                    : Py_NewRef(Py_None);
+    fields[0] = call->outputs & outputs_embeddings_k ? uform_py_rows_answer(RowsType, erased, &call->embeddings, count)
+                                                     : Py_NewRef(Py_None);
     if (fields[0])
         fields[1] = call->outputs & outputs_states_k ? uform_py_rows_tape_answer(erased, &call->states, count, tokens)
                                                      : Py_NewRef(Py_None);
@@ -273,12 +209,10 @@ static int encode_traverse(void* erased, visitproc visit, void* arg) {
     return 0;
 }
 
-/** What tells one encode verb from another: how its inputs gather, the report it fills, and
- *  how it runs. */
+/** What tells one encode verb from another: how its inputs gather, and how it runs. */
 typedef struct encode_verb_t {
     char const* input_name;
     uform_py_element_t element;
-    PyTypeObject** stats_type;
     uform_py_verb_t verb;
 } encode_verb_t;
 
@@ -332,14 +266,7 @@ static encode_call_t* encode_open(PyObject* self, encode_verb_t const* descripto
         uform_py_scalar_from_object(parsed->outputs_scalar, "outputs_scalar", &outputs_scalar) != 0 ||
         uform_py_size_from_object(parsed->progress_steps, "progress_steps", &progress_steps) != 0)
         return NULL;
-    if (parsed->stats && parsed->stats != Py_None && !Py_IS_TYPE(parsed->stats, *descriptor->stats_type)) {
-        PyObject* const name = PyType_GetName(*descriptor->stats_type);
-        if (name)
-            PyErr_Format(PyExc_TypeError, "the 'stats' option must be a %U or None, got %S", name,
-                         Py_TYPE(parsed->stats));
-        Py_XDECREF(name);
-        return NULL;
-    }
+    if (stats_check(parsed->stats) != 0) return NULL;
 
     encode_call_t* const call = uform_py_call_open(receiver, &descriptor->verb, stack);
     if (!call) return NULL;
@@ -385,32 +312,26 @@ static void audio_encode_samples_submit(void* call) {
 static encode_verb_t const text_encode_verb = {
     "texts",
     uform_py_element_text_k,
-    &TextEncodeStatsType,
     {sizeof(encode_call_t), text_encode_submit, encode_answer, encode_release, encode_traverse}};
 static encode_verb_t const image_encode_verb = {
     "files",
     uform_py_element_bytes_k,
-    &ImageEncodeStatsType,
     {sizeof(encode_call_t), image_encode_submit, encode_answer, encode_release, encode_traverse}};
 static encode_verb_t const image_encode_pixels_verb = {
     "pixels",
     uform_py_element_pixels_k,
-    &ImageEncodeStatsType,
     {sizeof(encode_call_t), image_encode_pixels_submit, encode_answer, encode_release, encode_traverse}};
 static encode_verb_t const video_encode_verb = {
     "files",
     uform_py_element_bytes_k,
-    &VideoEncodeStatsType,
     {sizeof(encode_call_t), video_encode_submit, encode_answer, encode_release, encode_traverse}};
 static encode_verb_t const audio_encode_verb = {
     "files",
     uform_py_element_bytes_k,
-    &AudioEncodeStatsType,
     {sizeof(encode_call_t), audio_encode_submit, encode_answer, encode_release, encode_traverse}};
 static encode_verb_t const audio_encode_samples_verb = {
     "samples",
     uform_py_element_samples_k,
-    &AudioEncodeStatsType,
     {sizeof(encode_call_t), audio_encode_samples_submit, encode_answer, encode_release, encode_traverse}};
 
 static char const doc_Model_text_encode[] =                                                             //
@@ -434,10 +355,10 @@ static char const doc_Model_text_encode[] =                                     
     "  progress (callable, optional): Called with (completed, total) items; returning False\n"          //
     "    stops the call and raises `CancelledError`.\n"                                                 //
     "  progress_steps (int, optional): Reports the call makes at most; 0 derives to ten.\n"             //
-    "  stats (TextEncodeStats, optional): Overwritten with this call's report.\n"                       //
+    "  stats (EncodeStats, optional): Overwritten with this call's report.\n"                           //
     "\n"                                                                                                //
     "Returns:\n"                                                                                        //
-    "  Encoded: `embeddings`, a (count, dimensions) `ArenaBuffer`, `states`, a (tokens,\n"              //
+    "  Encoded: `embeddings`, a (count, dimensions) `Rows`, `states`, a (tokens,\n"                     //
     "    dimensions) `RowsTape` with `offsets`, and `token_vectors`, a (tokens, token_width)\n"         //
     "    `RowsTape`, each None when `outputs` leaves it out.\n"                                         //
     "\n"                                                                                                //
@@ -470,7 +391,7 @@ static PyObject* Model_text_encode(PyObject* self, PyObject* const* args, Py_ssi
         .arena = common.arena,
         .outputs_scalar = common.outputs_scalar,
         .progress = common.progress,
-        .stats = &call->stats->text,
+        .stats = call->stats,
     };
     return uform_py_call_run(&receiver, &text_encode_verb.verb, call);
 }
@@ -487,7 +408,7 @@ static char const doc_Model_image_encode[] =                                    
     "    offsets) pair read in place.\n"                                                            //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n" //
     "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                  //
-    "  stats (ImageEncodeStats, optional): Overwritten with this call's report.";
+    "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_image_encode(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
                                     PyObject* args_names_tuple) {
@@ -512,7 +433,7 @@ static PyObject* Model_image_encode(PyObject* self, PyObject* const* args, Py_ss
         .arena = common.arena,
         .outputs_scalar = common.outputs_scalar,
         .progress = common.progress,
-        .stats = &call->stats->image,
+        .stats = call->stats,
     };
     return uform_py_call_run(&receiver, &image_encode_verb.verb, call);
 }
@@ -529,7 +450,7 @@ static char const doc_Model_image_encode_pixels[] =                             
     "    into one tape with their heights and widths.\n"                                            //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n" //
     "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                  //
-    "  stats (ImageEncodeStats, optional): Overwritten with this call's report.";
+    "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_image_encode_pixels(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
                                            PyObject* args_names_tuple) {
@@ -558,7 +479,7 @@ static PyObject* Model_image_encode_pixels(PyObject* self, PyObject* const* args
         .arena = common.arena,
         .outputs_scalar = common.outputs_scalar,
         .progress = common.progress,
-        .stats = &call->stats->image,
+        .stats = call->stats,
     };
     return uform_py_call_run(&receiver, &image_encode_pixels_verb.verb, call);
 }
@@ -575,7 +496,7 @@ static char const doc_Model_video_encode[] =                                    
     "    offsets) pair read in place.\n"                                                            //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n" //
     "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                  //
-    "  stats (VideoEncodeStats, optional): Overwritten with this call's report.";
+    "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_video_encode(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
                                     PyObject* args_names_tuple) {
@@ -600,7 +521,7 @@ static PyObject* Model_video_encode(PyObject* self, PyObject* const* args, Py_ss
         .arena = common.arena,
         .outputs_scalar = common.outputs_scalar,
         .progress = common.progress,
-        .stats = &call->stats->video,
+        .stats = call->stats,
     };
     return uform_py_call_run(&receiver, &video_encode_verb.verb, call);
 }
@@ -617,7 +538,7 @@ static char const doc_Model_audio_encode[] =                                    
     "    (data, offsets) pair or Arrow binaries, read in place.\n"                                  //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n" //
     "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                  //
-    "  stats (AudioEncodeStats, optional): Overwritten with this call's report.";
+    "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_audio_encode(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
                                     PyObject* args_names_tuple) {
@@ -642,7 +563,7 @@ static PyObject* Model_audio_encode(PyObject* self, PyObject* const* args, Py_ss
         .arena = common.arena,
         .outputs_scalar = common.outputs_scalar,
         .progress = common.progress,
-        .stats = &call->stats->audio,
+        .stats = call->stats,
     };
     return uform_py_call_run(&receiver, &audio_encode_verb.verb, call);
 }
@@ -660,7 +581,7 @@ static char const doc_Model_audio_encode_samples[] =                            
     "  sample_rate (int): Samples per second shared by every recording.\n"                           //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n"  //
     "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                   //
-    "  stats (AudioEncodeStats, optional): Overwritten with this call's report.";
+    "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_audio_encode_samples(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
                                             PyObject* args_names_tuple) {
@@ -701,7 +622,7 @@ static PyObject* Model_audio_encode_samples(PyObject* self, PyObject* const* arg
         .arena = common.arena,
         .outputs_scalar = common.outputs_scalar,
         .progress = common.progress,
-        .stats = &call->stats->audio,
+        .stats = call->stats,
     };
     return uform_py_call_run(&receiver, &audio_encode_samples_verb.verb, call);
 }
@@ -716,7 +637,7 @@ typedef struct choose_call_t {
     uform_tape_view_t probabilities;
 
     /** Where the library writes the report when the caller passed none. */
-    uform_text_encode_stats_t own_stats;
+    uform_encode_stats_t own_stats;
 
     /** The caller's report the library writes into, held, or NULL. */
     PyObject* stats_object;
@@ -769,7 +690,7 @@ static char const doc_Model_text_choose[] =                                     
     "  temperature_groups (buffer | Sequence[int], optional): The question type of each text,\n"   //
     "    below `choice_temperature_groups`; None puts every text in group zero.\n"                 //
     "  progress, progress_steps: As for `text_encode`.\n"                                          //
-    "  stats (TextEncodeStats, optional): Overwritten with this call's report.\n"                  //
+    "  stats (EncodeStats, optional): Overwritten with this call's report.\n"                      //
     "\n"                                                                                           //
     "Returns:\n"                                                                                   //
     "  RowsTape: A flat (choices,) float32 tape, one probability per choice in `choices` order,\n" //
@@ -792,11 +713,7 @@ static PyObject* Model_text_choose(PyObject* self, PyObject* const* args, Py_ssi
         uform_py_receiver_from_object(self, ModelType, &receiver) != 0 ||
         uform_py_size_from_object(progress_steps_object, "progress_steps", &progress_steps) != 0)
         return NULL;
-    if (stats_object && stats_object != Py_None && !Py_IS_TYPE(stats_object, TextEncodeStatsType)) {
-        PyErr_Format(PyExc_TypeError, "the 'stats' option must be a TextEncodeStats or None, got %S",
-                     Py_TYPE(stats_object));
-        return NULL;
-    }
+    if (stats_check(stats_object) != 0) return NULL;
 
     choose_call_t stack;
     choose_call_t* const call = uform_py_call_open(&receiver, &text_choose_verb, &stack);
@@ -828,7 +745,7 @@ static PyObject* Model_text_choose(PyObject* self, PyObject* const* args, Py_ssi
         .probabilities = &call->probabilities,
         .arena = ((Arena*)call->call.arena)->handle,
         .progress = uform_py_progress_registered(call->progress, progress_steps),
-        .stats = call->stats_object ? &((EncodeStats*)call->stats_object)->stats.text : &call->own_stats,
+        .stats = call->stats_object ? &((EncodeStats*)call->stats_object)->stats : &call->own_stats,
     };
     return uform_py_call_run(&receiver, &text_choose_verb, call);
 }

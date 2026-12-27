@@ -26,7 +26,7 @@
 #include <cstdint> // `std::uint8_t`, `std::uint16_t`, `std::int8_t`, `std::int32_t`
 #include <cstring> // `std::memcpy`
 
-#include <concepts>    // `std::invocable`
+#include <concepts>    // `std::invocable`, `std::same_as`, `std::convertible_to`
 #include <coroutine>   // `std::coroutine_handle`
 #include <ranges>      // `std::ranges::sized_range`, `std::ranges::size`
 #include <span>        // `std::span`
@@ -248,9 +248,12 @@ answer_type_ answered_(status_t refused) noexcept {
     else return {{}, refused};
 }
 
+/** A handle as the C interface passes one, a pointer to a structure it never defines. */
+template <typename handle_type_>
+concept an_opaque_handle = std::is_pointer_v<handle_type_>;
+
 /** Owns one handle of @p handle_type_, which @p free_ releases, moving it and never copying it. */
-template <typename handle_type_, void (*free_)(handle_type_)>
-    requires std::is_pointer_v<handle_type_>
+template <an_opaque_handle handle_type_, void (*free_)(handle_type_)>
 class owner {
     handle_type_ handle_ = nullptr;
 
@@ -304,29 +307,32 @@ using deferrable = std::conditional_t<completion_ == uform_completion_deferred_k
                                       std::conditional_t<std::is_void_v<value_type_>, status_t, expected<value_type_>>>;
 
 /** A handle owned, moved and never copied, whose verbs block on the calling thread. */
-template <typename handle_type_, void (*free_)(handle_type_)>
+template <an_opaque_handle handle_type_, void (*free_)(handle_type_)>
 struct owning {
     static constexpr uform_completion_t completion = uform_completion_blocking_k;
     owner<handle_type_, free_> owner_;
     handle_type_ handle() const noexcept { return owner_.handle(); }
     uform_executor_t executor() const noexcept { return nullptr; }
-    uform_executor_t vram_executor() const noexcept { return nullptr; }
     handle_type_* handle_field() noexcept { return owner_.handle_field(); }
 };
 
 /** A handle the caller owns and the executor its verbs run on, completing as @p completion_
  *  says. */
-template <typename handle_type_, uform_completion_t completion_>
+template <an_opaque_handle handle_type_, uform_completion_t completion_>
 struct caller_owned {
     static constexpr uform_completion_t completion = completion_;
     handle_type_ handle_ = nullptr;
     uform_executor_t executor_ = nullptr;
-
-    /** The executor when it computes on GPUs, else @c nullptr , which an arena's own must equal. */
-    uform_executor_t vram_executor_ = nullptr;
     handle_type_ handle() const noexcept { return handle_; }
     uform_executor_t executor() const noexcept { return executor_; }
-    uform_executor_t vram_executor() const noexcept { return vram_executor_; }
+};
+
+/** What a verb is called through: a handle, the executor it runs on, and how it completes. */
+template <typename receiver_type_>
+concept a_receiver = requires(receiver_type_ const& receiver) {
+    { receiver.handle() } -> an_opaque_handle;
+    { receiver.executor() } -> std::same_as<uform_executor_t>;
+    { receiver_type_::completion } -> std::convertible_to<uform_completion_t>;
 };
 
 /** Only an owning receiver opens, loads and hands out cursors. */
@@ -559,25 +565,18 @@ class progress_t {
  *  trainer it made, so declare it before them and they are destroyed first. */
 class executor_t {
     owner<uform_executor_t, uform_executor_free> owner_;
-    uform_residency_t residency_ = uform_residency_unknown_k;
 
   public:
     uform_executor_t handle() const noexcept { return owner_.handle(); }
     uform_executor_t* handle_field() noexcept { return owner_.handle_field(); }
 
-    /** The handle when the executor computes on GPUs, else @c nullptr , as arenas and calls compare
-     *  it. */
-    uform_executor_t vram_handle() const noexcept {
-        return residency_ == uform_residency_vram_k ? owner_.handle() : nullptr;
-    }
+    /** Where its calls compute, or RAM for an empty executor. */
+    uform_residency_t residency() const noexcept { return uform_executor_residency(owner_.handle()); }
 
     /** Creates an executor of host threads for RAM-resident models, near the one memory domain
      *  @p arguments names, or interleaved across the machine for none or several. */
     static expected<executor_t> for_ram(uform_executor_for_ram_t arguments = {}) noexcept {
-        auto [executor, status] = opened_<executor_t>(uform_executor_for_ram, arguments,
-                                                      &uform_executor_for_ram_t::executor);
-        executor.residency_ = uform_residency_ram_k;
-        return {std::move(executor), status};
+        return opened_<executor_t>(uform_executor_for_ram, arguments, &uform_executor_for_ram_t::executor);
     }
 
     /** Opens one submission stream on every device @p arguments names, or adopts the caller's
@@ -585,10 +584,7 @@ class executor_t {
      *  it; a Metal queue is retained, the executor releasing its own reference while the caller
      *  keeps and releases theirs. */
     static expected<executor_t> for_vram(uform_executor_for_vram_t arguments = {}) noexcept {
-        auto [executor, status] = opened_<executor_t>(uform_executor_for_vram, arguments,
-                                                      &uform_executor_for_vram_t::executor);
-        executor.residency_ = uform_residency_vram_k;
-        return {std::move(executor), status};
+        return opened_<executor_t>(uform_executor_for_vram, arguments, &uform_executor_for_vram_t::executor);
     }
 
     /** Waits until no call holds the executor, then sets its threads' idle @p mood. */
@@ -606,7 +602,15 @@ class executor_t {
  *  before it is destroyed. */
 class arena_t {
     owner<uform_arena_t, uform_arena_free> owner_;
-    uform_executor_t vram_executor_ = nullptr;
+
+    /** The executor that made it, or @c nullptr for the calling thread's. */
+    uform_executor_t made_on_ = nullptr;
+
+    /** @p executor when its calls compute on GPUs, else @c nullptr , as host pages serve every call
+     *  on the host. */
+    static uform_executor_t on_gpu_(uform_executor_t executor) noexcept {
+        return uform_executor_residency(executor) == uform_residency_vram_k ? executor : nullptr;
+    }
 
   public:
     /** The C handle, for @c uform_arena_export_open among others; close every export opened
@@ -614,9 +618,13 @@ class arena_t {
     uform_arena_t handle() const noexcept { return owner_.handle(); }
     uform_arena_t* handle_field() noexcept { return owner_.handle_field(); }
 
-    /** The GPU executor whose calls alone the arena serves, or @c nullptr for the host pages of any
-     *  other, which serve every call on the host; C leaves any other pairing undefined. */
-    uform_executor_t vram_executor() const noexcept { return vram_executor_; }
+    /** Refuses a call on @p executor where C leaves the pairing undefined: a GPU executor's arena
+     *  serves only its own calls, and host pages none on a GPU. */
+    status_t serves_(uform_executor_t executor) const noexcept {
+        if (!owner_.handle()) return {}; // moved from, which C refuses, and its maker may be gone
+        if (on_gpu_(made_on_) == on_gpu_(executor)) return {};
+        return {status_code_t::device_k, "The arena serves another executor's calls"};
+    }
 
     /** The residency the arena was made with. */
     uform_residency_t residency() const noexcept { return uform_arena_residency(owner_.handle()); }
@@ -630,7 +638,7 @@ class arena_t {
     static expected<arena_t> make(executor_t const& executor, uform_residency_t residency) noexcept {
         uform_arena_init_t arguments {.executor = executor.handle(), .residency = residency};
         auto [arena, status] = opened_<arena_t>(uform_arena_init, arguments, &uform_arena_init_t::arena);
-        if (!status.failed()) arena.vram_executor_ = executor.vram_handle();
+        if (!status.failed()) arena.made_on_ = executor.handle();
         return {std::move(arena), status};
     }
 };

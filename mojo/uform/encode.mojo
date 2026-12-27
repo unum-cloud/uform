@@ -68,8 +68,7 @@ struct Outputs(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
 
 @fieldwise_init
 struct EncodeStats(Defaultable, ImplicitlyCopyable):
-    """What an encode call reports beside its outputs: `uform_text_encode_stats_t`, and the image, video
-    and audio reports that share its two fields."""
+    """What a call of any modality reports beside its outputs: `uform_encode_stats_t`."""
 
     var truncated: c_size_t
     """Items cut at the model's context."""
@@ -379,10 +378,8 @@ struct _EncodeCall[
     def served(self) -> Int:
         return _served(self.arena)
 
-    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
-        if self.arena[]._vram_executor != vram_executor:
-            return Status.DEVICE
-        return None
+    def refusal(self, executor: Address) -> Optional[Status]:
+        return self.arena[]._refusal(executor)
 
     def conclude(deinit self, outputs: EncodedArguments, generation: Int) -> Self.Result:
         return Self.Result(self.arena, generation, self.kept, outputs, self.inputs.count)
@@ -444,10 +441,8 @@ struct _ImageEncodePixelsCall[
     def served(self) -> Int:
         return _served(self.arena)
 
-    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
-        if self.arena[]._vram_executor != vram_executor:
-            return Status.DEVICE
-        return None
+    def refusal(self, executor: Address) -> Optional[Status]:
+        return self.arena[]._refusal(executor)
 
     def conclude(deinit self, outputs: EncodedArguments, generation: Int) -> Self.Result:
         return Self.Result(self.arena, generation, self.kept, outputs, self.pixels.count)
@@ -500,10 +495,8 @@ struct _AudioEncodeSamplesCall[
     def served(self) -> Int:
         return _served(self.arena)
 
-    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
-        if self.arena[]._vram_executor != vram_executor:
-            return Status.DEVICE
-        return None
+    def refusal(self, executor: Address) -> Optional[Status]:
+        return self.arena[]._refusal(executor)
 
     def conclude(deinit self, outputs: EncodedArguments, generation: Int) -> Self.Result:
         return Self.Result(self.arena, generation, self.kept, outputs, self.samples.count)
@@ -561,10 +554,8 @@ struct _TextChooseCall[
     def served(self) -> Int:
         return _served(self.arena)
 
-    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
-        if self.arena[]._vram_executor != vram_executor:
-            return Status.DEVICE
-        return None
+    def refusal(self, executor: Address) -> Optional[Status]:
+        return self.arena[]._refusal(executor)
 
     def conclude(deinit self, outputs: TapeViewArguments, generation: Int) -> Self.Result:
         return Self.Result(self.arena, generation, outputs, self.texts.count)

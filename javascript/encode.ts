@@ -11,7 +11,7 @@ import type {
   CompiledEncoded,
   CompiledModel,
   CompiledRows,
-  CompiledStates,
+  CompiledRowsTape,
   Completion,
   Offsets,
   ProgressCallback,
@@ -59,11 +59,11 @@ export interface Pixels {
   height: number;
 }
 
-/** What an encode call reports beside its outputs. */
+/** What a call of any modality reports beside its outputs. Mirrors `uform_encode_stats_t`. */
 export interface EncodeStats {
   /** Items cut at the model's context. */
   truncated: number;
-  /** Tokens the call encoded, after truncation. */
+  /** Tokens the call encoded, after truncation: bytes, patches, tubes or frames. */
   tokens: number;
 }
 
@@ -113,13 +113,13 @@ export class Rows extends ArenaView {
  *  The final-norm states or the token vectors a call landed in its arena: rows end to end, item `i`
  *  spanning rows `offsets[i]` up to `offsets[i + 1]`. Mirrors `uform_rows_tape_view_t`.
  */
-export class States extends ArenaView {
+export class RowsTape extends ArenaView {
   /** Every item's rows, end to end. */
   readonly rows: Rows;
   readonly #offsets: BigUint64Array | null;
 
   /** Made by a verb, never directly. */
-  constructor(landed: CompiledStates) {
+  constructor(landed: CompiledRowsTape) {
     super();
     this.rows = new Rows(landed);
     this.#offsets = landed.offsets;
@@ -147,17 +147,17 @@ export interface Encoded {
   /** One pooled embedding per item. */
   embeddings?: Rows;
   /** The final-norm states of every item. */
-  states?: States;
+  states?: RowsTape;
   /** The token head's unit vectors of every item, sharing the states' offsets. */
-  tokenVectors?: States;
+  tokenVectors?: RowsTape;
 }
 
 /** Lifts a backend's answer into the binding's views. */
 function encodedOf(landed: CompiledEncoded): Encoded {
   return {
     embeddings: landed.embeddings && new Rows(landed.embeddings),
-    states: landed.states && new States(landed.states),
-    tokenVectors: landed.tokenVectors && new States(landed.tokenVectors),
+    states: landed.states && new RowsTape(landed.states),
+    tokenVectors: landed.tokenVectors && new RowsTape(landed.tokenVectors),
   };
 }
 
@@ -166,7 +166,7 @@ function encodedOf(landed: CompiledEncoded): Encoded {
  *  item `i` spans `offsets[i]` up to `offsets[i + 1]`. Mirrors the `probabilities`
  *  output of `uform_text_choose_t`.
  */
-export class Probabilities extends ArenaView {
+export class Tape extends ArenaView {
   readonly #data: Float32Array | null;
   readonly #offsets: BigUint64Array | null;
 
@@ -197,7 +197,7 @@ export class Probabilities extends ArenaView {
 }
 
 /** Optional per-call settings of `textChoose`. */
-export interface ChooseConfig {
+export interface TextChooseConfig {
   /** The question type of each item, below the model's `choiceTemperatureGroups`; absent puts every
    *  item in group 0. */
   temperatureGroups?: Uint32Array | number[];
@@ -211,7 +211,7 @@ export interface ChooseConfig {
 /** What one choose call landed. */
 export interface Chosen {
   /** One probability per choice, summing to one per item that offers any. */
-  probabilities: Probabilities;
+  probabilities: Tape;
 }
 
 /** A ragged batch packed as the C interface reads it: elements end to end, and `count + 1` offsets
@@ -219,16 +219,16 @@ export interface Chosen {
  *
  *  Every verb taking an array of entries also takes a packed tape, which the Node addon reads in
  *  place when its offsets are a `BigUint64Array`, so it must stay unchanged until the call is
- *  final; an array of entries is first gathered into one tape, the one copy that path makes. A
- *  `Probabilities` answer is itself a tape, so it trains a step's `choiceTargets` as it lands. */
-export interface Tape<Elements extends Uint8Array | Float32Array> {
+ *  final; an array of entries is first gathered into one tape, the one copy that path makes. The
+ *  {@link Tape} a choice answers reads as one, so it trains `choiceTargets` as it lands. */
+export interface TapeView<Elements extends Uint8Array | Float32Array> {
   data: Elements;
   offsets: Offsets;
 }
 
 /** Passes a packed tape through as it is, refusing anything that is neither one nor an array of
  *  entries. */
-function packed<Elements extends Uint8Array | Float32Array>(tape: Tape<Elements>): Tape<Elements> {
+function packed<Elements extends Uint8Array | Float32Array>(tape: TapeView<Elements>): TapeView<Elements> {
   const offsets = tape?.offsets;
   if (!ArrayBuffer.isView(tape?.data) || !(offsets instanceof BigUint64Array || offsets instanceof Uint32Array))
     throw fail(Status.InvalidArgument, "A batch is an array of entries, or a tape of data and offsets.");
@@ -241,7 +241,7 @@ function tapeOf<Entry, Elements extends Uint8Array | Float32Array>(
   length: (entry: Entry) => number,
   allocate: (elements: number) => Elements,
   place: (data: Elements, entry: Entry, at: number) => void,
-): Tape<Elements> {
+): TapeView<Elements> {
   if (!Array.isArray(entries)) throw fail(Status.InvalidArgument, "A batch is an array of entries.");
   const offsets = new BigUint64Array(entries.length + 1);
   let total = 0;
@@ -253,8 +253,8 @@ function tapeOf<Entry, Elements extends Uint8Array | Float32Array>(
 
 /** Lays UTF-8 texts or byte runs end to end, so text and every encoded-file verb share one tape, or
  *  passes a packed tape through as it is. */
-export function bytesTape(entries: readonly (string | Uint8Array)[] | Tape<Uint8Array>): Tape<Uint8Array> {
-  if (!Array.isArray(entries)) return packed(entries as Tape<Uint8Array>);
+export function bytesTape(entries: readonly (string | Uint8Array)[] | TapeView<Uint8Array>): TapeView<Uint8Array> {
+  if (!Array.isArray(entries)) return packed(entries as TapeView<Uint8Array>);
   const encoder = new TextEncoder();
   const encoded = entries.map((entry) => (typeof entry === "string" ? encoder.encode(entry) : entry));
   for (const entry of encoded)
@@ -269,7 +269,7 @@ export function bytesTape(entries: readonly (string | Uint8Array)[] | Tape<Uint8
 
 /** Lays decoded images end to end as interleaved RGB, dropping the alpha of RGBA entries
  *  such as `ImageData`. */
-function pixelsTape(images: readonly Pixels[]): Tape<Uint8Array> & { heights: Uint32Array; widths: Uint32Array } {
+function pixelsTape(images: readonly Pixels[]): TapeView<Uint8Array> & { heights: Uint32Array; widths: Uint32Array } {
   const heights = new Uint32Array(images.length);
   const widths = new Uint32Array(images.length);
   images.forEach((image, position) => {
@@ -298,8 +298,8 @@ function pixelsTape(images: readonly Pixels[]): Tape<Uint8Array> & { heights: Ui
 
 /** Lays mono recordings or other runs of floats end to end, or passes a packed tape through as it
  *  is. */
-export function samplesTape(recordings: readonly Float32Array[] | Tape<Float32Array>): Tape<Float32Array> {
-  if (!Array.isArray(recordings)) return packed(recordings as Tape<Float32Array>);
+export function samplesTape(recordings: readonly Float32Array[] | TapeView<Float32Array>): TapeView<Float32Array> {
+  if (!Array.isArray(recordings)) return packed(recordings as TapeView<Float32Array>);
   for (const recording of recordings)
     if (!(recording instanceof Float32Array)) throw fail(Status.InvalidArgument, "Every recording is a Float32Array.");
   return tapeOf(
@@ -333,7 +333,7 @@ function encodeCall(
 export function modelTextEncode(
   model: CompiledModel,
   executor: Executor | undefined,
-  texts: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
+  texts: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
   arena: Arena,
   config: EncodeConfig,
 ): Call<Encoded> {
@@ -350,10 +350,10 @@ export function modelTextEncode(
 export function modelTextChoose(
   model: CompiledModel,
   executor: Executor | undefined,
-  texts: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
-  choices: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
+  texts: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
+  choices: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
   arena: Arena,
-  config: ChooseConfig,
+  config: TextChooseConfig,
 ): Call<Chosen> {
   if (!(arena instanceof Arena)) throw fail(Status.InvalidArgument, "The 'arena' argument must be an Arena.");
   const states = bytesTape(texts);
@@ -377,7 +377,7 @@ export function modelTextChoose(
       ),
     (landed: CompiledChosen) => {
       if (stats) Object.assign(stats, landed.stats);
-      return { probabilities: new Probabilities(landed) };
+      return { probabilities: new Tape(landed) };
     },
   );
 }
@@ -386,7 +386,7 @@ export function modelTextChoose(
 export function modelImageEncode(
   model: CompiledModel,
   executor: Executor | undefined,
-  images: readonly Uint8Array[] | Tape<Uint8Array>,
+  images: readonly Uint8Array[] | TapeView<Uint8Array>,
   arena: Arena,
   config: EncodeConfig,
 ): Call<Encoded> {
@@ -421,7 +421,7 @@ export function modelImageEncodePixels(
 export function modelVideoEncode(
   model: CompiledModel,
   executor: Executor | undefined,
-  videos: readonly Uint8Array[] | Tape<Uint8Array>,
+  videos: readonly Uint8Array[] | TapeView<Uint8Array>,
   arena: Arena,
   config: EncodeConfig,
 ): Call<Encoded> {
@@ -438,7 +438,7 @@ export function modelVideoEncode(
 export function modelAudioEncode(
   model: CompiledModel,
   executor: Executor | undefined,
-  recordings: readonly Uint8Array[] | Tape<Uint8Array>,
+  recordings: readonly Uint8Array[] | TapeView<Uint8Array>,
   arena: Arena,
   config: EncodeConfig,
 ): Call<Encoded> {
@@ -455,7 +455,7 @@ export function modelAudioEncode(
 export function modelAudioEncodeSamples(
   model: CompiledModel,
   executor: Executor | undefined,
-  recordings: readonly Float32Array[] | Tape<Float32Array>,
+  recordings: readonly Float32Array[] | TapeView<Float32Array>,
   sampleRate: number,
   arena: Arena,
   config: EncodeConfig,

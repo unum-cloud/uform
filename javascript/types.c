@@ -609,8 +609,7 @@ static void uform_js_executor_finalize(napi_env env, void* data, void* hint) {
 }
 
 /** Wraps the handle a factory just made, or throws its outcome; frees the handle on failure. */
-static napi_value uform_js_executor_adopt(napi_env env, uform_outcome_t const* outcome, uform_executor_t handle,
-                                          uform_residency_t residency) {
+static napi_value uform_js_executor_adopt(napi_env env, uform_outcome_t const* outcome, uform_executor_t handle) {
     if (!uform_js_succeeded(env, outcome)) return NULL;
     uform_js_addon_t* const addon = uform_js_addon(env);
     napi_value const instance = addon ? uform_js_instantiate(env, addon->executor_class) : NULL;
@@ -623,7 +622,6 @@ static napi_value uform_js_executor_adopt(napi_env env, uform_outcome_t const* o
         return NULL;
     }
     executor->handle = executor->owned = handle;
-    executor->residency = residency;
     return instance;
 }
 
@@ -658,7 +656,7 @@ static napi_value uform_js_executor_for_ram(napi_env env, napi_callback_info inf
     for_ram.ram.memory_domains = ordinals;
     uform_executor_for_ram(&for_ram);
     free(ordinals);
-    return uform_js_executor_adopt(env, &outcome, handle, uform_residency_ram_k);
+    return uform_js_executor_adopt(env, &outcome, handle);
 }
 
 /** <tt>forVram({devices, gpuClassCeiling, memoryDomains, cpuClassCeiling, streams, scratchLimit,
@@ -721,7 +719,14 @@ static napi_value uform_js_executor_for_vram(napi_env env, napi_callback_info in
     free(streams);
     free(memory_domains);
     free(ordinals);
-    return uform_js_executor_adopt(env, &outcome, handle, uform_residency_vram_k);
+    return uform_js_executor_adopt(env, &outcome, handle);
+}
+
+/** @c residency - the name of where the executor's calls compute, read after a @c free too. */
+static napi_value uform_js_executor_residency(napi_env env, napi_callback_info info) {
+    uform_js_executor_t const* const executor = (uform_js_executor_t const*)uform_js_self(env, info, 0, NULL, NULL);
+    if (!executor) return NULL;
+    return uform_js_static_string(env, uform_residency_name(uform_executor_residency(executor->owned)));
 }
 
 /** @c drain(mood) - waits until no call holds the executor and its devices are idle, then applies
@@ -786,6 +791,7 @@ bool uform_js_executor_from_value(napi_env env, napi_value value, uform_executor
 
 napi_value uform_js_executor_define(napi_env env) {
     static napi_property_descriptor const properties[] = {
+        {"residency", NULL, NULL, uform_js_executor_residency, NULL, NULL, napi_default, NULL},
         {"drain", NULL, uform_js_executor_drain, NULL, NULL, NULL, napi_default_method, NULL},
         {"close", NULL, uform_js_executor_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_executor_release, NULL, NULL, NULL, napi_default_method, NULL},
@@ -849,10 +855,10 @@ static napi_value uform_js_arena_construct(napi_env env, napi_callback_info info
         uform_js_throw(env, uform_status_out_of_memory_k, "Could not allocate the Arena");
         return NULL;
     }
-    arena->vram_executor = executor && executor->residency == uform_residency_vram_k ? executor->handle : NULL;
+    arena->executor = executor ? executor->handle : NULL;
     uform_outcome_t outcome = {uform_status_success_k, NULL};
     uform_arena_init_t init = {.arena = &arena->handle,
-                               .executor = executor ? executor->handle : NULL,
+                               .executor = arena->executor,
                                .residency = requested,
                                .outcome = &outcome};
     uform_arena_init(&init);
@@ -908,6 +914,11 @@ static napi_value uform_js_arena_release(napi_env env, napi_callback_info info) 
     return uform_js_undefined(env);
 }
 
+/** @p executor when its calls compute on GPUs, else @c NULL, as arenas and calls compare it. */
+static uform_executor_t uform_js_on_gpu(uform_executor_t executor) {
+    return uform_executor_residency(executor) == uform_residency_vram_k ? executor : NULL;
+}
+
 bool uform_js_arena_from_value(napi_env env, napi_value value, uform_js_call_t* call, uform_arena_t* handle) {
     uform_js_addon_t* const addon = uform_js_addon(env);
     if (!addon) return false;
@@ -917,7 +928,7 @@ bool uform_js_arena_from_value(napi_env env, napi_value value, uform_js_call_t* 
     if (!arena->handle) return uform_js_throw(env, uform_status_uninitialized_k, "The Arena was already freed");
     // A GPU arena serves only its own executor's calls and host pages none on a GPU; C leaves any
     // other pairing undefined
-    if (arena->vram_executor != call->vram_executor)
+    if (uform_js_on_gpu(arena->executor) != uform_js_on_gpu(call->executor))
         return uform_js_throw(env, uform_status_device_k, "The Arena serves another executor's calls");
     call->arena = arena;
     *handle = arena->handle;
@@ -1152,7 +1163,7 @@ uform_js_call_t* uform_js_call_open_on(napi_env env, napi_value const* arguments
         return NULL;
     }
     uform_js_call_t* const call = uform_js_call_open(env, *completion, local, bytes);
-    if (call) call->vram_executor = wrapped && wrapped->residency == uform_residency_vram_k ? wrapped->handle : NULL;
+    if (call) call->executor = *executor;
     return call;
 }
 

@@ -107,10 +107,6 @@ typedef struct uform_js_executor_t {
     /** The same handle, freed once the wrapper is collected, after every arena, mesh and trainer
      *  holding the wrapper was. */
     uform_executor_t owned;
-
-    /** Where it computes: on GPUs, whose arenas serve only its own calls, or on the host. */
-    uform_residency_t residency;
-
 } uform_js_executor_t;
 
 /** Memory every output whose length scales with a call lands in, and the views handed
@@ -124,9 +120,10 @@ typedef struct uform_js_arena_t {
      *  engine refuses to free an executor under its arena; @c NULL when made without one. */
     napi_ref executor_reference;
 
-    /** The GPU executor whose calls alone the arena serves, or @c NULL for host pages, which serve
-     *  every call on the host; C leaves any other pairing undefined. */
-    uform_executor_t vram_executor;
+    /** The executor it was made on, @c NULL without one. One driving GPUs is the only one whose
+     *  calls the arena serves, and any other makes host pages for every call on the host; C leaves
+     *  other pairings undefined. */
+    uform_executor_t executor;
 
     /** The last call the library took naming it, compared and never read; @c NULL once freed. */
     struct uform_js_call_t const* holder;
@@ -236,9 +233,8 @@ typedef struct uform_js_call_t {
     /** The arena the call lands its outputs in; @c NULL for none. */
     uform_js_arena_t* arena;
 
-    /** The executor the call runs on when it computes on GPUs, else @c NULL, which an arena's own
-     *  must equal. */
-    uform_executor_t vram_executor;
+    /** The executor the call runs on; @c NULL for the calling thread. */
+    uform_executor_t executor;
 
     /** The environment a progress handler is called in, set only beside @c progress. */
     napi_env env;

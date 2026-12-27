@@ -32,10 +32,10 @@ bounds hangs rather than speed, and leaves room for sanitizers and emulated CPUs
 def pytest_report_header() -> list[str]:
     """What this run is actually exercising, printed where pytest prints its own header."""
     return [
-        f"UForm {uform.version()} from {uform.lib.__file__}",
+        f"UForm {uform.version} from {uform.lib.__file__}",
         f"- Platform: {platform.platform()}",
-        f"- Capabilities compiled: {uform.capabilities_compiled()}",
-        f"- Capabilities available: {uform.capabilities_available()}",
+        f"- Capabilities compiled: {uform.capabilities_compiled}",
+        f"- Capabilities available: {uform.capabilities_available}",
         f"- Checkpoint: {os.environ.get('UFORM_TEST_CHECKPOINT', 'none, the stub loads any bytes')}",
         f"- Seed: {SETTINGS.seed}, scale: {SETTINGS.scale:g}",
     ]

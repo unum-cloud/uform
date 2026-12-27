@@ -35,13 +35,8 @@ typedef struct uform_js_encode_call_t {
     /** The token head's unit vectors, one row per token kept. */
     uform_rows_tape_view_t token_vectors;
 
-    /** The report every encode verb fills, whose four types share one layout. */
-    union {
-        uform_text_encode_stats_t text;
-        uform_image_encode_stats_t image;
-        uform_video_encode_stats_t video;
-        uform_audio_encode_stats_t audio;
-    } stats;
+    /** The report. */
+    uform_encode_stats_t stats;
 
     /** Items on the batch axis. */
     size_t count;
@@ -64,7 +59,7 @@ typedef struct uform_js_encode_arguments_t {
 } uform_js_encode_arguments_t;
 
 /** Builds the @c {truncated, tokens} report every encode and choose call fills. */
-static napi_value uform_js_stats_object(napi_env env, uform_text_encode_stats_t const* stats) {
+static napi_value uform_js_stats_object(napi_env env, uform_encode_stats_t const* stats) {
     static char const* const names[] = {"truncated", "tokens"};
     napi_value const values[] = {uform_js_number(env, stats->truncated), uform_js_number(env, stats->tokens)};
     return uform_js_object(env, 2, names, values);
@@ -92,7 +87,7 @@ static void uform_js_release_encode(napi_env env, uform_js_call_t* call) {
 static napi_value uform_js_finish_encode(napi_env env, uform_js_call_t* call, napi_value arena) {
     uform_js_encode_call_t const* const encode = (uform_js_encode_call_t const*)call;
     napi_value object = NULL, stats = NULL, embeddings = NULL;
-    if (!(stats = uform_js_stats_object(env, &encode->stats.text)) || napi_create_object(env, &object) != napi_ok ||
+    if (!(stats = uform_js_stats_object(env, &encode->stats)) || napi_create_object(env, &object) != napi_ok ||
         napi_set_named_property(env, object, "stats", stats) != napi_ok) {
         uform_js_throw(env, uform_status_internal_k, "Could not publish the outputs");
         return NULL;
@@ -190,7 +185,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
                                       .arena = parsed.arena,
                                       .outputs_scalar = parsed.outputs_scalar,
                                       .progress = parsed.progress,
-                                      .stats = &call->stats.text};
+                                      .stats = &call->stats};
         uform_text_encode(&encode);
     } break;
     case uform_js_files_image_k: {
@@ -206,7 +201,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
                                        .arena = parsed.arena,
                                        .outputs_scalar = parsed.outputs_scalar,
                                        .progress = parsed.progress,
-                                       .stats = &call->stats.image};
+                                       .stats = &call->stats};
         uform_image_encode(&encode);
     } break;
     case uform_js_files_video_k: {
@@ -222,7 +217,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
                                        .arena = parsed.arena,
                                        .outputs_scalar = parsed.outputs_scalar,
                                        .progress = parsed.progress,
-                                       .stats = &call->stats.video};
+                                       .stats = &call->stats};
         uform_video_encode(&encode);
     } break;
     case uform_js_files_audio_k: {
@@ -238,7 +233,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
                                        .arena = parsed.arena,
                                        .outputs_scalar = parsed.outputs_scalar,
                                        .progress = parsed.progress,
-                                       .stats = &call->stats.audio};
+                                       .stats = &call->stats};
         uform_audio_encode(&encode);
     } break;
     }
@@ -304,7 +299,7 @@ static napi_value uform_js_image_encode_pixels(napi_env env, napi_callback_info 
                                           .arena = parsed.arena,
                                           .outputs_scalar = parsed.outputs_scalar,
                                           .progress = parsed.progress,
-                                          .stats = &call->stats.image};
+                                          .stats = &call->stats};
     uform_image_encode_pixels(&encode);
     return uform_js_call_answer(env, &call->header, &local.header, arguments[6], deferred);
 }
@@ -344,7 +339,7 @@ static napi_value uform_js_audio_encode_samples(napi_env env, napi_callback_info
                                            .arena = parsed.arena,
                                            .outputs_scalar = parsed.outputs_scalar,
                                            .progress = parsed.progress,
-                                           .stats = &call->stats.audio};
+                                           .stats = &call->stats};
     uform_audio_encode_samples(&encode);
     return uform_js_call_answer(env, &call->header, &local.header, arguments[5], deferred);
 }
@@ -363,8 +358,8 @@ typedef struct uform_js_choose_call_t {
     /** One probability per choice, in the choices' order. */
     uform_tape_view_t probabilities;
 
-    /** The report, laid out as the text encode verb's. */
-    uform_text_encode_stats_t stats;
+    /** The report. */
+    uform_encode_stats_t stats;
 
     /** Items on the batch axis. */
     size_t count;

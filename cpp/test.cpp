@@ -134,6 +134,8 @@ static void test_executors_and_arenas(fixture_t& fixture) {
     auto [arena, arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!arena_status.failed() && arena.handle());
     expect_true(arena.residency() == uform_residency_ram_k);
+    expect_true(fixture.executor.residency() == uform_residency_ram_k);
+    expect_true(uf::executor_t {}.residency() == uform_residency_ram_k);
 
     // A moved arena leaves an empty owner behind, which frees nothing.
     uf::arena_t moved = std::move(arena);
@@ -217,7 +219,7 @@ static void test_text_encode(fixture_t& fixture) {
 
     auto [arena, arena_status] = uf::arena_t::make(fixture.executor, uform_residency_ram_k);
     expect_true(!arena_status.failed());
-    uform_text_encode_stats_t stats {};
+    uform_encode_stats_t stats {};
     counting_handler_t handler;
     auto [encoded, encode_status] = fixture.model.on(fixture.executor)
                                         .text_encode(
@@ -287,6 +289,7 @@ static void test_refusals(fixture_t& fixture) {
     auto [gpu, gpu_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
     auto [second, second_status] = uf::executor_t::for_vram({.vram = {&device, 1}});
     if (gpu_status.failed() || second_status.failed()) return; // a build or machine without a GPU makes none
+    expect_true(gpu.residency() == uform_residency_vram_k);
     auto const foreign = [&](auto const& receiver, uf::arena_t& pairing) {
         auto [encoded, status] = receiver.text_encode({joined, joined_offsets}, uf::encode_outputs_t::embeddings_k,
                                                       uform_scalar_f32_k, pairing);

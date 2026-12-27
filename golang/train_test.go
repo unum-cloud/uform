@@ -53,7 +53,7 @@ func TestTrainingRefusals(t *testing.T) {
 
 // A deferred step returns before its GPU ends, and the next one's report counts it.
 func TestADeferredStepReturnsBeforeItsGPUEnds(t *testing.T) {
-	gpu, err := uform.ExecutorForVram([]int32{0}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
+	gpu, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0}})
 	if err != nil || !uform.TrainingCompiled() {
 		t.Skip("needs training and a GPU")
 	}

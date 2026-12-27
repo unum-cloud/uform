@@ -6,9 +6,54 @@ Date: February 21, 2023
 """
 
 import asyncio
+from typing import TYPE_CHECKING
 
 from uform.lib import *  # noqa: F403
-from uform.lib import Status, __version__ as __version__
+from uform.lib import (
+    GPUDevice,
+    Status,
+    __version__ as __version__,
+    _capabilities_available,
+    _capabilities_compiled,
+    _encoder_dtypes_compiled,
+    _gpu_devices,
+    _training_compiled,
+    _version,
+)
+
+version: str
+"""The library's semantic version."""
+
+capabilities_compiled: str
+"""The hardware capabilities this binary was compiled with."""
+
+capabilities_available: str
+"""The hardware capabilities this machine offers."""
+
+training_compiled: bool
+"""Whether the linked library was built with training."""
+
+encoder_dtypes_compiled: int
+"""The block-product dtypes this build's encoder compiles, bit `n` standing for the `Scalar` valued `n`."""
+
+gpu_devices: tuple[GPUDevice, ...]
+"""Every GPU this process can drive, listed anew on each read, so importing the package opens none."""
+
+_READS = {
+    "version": _version,
+    "capabilities_compiled": _capabilities_compiled,
+    "capabilities_available": _capabilities_available,
+    "training_compiled": _training_compiled,
+    "encoder_dtypes_compiled": _encoder_dtypes_compiled,
+    "gpu_devices": _gpu_devices,
+}
+
+if not TYPE_CHECKING:  # a checker seeing this would accept every misspelled name
+
+    def __getattr__(name):
+        if name in _READS:
+            return _READS[name]()
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 async def _settled(call):

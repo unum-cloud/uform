@@ -31,8 +31,8 @@ static struct {
 } const module_types[] = {
     {"Executor", &ExecutorType, &ExecutorSpec, NULL},
     {"Arena", &ArenaType, &ArenaSpec, NULL},
-    {"ArenaBuffer", &ArenaBufferType, &ArenaBufferSpec, NULL},
-    {"RowsTape", &RowsTapeType, &RowsTapeSpec, &ArenaBufferType},
+    {"Rows", &RowsType, &RowsSpec, NULL},
+    {"RowsTape", &RowsTapeType, &RowsTapeSpec, &RowsType},
     {"Deferred", &DeferredType, &DeferredSpec, NULL},
     {"On", &OnType, &OnSpec, NULL},
     {"DeferredOn", &DeferredOnType, &DeferredOnSpec, NULL},
@@ -42,10 +42,7 @@ static struct {
     {"ModelDescription", &ModelDescriptionType, &ModelDescriptionSpec, NULL},
 
     {"Encoded", &EncodedType, NULL, NULL},
-    {"TextEncodeStats", &TextEncodeStatsType, &TextEncodeStatsSpec, NULL},
-    {"ImageEncodeStats", &ImageEncodeStatsType, &ImageEncodeStatsSpec, NULL},
-    {"VideoEncodeStats", &VideoEncodeStatsType, &VideoEncodeStatsSpec, NULL},
-    {"AudioEncodeStats", &AudioEncodeStatsType, &AudioEncodeStatsSpec, NULL},
+    {"EncodeStats", &EncodeStatsType, &EncodeStatsSpec, NULL},
 
     {"Mesh", &MeshType, &MeshSpec, NULL},
     {"MeshDescription", &MeshDescriptionType, &MeshDescriptionSpec, NULL},
@@ -75,12 +72,12 @@ static void methods_merge(PyMethodDef* merged, PyMethodDef const* const* tables,
 }
 
 static PyMethodDef module_methods[] = {
-    {"version", (PyCFunction)api_version, METH_NOARGS, doc_version},
-    {"capabilities_compiled", (PyCFunction)api_capabilities_compiled, METH_NOARGS, doc_capabilities_compiled},
-    {"training_compiled", (PyCFunction)api_training_compiled, METH_NOARGS, doc_training_compiled},
-    {"encoder_dtypes_compiled", (PyCFunction)api_encoder_dtypes_compiled, METH_NOARGS, doc_encoder_dtypes_compiled},
-    {"capabilities_available", (PyCFunction)api_capabilities_available, METH_NOARGS, doc_capabilities_available},
-    {"gpu_devices", (PyCFunction)api_gpu_devices, METH_NOARGS, doc_gpu_devices},
+    {"_version", (PyCFunction)api_version, METH_NOARGS, doc_version},
+    {"_capabilities_compiled", (PyCFunction)api_capabilities_compiled, METH_NOARGS, doc_capabilities_compiled},
+    {"_training_compiled", (PyCFunction)api_training_compiled, METH_NOARGS, doc_training_compiled},
+    {"_encoder_dtypes_compiled", (PyCFunction)api_encoder_dtypes_compiled, METH_NOARGS, doc_encoder_dtypes_compiled},
+    {"_capabilities_available", (PyCFunction)api_capabilities_available, METH_NOARGS, doc_capabilities_available},
+    {"_gpu_devices", (PyCFunction)api_gpu_devices, METH_NOARGS, doc_gpu_devices},
     {"device_from_name", (PyCFunction)api_device_from_name, METH_O, doc_device_from_name},
     {NULL, NULL, 0, NULL},
 };

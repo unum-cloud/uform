@@ -153,9 +153,10 @@ export enum LateInteractionSide {
 }
 
 /** The runtime that drives a GPU, one name per `uform_gpu_vendor_t`. */
-export type GpuVendor = "unknown" | "nvidia" | "amd" | "apple";
+export type GPUVendor = "unknown" | "nvidia" | "amd" | "apple";
 
-/** Where an arena keeps its outputs, each value a name of `uform_residency_t`. */
+/** Where an arena keeps its outputs or an executor computes, each value a name of
+ *  `uform_residency_t`. */
 export enum Residency {
   /** Host pages, page-locked for a GPU executor. For an Apple GPU they are storage it shares with
    *  the host, with no copy. */
@@ -165,9 +166,9 @@ export enum Residency {
 }
 
 /** One GPU this process can drive. Mirrors `uform_gpu_device_t`. */
-export interface GpuDevice {
+export interface GPUDevice {
   /** The vendor whose runtime drives the device. */
-  vendor: GpuVendor;
+  vendor: GPUVendor;
   /** The device's ordinal in its vendor's runtime, as `nvidia-smi` or `rocm-smi` lists it. */
   vendorOrdinal: number;
   /** The class whose kernels run on it, as `uform_gpu_class_name` spells
@@ -199,6 +200,40 @@ export function backend(): Compiled {
   return bound;
 }
 
+/** What the bound library is, each read asking it again. */
+export abstract class Library {
+  /** The library's version, like `4.0.0`. Calls `uform_version_name`. */
+  static get version(): string {
+    return backend().version();
+  }
+
+  /** The hardware capabilities the library was compiled with, comma-separated. Calls
+   *  `uform_capabilities_compiled`. */
+  static get capabilitiesCompiled(): string {
+    return backend().capabilitiesCompiled();
+  }
+
+  /** The hardware capabilities the current machine offers at runtime, comma-separated. Calls
+   *  `uform_capabilities_available`. */
+  static get capabilitiesAvailable(): string {
+    return backend().capabilitiesAvailable();
+  }
+
+  /** Whether the library was built with training. Calls `uform_training_compiled`. */
+  static get trainingCompiled(): boolean {
+    return backend().trainingCompiled();
+  }
+
+  /** Every GPU this process can drive, NVIDIA devices first, then AMD, then Apple, so a VRAM
+   *  placement names a device by its position; a machine without GPUs lists none. Each read lists
+   *  them anew and opens every GPU in the listing, while naming one, such as `cuda:1`, through
+   *  {@link deviceFromName} and making an executor for it opens that one alone.
+   *  Calls `uform_gpu_devices`. */
+  static get gpuDevices(): GPUDevice[] {
+    return backend().gpuDevices() as GPUDevice[];
+  }
+}
+
 /** The code `scalar` crosses a backend as, mapped from the C name tables. */
 export function scalarCode(scalar: Scalar): number {
   const code = backend().scalars[scalar];
@@ -227,16 +262,8 @@ export function negativesCode(negatives: Negatives): number {
   return code;
 }
 
-/** Lists every GPU this process can drive, NVIDIA devices first, then AMD, then Apple, so a
- *  VRAM placement names a device by its position; a machine without GPUs lists none. The listing
- *  opens every GPU in it, while naming one, such as `cuda:1`, through {@link deviceFromName} and
- *  making an executor for it opens that one alone. Calls `uform_gpu_devices`. */
-export function gpuDevices(): GpuDevice[] {
-  return backend().gpuDevices() as GpuDevice[];
-}
-
-/** The position in {@link gpuDevices} of the GPU its vendor's runtime names: `cuda:N`, `rocm:N` or
- *  `metal:N`, where `N` is its ordinal there. Another spelling throws
+/** The position in {@link Library.gpuDevices} of the GPU its vendor's runtime names: `cuda:N`,
+ *  `rocm:N` or `metal:N`, where `N` is its ordinal there. Another spelling throws
  *  {@link Status.InvalidArgument}, and a device this process cannot drive {@link Status.Device}.
  *  Calls `uform_device_from_name`. */
 export function deviceFromName(name: string): number {
@@ -260,7 +287,7 @@ export interface ExecutorForRamConfig {
 
 /** Which devices a VRAM executor drives, and on which streams. */
 export interface ExecutorForVramConfig {
-  /** Positions in {@link gpuDevices} to drive; absent takes every listed device
+  /** Positions in {@link Library.gpuDevices} to drive; absent takes every listed device
    *  of the first vendor with a known class. */
   devices?: number[];
   /** The newest GPU class every device dispatches as, spelled like "nvidia-hopper": the best
@@ -303,6 +330,12 @@ export class Executor implements Disposable {
     if (seal !== executorSeal)
       throw fail(Status.InvalidArgument, "An Executor is made by Executor.forRam or Executor.forVram.");
     this.compiled = compiled;
+  }
+
+  /** Where the executor's calls compute: {@link Residency.Vram} when it drives GPUs, else
+   *  {@link Residency.Ram}, once closed too. Calls `uform_executor_residency`. */
+  get residency(): Residency {
+    return this.compiled.residency;
   }
 
   /** Creates an executor of host threads for RAM-resident models.

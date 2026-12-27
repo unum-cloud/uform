@@ -50,7 +50,6 @@ from uform.train import (
 from uform.types import (
     ArenaExportDevice,
     ArenaGeneration,
-    ArenaResidency,
     ArenaInit,
     BytesView,
     CPUClass,
@@ -70,6 +69,7 @@ from uform.types import (
     Outcome,
     OutcomeStatus,
     Release,
+    ResidencyOf,
     ScalarKind,
     Status,
     StatusRelease,
@@ -189,9 +189,11 @@ struct Symbols:
     """`uform_executor_drain`."""
     var executor_free: Release
     """`uform_executor_free`."""
+    var executor_residency: ResidencyOf
+    """`uform_executor_residency`."""
     var arena_init: ArenaInit
     """`uform_arena_init`."""
-    var arena_residency: ArenaResidency
+    var arena_residency: ResidencyOf
     """`uform_arena_residency`."""
     var arena_export_device: ArenaExportDevice
     """`uform_arena_export_device`."""
@@ -307,8 +309,9 @@ struct Symbols:
         self.executor_for_vram = _resolve[ExecutorForVram](handle, "uform_executor_for_vram")
         self.executor_drain = _resolve[ExecutorDrain](handle, "uform_executor_drain")
         self.executor_free = _resolve[Release](handle, "uform_executor_free")
+        self.executor_residency = _resolve[ResidencyOf](handle, "uform_executor_residency")
         self.arena_init = _resolve[ArenaInit](handle, "uform_arena_init")
-        self.arena_residency = _resolve[ArenaResidency](handle, "uform_arena_residency")
+        self.arena_residency = _resolve[ResidencyOf](handle, "uform_arena_residency")
         self.arena_export_device = _resolve[ArenaExportDevice](handle, "uform_arena_export_device")
         self.arena_free = _resolve[Release](handle, "uform_arena_free")
         self.arena_export_open = _resolve[StatusRelease](handle, "uform_arena_export_open")
@@ -363,7 +366,8 @@ struct _Loaded:
         except:
             raise Error(Status.LIBRARY_MISSING, LIBRARY_FILE)
         # Checked first, so a library of another major reports that rather than a missing verb.
-        if _version(_resolve[VersionOf](self.handle, "uform_version"))[0] != BINDING_MAJOR:
+        var version = _version(_resolve[VersionOf](self.handle, "uform_version"))
+        if version[0] != BINDING_MAJOR:
             raise Error(Status.VERSION_MISMATCH, "uform_version")
         self.symbols = Symbols(self.handle)
 

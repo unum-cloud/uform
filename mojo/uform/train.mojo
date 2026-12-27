@@ -875,12 +875,11 @@ struct _TrainerStepCall[origin: ImmOrigin](Call):
             return _served(arena_pointer)
         return 0
 
-    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
+    def refusal(self, executor: Address) -> Optional[Status]:
         if self.made_on != NULL_ADDRESS and executor != self.made_on:
             return Status.INVALID_ARGUMENT
         if case .some(arena_pointer) = self.arena:
-            if arena_pointer[]._vram_executor != vram_executor:
-                return Status.DEVICE
+            return arena_pointer[]._refusal(executor)
         return None
 
     def conclude(deinit self, outputs: RowsViewArguments, generation: Int) -> Self.Result:
@@ -956,7 +955,7 @@ struct _TrainerSaveCall(Call):
     var made_on: Address
     """The executor the trainer was made on, as `_TrainerStepCall.made_on` holds it."""
 
-    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
+    def refusal(self, executor: Address) -> Optional[Status]:
         if self.made_on != NULL_ADDRESS and executor != self.made_on:
             return Status.INVALID_ARGUMENT
         return None
@@ -1171,7 +1170,7 @@ struct Trainer[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
     def on(ref self, ref executor: Executor) -> TrainerOn[ImmOrigin(origin_of(self, executor, _anchor[Self.origin]()))]:
         """The trainer's verbs, blocking on `executor`, the one it was made over. Binding-only."""
         return TrainerOn[ImmOrigin(origin_of(self, executor, _anchor[Self.origin]()))](
-            self.library, self.address, executor.address, executor.vram_address(), self.executor
+            self.library, self.address, executor.address, self.executor
         )
 
     def deferred(
@@ -1179,7 +1178,7 @@ struct Trainer[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
     ) -> TrainerDeferredOn[ImmOrigin(origin_of(self, executor, _anchor[Self.origin]()))]:
         """The trainer's verbs, each submitted to `executor` and answering a `Deferred` at once. Binding-only."""
         return TrainerDeferredOn[ImmOrigin(origin_of(self, executor, _anchor[Self.origin]()))](
-            self.library, self.address, executor.address, executor.vram_address(), self.executor
+            self.library, self.address, executor.address, self.executor
         )
 
 
@@ -1273,26 +1272,21 @@ struct TrainerOn[origin: ImmOrigin](ImplicitlyCopyable, TrainVerbs):
     """The `uform_trainer_t` every verb addresses."""
     var executor: Address
     """The `uform_executor_t` every verb runs on."""
-    var vram_executor: Address
-    """The same executor where it computes on GPUs, else `NULL_ADDRESS`, which an arena's own must equal."""
     var made_on: Address
     """The executor the trainer was made on, the only one its verbs may name, as C leaves any other undefined."""
 
-    def __init__(
-        out self, library: Library, trainer: Address, executor: Address, vram_executor: Address, made_on: Address
-    ):
+    def __init__(out self, library: Library, trainer: Address, executor: Address, made_on: Address):
         """Binds a trainer to an executor."""
         self.library = library
         self.trainer = trainer
         self.executor = executor
-        self.vram_executor = vram_executor
         self.made_on = made_on
 
     def _route[C: Call](self, var call: C) raises Error -> C.Result:
         """Runs `call` on the bound executor, raising `CONTENDED` while another call holds it."""
         if self.executor != self.made_on:
             raise Error(Status.INVALID_ARGUMENT, "the trainer runs on its own executor")
-        return _block(self.library, call^, self.trainer, self.executor, self.vram_executor)
+        return _block(self.library, call^, self.trainer, self.executor)
 
 
 struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
@@ -1309,19 +1303,14 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
     """The `uform_trainer_t` every verb addresses."""
     var executor: Address
     """The `uform_executor_t` every verb is submitted to."""
-    var vram_executor: Address
-    """The same executor where it computes on GPUs, else `NULL_ADDRESS`, which an arena's own must equal."""
     var made_on: Address
     """The executor the trainer was made on, the only one its verbs may name, as C leaves any other undefined."""
 
-    def __init__(
-        out self, library: Library, trainer: Address, executor: Address, vram_executor: Address, made_on: Address
-    ):
+    def __init__(out self, library: Library, trainer: Address, executor: Address, made_on: Address):
         """Binds a trainer to an executor."""
         self.library = library
         self.trainer = trainer
         self.executor = executor
-        self.vram_executor = vram_executor
         self.made_on = made_on
 
     def step[
@@ -1369,7 +1358,6 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.trainer,
             self.executor,
-            self.vram_executor,
         }
 
     def step[
@@ -1420,7 +1408,6 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             ),
             self.trainer,
             self.executor,
-            self.vram_executor,
         }
 
     def save[
@@ -1436,7 +1423,6 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             _TrainerSaveCall(BytesView.of(path).arguments(), progress.arguments(), self.made_on),
             self.trainer,
             self.executor,
-            self.vram_executor,
         }
 
 

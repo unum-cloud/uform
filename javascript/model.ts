@@ -7,12 +7,12 @@
  */
 import type { CompiledDescription, CompiledModel } from "./library.js";
 import {
-  type ChooseConfig,
+  type TextChooseConfig,
   type Chosen,
   type EncodeConfig,
   type Encoded,
   type Pixels,
-  type Tape,
+  type TapeView,
   modelAudioEncode,
   modelAudioEncodeSamples,
   modelImageEncode,
@@ -55,7 +55,7 @@ export interface ModelLoadVramConfig {
   /** The executor the upload runs on, one stream per device; absent uploads on
    *  the calling thread. */
   executor?: Executor;
-  /** Positions in `gpuDevices()` to replicate the weights on; absent takes
+  /** Positions in `Library.gpuDevices` to replicate the weights on; absent takes
    *  every device of the executor. */
   devices?: number[];
   /** The newest GPU class every replica runs as, spelled like "nvidia-hopper"; absent sets no
@@ -117,22 +117,26 @@ export class ModelOn {
   }
 
   /** {@inheritDoc Model.textEncode} */
-  textEncode(texts: readonly (string | Uint8Array)[] | Tape<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
+  textEncode(
+    texts: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
+    arena: Arena,
+    config: EncodeConfig = {},
+  ): Encoded {
     return block(modelTextEncode(this.#model, this.executor, texts, arena, config));
   }
 
   /** {@inheritDoc Model.textChoose} */
   textChoose(
-    texts: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
-    choices: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
+    texts: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
+    choices: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
     arena: Arena,
-    config: ChooseConfig = {},
+    config: TextChooseConfig = {},
   ): Chosen {
     return block(modelTextChoose(this.#model, this.executor, texts, choices, arena, config));
   }
 
   /** {@inheritDoc Model.imageEncode} */
-  imageEncode(images: readonly Uint8Array[] | Tape<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
+  imageEncode(images: readonly Uint8Array[] | TapeView<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
     return block(modelImageEncode(this.#model, this.executor, images, arena, config));
   }
 
@@ -142,18 +146,22 @@ export class ModelOn {
   }
 
   /** {@inheritDoc Model.videoEncode} */
-  videoEncode(videos: readonly Uint8Array[] | Tape<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
+  videoEncode(videos: readonly Uint8Array[] | TapeView<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
     return block(modelVideoEncode(this.#model, this.executor, videos, arena, config));
   }
 
   /** {@inheritDoc Model.audioEncode} */
-  audioEncode(recordings: readonly Uint8Array[] | Tape<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
+  audioEncode(
+    recordings: readonly Uint8Array[] | TapeView<Uint8Array>,
+    arena: Arena,
+    config: EncodeConfig = {},
+  ): Encoded {
     return block(modelAudioEncode(this.#model, this.executor, recordings, arena, config));
   }
 
   /** {@inheritDoc Model.audioEncodeSamples} */
   audioEncodeSamples(
-    recordings: readonly Float32Array[] | Tape<Float32Array>,
+    recordings: readonly Float32Array[] | TapeView<Float32Array>,
     sampleRate: number,
     arena: Arena,
     config: EncodeConfig = {},
@@ -183,7 +191,7 @@ export class ModelDeferredOn {
 
   /** {@inheritDoc Model.textEncode} */
   textEncode(
-    texts: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
+    texts: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
     arena: Arena,
     config: EncodeConfig = {},
   ): Deferred<Encoded> {
@@ -192,17 +200,17 @@ export class ModelDeferredOn {
 
   /** {@inheritDoc Model.textChoose} */
   textChoose(
-    texts: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
-    choices: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
+    texts: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
+    choices: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
     arena: Arena,
-    config: ChooseConfig = {},
+    config: TextChooseConfig = {},
   ): Deferred<Chosen> {
     return defer(modelTextChoose(this.#model, this.executor, texts, choices, arena, config));
   }
 
   /** {@inheritDoc Model.imageEncode} */
   imageEncode(
-    images: readonly Uint8Array[] | Tape<Uint8Array>,
+    images: readonly Uint8Array[] | TapeView<Uint8Array>,
     arena: Arena,
     config: EncodeConfig = {},
   ): Deferred<Encoded> {
@@ -216,7 +224,7 @@ export class ModelDeferredOn {
 
   /** {@inheritDoc Model.videoEncode} */
   videoEncode(
-    videos: readonly Uint8Array[] | Tape<Uint8Array>,
+    videos: readonly Uint8Array[] | TapeView<Uint8Array>,
     arena: Arena,
     config: EncodeConfig = {},
   ): Deferred<Encoded> {
@@ -225,7 +233,7 @@ export class ModelDeferredOn {
 
   /** {@inheritDoc Model.audioEncode} */
   audioEncode(
-    recordings: readonly Uint8Array[] | Tape<Uint8Array>,
+    recordings: readonly Uint8Array[] | TapeView<Uint8Array>,
     arena: Arena,
     config: EncodeConfig = {},
   ): Deferred<Encoded> {
@@ -234,7 +242,7 @@ export class ModelDeferredOn {
 
   /** {@inheritDoc Model.audioEncodeSamples} */
   audioEncodeSamples(
-    recordings: readonly Float32Array[] | Tape<Float32Array>,
+    recordings: readonly Float32Array[] | TapeView<Float32Array>,
     sampleRate: number,
     arena: Arena,
     config: EncodeConfig = {},
@@ -299,7 +307,11 @@ export class Model implements Disposable {
    *  @param config - The surfaces, their scalar, and a progress handler.
    *  @returns The outputs, viewed inside `arena`.
    */
-  textEncode(texts: readonly (string | Uint8Array)[] | Tape<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
+  textEncode(
+    texts: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
+    arena: Arena,
+    config: EncodeConfig = {},
+  ): Encoded {
     return block(modelTextEncode(this.#model, undefined, texts, arena, config));
   }
 
@@ -315,10 +327,10 @@ export class Model implements Disposable {
    *  @returns The probabilities, viewed inside `arena`.
    */
   textChoose(
-    texts: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
-    choices: readonly (string | Uint8Array)[] | Tape<Uint8Array>,
+    texts: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
+    choices: readonly (string | Uint8Array)[] | TapeView<Uint8Array>,
     arena: Arena,
-    config: ChooseConfig = {},
+    config: TextChooseConfig = {},
   ): Chosen {
     return block(modelTextChoose(this.#model, undefined, texts, choices, arena, config));
   }
@@ -331,7 +343,7 @@ export class Model implements Disposable {
    *  @param arena - The memory the outputs land in, rewound by the call.
    *  @param config - The surfaces, their scalar, and a progress handler.
    */
-  imageEncode(images: readonly Uint8Array[] | Tape<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
+  imageEncode(images: readonly Uint8Array[] | TapeView<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
     return block(modelImageEncode(this.#model, undefined, images, arena, config));
   }
 
@@ -354,7 +366,7 @@ export class Model implements Disposable {
    *  @param arena - The memory the outputs land in, rewound by the call.
    *  @param config - The surfaces, their scalar, and a progress handler.
    */
-  videoEncode(videos: readonly Uint8Array[] | Tape<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
+  videoEncode(videos: readonly Uint8Array[] | TapeView<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
     return block(modelVideoEncode(this.#model, undefined, videos, arena, config));
   }
 
@@ -366,7 +378,11 @@ export class Model implements Disposable {
    *  @param arena - The memory the outputs land in, rewound by the call.
    *  @param config - The surfaces, their scalar, and a progress handler.
    */
-  audioEncode(recordings: readonly Uint8Array[] | Tape<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
+  audioEncode(
+    recordings: readonly Uint8Array[] | TapeView<Uint8Array>,
+    arena: Arena,
+    config: EncodeConfig = {},
+  ): Encoded {
     return block(modelAudioEncode(this.#model, undefined, recordings, arena, config));
   }
 
@@ -380,7 +396,7 @@ export class Model implements Disposable {
    *  @param config - The surfaces, their scalar, and a progress handler.
    */
   audioEncodeSamples(
-    recordings: readonly Float32Array[] | Tape<Float32Array>,
+    recordings: readonly Float32Array[] | TapeView<Float32Array>,
     sampleRate: number,
     arena: Arena,
     config: EncodeConfig = {},

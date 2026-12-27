@@ -765,7 +765,7 @@ release:
 static int trainer_receiver(PyObject* self, uform_py_receiver_t* receiver) {
     if (uform_py_receiver_from_object(self, TrainerType, receiver) != 0) return -1;
     Trainer const* const trainer = (Trainer const*)receiver->target;
-    if (receiver->target == self) return uform_py_receiver_runs_on(receiver, trainer->executor);
+    if (receiver->target == self) return uform_py_executor_from_object(trainer->executor, &receiver->executor);
     if (receiver->executor != ((Executor*)trainer->executor)->handle)
         return uform_py_raise(uform_status_invalid_argument_k, "the trainer runs on its own executor");
     return 0;
@@ -951,7 +951,7 @@ static void step_submit(void* call) { uform_trainer_step(&((step_call_t*)call)->
 static PyObject* step_answer(void* erased) {
     step_call_t* const call = (step_call_t*)erased;
     if (!call->call.arena) Py_RETURN_NONE;
-    return uform_py_rows_answer(ArenaBufferType, erased, &call->embeddings, call->contents.count);
+    return uform_py_rows_answer(RowsType, erased, &call->embeddings, call->contents.count);
 }
 
 static void step_release(void* erased) {
@@ -1029,8 +1029,7 @@ static int sides_from_object(PyObject* object, size_t count, uform_late_interact
 static char const doc_Trainer_step[] =                                                            //
     "step(modalities, contents, /, *, bags=None, temperature_groups=None, sides=None, "           //
     "choices=None, choice_targets=None, relations=None, arena=None, "                             //
-    "outputs_scalar=Scalar.F32, stats=None) "                                                     //
-    "-> ArenaBuffer | None\n"                                                                     //
+    "outputs_scalar=Scalar.F32, stats=None) -> Rows | None\n"                                     //
     "\n"                                                                                          //
     "Applies one optimizer step over this process's items and every peer's: forward, losses,\n"   //
     "backward, the world gradient reduction and the update. Every process calls it once per\n"    //
@@ -1061,7 +1060,7 @@ static char const doc_Trainer_step[] =                                          
     "  stats (TrainerStepStats, optional): Overwritten with this step's report.\n"                //
     "\n"                                                                                          //
     "Returns:\n"                                                                                  //
-    "  ArenaBuffer | None: The (count, hidden) embeddings when an arena was given.";
+    "  Rows | None: The (count, hidden) embeddings when an arena was given.";
 
 static PyObject* Trainer_step(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
                               PyObject* args_names_tuple) {

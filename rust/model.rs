@@ -315,7 +315,7 @@ impl<'config, Bytes: Deref<Target = [u8]>> From<&'config Bytes> for ModelLoadVra
 /// use uform::*;
 ///
 /// let model = Model::load_ram("model.safetensors")?;
-/// let executor = Executor::for_ram(&[], None, 0, 0)?;
+/// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
 /// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
 /// let encoded = model.on(&executor).text_encode(&["a caption"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
 /// if let Some(embeddings) = encoded.embeddings {
@@ -363,7 +363,7 @@ impl Model {
     /// use uform::*;
     ///
     /// let model = Model::load_ram("model.safetensors")?;
-    /// let executor = Executor::for_ram(&[], None, 0, 0)?;
+    /// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
     /// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
     /// let texts = vec![String::from("a caption")];
     /// let call = model.deferred(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
@@ -377,7 +377,7 @@ impl Model {
     /// use uform::*;
     ///
     /// let model = Model::load_ram("model.safetensors")?;
-    /// let executor = Executor::for_ram(&[], None, 0, 0)?;
+    /// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
     /// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
     /// let texts = vec![String::from("a caption")];
     /// let call = model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
@@ -524,12 +524,7 @@ impl<'model> ModelVerbs<'model> for &'model Model {
     type Completion = Blocking;
 
     fn handles(&self) -> Handles {
-        Handles {
-            handle: self.handle,
-            executor: ptr::null_mut(),
-            vram_executor: ptr::null_mut(),
-            made_on: ptr::null_mut(),
-        }
+        Handles { handle: self.handle, executor: ptr::null_mut(), made_on: ptr::null_mut() }
     }
 }
 
@@ -537,12 +532,7 @@ impl<'model, Completion: crate::types::Completion> ModelVerbs<'model> for On<'mo
     type Completion = Completion;
 
     fn handles(&self) -> Handles {
-        Handles {
-            handle: self.handle.handle,
-            executor: self.executor.handle,
-            vram_executor: self.executor.vram_handle(),
-            made_on: ptr::null_mut(),
-        }
+        Handles { handle: self.handle.handle, executor: self.executor.handle, made_on: ptr::null_mut() }
     }
 }
 
@@ -609,6 +599,7 @@ mod tests {
 
     use super::*;
     use crate::testing;
+    use crate::types::ExecutorForRamConfig;
 
     #[test]
     fn a_loaded_model_describes_itself_on_every_receiver() {
@@ -641,9 +632,13 @@ mod tests {
             description.map(|description| (description.cpu_class, description.gpu_class)).map_err(|error| error.status)
         };
         let is_monoversioned = class_under(None, None) == Ok((Some(CPUClass::Monoversioned), None));
-        let floor = Executor::for_ram(&[], Some(CPUClass::Serial), 1, 0)
-            .map_err(|error| error.status)
-            .map(|capped| class_under(Some(&capped), None).unwrap());
+        let floor = Executor::for_ram(ExecutorForRamConfig {
+            cpu_class_ceiling: Some(CPUClass::Serial),
+            threads: 1,
+            ..ExecutorForRamConfig::default()
+        })
+        .map_err(|error| error.status)
+        .map(|capped| class_under(Some(&capped), None).unwrap());
         match floor {
             Err(status) => assert!(is_monoversioned && status == Status::Unsupported, "{status}"),
             Ok(classes) => {

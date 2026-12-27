@@ -7,7 +7,7 @@
  *      WebAssembly backend reports `unsupported`.
  */
 import type { CompiledMesh, CompiledMeshDescription, CompiledStepped, CompiledTrainer, Completion } from "./library.js";
-import { Rows, type Tape, bytesTape, samplesTape } from "./encode.js";
+import { Rows, type TapeView, bytesTape, samplesTape } from "./encode.js";
 import {
   Arena,
   type Call,
@@ -206,7 +206,7 @@ export interface TrainerBatch {
   /** The modality of each item. */
   modalities: readonly Modality[];
   /** Each item's bytes, UTF-8 text or an encoded file, or a tape of them. */
-  contents: readonly (string | Uint8Array)[] | Tape<Uint8Array>;
+  contents: readonly (string | Uint8Array)[] | TapeView<Uint8Array>;
   /** The bag of each item; items sharing a bag land on one device. */
   bags?: Uint32Array | number[];
   /** The temperature group of each item. */
@@ -218,10 +218,10 @@ export interface TrainerBatch {
    *  none makes no choice. Read when the run trains choices; the call appends the mask byte to
    *  each choosing text.
    */
-  choices?: readonly (string | Uint8Array)[] | Tape<Uint8Array>;
+  choices?: readonly (string | Uint8Array)[] | TapeView<Uint8Array>;
   /** The target probability of each choice, an entry per item as long as its choices and summing to
-   *  one, as `textChoose` answers its `Probabilities`; required with `choices`. */
-  choiceTargets?: readonly Float32Array[] | Tape<Float32Array>;
+   *  one, as `textChoose` answers its `Tape`; required with `choices`. */
+  choiceTargets?: readonly Float32Array[] | TapeView<Float32Array>;
   /** The contrastive targets. */
   relations?: { attract?: Edges; repel?: Edges; ignore?: Edges };
 }

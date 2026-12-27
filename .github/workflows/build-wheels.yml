@@ -61,7 +61,7 @@ jobs:
           CIBW_ENVIRONMENT_LINUX: >-
             SKBUILD_CMAKE_DEFINE="$(test -f /etc/alpine-release || echo UFORM_LIBRARY_DIR=/project/core/lib)"
           CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=26.0
-          CIBW_TEST_COMMAND: python -c "import uform; print(uform.version(), uform.capabilities_compiled())"
+          CIBW_TEST_COMMAND: python -c "import uform; print(uform.version, uform.capabilities_compiled)"
       - name: Audit the Stable ABI
         if: matrix.python-version == '312'
         run: python -m pip install abi3audit && abi3audit --strict --report wheelhouse/*abi3*.whl

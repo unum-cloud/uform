@@ -32,7 +32,7 @@ import type {
   CompiledExecutor,
   CompiledModel,
   CompiledRows,
-  CompiledStates,
+  CompiledRowsTape,
   Offsets,
   ProgressCallback,
 } from "./library.js";
@@ -302,6 +302,10 @@ function wasmBackend(module: WasmModule): Compiled {
     static forVram(): CompiledExecutor {
       throw fail(Status.Unsupported, "The WebAssembly build has no VRAM residency.");
     }
+    /** The one residency this build computes in, the module's heap. */
+    get residency(): Residency {
+      return Residency.Ram;
+    }
     drain(): void {}
     close(): void {}
     free(): void {}
@@ -395,7 +399,7 @@ function wasmBackend(module: WasmModule): Compiled {
   }
 
   /** Reads the ragged rows at `address`, `count` items of them, into copies owned by `arena`. */
-  function rowsTapeAt(frame: Frame, arena: WasmArena, address: number, count: number): CompiledStates {
+  function rowsTapeAt(frame: Frame, arena: WasmArena, address: number, count: number): CompiledRowsTape {
     const offsets = offsetsAt(frame, arena, frame.load(address + rowsTapeLayout.at.offsets), count);
     return { ...rowsAt(frame, arena, address, Number(offsets[count])), offsets };
   }
@@ -814,6 +818,7 @@ export {
   Deferred,
   Executor,
   LateInteractionSide,
+  Library,
   Modality,
   Mood,
   Negatives,
@@ -823,29 +828,18 @@ export {
   Scalar,
   Status,
   deviceFromName,
-  gpuDevices,
 } from "./types.js";
 export type {
   ExecutorForRamConfig,
   ExecutorForVramConfig,
-  GpuDevice,
-  GpuVendor,
+  GPUDevice,
+  GPUVendor,
   MultimemTier,
   UFormError,
 } from "./types.js";
-export { Outputs, Probabilities, Rows, States } from "./encode.js";
-export type { ChooseConfig, Chosen, EncodeConfig, EncodeStats, Encoded, Pixels, Tape } from "./encode.js";
+export { Outputs, Rows, RowsTape, Tape } from "./encode.js";
+export type { Chosen, EncodeConfig, EncodeStats, Encoded, Pixels, TapeView, TextChooseConfig } from "./encode.js";
 export { Model, ModelDeferredOn, ModelOn } from "./model.js";
 export type { ModelDescription, ModelLoadRamConfig, ModelLoadVramConfig } from "./model.js";
 export { Mesh, Trainer, TrainerDeferredOn } from "./train.js";
 export type { Offsets, ProgressCallback } from "./library.js";
-
-/** Whether the linked library was built with training. Calls `uform_training_compiled`. */
-export function trainingCompiled(): boolean {
-  return backend().trainingCompiled();
-}
-
-/** The library's version, as the release tooling stamped it. Calls `uform_version_name`. */
-export function version(): string {
-  return backend().version();
-}

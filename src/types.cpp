@@ -868,6 +868,11 @@ UFORM_EXPORT uform_residency_t uform_arena_residency(uform_arena_t arena) {
     return arena ? arena->residency : uform_residency_unknown_k;
 }
 
+UFORM_EXPORT uform_residency_t uform_executor_residency(uform_executor_t executor) {
+    // The class, unlike the streams, outlives a close
+    return executor && executor->gpu_class != gpu_class_t::unknown_k ? uform_residency_vram_k : uform_residency_ram_k;
+}
+
 UFORM_EXPORT void uform_arena_export_device(uform_arena_t arena, int32_t* device_type, int64_t* device_id) {
     *device_type = ARROW_DEVICE_CPU, *device_id = -1;
     if (!arena || !arena->executor) return;

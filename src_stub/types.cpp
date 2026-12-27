@@ -281,6 +281,8 @@ uform_residency_t uform_arena_residency(uform_arena_t arena) {
     return arena ? uform_residency_ram_k : uform_residency_unknown_k;
 }
 
+uform_residency_t uform_executor_residency(uform_executor_t) { return uform_residency_ram_k; }
+
 void uform_arena_export_device(uform_arena_t, int32_t* device_type, int64_t* device_id) {
     *device_type = ARROW_DEVICE_CPU, *device_id = -1;
 }

@@ -117,11 +117,11 @@ Token vectors are the token head's unit rows, one per state, which late-interact
 A bare `uform_scalar_t` converts into the verb's config, the scalar every output lands as; the config's other fields reach the knobs:
 
 ```cpp
-uform_text_encode_stats_t stats {};
+uform_encode_stats_t stats {};
 auto handler = [](std::size_t completed, std::size_t total) noexcept {
     return completed * 2 < total ? uform_continue_k : uform_cancel_k;
 };
-uf::text_encode_config_t const config {uform_scalar_f32_k, {handler}, &stats};
+uf::encode_config_t const config {uform_scalar_f32_k, {handler}, &stats};
 auto [encoded, status] = model.text_encode(texts, uf::encode_outputs_t::embeddings_k, config, arena);
 ```
 
@@ -268,6 +268,7 @@ uf::status_t const drained = threads.drain(uform_mood_spinning_k);     // waits 
 Every factory takes the C argument struct by designator, so a field left out is zero, which the library derives.
 Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
 `for_vram` opens one stream per device, or adopts the caller's `streams`, one per named device, and the executor destroys them; naming no devices drives every listed device of the first vendor with a known class.
+`executor.residency()` answers `uform_residency_vram_k` when the executor drives GPUs, else `uform_residency_ram_k`.
 `uf::gpu_devices(devices)` fills a span of `uform_gpu_device_t` and answers how many GPUs the process can drive, and `for_vram` and `load_vram` name a device by its position there.
 Filling in that list opens every GPU in it, while `uf::device_from_name("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 `uf::version_name()` spells the linked library's version.

@@ -19,6 +19,7 @@ export {
   Deferred,
   Executor,
   LateInteractionSide,
+  Library,
   Modality,
   Mood,
   Negatives,
@@ -28,18 +29,17 @@ export {
   Scalar,
   Status,
   deviceFromName,
-  gpuDevices,
 } from "./types.js";
 export type {
   ExecutorForRamConfig,
   ExecutorForVramConfig,
-  GpuDevice,
-  GpuVendor,
+  GPUDevice,
+  GPUVendor,
   MultimemTier,
   UFormError,
 } from "./types.js";
-export { Outputs, Probabilities, Rows, States } from "./encode.js";
-export type { ChooseConfig, Chosen, EncodeConfig, EncodeStats, Encoded, Pixels, Tape } from "./encode.js";
+export { Outputs, Rows, RowsTape, Tape } from "./encode.js";
+export type { Chosen, EncodeConfig, EncodeStats, Encoded, Pixels, TapeView, TextChooseConfig } from "./encode.js";
 export { Model, ModelDeferredOn, ModelOn } from "./model.js";
 export type { ModelDescription, ModelLoadRamConfig, ModelLoadVramConfig } from "./model.js";
 export { Mesh, Trainer, TrainerDeferredOn } from "./train.js";
@@ -61,30 +61,8 @@ export type {
 } from "./train.js";
 export type { Offsets, ProgressCallback } from "./library.js";
 
-/** Whether the linked library was built with training. Calls `uform_training_compiled`. */
-export function trainingCompiled(): boolean {
-  return backend().trainingCompiled();
-}
-
-/** The library's version, as the release tooling stamped it. Calls `uform_version_name`. */
-export function version(): string {
-  return backend().version();
-}
-
-/** The hardware capabilities this binary was compiled with,
- *  comma-separated. Calls `uform_capabilities_compiled`. */
-export function capabilitiesCompiled(): string {
-  return backend().capabilitiesCompiled();
-}
-
 /** Whether this build's encoder compiles block products in `scalar`, so a
  *  model loads in it. Calls `uform_encoder_dtypes_compiled`. */
 export function encoderDTypeCompiled(scalar: Scalar): boolean {
   return ((backend().encoderDTypesCompiled() >> scalarCode(scalar)) & 1) === 1;
-}
-
-/** The hardware capabilities the current machine offers at runtime,
- *  comma-separated. Calls `uform_capabilities_available`. */
-export function capabilitiesAvailable(): string {
-  return backend().capabilitiesAvailable();
 }

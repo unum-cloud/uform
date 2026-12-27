@@ -32,6 +32,8 @@ cmake --build --preset swift
 UFORM_SWIFT_ARTIFACT=build_swift/UFormC.xcframework swift test # UFormC.artifactbundle off Apple platforms
 ```
 
+`version` names the release a build came from, `capabilitiesCompiled` the hardware it was compiled for, and `capabilitiesAvailable` what the machine offers.
+
 ## Quickstart
 
 Encode two captions and a photo into one space, then pick the caption closest to the photo:
@@ -48,7 +50,8 @@ let model = try Model.loadRam(path: "model.safetensors")
 let captions = ["a cat on a mat", "a sunrise over the bay"]
 let photo = [UInt8](try Data(contentsOf: URL(fileURLWithPath: "cat.png")))
 let texts = try model.on(executor).textEncode(captions, arena: textsArena).embeddings!
-let image = Array(try model.on(executor).imageEncode([photo], arena: imagesArena).embeddings![0])
+let photos = try model.on(executor).imageEncode([photo], arena: imagesArena).embeddings!
+let image = Array(photos[0])
 
 func cosine(_ text: Rows.Row) -> Float {             // embeddings come unnormalized
     let dot = zip(text, image).reduce(Float(0)) { $0 + $1.0 * $1.1 }
@@ -129,16 +132,17 @@ print(description.cpuClass, description.tokenWidth, description.choiceTemperatur
 `quantization` is the scalar the transformer blocks run in: `bf16` as the checkpoint stores it, or `e4m3` quantized at load.
 Every RAM load and executor takes a `cpuClassCeiling`, and every VRAM one a `gpuClassCeiling`, dispatching as the best class under it the hardware runs; nil sets no ceiling.
 `describe()` reports the class the model runs as, nil on the other residency, the `tokenWidth` of its token head, and its `choiceTemperatureGroups`, each zero when the checkpoint has no such head.
-`gpuDevices()` lists every GPU the process can drive, and `devices` names each by its position in that listing.
-That listing opens every GPU in it, while `device(named: "cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
+`gpuDevices` lists every GPU the process can drive, and `devices` names each by its position in that listing.
+Each read lists them anew and opens every GPU in the listing, while `device(named: "cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 
 ```swift
 let capped = try Model.loadRam(path: "model.safetensors", cpuClassCeiling: CPUClass(name: "intel-haswell"))
-for (position, device) in try gpuDevices().enumerated() { print(position, device.name, device.gpuClass!) }
+for (position, device) in try gpuDevices.enumerated() { print(position, device.name, device.gpuClass!) }
 ```
 
 ## Training
 
+`trainingCompiled` says whether the linked library was built with training.
 Training is GPU-only, so every constructor takes a VRAM executor, and the trainer's verbs block on it; `trainer.on(executor)` names that executor, and `trainer.deferred(executor)` submits the same `step` and `save` there, each answered at once as a `Deferred`.
 
 ```swift
@@ -206,6 +210,7 @@ try hostThreads.drain(mood: .parked)
 Each factory takes every argument its C constructor has, and only those.
 A thread count of zero takes the default for the cores near the one memory domain named, or the whole machine, and the submitting thread drives `forVram`'s streams beside its decoder threads, counting itself among them.
 `drain(mood:)` waits until no call holds the executor and its devices are idle, then picks whether its threads park or spin.
+`executor.residency` reads `.vram` for an executor driving GPUs and `.ram` for any other.
 What an executor owns, and how it serves models of its residency, is in the [C guide](../c/README.md#executors).
 
 ## Arenas

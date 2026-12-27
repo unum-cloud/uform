@@ -309,7 +309,7 @@ public struct GPUVendor: Hashable, Sendable, CustomStringConvertible {
 }
 
 /// One GPU this process can drive, which every VRAM placement names by its position in
-/// `gpuDevices()`. Mirrors `uform_gpu_device_t`.
+/// `gpuDevices`. Mirrors `uform_gpu_device_t`.
 public struct GPUDevice: Sendable {
     /// The vendor whose runtime drives the device.
     public var vendor: GPUVendor
@@ -337,34 +337,37 @@ public struct GPUDevice: Sendable {
 }
 
 /// Every GPU this process can drive, NVIDIA devices first, then AMD, then Apple; empty on a machine
-/// without GPUs. The listing opens every GPU in it, while naming one, such as `cuda:1`, through
-/// `device(named:)` and making an executor for it opens that one alone. Calls `uform_gpu_devices`.
-public func gpuDevices() throws(UFormError) -> [GPUDevice] {
-    let landing = Landing()
-    let count = landing.slots(0)
-    var counting = uform_gpu_devices_t(
-        outcome: landing.outcome,
-        devices: nil,
-        devices_capacity: 0,
-        devices_count: count
-    )
-    uform_gpu_devices(&counting)
-    try landing.read {}
-    let capacity = count.pointee
-    let devices = landing.slots(uform_gpu_device_t(), count: capacity)
-    var listing = uform_gpu_devices_t(
-        outcome: landing.outcome,
-        devices: devices,
-        devices_capacity: capacity,
-        devices_count: count
-    )
-    uform_gpu_devices(&listing)
-    return try landing.read {
-        (0 ..< Swift.min(capacity, count.pointee)).map { GPUDevice(devices[$0]) }
+/// without GPUs. Each read lists them anew and opens every GPU in the listing, while naming one,
+/// such as `cuda:1`, through `device(named:)` and making an executor for it opens that one alone.
+/// Calls `uform_gpu_devices`.
+public var gpuDevices: [GPUDevice] {
+    get throws(UFormError) {
+        let landing = Landing()
+        let count = landing.slots(0)
+        var counting = uform_gpu_devices_t(
+            outcome: landing.outcome,
+            devices: nil,
+            devices_capacity: 0,
+            devices_count: count
+        )
+        uform_gpu_devices(&counting)
+        try landing.read {}
+        let capacity = count.pointee
+        let devices = landing.slots(uform_gpu_device_t(), count: capacity)
+        var listing = uform_gpu_devices_t(
+            outcome: landing.outcome,
+            devices: devices,
+            devices_capacity: capacity,
+            devices_count: count
+        )
+        uform_gpu_devices(&listing)
+        return try landing.read {
+            (0 ..< Swift.min(capacity, count.pointee)).map { GPUDevice(devices[$0]) }
+        }
     }
 }
 
-/// The position in `gpuDevices()` of the GPU its vendor's runtime names: `cuda:N`, `rocm:N` or
+/// The position in `gpuDevices` of the GPU its vendor's runtime names: `cuda:N`, `rocm:N` or
 /// `metal:N`, where `N` is its ordinal there. Another spelling throws `.invalidArgument`, and a
 /// device this process cannot drive `.device`. Calls `uform_device_from_name`.
 public func device(named name: String) throws(UFormError) -> Int32 {
@@ -623,13 +626,11 @@ extension Deferred {
 public final class Executor: @unchecked Sendable {
     /// The native handle, released by `deinit`.
     let raw: uform_executor_t
-    /// Where it computes: on GPUs, whose arenas serve only its own calls, or on the host.
-    let residency: Residency
+    /// Where its calls compute: `vram` when it drives GPUs, whose arenas serve only its own calls,
+    /// else `ram`. Calls `uform_executor_residency`.
+    public var residency: Residency { Residency(raw: uform_executor_residency(raw)) }
 
-    private init(raw: uform_executor_t, residency: Residency) {
-        self.raw = raw
-        self.residency = residency
-    }
+    private init(raw: uform_executor_t) { self.raw = raw }
 
     /// Creates an executor of host threads for RAM-resident models, interleaved across the compute
     /// domains local to `memoryDomains`; an empty list derives every node the process may allocate
@@ -655,7 +656,7 @@ public final class Executor: @unchecked Sendable {
             scratch_limit: scratchLimit
         )
         uform_executor_for_ram(&arguments)
-        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor), residency: .ram) }
+        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor)) }
     }
 
     /// Opens one submission stream on every named device, or adopts the caller's `streams`, one
@@ -696,7 +697,7 @@ public final class Executor: @unchecked Sendable {
             threads: threads
         )
         uform_executor_for_vram(&arguments)
-        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor), residency: .vram) }
+        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor)) }
     }
 
     /// Every arena, mesh and trainer made with it holds it, so ARC frees it after them.
@@ -715,7 +716,7 @@ public final class Executor: @unchecked Sendable {
 
 // MARK: - Arenas
 
-/// Where an arena's outputs live, carrying the C enumerator.
+/// Where an arena's outputs live, or an executor's calls compute, carrying the C enumerator.
 public struct Residency: Hashable, Sendable {
     /// The C enumerator.
     let raw: uform_residency_t
@@ -989,11 +990,11 @@ public struct Tape: RandomAccessCollection {
 // MARK: - Introspection
 
 /// The version of the linked library, like `4.0.0`. Calls `uform_version_name`.
-public func version() -> String { String(cString: uform_version_name()) }
+public var version: String { String(cString: uform_version_name()) }
 
 /// The hardware capabilities the linked binary was compiled with, comma separated. Calls
 /// `uform_capabilities_compiled`.
-public func capabilitiesCompiled() -> String { String(cString: uform_capabilities_compiled()) }
+public var capabilitiesCompiled: String { String(cString: uform_capabilities_compiled()) }
 
 /// Whether the linked encoder compiles block products in `scalar`, so a model loads in it. Calls
 /// `uform_encoder_dtypes_compiled`.
@@ -1003,4 +1004,4 @@ public func encoderDTypeCompiled(_ scalar: Scalar) -> Bool {
 
 /// The hardware capabilities the current machine offers at runtime, comma separated. Calls
 /// `uform_capabilities_available`.
-public func capabilitiesAvailable() -> String { String(cString: uform_capabilities_available()) }
+public var capabilitiesAvailable: String { String(cString: uform_capabilities_available()) }

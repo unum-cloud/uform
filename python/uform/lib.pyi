@@ -20,27 +20,27 @@ from _typeshed import structseq
 
 __version__: str
 
-def version() -> str:
+def _version() -> str:
     """The library's semantic version. Calls `uform_version_name`."""
     ...
 
-def capabilities_compiled() -> str:
+def _capabilities_compiled() -> str:
     """The hardware capabilities this binary was compiled with. Calls `uform_capabilities_compiled`."""
     ...
 
-def training_compiled() -> bool:
+def _training_compiled() -> bool:
     """Whether the linked library was built with training. Calls `uform_training_compiled`."""
     ...
 
-def encoder_dtypes_compiled() -> int:
+def _encoder_dtypes_compiled() -> int:
     """The block-product dtypes this build's encoder compiles, bit n standing for the Scalar n. Calls `uform_encoder_dtypes_compiled`."""
     ...
 
-def capabilities_available() -> str:
+def _capabilities_available() -> str:
     """The hardware capabilities this machine offers at runtime. Calls `uform_capabilities_available`."""
     ...
 
-def gpu_devices() -> tuple[GPUDevice, ...]:
+def _gpu_devices() -> tuple[GPUDevice, ...]:
     """Every GPU this process can drive, each named by its position or as `cuda:0`. Calls `uform_gpu_devices`.
 
     The listing opens every GPU in it, while naming one, as `devices=["cuda:1"]`, opens that one alone.
@@ -48,7 +48,7 @@ def gpu_devices() -> tuple[GPUDevice, ...]:
     ...
 
 def device_from_name(name: str, /) -> int:
-    """The position in `gpu_devices()` of the GPU its vendor names `cuda:N`, `rocm:N` or `metal:N`. Calls `uform_device_from_name`.
+    """The position in `gpu_devices` of the GPU its vendor names `cuda:N`, `rocm:N` or `metal:N`. Calls `uform_device_from_name`.
 
     Another spelling raises `InvalidArgumentError`, and a device this process cannot drive `DeviceError`.
     """
@@ -177,7 +177,7 @@ class Residency(IntEnum):
 
 @final
 class GPUDevice:
-    """One GPU this process can drive, named by its position in `gpu_devices()` or as `cuda:0`."""
+    """One GPU this process can drive, named by its position in `gpu_devices` or as `cuda:0`."""
 
     @property
     def vendor(self) -> GPUVendor:
@@ -346,6 +346,11 @@ class Executor:
         """Opens one submission stream on every named device. Calls `uform_executor_for_vram`."""
         ...
 
+    @property
+    def residency(self) -> Residency:
+        """The residency its calls compute in, closed or not. Calls `uform_executor_residency`."""
+        ...
+
     def drain(self, mood: Mood = ...) -> None:
         """Waits until no call holds the executor, then sets its mood until the next call. Calls `uform_executor_drain`."""
         ...
@@ -395,7 +400,7 @@ class Arena:
         """The residency the arena was made with. Calls `uform_arena_residency`."""
         ...
 
-class ArenaBuffer:
+class Rows:
     """One output a call left in an `Arena`, readable until a later call rewinds it."""
 
     def __new__(cls, *args: object, **keywords: object) -> NoReturn: ...
@@ -436,11 +441,11 @@ class ArenaBuffer:
         ...
 
 @final
-class RowsTape(ArenaBuffer):
+class RowsTape(Rows):
     """A ragged run of rows in an `Arena`, one per token each item kept or one value per choice, split by offsets."""
 
     @property
-    def offsets(self) -> ArenaBuffer:
+    def offsets(self) -> Rows:
         """(count + 1,) Apache Arrow offsets into the rows."""
         ...
 
@@ -521,13 +526,13 @@ class ModelDescription:
         ...
 
 @final
-class Encoded(structseq[Any], tuple[ArenaBuffer | None, RowsTape | None, RowsTape | None]):
+class Encoded(structseq[Any], tuple[Rows | None, RowsTape | None, RowsTape | None]):
     """What an encoding wrote into its arena, unpacking as `embeddings, states, token_vectors = encoded`."""
 
     __match_args__: Final = ("embeddings", "states", "token_vectors")
 
     @property
-    def embeddings(self) -> ArenaBuffer | None:
+    def embeddings(self) -> Rows | None:
         """The (count, dimensions) pooled embeddings, or None when not asked for."""
         ...
 
@@ -541,8 +546,10 @@ class Encoded(structseq[Any], tuple[ArenaBuffer | None, RowsTape | None, RowsTap
         """The (tokens, token_width) unit vectors of the token head, offset as the states, or None."""
         ...
 
-@type_check_only
-class _EncodeStats:
+@final
+class EncodeStats:
+    """What a call of any modality reports, overwritten by every call it is passed to."""
+
     def __new__(cls) -> Self: ...
     @property
     def truncated(self) -> int:
@@ -551,24 +558,8 @@ class _EncodeStats:
 
     @property
     def tokens(self) -> int:
-        """Tokens the call encoded, after truncation."""
+        """Tokens the call encoded, after truncation: bytes, patches, tubes or frames."""
         ...
-
-@final
-class TextEncodeStats(_EncodeStats):
-    """What `text_encode` and `text_choose` report, overwritten by every call it is passed to."""
-
-@final
-class ImageEncodeStats(_EncodeStats):
-    """What `image_encode` and `image_encode_pixels` report, overwritten by every call it is passed to."""
-
-@final
-class VideoEncodeStats(_EncodeStats):
-    """What `video_encode` reports, overwritten by every call it is passed to."""
-
-@final
-class AudioEncodeStats(_EncodeStats):
-    """What `audio_encode` and `audio_encode_samples` report, overwritten by every call it is passed to."""
 
 @final
 class Model:
@@ -673,7 +664,7 @@ class Model:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: TextEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded:
         """Encodes UTF-8 texts, a byte per token. Calls `uform_text_encode`."""
         ...
@@ -688,7 +679,7 @@ class Model:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: ImageEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded:
         """Decodes and encodes JPEG, PNG or WebP files. Calls `uform_image_encode`."""
         ...
@@ -703,7 +694,7 @@ class Model:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: ImageEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded:
         """Encodes [height, width, 3] uint8 images. Calls `uform_image_encode_pixels`."""
         ...
@@ -718,7 +709,7 @@ class Model:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: VideoEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded:
         """Decodes and encodes MP4 or WebM clips. Calls `uform_video_encode`."""
         ...
@@ -733,7 +724,7 @@ class Model:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: AudioEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded:
         """Decodes and encodes WAV, FLAC, MP3 or Opus recordings. Calls `uform_audio_encode`."""
         ...
@@ -749,7 +740,7 @@ class Model:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: AudioEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded:
         """Encodes 1-D float32 mono recordings. Calls `uform_audio_encode_samples`."""
         ...
@@ -764,7 +755,7 @@ class Model:
         temperature_groups: _Words | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: TextEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> RowsTape:
         """Scores each text's single-byte choices, one probability each. Calls `uform_text_choose`."""
         ...
@@ -1163,7 +1154,7 @@ class Trainer:
         arena: Arena | None = None,
         outputs_scalar: Scalar = ...,
         stats: TrainerStepStats | None = None,
-    ) -> ArenaBuffer | None:
+    ) -> Rows | None:
         """Applies one optimizer step over this process's items and every peer's. Calls `uform_trainer_step`."""
         ...
 
@@ -1199,7 +1190,7 @@ class On[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: TextEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded: ...
     def image_encode(
         self: On[Model],
@@ -1211,7 +1202,7 @@ class On[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: ImageEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded: ...
     def image_encode_pixels(
         self: On[Model],
@@ -1223,7 +1214,7 @@ class On[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: ImageEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded: ...
     def video_encode(
         self: On[Model],
@@ -1235,7 +1226,7 @@ class On[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: VideoEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded: ...
     def audio_encode(
         self: On[Model],
@@ -1247,7 +1238,7 @@ class On[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: AudioEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded: ...
     def audio_encode_samples(
         self: On[Model],
@@ -1260,7 +1251,7 @@ class On[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: AudioEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Encoded: ...
     def text_choose(
         self: On[Model],
@@ -1272,7 +1263,7 @@ class On[TargetT]:
         temperature_groups: _Words | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: TextEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> RowsTape: ...
     def step(
         self: On[Trainer],
@@ -1289,7 +1280,7 @@ class On[TargetT]:
         arena: Arena | None = None,
         outputs_scalar: Scalar = ...,
         stats: TrainerStepStats | None = None,
-    ) -> ArenaBuffer | None: ...
+    ) -> Rows | None: ...
     def save(
         self: On[Trainer], path: _PathLike, /, *, progress: _Progress | None = None, progress_steps: int = 0
     ) -> None: ...
@@ -1318,7 +1309,7 @@ class DeferredOn[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: TextEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Deferred[Encoded]: ...
     def image_encode(
         self: DeferredOn[Model],
@@ -1330,7 +1321,7 @@ class DeferredOn[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: ImageEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Deferred[Encoded]: ...
     def image_encode_pixels(
         self: DeferredOn[Model],
@@ -1342,7 +1333,7 @@ class DeferredOn[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: ImageEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Deferred[Encoded]: ...
     def video_encode(
         self: DeferredOn[Model],
@@ -1354,7 +1345,7 @@ class DeferredOn[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: VideoEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Deferred[Encoded]: ...
     def audio_encode(
         self: DeferredOn[Model],
@@ -1366,7 +1357,7 @@ class DeferredOn[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: AudioEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Deferred[Encoded]: ...
     def audio_encode_samples(
         self: DeferredOn[Model],
@@ -1379,7 +1370,7 @@ class DeferredOn[TargetT]:
         outputs_scalar: Scalar = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: AudioEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Deferred[Encoded]: ...
     def text_choose(
         self: DeferredOn[Model],
@@ -1391,7 +1382,7 @@ class DeferredOn[TargetT]:
         temperature_groups: _Words | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
-        stats: TextEncodeStats | None = None,
+        stats: EncodeStats | None = None,
     ) -> Deferred[RowsTape]: ...
     def step(
         self: DeferredOn[Trainer],
@@ -1408,7 +1399,7 @@ class DeferredOn[TargetT]:
         arena: Arena | None = None,
         outputs_scalar: Scalar = ...,
         stats: TrainerStepStats | None = None,
-    ) -> Deferred[ArenaBuffer | None]: ...
+    ) -> Deferred[Rows | None]: ...
     def save(
         self: DeferredOn[Trainer], path: _PathLike, /, *, progress: _Progress | None = None, progress_steps: int = 0
     ) -> Deferred[None]: ...

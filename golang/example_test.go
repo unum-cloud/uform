@@ -16,7 +16,7 @@ import (
 )
 
 func Example() {
-	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 0) // the threads every receiver names
+	executor, err := uform.ExecutorForRam(nil) // the threads every receiver names
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -42,11 +42,11 @@ func Example() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	texts, err := model.On(executor).TextEncode(uform.TapeOf(captions), uform.EncodeOutputsEmbeddings, uform.ScalarF32, textsArena, nil)
+	texts, err := model.On(executor).TextEncode(uform.TapeOf(captions), uform.OutputsEmbeddings, uform.ScalarF32, textsArena, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
-	images, err := model.On(executor).ImageEncode(uform.TapeOf([][]byte{photo}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, imagesArena, nil)
+	images, err := model.On(executor).ImageEncode(uform.TapeOf([][]byte{photo}), uform.OutputsEmbeddings, uform.ScalarF32, imagesArena, nil)
 	if err != nil {
 		log.Fatal(err)
 	}

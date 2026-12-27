@@ -739,6 +739,7 @@ Typed bindings are those whose compiler checks callback signatures, and dynamic 
 
 The C library decides what is valid.
 A binding forwards its status, turns each status into its language's error in one place, re-checks nothing the library refuses, and keeps no copy of state the library already holds.
+Whether an executor computes on GPUs is asked of `uform_executor_residency` where an arena and a call are paired, never remembered from the constructor.
 Name tables come from the library's `uform_*_name` and `uform_*_from_name` pairs, never from a switch written in the binding, except that JavaScript matches the two residencies itself.
 
 One mechanism reports every outcome: `uform_outcome_status` reads it without waiting, and `uform_outcome_wait` parks until it is final.
@@ -769,6 +770,9 @@ A deferred Rust call owns what the library reads until the call is final, since 
 A C++ wrapper over the C interface is a full typed binding: it has a deferred receiver, `noexcept` callback types and per-call scalar templates.
 
 A dynamic binding publishes every field of every report the library fills.
+A read that takes no arguments is a property where the language has them, like `version`, `training_compiled` and `gpu_devices` in Python, Swift and JavaScript, and it asks the library again on every read.
+No source, test or README indexes the answer of a call at once, as in `encode(...)[0]`: name it or unpack it first.
+Every modality fills one `EncodeStats`, and an executor's options are a struct of named fields in the languages without named arguments.
 A type the binding hands to C by cast, like a slice of parts read as the C array, is a transparent wrapper over the C struct, like Rust's `#[repr(transparent)]` newtype, so the cast is sound by construction and nothing asserts its size or alignment.
 Tests never restate a struct's layout that the compiler already pins: no `offset_of!`, `size_of`, `MemoryLayout` or `Marshal.SizeOf` asserts against the C structs; `offsetof` tables that declare members are declarations, not tests.
 Tests of how names print and parse, and of an engine run again through the binding, stay.

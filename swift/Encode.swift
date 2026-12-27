@@ -27,7 +27,7 @@ public struct Outputs: OptionSet, Sendable {
 }
 
 /// What an encode call reports beside its outputs, overwritten by each call given it once that
-/// call's caller waits for it. Mirrors every `uform_*_encode_stats_t`.
+/// call's caller waits for it. Mirrors `uform_encode_stats_t`.
 public final class EncodeStats {
     /// Items cut at the model's context.
     public private(set) var truncated = 0
@@ -37,7 +37,7 @@ public final class EncodeStats {
     /// Reports nothing until a call given it is final.
     public init() {}
 
-    func overwrite(with raw: some EncodeStatsFields) {
+    func overwrite(with raw: uform_encode_stats_t) {
         truncated = raw.truncated
         tokens = raw.tokens
     }
@@ -358,22 +358,9 @@ extension ModelDeferredOn {
 
 // MARK: - Calls
 
-/// The fields every `uform_*_encode_stats_t` shares.
-protocol EncodeStatsFields {
-    init()
-    var truncated: Int { get }
-    var tokens: Int { get }
-}
-
-extension uform_text_encode_stats_t: EncodeStatsFields {}
-extension uform_image_encode_stats_t: EncodeStatsFields {}
-extension uform_video_encode_stats_t: EncodeStatsFields {}
-extension uform_audio_encode_stats_t: EncodeStatsFields {}
-
 /// The fields every encode argument structure shares, so one function lowers what the six verbs
 /// have in common.
 protocol EncodeArguments {
-    associatedtype Stats: EncodeStatsFields
     init()
     var model: uform_model_t! { get set }
     var executor: uform_executor_t! { get set }
@@ -388,7 +375,7 @@ protocol EncodeArguments {
     // swift-format-ignore: AlwaysUseLowerCamelCase
     var outputs_scalar: uform_scalar_t { get set }
     var progress: uform_progress_t { get set }
-    var stats: UnsafeMutablePointer<Stats>! { get set }
+    var stats: UnsafeMutablePointer<uform_encode_stats_t>! { get set }
 }
 
 extension uform_text_encode_t: EncodeArguments {}
@@ -414,7 +401,7 @@ extension ModelCall {
         let states = outputs.contains(.states) ? landing.slots(uform_rows_tape_view_t()) : nil
         let tokenVectors = outputs.contains(.tokenVectors) ? landing.slots(uform_rows_tape_view_t()) : nil
         let stats = config.stats
-        let report = stats.map { _ in landing.slots(Arguments.Stats()) }
+        let report = stats.map { _ in landing.slots(uform_encode_stats_t()) }
         try arena.serves(executor)
         let write = landing.write(arena)
         arguments.model = model.raw
@@ -454,7 +441,7 @@ extension ModelCall {
             throw UFormError(status: .shapeMismatch, message: "the choices and groups must name one per text")
         }
         let probabilities = landing.slots(uform_tape_view_t())
-        let report = stats.map { _ in landing.slots(uform_text_encode_stats_t()) }
+        let report = stats.map { _ in landing.slots(uform_encode_stats_t()) }
         try arena.serves(executor)
         let write = landing.write(arena)
         var arguments = uform_text_choose_t()

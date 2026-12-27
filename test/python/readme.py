@@ -33,8 +33,11 @@ ROOT = Path(__file__).resolve().parents[2]
 def block(readme: str, section: str, position: int = 0) -> str:
     """The `position`-th ```python block of `## section` in `readme`, relative to the repository root."""
     text = (ROOT / readme).read_text(encoding="utf-8")
-    body = text.split(f"\n## {section}\n", 1)[1].split("\n## ", 1)[0]
-    return body.split("```python\n")[position + 1].split("\n```", 1)[0]
+    _, _, after = text.partition(f"\n## {section}\n")
+    body, _, _ = after.partition("\n## ")
+    _, *blocks = body.split("```python\n")
+    code, _, _ = blocks[position].partition("\n```")
+    return code
 
 
 @pytest.fixture
@@ -78,7 +81,7 @@ def test_readme_blocks_run_in_order(workspace: Path):
             ("pyarrow" in source and not pyarrow_available)
             or ("text_choose" in source and not namespace["model"].describe().choice_temperature_groups)
             or ("Scalar.E4M3" in source and not encoder_dtype_compiled(uform.Scalar.E4M3))
-            or ("for_vram" in source and len(uform.gpu_devices()) < 2)
+            or ("for_vram" in source and len(uform.gpu_devices) < 2)
         )
         if lacking:
             continue

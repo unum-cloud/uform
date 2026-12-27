@@ -766,7 +766,7 @@ static void test_text_shapes(uform_scalar_t quantization) {
         uform_outcome_t outcome = {0};
         uform_rows_view_t embeddings = {0};
         uform_rows_tape_view_t states = {0};
-        uform_text_encode_stats_t stats = {0};
+        uform_encode_stats_t stats = {0};
         uform_text_encode(&(uform_text_encode_t) {.model = model,
                                                   .executor = executor,
                                                   .outcome = &outcome,
@@ -1034,7 +1034,7 @@ static void test_media_shapes(uform_scalar_t quantization) {
     size_t const png_length = write_png(files);
     memcpy(files + png_length, files, png_length);
     size_t const file_offsets[] = {0, png_length, 2 * png_length};
-    uform_image_encode_stats_t image_stats = {0};
+    uform_encode_stats_t image_stats = {0};
     media_outputs_t outputs = {0};
     uform_image_encode(&(uform_image_encode_t) {.model = handle,
                                                 .executor = executor,
@@ -1127,7 +1127,7 @@ static void test_media_shapes(uform_scalar_t quantization) {
     uint8_t clip[300];
     for (size_t byte = 0; byte != sizeof(clip); ++byte) clip[byte] = (uint8_t)(byte * 13);
     size_t const clip_offsets[] = {0, sizeof(clip)};
-    uform_video_encode_stats_t video_stats = {0};
+    uform_encode_stats_t video_stats = {0};
     memset(&outputs, 0, sizeof(outputs));
     uform_video_encode(&(uform_video_encode_t) {.model = handle,
                                                 .executor = executor,
@@ -1145,7 +1145,7 @@ static void test_media_shapes(uform_scalar_t quantization) {
 
     uint8_t recording[wav_bytes];
     size_t const recording_offsets[] = {0, write_wav(recording)};
-    uform_audio_encode_stats_t audio_stats = {0};
+    uform_encode_stats_t audio_stats = {0};
     memset(&outputs, 0, sizeof(outputs));
     uform_audio_encode(&(uform_audio_encode_t) {.model = handle,
                                                 .executor = executor,
@@ -1455,6 +1455,7 @@ static void test_closes(uform_scalar_t quantization) {
     uform_executor_close(executor);
     uform_executor_close(executor);
     uform_executor_close(NULL);
+    expect_(uform_executor_residency(executor) == uform_residency_ram_k);
     encode_texts(reloaded, executor, uform_completion_blocking_k, &texts, &kept, silent);
     expect_(kept.outcome.status == uform_status_uninitialized_k);
     uform_arena_t refused = NULL;
@@ -1557,6 +1558,8 @@ static void test_arenas(uform_scalar_t quantization) {
     expect_(uform_arena_residency(outputs.arena) == uform_residency_ram_k && device_type == ARROW_DEVICE_CPU &&
             device_id == -1);
     expect_(uform_arena_residency(NULL) == uform_residency_unknown_k);
+    expect_(uform_executor_residency(executor) == uform_residency_ram_k);
+    expect_(uform_executor_residency(NULL) == uform_residency_ram_k);
 
     // Host pages are the only side of a RAM executor and of none
     uform_executor_t const hosts[] = {executor, NULL};
@@ -1980,6 +1983,8 @@ static void expect_vram_encodes_land(uform_scalar_t quantization, uform_residenc
     expect_(uform_arena_residency(device.arena) == residency && closed_type == device_type && closed_id == device_id);
     uform_arena_free(device.arena);
     uform_model_free(gpu_model);
+    uform_executor_close(gpu);
+    expect_(uform_executor_residency(gpu) == uform_residency_vram_k);
     uform_executor_free(gpu);
 }
 

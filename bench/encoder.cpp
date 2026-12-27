@@ -106,7 +106,7 @@ static void encode_texts(loop_t& loop, session_t const& session, std::size_t bat
     tape_t const texts = random_letters(session.seed, batch, session.description.context);
     uform_outcome_t outcome {};
     uform_rows_view_t embeddings {};
-    uform_text_encode_stats_t stats {};
+    uform_encode_stats_t stats {};
     uform_text_encode_t arguments {.model = session.model,
                                    .executor = session.executor,
                                    .outcome = &outcome,

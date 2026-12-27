@@ -22,9 +22,9 @@ func TestTextEncodeSurfaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stats := new(uform.TextEncodeStats)
+	stats := new(uform.EncodeStats)
 	encoded, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a cat on a mat", "a sunrise", "a dog"}),
-		uform.EncodeOutputsEmbeddings|uform.EncodeOutputsStates, uform.ScalarF32, arena, &uform.TextEncodeConfig{Stats: stats})
+		uform.OutputsEmbeddings|uform.OutputsStates, uform.ScalarF32, arena, &uform.EncodeConfig{Stats: stats})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestTextEncodeSurfaces(t *testing.T) {
 	if encoded.TokenVectors.Count() != 0 || encoded.TokenVectors.Offsets() != nil {
 		t.Fatal("a surface left out stays empty")
 	}
-	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a"}), uform.EncodeOutputsEmbeddings,
+	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a"}), uform.OutputsEmbeddings,
 		uform.ScalarF32, arena, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestTextEncodeSurfaces(t *testing.T) {
 
 // A GPU's rows match the host's in an arena in RAM, and a verb refuses one in memory Go can't read.
 func TestEncodeOnAGPU(t *testing.T) {
-	gpu, err := uform.ExecutorForVram([]int32{0}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
+	gpu, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0}})
 	if err != nil {
 		t.Skip("needs a GPU")
 	}
@@ -81,6 +81,9 @@ func TestEncodeOnAGPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer host.Close()
+	if gpu.Residency() != uform.ResidencyVram {
+		t.Fatalf("a GPU executor computes in %s", gpu.Residency())
+	}
 	model, err := uform.ModelLoadVram(checkpoint, &uform.ModelLoadVramConfig{Executor: gpu})
 	if err != nil {
 		t.Fatal(err)
@@ -92,16 +95,19 @@ func TestEncodeOnAGPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pages.Close()
-	expected, err := host.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, pages, nil)
+	expected, err := host.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, pages, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := model.On(gpu).TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, pages, nil); !errors.Is(err, uform.StatusDevice) {
+		t.Fatalf("host pages serving a GPU's call answer %v", err)
 	}
 	for _, residency := range []uform.Residency{uform.ResidencyRam, uform.ResidencyVram} {
 		arena, err := uform.NewArena(gpu, residency)
 		if err != nil || arena.Residency() != residency {
 			t.Fatalf("an arena in %s reads %v", residency, err)
 		}
-		encoded, err := model.On(gpu).TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+		encoded, err := model.On(gpu).TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
 		if residency == uform.ResidencyVram && listed[0].Vendor != uform.GPUVendorApple {
 			if !errors.Is(err, uform.StatusDevice) {
 				t.Fatalf("an arena Go can't read answers %v", err)
@@ -134,7 +140,7 @@ func TestEncodeOnAGPU(t *testing.T) {
 
 // A deferred choice its GPU finishes scores each item's choices as the host does.
 func TestADeferredChoiceOnAGPU(t *testing.T) {
-	gpu, err := uform.ExecutorForVram([]int32{0}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
+	gpu, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0}})
 	if err != nil {
 		t.Skip("needs a GPU")
 	}
@@ -172,7 +178,7 @@ func TestADeferredChoiceOnAGPU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stats := new(uform.TextEncodeStats)
+	stats := new(uform.EncodeStats)
 	call, err := model.Deferred(gpu).TextChoose(texts, choices, arena, &uform.TextChooseConfig{Stats: stats})
 	if err != nil {
 		t.Fatal(err)
@@ -205,10 +211,10 @@ func TestEncodeRefusals(t *testing.T) {
 	executor, arena, model := newFixture(t)
 	on := model.On(executor)
 	pixels := uform.BytesTape(make([]byte, 12), []uint{0, 12})
-	if _, err := on.ImageEncodePixels(pixels, []uint32{2}, []uint32{2, 2}, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil); !errors.Is(err, uform.StatusShapeMismatch) {
+	if _, err := on.ImageEncodePixels(pixels, []uint32{2}, []uint32{2, 2}, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); !errors.Is(err, uform.StatusShapeMismatch) {
 		t.Fatalf("unpaired shapes answer %v", err)
 	}
-	if _, err := model.Deferred(executor).ImageEncodePixels(pixels, nil, nil, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil); !errors.Is(err, uform.StatusShapeMismatch) {
+	if _, err := model.Deferred(executor).ImageEncodePixels(pixels, nil, nil, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); !errors.Is(err, uform.StatusShapeMismatch) {
 		t.Fatalf("a deferred refusal answers %v before anything is submitted", err)
 	}
 	texts := uform.TapeOf([]string{"one", "two"})
@@ -218,7 +224,7 @@ func TestEncodeRefusals(t *testing.T) {
 	if _, err := on.TextChoose(texts, uform.TapeOf([]string{"yn", "ABCD"}), arena, nil); !errors.Is(err, uform.StatusUnsupported) {
 		t.Fatalf("the stub carries no byte decoder, yet answers %v", err)
 	}
-	if _, err := on.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, nil, nil); !errors.Is(err, uform.StatusUninitialized) {
+	if _, err := on.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, nil, nil); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a nil arena answers %v", err)
 	}
 	closed, err := uform.NewArena(executor, uform.ResidencyRam)
@@ -226,7 +232,7 @@ func TestEncodeRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed.Close()
-	if _, err := on.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, closed, nil); !errors.Is(err, uform.StatusUninitialized) {
+	if _, err := on.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, closed, nil); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a closed arena answers %v", err)
 	}
 }
@@ -234,36 +240,39 @@ func TestEncodeRefusals(t *testing.T) {
 func TestOtherForms(t *testing.T) {
 	executor, arena, model := newFixture(t)
 	on := model.On(executor)
+	stats := new(uform.EncodeStats)
+	config := &uform.EncodeConfig{Stats: stats}
 	files := uform.TapeOf([][]byte{make([]byte, 40), make([]byte, 90)})
 	for name, encode := range map[string]func() (uform.Encoded, error){
 		"image": func() (uform.Encoded, error) {
-			return on.ImageEncode(files, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+			return on.ImageEncode(files, uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
 		},
 		"video": func() (uform.Encoded, error) {
-			return on.VideoEncode(files, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+			return on.VideoEncode(files, uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
 		},
 		"audio": func() (uform.Encoded, error) {
-			return on.AudioEncode(files, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+			return on.AudioEncode(files, uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
 		},
 		"pixels": func() (uform.Encoded, error) {
 			return on.ImageEncodePixels(uform.BytesTape(make([]byte, 12), []uint{0, 12}), []uint32{2}, []uint32{2},
-				uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+				uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
 		},
 		"samples": func() (uform.Encoded, error) {
 			return on.AudioEncodeSamples(uform.SamplesOf([][]float32{make([]float32, 512)}), 16000,
-				uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+				uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
 		},
 	} {
 		encoded, err := encode()
-		if err != nil || encoded.Embeddings.Count() == 0 {
-			t.Fatalf("%s encodes %d rows, %v", name, encoded.Embeddings.Count(), err)
+		if err != nil || encoded.Embeddings.Count() == 0 || stats.Tokens == 0 {
+			t.Fatalf("%s encodes %d rows of %d tokens, %v", name, encoded.Embeddings.Count(), stats.Tokens, err)
 		}
+		stats.Tokens = 0
 	}
 }
 
 func TestADroppedCallSettlesAfterItsArenaClosed(t *testing.T) {
 	executor, arena, model := newFixture(t)
-	if _, err := model.Deferred(executor).TextEncode(uform.TapeOf([]string{"a fox"}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
+	if _, err := model.Deferred(executor).TextEncode(uform.TapeOf([]string{"a fox"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := arena.Close(); err != nil {
@@ -275,7 +284,7 @@ func TestADroppedCallSettlesAfterItsArenaClosed(t *testing.T) {
 
 func TestDeferredEncode(t *testing.T) {
 	executor, arena, model := newFixture(t)
-	call, err := model.Deferred(executor).TextEncode(uform.TapeOf([]string{"a cat", "a dog"}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+	call, err := model.Deferred(executor).TextEncode(uform.TapeOf([]string{"a cat", "a dog"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,11 +294,11 @@ func TestDeferredEncode(t *testing.T) {
 	}
 
 	// A dropped call is settled by the collector once final, and its arena serves the next call.
-	if _, err := model.Deferred(executor).TextEncode(uform.TapeOf([]string{"a fox"}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
+	if _, err := model.Deferred(executor).TextEncode(uform.TapeOf([]string{"a fox"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
 		t.Fatal(err)
 	}
 	runtime.GC()
-	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a hen"}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
+	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a hen"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
 		t.Fatal(err)
 	}
 }

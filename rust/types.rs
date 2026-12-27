@@ -228,6 +228,7 @@ unsafe extern "C" {
     pub fn uform_arena_init(arguments: *mut uform_arena_init_t);
     pub fn uform_arena_free(arena: uform_arena_t);
     pub fn uform_arena_residency(arena: uform_arena_t) -> uform_residency_t;
+    pub fn uform_executor_residency(executor: uform_executor_t) -> uform_residency_t;
     pub fn uform_arena_export_device(arena: uform_arena_t, device_type: *mut i32, device_id: *mut i64);
 
     pub fn uform_status_name(status: uform_status_t) -> *const c_char;
@@ -826,9 +827,9 @@ pub enum GPUVendor {
     /// No vendor.
     Unknown = 0,
     /// NVIDIA, through the CUDA driver.
-    Nvidia = 1,
+    NVIDIA = 1,
     /// AMD, through the HIP runtime.
-    Amd = 2,
+    AMD = 2,
     /// Apple, through Metal.
     Apple = 3,
 }
@@ -837,8 +838,8 @@ impl GPUVendor {
     fn from_raw(value: uform_gpu_vendor_t) -> Option<Self> {
         match value {
             0 => Some(GPUVendor::Unknown),
-            1 => Some(GPUVendor::Nvidia),
-            2 => Some(GPUVendor::Amd),
+            1 => Some(GPUVendor::NVIDIA),
+            2 => Some(GPUVendor::AMD),
             3 => Some(GPUVendor::Apple),
             _ => None,
         }
@@ -1291,6 +1292,46 @@ impl fmt::Display for Residency {
     }
 }
 
+/// The host threads an executor spawns, 7/8 of the machine's cores by default; see
+/// [`Executor::for_ram`].
+///
+/// Mirrors `uform_executor_for_ram_t`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExecutorForRamConfig<'config> {
+    /// NUMA nodes whose local cores the threads interleave across, the same list the models were
+    /// loaded with; empty derives every node the process may allocate on.
+    pub memory_domains: &'config [i32],
+    /// The newest class calls may dispatch as; `None` sets no ceiling.
+    pub cpu_class_ceiling: Option<CPUClass>,
+    /// Threads to spawn; zero takes 7/8 of the cores near the one domain `memory_domains` names, or
+    /// of the whole machine for none or several.
+    pub threads: usize,
+    /// Bytes of scratch per thread, past which a call fails with [`Status::OutOfMemory`]; zero lets
+    /// it grow to the largest batch.
+    pub scratch_limit: usize,
+}
+
+/// The devices an executor drives and the host decoders beside them; see [`Executor::for_vram`].
+///
+/// Mirrors `uform_executor_for_vram_t`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExecutorForVramConfig<'config> {
+    /// Positions in what [`gpu_devices`] lists, one stream each; empty drives every device of the
+    /// first vendor with a known class.
+    pub devices: &'config [i32],
+    /// The best class the devices may dispatch as; `None` sets no ceiling.
+    pub gpu_class_ceiling: Option<GPUClass>,
+    /// The one domain the default count of decoders is taken near; empty derives it.
+    pub memory_domains: &'config [i32],
+    /// The newest class the host decoders may dispatch as; `None` sets no ceiling.
+    pub cpu_class_ceiling: Option<CPUClass>,
+    /// Bytes of scratch per device, past which a call fails with [`Status::OutOfMemory`]; zero lets
+    /// it grow to the largest batch.
+    pub scratch_limit: usize,
+    /// Host decoders, the caller included; zero takes the default.
+    pub threads: usize,
+}
+
 /// The host threads or device streams an [`On`] runs its calls on, with the activation scratch and
 /// the staging buffers each of them uses.
 ///
@@ -1308,7 +1349,7 @@ impl fmt::Display for Residency {
 /// ```compile_fail,E0505
 /// use uform::*;
 ///
-/// let executor = Executor::for_ram(&[], None, 0, 0)?;
+/// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
 /// let arena = Arena::new_in(&executor, Residency::Ram)?;
 /// drop(executor);
 /// let _ = arena.residency();
@@ -1319,7 +1360,6 @@ impl fmt::Display for Residency {
 #[derive(Debug)]
 pub struct Executor {
     pub(crate) handle: uform_executor_t,
-    vram: bool,
 }
 
 // Safety: nothing in an executor is tied to the thread that created it, so it may move to another;
@@ -1328,104 +1368,85 @@ unsafe impl Send for Executor {}
 
 impl Default for Executor {
     fn default() -> Self {
-        Executor::adopt(ptr::null_mut(), false)
+        Executor { handle: ptr::null_mut() }
     }
 }
 
 impl Executor {
-    /// Owns the handle a constructor filled, which is null for the executor that owns nothing.
-    fn adopt(handle: uform_executor_t, vram: bool) -> Self {
-        Executor { handle, vram }
-    }
-
-    /// The handle when this executor computes on GPUs, else null, as arenas and calls compare it.
-    pub(crate) fn vram_handle(&self) -> uform_executor_t {
-        match self.vram {
-            true => self.handle,
-            false => ptr::null_mut(),
-        }
-    }
-
-    /// Creates an executor of host threads for RAM-resident models, interleaved across the compute
-    /// domains local to `memory_domains`, which is the same list the models were loaded with.
-    ///
-    /// Zero `threads` takes 7/8 of the cores those domains span, and its calls dispatch as the
-    /// newest class the CPU runs at or under `cpu_class_ceiling`, where `None` sets no ceiling.
-    /// Zero `scratch_limit` lets each thread's scratch grow to the largest batch, and a call past a
-    /// nonzero one fails with [`Status::OutOfMemory`].
+    /// Creates an executor of host threads for RAM-resident models.
     ///
     /// Calls `uform_executor_for_ram`.
-    pub fn for_ram(
-        memory_domains: &[i32],
-        cpu_class_ceiling: Option<CPUClass>,
-        threads: usize,
-        scratch_limit: usize,
-    ) -> Result<Self> {
-        let mut handle = ptr::null_mut();
+    pub fn for_ram(config: ExecutorForRamConfig<'_>) -> Result<Self> {
+        let mut executor = Executor::default();
         let mut outcome = uform_outcome_t::default();
         unsafe {
             uform_executor_for_ram(&mut uform_executor_for_ram_t {
-                executor: &mut handle,
+                executor: &mut executor.handle,
                 outcome: &mut outcome,
-                ram: ram_options(memory_domains),
-                cpu_class_ceiling: cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
-                threads,
-                scratch_limit,
+                ram: ram_options(config.memory_domains),
+                cpu_class_ceiling: config.cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
+                threads: config.threads,
+                scratch_limit: config.scratch_limit,
             })
         };
-        let executor = Executor::adopt(handle, false);
         check(outcome).map(|()| executor)
     }
 
-    /// Opens one submission stream on every named device, all of them driven by the host thread
-    /// running the call.
+    /// Opens one submission stream on every device `config` names, all of them driven by the host
+    /// thread running the call.
     ///
-    /// `devices` are positions in what [`gpu_devices`] lists, and all of them dispatch as the best
-    /// class they all load at or under `gpu_class_ceiling`, where `None` sets no ceiling. The host
-    /// decoders, the caller included, number `threads`, where zero takes the default near the one
-    /// domain `memory_domains` names, and dispatch under `cpu_class_ceiling` likewise. `streams` is
-    /// empty, or holds one stream per device in `devices` order: a CUDA or HIP stream becomes the
-    /// executor's, which synchronizes and destroys it; a Metal queue is retained, the executor
-    /// releasing its own reference while the caller keeps and releases theirs. Zero `scratch_limit`
-    /// lets scratch grow as batches ask.
+    /// Calls `uform_executor_for_vram`.
+    pub fn for_vram(config: ExecutorForVramConfig<'_>) -> Result<Self> {
+        // Safety: no stream is adopted.
+        unsafe { Executor::for_vram_adopting(config, &[]) }
+    }
+
+    /// Drives the devices `config` names through the caller's own `streams`, one per device in
+    /// `devices` order, or opens its own when there are none.
+    ///
+    /// On success a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it;
+    /// a Metal queue is retained, the executor releasing its own reference while the caller keeps
+    /// and releases theirs. On failure every stream stays the caller's.
     ///
     /// Calls `uform_executor_for_vram`.
     ///
     /// # Safety
     ///
-    /// Every stream must be a live CUDA stream on its device that outlives the executor.
-    pub unsafe fn for_vram(
-        devices: &[i32],
-        gpu_class_ceiling: Option<GPUClass>,
-        memory_domains: &[i32],
-        cpu_class_ceiling: Option<CPUClass>,
-        streams: &[*mut c_void],
-        scratch_limit: usize,
-        threads: usize,
-    ) -> Result<Self> {
+    /// Every stream must be live and on its device, and no one else may destroy a CUDA or HIP one.
+    pub unsafe fn for_vram_adopting(config: ExecutorForVramConfig<'_>, streams: &[*mut c_void]) -> Result<Self> {
+        if !streams.is_empty() && streams.len() != config.devices.len() {
+            return Err(fail(Status::ShapeMismatch, "pass no streams or one per device"));
+        }
+        let mut executor = Executor::default();
+        let mut outcome = uform_outcome_t::default();
         unsafe {
-            if !streams.is_empty() && streams.len() != devices.len() {
-                return Err(fail(Status::ShapeMismatch, "pass no streams or one per device"));
-            }
-            let mut handle = ptr::null_mut();
-            let mut outcome = uform_outcome_t::default();
             uform_executor_for_vram(&mut uform_executor_for_vram_t {
-                executor: &mut handle,
+                executor: &mut executor.handle,
                 outcome: &mut outcome,
-                vram: vram_options(devices),
-                gpu_class_ceiling: gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
-                ram: ram_options(memory_domains),
-                cpu_class_ceiling: cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
+                vram: vram_options(config.devices),
+                gpu_class_ceiling: config.gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
+                ram: ram_options(config.memory_domains),
+                cpu_class_ceiling: config.cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
                 // The C side reads one stream per device from any non-null pointer.
                 streams: match streams.is_empty() {
                     true => ptr::null(),
                     false => streams.as_ptr(),
                 },
-                scratch_limit,
-                threads,
-            });
-            let executor = Executor::adopt(handle, true);
-            check(outcome).map(|()| executor)
+                scratch_limit: config.scratch_limit,
+                threads: config.threads,
+            })
+        };
+        check(outcome).map(|()| executor)
+    }
+
+    /// The residency its calls compute in: [`Residency::Vram`] when it drives GPUs, else
+    /// [`Residency::Ram`], as for the default executor.
+    ///
+    /// Calls `uform_executor_residency`.
+    pub fn residency(&self) -> Residency {
+        match on_gpu(self.handle).is_null() {
+            true => Residency::Ram,
+            false => Residency::Vram,
         }
     }
 
@@ -1454,6 +1475,15 @@ impl Drop for Executor {
     }
 }
 
+/// `executor` when its calls compute on GPUs, else null, as host pages serve every call on the
+/// host.
+fn on_gpu(executor: uform_executor_t) -> uform_executor_t {
+    match unsafe { uform_executor_residency(executor) } == Residency::Vram as uform_residency_t {
+        true => executor,
+        false => ptr::null_mut(),
+    }
+}
+
 // endregion: Executors
 
 // region: Arenas
@@ -1475,7 +1505,8 @@ impl Drop for Executor {
 #[derive(Debug)]
 pub struct Arena<'executor> {
     pub(crate) handle: uform_arena_t,
-    vram_executor: uform_executor_t,
+    /// The executor that made it, null for the calling thread's.
+    maker: uform_executor_t,
     executor: PhantomData<&'executor ()>,
 }
 
@@ -1489,7 +1520,7 @@ impl Arena<'static> {
     ///
     /// Calls `uform_arena_init`.
     pub fn new() -> Result<Self> {
-        Arena::made_by(ptr::null_mut(), ptr::null_mut(), Residency::Ram)
+        Arena::made_by(ptr::null_mut(), Residency::Ram)
     }
 }
 
@@ -1499,17 +1530,17 @@ impl<'executor> Arena<'executor> {
     ///
     /// Calls `uform_arena_init`.
     pub fn new_in(executor: &'executor Executor, residency: Residency) -> Result<Self> {
-        Arena::made_by(executor.handle, executor.vram_handle(), residency)
+        Arena::made_by(executor.handle, residency)
     }
 
-    /// The arena `executor` places, where null places it for the calling thread.
-    fn made_by(executor: uform_executor_t, vram_executor: uform_executor_t, residency: Residency) -> Result<Self> {
-        let mut arena = Arena { handle: ptr::null_mut(), vram_executor, executor: PhantomData };
+    /// The arena `maker` places, where null places it for the calling thread.
+    fn made_by(maker: uform_executor_t, residency: Residency) -> Result<Self> {
+        let mut arena = Arena { handle: ptr::null_mut(), maker, executor: PhantomData };
         let mut outcome = uform_outcome_t::default();
         unsafe {
             uform_arena_init(&mut uform_arena_init_t {
                 arena: &mut arena.handle,
-                executor,
+                executor: maker,
                 residency: residency as uform_residency_t,
                 outcome: &mut outcome,
             })
@@ -1532,7 +1563,7 @@ impl Arena<'_> {
     /// The handle for a call of `handles`, refusing one C leaves undefined with [`Status::Device`]:
     /// a GPU arena serves only its own executor's calls, and host pages none computing on a GPU.
     pub(crate) fn serving(&self, handles: &Handles) -> Result<uform_arena_t> {
-        match self.vram_executor == handles.vram_executor {
+        match on_gpu(self.maker) == on_gpu(handles.executor) {
             true => Ok(self.handle),
             false => Err(fail(Status::Device, "the arena serves another executor's calls")),
         }
@@ -1673,12 +1704,12 @@ struct Call<Verb: Calling> {
 /// use uform::*;
 ///
 /// let model = Model::load_ram("model.safetensors")?;
-/// let executor = Executor::for_ram(&[], None, 0, 0)?;
+/// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
 /// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
 /// let mut handler = |_: usize, _: usize| core::ops::ControlFlow::Continue(());
-/// let config = TextEncodeConfig {
+/// let config = EncodeConfig {
 ///     progress: Some(Progress::new(&mut handler)),
-///     ..TextEncodeConfig::from(Scalar::F32)
+///     ..EncodeConfig::from(Scalar::F32)
 /// };
 /// let call = model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, config, &mut arena)?;
 /// let encoded = call.wait()?;
@@ -1691,7 +1722,7 @@ struct Call<Verb: Calling> {
 /// use uform::*;
 ///
 /// let model = Model::load_ram("model.safetensors")?;
-/// let executor = Executor::for_ram(&[], None, 0, 0)?;
+/// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
 /// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
 /// let first = model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
 /// let second = model.deferred(&executor).text_encode(vec!["b"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
@@ -1928,11 +1959,14 @@ mod tests {
         let executor = testing::executor();
         let placed = Arena::new_in(&executor, Residency::Ram).unwrap();
         assert!(placed.residency() == Residency::Ram && placed.host().is_ok());
+        assert_eq!((executor.residency(), Executor::default().residency()), (Residency::Ram, Residency::Ram));
         assert_eq!(Arena::new_in(&executor, Residency::Vram).unwrap_err().status, Status::Device);
 
-        let Ok(gpu) = (unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }) else {
+        let Ok(gpu) = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })
+        else {
             return testing::skipped("no GPU device");
         };
+        assert_eq!(gpu.residency(), Residency::Vram);
         let pinned = Arena::new_in(&gpu, Residency::Ram).unwrap();
         assert!(pinned.residency() == Residency::Ram && pinned.host().is_ok());
         let device_arena = Arena::new_in(&gpu, Residency::Vram).unwrap();
@@ -1941,10 +1975,10 @@ mod tests {
         let call_on = |executor: &Executor| Handles {
             handle: ptr::null_mut(),
             executor: executor.handle,
-            vram_executor: executor.vram_handle(),
             made_on: ptr::null_mut(),
         };
-        let second = unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }.unwrap();
+        let second =
+            Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() }).unwrap();
         for (arena, own) in [(&placed, &executor), (&pinned, &gpu), (&device_arena, &gpu)] {
             assert!(arena.serving(&call_on(own)).is_ok());
         }
@@ -1962,7 +1996,8 @@ mod tests {
     /// Streams that do not pair with the devices are refused.
     #[test]
     fn executors_refuse_malformed_placements() {
-        let mismatched = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[ptr::null_mut()], 0, 0) };
+        let config = ExecutorForVramConfig { devices: &[0, 1], ..ExecutorForVramConfig::default() };
+        let mismatched = unsafe { Executor::for_vram_adopting(config, &[ptr::null_mut()]) };
         assert_eq!(mismatched.unwrap_err().status, Status::ShapeMismatch);
     }
 
@@ -1978,7 +2013,7 @@ mod tests {
         assert_eq!(Residency::Ram.to_string(), "ram");
         assert_eq!(CPUClass::from_raw(0), None);
         assert_eq!(GPUClass::from_raw(13), None);
-        assert_eq!(GPUVendor::Nvidia.to_string(), "nvidia");
+        assert_eq!(GPUVendor::NVIDIA.to_string(), "nvidia");
     }
 
     /// A machine without GPUs, or a build without their vendors, lists none and still succeeds.
@@ -1995,7 +2030,7 @@ mod tests {
         assert_eq!((status("cuda"), status("cuda:4096")), (Status::InvalidArgument, Status::Device));
         if let Some(device) = devices[..count.min(1)].first() {
             let runtime = match device.vendor() {
-                Some(GPUVendor::Amd) => "rocm",
+                Some(GPUVendor::AMD) => "rocm",
                 Some(GPUVendor::Apple) => "metal",
                 _ => "cuda",
             };

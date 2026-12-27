@@ -17,7 +17,9 @@ def main() raises:
     var text = "a photo of a cat".as_bytes()
     var offsets: List[UInt] = [0, UInt(len(text))]
     var encoded = model.on(executor).text_encode(TapeView.of(text, offsets), Outputs.EMBEDDINGS, arena)
-    print(encoded.embeddings().value().row[DType.float32](0)[0])
+    var embeddings = encoded.embeddings().value()
+    var first = embeddings.row[DType.float32](0)
+    print(first[0])
 ```
 
 The receiver chooses where a verb runs and how it completes, and the verb stays the same: a verb

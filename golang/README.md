@@ -54,7 +54,7 @@ import (
 )
 
 func main() {
-	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 0) // the threads every receiver names
+	executor, err := uform.ExecutorForRam(nil) // the threads every receiver names
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -80,11 +80,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	texts, err := model.On(executor).TextEncode(uform.TapeOf(captions), uform.EncodeOutputsEmbeddings, uform.ScalarF32, textsArena, nil)
+	texts, err := model.On(executor).TextEncode(uform.TapeOf(captions), uform.OutputsEmbeddings, uform.ScalarF32, textsArena, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
-	images, err := model.On(executor).ImageEncode(uform.TapeOf([][]byte{photo}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, imagesArena, nil)
+	images, err := model.On(executor).ImageEncode(uform.TapeOf([][]byte{photo}), uform.OutputsEmbeddings, uform.ScalarF32, imagesArena, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func main() {
 
 ## Encoding
 
-One verb per input form, each spelled as in C, and each taking its inputs, the `EncodeOutputs` to keep, the scalar every output lands as, the arena, and last a config, nil for none:
+One verb per input form, each spelled as in C, and each taking its inputs, the `Outputs` to keep, the scalar every output lands as, the arena, and last a config, nil for none:
 
 - `TextEncode(texts, ..)` takes UTF-8 texts, a byte per token, since models are tokenizer-free.
 - `ImageEncode(files, ..)` takes JPEG, PNG or WebP files.
@@ -129,27 +129,27 @@ One verb per input form, each spelled as in C, and each taking its inputs, the `
 - `AudioEncode(files, ..)` takes WAV, FLAC, MP3 or Opus recordings.
 - `AudioEncodeSamples(samples, sampleRate, ..)` takes mono `float32` samples.
 
-A `Tape` passes the elements and `count + 1` offsets to the library without a copy: `BytesTape(data, offsets)` for texts and files, and `SamplesTape(data, offsets)` for recordings.
+A `TapeView` passes the elements and `count + 1` offsets to the library without a copy: `BytesTape(data, offsets)` for texts and files, and `SamplesTape(data, offsets)` for recordings.
 `TapeOf(items)` gathers separate strings or byte slices into a fresh tape with one copy, and `SamplesOf(recordings)` does so for samples:
 
 ```go
 tape := uform.BytesTape([]byte("first documentthe second"), []uint{0, 14, 24})
-encoded, err := model.TextEncode(tape, uform.EncodeOutputsStates, uform.ScalarBF16, arena, nil)
+encoded, err := model.TextEncode(tape, uform.OutputsStates, uform.ScalarBF16, arena, nil)
 offsets := encoded.States.Offsets()   // item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
 second, err := encoded.States.Item(1) // the rows of one item, as `Rows`
 ```
 
-`EncodeOutputsEmbeddings`, `EncodeOutputsStates` and `EncodeOutputsTokenVectors` join with `|`, and a surface left out answers a zero `Count` and costs nothing past the final norm.
+`OutputsEmbeddings`, `OutputsStates` and `OutputsTokenVectors` join with `|`, and a surface left out answers a zero `Count` and costs nothing past the final norm.
 Token vectors are the token head's unit rows, one per state, which late-interaction rerankers score; a model without the head answers `StatusUnsupported`.
 The config reaches the knobs:
 
 ```go
-stats := new(uform.TextEncodeStats)
-config := &uform.TextEncodeConfig{
+stats := new(uform.EncodeStats)
+config := &uform.EncodeConfig{
 	Stats:    stats,
 	Progress: func(completed, total uint) bool { return completed*2 < total },
 }
-encoded, err := model.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, config)
+encoded, err := model.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
 ```
 
 `Rows` reports its `Count`, `Columns`, `Stride` and `Scalar`, and `uform.RowValues[float32](rows, i)` views one row's values, refused with `StatusInvalidArgument` when the rows hold another scalar type.
@@ -158,7 +158,7 @@ A handler answering false stops the call, which fails with `StatusCancelled` and
 
 ## Choices
 
-`TextChoose(texts, choices, ..)` scores each item's legal choices, one byte each, through one forward, and answers a `TapeView` of one `float32` probability per choice that sums to one per item:
+`TextChoose(texts, choices, ..)` scores each item's legal choices, one byte each, through one forward, and answers a `Tape` of one `float32` probability per choice that sums to one per item:
 
 ```go
 config := &uform.TextChooseConfig{TemperatureGroups: []uint32{0, 1}}
@@ -192,7 +192,7 @@ Training is GPU-only.
 The configuration arrives as structs mirroring the C ones field by field, so a field left at zero is derived by the library:
 
 ```go
-executor, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
+executor, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0, 1}})
 mesh, err := uform.MeshBootstrap(executor, &uform.MeshOptions{
 	HostDomainIndex: rank,
 	HostDomainCount: nodes,
@@ -235,7 +235,7 @@ The receiver decides where a verb runs and how it completes, while the verb and 
 A blocking verb answers `(T, error)` directly, so nothing about asynchrony reaches a caller who never asks for it.
 
 ```go
-call, err := model.Deferred(executor).TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+call, err := model.Deferred(executor).TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
 if err != nil {
 	return err // refused before anything was submitted
 }
@@ -258,21 +258,23 @@ The rules every binding shares, such as contention and when the library reads in
 `ExecutorForRam` spawns host threads, `ExecutorForVram` opens device streams, and a nil `*Executor` runs every call on the calling goroutine:
 
 ```go
-threads, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 8, 0)               // eight threads, where zero takes 7/8 of the cores
-nearby, err := uform.ExecutorForRam([]int32{1}, uform.CPUClassUnknown, 0, 0)         // threads spawned near NUMA node 1
-serial, err := uform.ExecutorForRam(nil, uform.CPUClassSerial, 0, 0)                 // dispatches as the portable floor
-capped, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 64<<20)           // 64 MB of scratch per thread, past which calls fail
-streams, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
-var local *uform.Executor                                                            // owns nothing, runs on the calling goroutine
+threads, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{Threads: 8})                           // zero takes 7/8 of the cores
+nearby, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{MemoryDomains: []int32{1}})             // threads spawned near NUMA node 1
+serial, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{CPUClassCeiling: uform.CPUClassSerial}) // dispatches as the portable floor
+capped, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{ScratchLimit: 64 << 20})                // 64 MB of scratch per thread, past which calls fail
+streams, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0, 1}})             // one stream per device
+var local *uform.Executor                                                                               // owns nothing, runs on the calling goroutine
 
 err = threads.Drain(uform.MoodSpinning) // waits until no call holds it, then keeps spinning
 ```
 
-The class arguments are ceilings: calls dispatch as the best class under them the hardware runs, and the zero class sets none.
+A nil config derives every field, as a field left at zero does.
+`CPUClassCeiling` and `GPUClassCeiling` cap dispatch at the best class under them the hardware runs.
 Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
-`ExecutorForVram` opens one stream per device, or adopts the caller's streams, one per named device, and `Close` destroys them; naming no devices drives every listed device of the first vendor with a known class.
+`ExecutorForVram` opens one stream per device, or adopts the caller's `Streams`, one per named device, and `Close` destroys them; naming no devices drives every listed device of the first vendor with a known class.
 `uform.GPUDevices(devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and `ExecutorForVram` and `ModelLoadVram` name a device by its position there.
 Filling in that list opens every GPU in it, while `uform.DeviceFromName("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
+`executor.Residency()` answers `ResidencyVram` for an executor driving GPUs and `ResidencyRam` for any other, a nil one included, even after `Close`.
 `Close` waits until no call holds the executor, and a closed one refuses every later verb with `StatusUninitialized`.
 What an executor owns, and why two overlapping goroutines take one apiece, is in the [C guide](../c/README.md#executors).
 
@@ -290,7 +292,7 @@ An arena holds the executor that made it, which is freed only after the arena, s
 ```go
 arena, err := uform.NewArena(executor, uform.ResidencyRam)
 for _, batch := range batches {
-	encoded, err := model.On(executor).TextEncode(batch, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+	encoded, err := model.On(executor).TextEncode(batch, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
 	if err != nil {
 		return err
 	}
@@ -306,7 +308,7 @@ Every fallible call answers an `error` whose `*Error` carries a `Status` and the
 The [C guide](../c/README.md#errors) lists what each status means.
 
 ```go
-encoded, err := model.On(executor).TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+encoded, err := model.On(executor).TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
 switch {
 case errors.Is(err, uform.StatusContended):
 	fmt.Println("the arena serves another call")

@@ -24,7 +24,7 @@ func newFixture(t *testing.T) (*uform.Executor, *uform.Arena, *uform.Model) {
 	if !keeps(uform.ScalarBF16) {
 		t.Skip("needs bf16 in UFORM_ENCODER_DTYPES")
 	}
-	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 2, 0)
+	executor, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{Threads: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestTapes(t *testing.T) {
 	if tape.Entries() != 3 || tape.Scalar() != uform.ScalarU8 {
 		t.Fatalf("gathered %d entries of %s", tape.Entries(), tape.Scalar())
 	}
-	if (uform.Tape{}).Entries() != 0 {
+	if (uform.TapeView{}).Entries() != 0 {
 		t.Fatal("the zero tape holds no entries")
 	}
 }
@@ -99,7 +99,7 @@ func TestExecutorsAndArenas(t *testing.T) {
 	if _, err := uform.GPUDevices(devices); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := uform.ExecutorForVram(nil, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0); err == nil {
+	if _, err := uform.ExecutorForVram(nil); err == nil {
 		t.Fatal("the stub carries no GPU")
 	}
 	if _, err := uform.NewArena(executor, uform.ResidencyVram); !errors.Is(err, uform.StatusDevice) {
@@ -116,7 +116,7 @@ func TestExecutorsAndArenas(t *testing.T) {
 	}
 
 	// An executor closed before the arena it made refuses later calls, and the arena still closes.
-	closed, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 1, 0)
+	closed, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{Threads: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +126,10 @@ func TestExecutorsAndArenas(t *testing.T) {
 	}
 	closed.Close()
 	closed.Close()
+	var calling *uform.Executor
+	if closed.Residency() != uform.ResidencyRam || calling.Residency() != uform.ResidencyRam {
+		t.Fatalf("a closed executor computes in %s, and none in %s", closed.Residency(), calling.Residency())
+	}
 	if err := closed.Drain(uform.MoodParked); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a closed executor answers %v", err)
 	}
@@ -144,7 +148,7 @@ func TestDroppedHandlesFinalizeChildrenFirst(t *testing.T) {
 		t.Skip("needs bf16 in UFORM_ENCODER_DTYPES")
 	}
 	for range 3 {
-		executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 2, 0)
+		executor, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{Threads: 2})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,7 +160,7 @@ func TestDroppedHandlesFinalizeChildrenFirst(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a"}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
+		if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
 			t.Fatal(err)
 		}
 		model.Close()
@@ -170,18 +174,18 @@ func TestDroppedHandlesFinalizeChildrenFirst(t *testing.T) {
 func TestProgress(t *testing.T) {
 	executor, arena, model := newFixture(t)
 	reports := uint(0)
-	config := &uform.TextEncodeConfig{ProgressSteps: 2, Progress: func(completed, total uint) bool {
+	config := &uform.EncodeConfig{ProgressSteps: 2, Progress: func(completed, total uint) bool {
 		reports++
 		return true
 	}}
-	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a", "b", "c"}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, config); err != nil {
+	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a", "b", "c"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, config); err != nil {
 		t.Fatal(err)
 	}
 	if reports == 0 {
 		t.Fatal("the handler heard nothing")
 	}
-	stop := &uform.TextEncodeConfig{ProgressSteps: 1, Progress: func(completed, total uint) bool { return false }}
-	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a"}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, stop); !errors.Is(err, uform.StatusCancelled) {
+	stop := &uform.EncodeConfig{ProgressSteps: 1, Progress: func(completed, total uint) bool { return false }}
+	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, stop); !errors.Is(err, uform.StatusCancelled) {
 		t.Fatalf("a stopping handler answers %v", err)
 	}
 }
@@ -195,9 +199,9 @@ func TestCallsAllocateOnlyTheirFrames(t *testing.T) {
 
 	for name, verb := range map[string]func(){
 		"blocking describe": func() { _, _ = on.Describe() },
-		"blocking encode":   func() { _, _ = on.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil) },
+		"blocking encode":   func() { _, _ = on.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil) },
 		"refused encode": func() {
-			_, _ = on.ImageEncodePixels(pixels, heights, nil, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+			_, _ = on.ImageEncodePixels(pixels, heights, nil, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
 		},
 	} {
 		allocations := testing.AllocsPerRun(100, verb)
@@ -214,7 +218,7 @@ func TestCallsAllocateOnlyTheirFrames(t *testing.T) {
 			_, _ = call.Wait()
 		},
 		"deferred encode": func() {
-			call, _ := deferred.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+			call, _ := deferred.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
 			_, _ = call.Wait()
 		},
 	} {

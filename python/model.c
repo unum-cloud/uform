@@ -256,7 +256,7 @@ static char const doc_Model_load_vram[] =                                       
     "\n"                                                                                            //
     "Args:\n"                                                                                       //
     "  path (str | bytes | os.PathLike): The checkpoint, read in full and closed.\n"                //
-    "  devices (Sequence[int | str], optional): Positions in `gpu_devices()` to place the\n"        //
+    "  devices (Sequence[int | str], optional): Positions in `gpu_devices` to place the\n"          //
     "    weights on, or names such as 'cuda:0'; None takes every device of the executor.\n"         //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as; None\n" //
     "    sets no ceiling.\n"                                                                        //
@@ -316,7 +316,7 @@ static char const doc_Model_load_vram_buffer[] =                                
     "\n"                                                                                       //
     "Args:\n"                                                                                  //
     "  buffer (buffer): The checkpoint itself, any contiguous bytes-like object.\n"            //
-    "  devices (Sequence[int | str], optional): Positions in `gpu_devices()` to place it\n"    //
+    "  devices (Sequence[int | str], optional): Positions in `gpu_devices` to place it\n"      //
     "    on, or names such as 'cuda:0'.\n"                                                     //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as.\n" //
     "  executor (Executor, optional): The executor the upload runs on.\n"                      //

@@ -14,6 +14,8 @@ npm install @unum-cloud/uform
 
 The package ships prebuilt addons under `prebuilds/`, and the `uform.mjs` and `uform.wasm` pair for browsers under `javascript/dist/wasm/`.
 
+`Library.version` names the release a build came from, `Library.capabilitiesCompiled` the hardware it was compiled for, and `Library.capabilitiesAvailable` what the machine offers.
+
 ## Quickstart
 
 The Node addon and the browser build share one API, so the same verbs open both.
@@ -69,7 +71,7 @@ Encoded media, VRAM, the mesh and the trainer report `unsupported` in the browse
 ## Encoding
 
 Every verb keeps the pooled embeddings by default.
-Ask for the final-norm states too, one row per token kept, with the `outputs` flags:
+Ask for the final-norm states too, a `RowsTape` with one row per token kept, with the `outputs` flags:
 
 ```js
 const stats = {}; // overwritten with the call's counts
@@ -120,14 +122,14 @@ const [keep, drop] = probabilities.item(0);
 Dispatch picks a CPU or GPU class on its own, and `cpuClassCeiling` or `gpuClassCeiling` caps it by name at the best class under it the hardware runs:
 
 ```js
-for (const { name, gpuClass, memoryBytes } of gpuDevices()) console.log(name, gpuClass, memoryBytes);
+for (const { name, gpuClass, memoryBytes } of Library.gpuDevices) console.log(name, gpuClass, memoryBytes);
 const portable = Model.loadRam("model.safetensors", { cpuClassCeiling: "intel-haswell" });
 console.log(portable.describe().cpuClass); // "intel-haswell" on an AVX2 machine, "serial" on an Arm one
 ```
 
 ## Training
 
-Training runs on GPUs through the Node addon.
+Training runs on GPUs through the Node addon, where `Library.trainingCompiled` says whether the build has it.
 A run's processes join a mesh once, and each trainer holds it until freed.
 
 ```js
@@ -174,8 +176,8 @@ reranker.step({
 });
 ```
 
-The choices take the shape `textChoose` takes, and their targets the shape of the `Probabilities` it answers, so one model's probabilities can train another as they land.
-Every batch, `contents` and `choices` alike, also takes a packed `{ data, offsets }` tape, which the Node addon reads in place when its offsets are a `BigUint64Array`, so it must stay unchanged until the call is final; an array of entries is first gathered into one tape, the one copy that path makes.
+The choices take the shape `textChoose` takes, and their targets the shape of the `Tape` it answers, so one model's probabilities can train another as they land.
+Every batch, `contents` and `choices` alike, also takes a packed `TapeView` with its `data` and `offsets`, which the Node addon reads in place when its offsets are a `BigUint64Array`, so it must stay unchanged until the call is final; an array of entries is first gathered into one tape, the one copy that path makes.
 
 ## Receivers & Deferred Calls
 
@@ -199,8 +201,9 @@ const resident = Model.loadVram("model.safetensors", { executor: gpus, devices: 
 const landing = new Arena(gpus, Residency.Ram); // page-locked host memory the GPUs copy their outputs into
 ```
 
-`devices` holds positions in `gpuDevices()`, NVIDIA devices first, then AMD, then Apple.
-That listing opens every GPU in it, while `deviceFromName("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
+`devices` holds positions in `Library.gpuDevices`, NVIDIA devices first, then AMD, then Apple.
+Each read lists them anew and opens every GPU in the listing, while `deviceFromName("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
+`executor.residency` reads `Residency.Vram` for an executor driving GPUs and `Residency.Ram` for any other, once closed too.
 What an executor owns, and why it runs one call at a time, is in the [C guide](../c/README.md#executors).
 
 ## Arenas

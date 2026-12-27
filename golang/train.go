@@ -440,10 +440,10 @@ type TrainerStepConfig struct {
 	TemperatureGroups []uint32
 	// Sides holds the late-interaction side of each item; empty takes none into late interaction.
 	Sides []LateInteractionSide
-	// Choices holds each item's legal bytes, as TextChoose takes them; the zero Tape makes none.
-	Choices Tape
+	// Choices holds each item's legal bytes, as TextChoose takes them; the zero TapeView makes none.
+	Choices TapeView
 	// ChoiceTargets holds the target probability of each choice, as TextChoose answers them.
-	ChoiceTargets Tape
+	ChoiceTargets TapeView
 	// Relations holds the attract, repel and ignore edges.
 	Relations Relations
 	// Arena receives the pooled embeddings the loss scored; nil skips the copy.
@@ -721,13 +721,13 @@ func (on TrainerOn) Deferred(executor *Executor) TrainerDeferredOn {
 // of zero Count otherwise; every process of the run calls it once per step.
 //
 // Calls uform_trainer_step.
-func (on TrainerOn) Step(modalities []Modality, contents Tape, config *TrainerStepConfig) (Rows, error) {
+func (on TrainerOn) Step(modalities []Modality, contents TapeView, config *TrainerStepConfig) (Rows, error) {
 	var call callWithResult[Rows]
 	return block(&call, on.step(&call, C.uform_completion_blocking_k, modalities, contents, config))
 }
 
 // Step submits TrainerOn.Step.
-func (on TrainerDeferredOn) Step(modalities []Modality, contents Tape, config *TrainerStepConfig) (*Deferred[Rows], error) {
+func (on TrainerDeferredOn) Step(modalities []Modality, contents TapeView, config *TrainerStepConfig) (*Deferred[Rows], error) {
 	deferred := new(Deferred[Rows])
 	return submitted(deferred, on.step(&deferred.call, C.uform_completion_deferred_k, modalities, contents, config))
 }
@@ -753,7 +753,7 @@ func (on TrainerDeferredOn) Save(path string, config *TrainerSaveConfig) (*Defer
 // region: Calls
 
 func (receiver trainerReceiver) step(call *callWithResult[Rows], completion C.uform_completion_t, modalities []Modality,
-	contents Tape, config *TrainerStepConfig) error {
+	contents TapeView, config *TrainerStepConfig) error {
 	options := configOf(config)
 	trainer, executor, outputsArena, err := receiver.lowerReadableInto(options.Arena)
 	if err == nil {

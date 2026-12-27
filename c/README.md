@@ -90,7 +90,7 @@ Every encode verb runs the same tower, the modality's entry, the transformer blo
 - `token_vectors` land the token head's unit vectors, `token_width` wide, on the same offsets as the states, for late-interaction reranking.
 
 A `NULL` output skips its surface, naming none is refused with `uform_status_invalid_argument_k`, and a model without a token head refuses `token_vectors` with `uform_status_unsupported_k`.
-Every surface lands in the arena as `outputs_scalar`, and an item longer than the model's `context` is truncated and counted in the stats.
+Every surface lands in the arena as `outputs_scalar`, and an item longer than the model's `context` is truncated and counted in the `uform_encode_stats_t` every modality fills.
 One verb per input form takes only the fields that form needs:
 
 - `uform_text_encode` takes UTF-8 texts, a byte per token, since models are tokenizer-free.
@@ -259,6 +259,7 @@ uform_executor_drain(&(uform_executor_drain_t){.executor = gpus, .outcome = &out
 uform_executor_free(gpus), uform_executor_free(host);
 ```
 
+`uform_executor_residency` answers which one an executor serves: `uform_residency_vram_k` when it drives GPUs, else `uform_residency_ram_k`, as for `NULL`.
 One executor serves any number of models of its residency, and a call pairing a model with an executor of another residency reports `uform_status_device_k`.
 A `NULL` executor runs the call on the calling thread, final when it returns.
 `cpu_class_ceiling` and `gpu_class_ceiling` on the executor and load arguments cap the class a call dispatches as, and the call runs the best class under the cap the hardware runs.

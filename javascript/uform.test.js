@@ -17,7 +17,7 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const uform = require("./dist/cjs/uform.js");
 
-const { Arena, Executor, Model, Outputs, Residency, Scalar, Status } = uform;
+const { Arena, Executor, Library, Model, Outputs, Residency, Scalar, Status } = uform;
 const named = process.env.UFORM_TEST_CHECKPOINT;
 const checkpointPath = named || path.join(fs.mkdtempSync(path.join(os.tmpdir(), "uform-")), "model.safetensors");
 if (!named) fs.writeFileSync(checkpointPath, Buffer.from("a stand-in checkpoint"));
@@ -96,7 +96,8 @@ function assertReproduces(row, expected) {
 }
 
 test("names come from the C tables", () => {
-  assert.strictEqual(typeof uform.capabilitiesCompiled(), "string");
+  assert.match(Library.version, /^4\./);
+  assert.ok(Library.capabilitiesCompiled.length > 0 && Library.capabilitiesAvailable.length > 0);
   assert.strictEqual(Scalar.BF16, "bf16");
   assert.strictEqual(uform.Modality.Video, "video");
   assert.strictEqual(uform.PairLossForm.Ranked, "ranked");
@@ -106,12 +107,14 @@ test("names come from the C tables", () => {
 
 test("executors: RAM spawns, while VRAM without a device refuses", () => {
   const executor = Executor.forRam({ threads: 2 });
+  assert.strictEqual(executor.residency, Residency.Ram);
   executor.drain(uform.Mood.Spinning);
   throwsStatus(() => executor.drain("dozing"), Status.InvalidArgument);
   executor.free();
   executor.free();
+  assert.strictEqual(executor.residency, Residency.Ram);
   throwsStatus(() => new Arena(executor, Residency.Ram), Status.Uninitialized);
-  throwsStatus(() => Executor.forVram({ devices: [uform.gpuDevices().length] }), Status.Device);
+  throwsStatus(() => Executor.forVram({ devices: [Library.gpuDevices.length] }), Status.Device);
   assert.throws(() => new Executor(Symbol(), {}), (error) => error.code === Status.InvalidArgument);
 });
 
@@ -158,7 +161,7 @@ test("loads in a dtype UFORM_ENCODER_DTYPES leaves out throw unsupported", { ski
 
 test(
   "a GPU arena serves only its own executor's calls, and host pages no call on a GPU",
-  { skip: needsBf16 || (uform.gpuDevices().length === 0 && "needs a GPU") },
+  { skip: needsBf16 || (Library.gpuDevices.length === 0 && "needs a GPU") },
   () => {
     using model = Model.loadRam(checkpointPath);
     using gpu = Executor.forVram({ devices: [0] });
@@ -175,13 +178,14 @@ test(
 
 test(
   "a GPU's rows match the host's in an arena in RAM, and throw from one in VRAM, but on Apple",
-  { skip: needsBf16 || (uform.gpuDevices().length === 0 && "needs a GPU") },
+  { skip: needsBf16 || (Library.gpuDevices.length === 0 && "needs a GPU") },
   () => {
     const texts = ["a caption", "another, longer caption"];
     using host = Model.loadRam(checkpointPath);
     const expected = host.textEncode(texts, new Arena()).embeddings;
     using gpu = Executor.forVram({ devices: [0] });
     using model = Model.loadVram(checkpointPath, { executor: gpu });
+    assert.strictEqual(gpu.residency, Residency.Vram);
     using inRam = new Arena(gpu, Residency.Ram);
     const landed = model.on(gpu).textEncode(texts, inRam).embeddings;
     for (const item of texts.keys()) {
@@ -191,8 +195,8 @@ test(
     }
     using inVram = new Arena(gpu, Residency.Vram);
     assert.strictEqual(inVram.residency, Residency.Vram);
-    if (uform.gpuDevices()[0].vendor !== "apple")
-      throwsStatus(() => model.on(gpu).textEncode(texts, inVram), Status.Device);
+    const devices = Library.gpuDevices;
+    if (devices[0].vendor !== "apple") throwsStatus(() => model.on(gpu).textEncode(texts, inVram), Status.Device);
   },
 );
 
@@ -381,7 +385,7 @@ test("progress runs on the calling thread, and stops or reports its throw uncaug
 });
 
 test("class ceilings take their C names and fall to the best class under them, and the GPU listing answers", { skip: needsBf16 }, () => {
-  for (const device of uform.gpuDevices()) assert.strictEqual(typeof device.gpuClass, "string");
+  for (const device of Library.gpuDevices) assert.strictEqual(typeof device.gpuClass, "string");
   throwsStatus(() => uform.deviceFromName("cuda"), Status.InvalidArgument);
   throwsStatus(() => uform.deviceFromName("cuda:4096"), Status.Device);
   const classesOf = (options) => {
@@ -433,6 +437,7 @@ test("choices sum to one per item, or unsupported without the byte decoder", { s
   const stats = {};
   const chosen = model.textChoose(texts, choices, arena, { temperatureGroups: [0, 0, 0], stats });
   assert.strictEqual(stats.truncated, 1);
+  assert.ok(chosen.probabilities instanceof uform.Tape);
   assert.deepStrictEqual([...chosen.probabilities.offsets], [0n, 2n, 5n, 6n]);
   for (let item = 0; item < texts.length; item++) {
     const sum = chosen.probabilities.item(item).reduce((total, value) => total + value, 0);
@@ -446,8 +451,7 @@ test("the README's Quickstart runs as written and names a caption", { skip: need
   // The Node block of `## Quickstart`, run in a directory holding the files it names; only the
   // package specifier is pointed at the in-tree build.
   const readme = fs.readFileSync(path.join(__dirname, "README.md"), "utf8");
-  const section = readme.split("\n## Quickstart\n")[1].split("\n## ")[0];
-  const block = section.split("```js\n")[1].split("\n```")[0];
+  const [, block] = readme.match(/\n## Quickstart\n.*?```js\n(.*?)\n```/s);
   const entry = require("node:url").pathToFileURL(path.join(__dirname, "dist", "esm", "uform.js")).href;
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "uform-quickstart-"));
   fs.copyFileSync(checkpointPath, path.join(directory, "model.safetensors"));
@@ -461,7 +465,7 @@ test("the README's Quickstart runs as written and names a caption", { skip: need
 
 test("training constructors refuse a RAM executor", () => {
   using executor = Executor.forRam();
-  const trainingRefusal = uform.trainingCompiled() ? Status.Device : Status.Unsupported;
+  const trainingRefusal = Library.trainingCompiled ? Status.Device : Status.Unsupported;
   throwsStatus(() => uform.Mesh.bootstrap(executor), trainingRefusal);
   const config = { depth: 2, hidden: 128, batch: { maxRowsPerDevice: 4 }, objective: uform.Objective.Masked, schedule: { steps: 1 } };
   throwsStatus(() => uform.Trainer.initVram(executor, config), trainingRefusal);
@@ -479,7 +483,7 @@ test("training constructors refuse a RAM executor", () => {
 
 test(
   "a deferred step returns before its GPU ends, and only a step given stats reports",
-  { skip: (!uform.trainingCompiled() || uform.gpuDevices().length === 0) && "needs training and a GPU" },
+  { skip: (!Library.trainingCompiled || Library.gpuDevices.length === 0) && "needs training and a GPU" },
   async () => {
     using gpu = Executor.forVram({ devices: [0] });
     using trainer = uform.Trainer.initVram(gpu, {
@@ -506,6 +510,9 @@ const wasmSkip = fs.existsSync(wasmModule) ? false : "run `npm run build-wasm` f
 test("wasm: text reproduces the addon's embeddings through heap-laid structures", { skip: wasmSkip || needsBf16 }, async () => {
   const wasm = require("./dist/cjs/wasm.js");
   await wasm.initialize();
+  assert.match(wasm.Library.version, /^4\./);
+  assert.ok(wasm.Library.capabilitiesCompiled.length > 0 && wasm.Library.capabilitiesAvailable.length > 0);
+  assert.strictEqual(wasm.Library.trainingCompiled, false);
   const model = wasm.Model.loadRamBuffer(fs.readFileSync(checkpointPath));
   assert.strictEqual(model.describe().dimensions, dimensions);
   const arena = new wasm.Arena();
@@ -535,6 +542,8 @@ test("wasm: pixels, samples, receivers and refusals", { skip: wasmSkip || needsB
   assertReproduces(samples.embeddings.row(0), reference.samples);
 
   const executor = wasm.Executor.forRam();
+  assert.strictEqual(executor.residency, Residency.Ram);
+  assert.deepStrictEqual(wasm.Library.gpuDevices, []);
   const call = model.deferred(executor).textEncode(["hello"], arena);
   assert.strictEqual(call.status, Status.Success);
   assertReproduces((await call).embeddings.data, reference.hello);

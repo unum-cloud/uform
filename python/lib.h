@@ -116,7 +116,7 @@ int uform_py_arguments_parse(char const* verb, PyObject* const* args, Py_ssize_t
 /** Every type is a heap type, as the stable ABI requires, made from its spec once by @c lib.c. */
 extern PyTypeObject* ExecutorType;
 extern PyTypeObject* ArenaType;
-extern PyTypeObject* ArenaBufferType;
+extern PyTypeObject* RowsType;
 extern PyTypeObject* RowsTapeType;
 extern PyTypeObject* DeferredType;
 extern PyTypeObject* OnType;
@@ -128,19 +128,15 @@ extern PyTypeObject* ModelType;
 extern PyTypeObject* ModelDescriptionType;
 
 extern PyTypeObject* EncodedType;
-extern PyTypeObject* TextEncodeStatsType;
-extern PyTypeObject* ImageEncodeStatsType;
-extern PyTypeObject* VideoEncodeStatsType;
-extern PyTypeObject* AudioEncodeStatsType;
+extern PyTypeObject* EncodeStatsType;
 
 extern PyTypeObject* MeshType;
 extern PyTypeObject* MeshDescriptionType;
 extern PyTypeObject* TrainerType;
 extern PyTypeObject* TrainerStepStatsType;
 
-extern PyType_Spec ExecutorSpec, ArenaSpec, ArenaBufferSpec, RowsTapeSpec, DeferredSpec, OnSpec, DeferredOnSpec,
-    GPUDeviceSpec, ModelSpec, ModelDescriptionSpec, TextEncodeStatsSpec, ImageEncodeStatsSpec, VideoEncodeStatsSpec,
-    AudioEncodeStatsSpec, MeshSpec, MeshDescriptionSpec, TrainerSpec, TrainerStepStatsSpec;
+extern PyType_Spec ExecutorSpec, ArenaSpec, RowsSpec, RowsTapeSpec, DeferredSpec, OnSpec, DeferredOnSpec, GPUDeviceSpec,
+    ModelSpec, ModelDescriptionSpec, EncodeStatsSpec, MeshSpec, MeshDescriptionSpec, TrainerSpec, TrainerStepStatsSpec;
 
 /** The layout of the one struct sequence, which @c lib.c makes its type from. */
 extern PyStructSequence_Desc uform_py_encoded_desc;
@@ -156,9 +152,6 @@ typedef struct Executor {
     /** The library's executor, closed by @c close and freed as this object dies, which no verb,
      *  arena or result can race, as each holds the object. */
     uform_executor_t handle;
-
-    /** Whether the executor computes on GPUs, whose arenas serve only its own calls. */
-    int vram;
 } Executor;
 
 struct dlpack_export_t;
@@ -330,9 +323,6 @@ typedef struct uform_py_receiver_t {
 
     /** The executor the call runs on; NULL runs it on the calling thread. */
     uform_executor_t executor;
-
-    /** The same executor when it computes on GPUs, else NULL, which an arena's own must equal. */
-    uform_executor_t vram_executor;
 
     /** Blocking for a model, a trainer or an @c On, deferred for a @c DeferredOn. */
     uform_completion_t completion;
@@ -516,7 +506,7 @@ int uform_py_size_from_object(PyObject* object, char const* field, size_t* value
 int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t** ordinals, size_t* count);
 
 /** Reads as @ref uform_py_ordinals_from_object does the GPUs of a @c devices option, each a
- *  position in @c gpu_devices() or a name such as "cuda:0", as that position. */
+ *  position in @c gpu_devices or a name such as "cuda:0", as that position. */
 int uform_py_devices_from_object(PyObject* object, int32_t** positions, size_t* count);
 
 /**
@@ -533,9 +523,6 @@ int uform_py_path_from_object(PyObject* object, char const* field, uform_bytes_v
  *  @return 0 on success, -1 with an exception set otherwise.
  */
 int uform_py_executor_from_object(PyObject* object, uform_executor_t* executor);
-
-/** Points @p receiver at the @c Executor @p executor ; returns 0 or -1 with a @c TypeError set. */
-int uform_py_receiver_runs_on(uform_py_receiver_t* receiver, PyObject* executor);
 
 /** Reads an optional `executor`: NULL or @c None runs on the calling thread. Returns 0 or -1 with an exception
  *  set. */
@@ -625,13 +612,13 @@ void uform_py_words_release(uform_py_words_t* words);
 int uform_py_call_hold_arena(uform_py_call_t* call, uform_py_receiver_t const* receiver, PyObject* object);
 
 /**
- *  @brief An @c ArenaBuffer over the @p count rows a call wrote packed into the @c Arena
+ *  @brief A @c Rows over the @p count rows a call wrote packed into the @c Arena
  *      @p arena it holds.
  *
  *  Scalars a @c memoryview can format leave as a @c (count, columns) matrix, and the rest - @c bf16
  *  and the mini-floats among them - as a @c (count, stride) run of @c 'B'.
  *
- *  @param[in] type @c ArenaBufferType or a subtype.
+ *  @param[in] type @c RowsType or a subtype.
  *  @return A new reference, or NULL with an exception set.
  */
 PyObject* uform_py_rows_answer(PyTypeObject* type, uform_py_call_t const* call, uform_rows_view_t const* rows,
@@ -639,7 +626,7 @@ PyObject* uform_py_rows_answer(PyTypeObject* type, uform_py_call_t const* call, 
 
 /**
  *  @brief A @c RowsTape over the @p tokens rows of @p states @p call wrote into its arena, its
- *      @c offsets an @c ArenaBuffer of the @p count + 1 @c 'N' words beside them.
+ *      @c offsets a @c Rows of the @p count + 1 @c 'N' words beside them.
  *  @return A new reference, or NULL with an exception set.
  */
 PyObject* uform_py_rows_tape_answer(uform_py_call_t const* call, uform_rows_tape_view_t const* states, size_t count,
@@ -647,7 +634,7 @@ PyObject* uform_py_rows_tape_answer(uform_py_call_t const* call, uform_rows_tape
 
 /**
  *  @brief A @c RowsTape over the flat run of @p elements @c f32 values of @p tape @p call wrote
- *      into its arena, its @c offsets an @c ArenaBuffer of the @p count + 1 @c 'N' words.
+ *      into its arena, its @c offsets a @c Rows of the @p count + 1 @c 'N' words.
  *  @return A new reference, or NULL with an exception set.
  */
 PyObject* uform_py_tape_answer(uform_py_call_t const* call, uform_tape_view_t const* tape, size_t count,

@@ -271,9 +271,7 @@ typedef struct landed_t {
 static void encode(verb_t verb, inputs_t const* inputs, uform_model_t model, uform_executor_t executor,
                    uform_arena_t arena, uform_completion_t completion, uform_progress_t progress, landed_t* landed) {
     memset(landed, 0, sizeof(*landed));
-    uform_text_encode_stats_t text_stats = {0};
-    uform_image_encode_stats_t image_stats = {0};
-    uform_audio_encode_stats_t audio_stats = {0};
+    uform_encode_stats_t stats = {0};
     switch (verb) {
     case verb_text_k:
         uform_text_encode(&(uform_text_encode_t) {.model = model,
@@ -287,7 +285,7 @@ static void encode(verb_t verb, inputs_t const* inputs, uform_model_t model, ufo
                                                   .arena = arena,
                                                   .outputs_scalar = uform_scalar_f32_k,
                                                   .progress = progress,
-                                                  .stats = &text_stats});
+                                                  .stats = &stats});
         break;
     case verb_pixels_k:
         uform_image_encode_pixels(
@@ -304,7 +302,7 @@ static void encode(verb_t verb, inputs_t const* inputs, uform_model_t model, ufo
                                             .arena = arena,
                                             .outputs_scalar = uform_scalar_f32_k,
                                             .progress = progress,
-                                            .stats = &image_stats});
+                                            .stats = &stats});
         break;
     case verb_samples_k:
         uform_audio_encode_samples(
@@ -320,7 +318,7 @@ static void encode(verb_t verb, inputs_t const* inputs, uform_model_t model, ufo
                                              .arena = arena,
                                              .outputs_scalar = uform_scalar_f32_k,
                                              .progress = progress,
-                                             .stats = &audio_stats});
+                                             .stats = &stats});
         break;
     }
     // A deferred encode may still read deferred until its stream finishes it
@@ -330,7 +328,7 @@ static void encode(verb_t verb, inputs_t const* inputs, uform_model_t model, ufo
         uform_outcome_wait(&landed->outcome);
     }
     expect_(landed->outcome.status != uform_status_deferred_k);
-    landed->tokens = text_stats.tokens + image_stats.tokens + audio_stats.tokens;
+    landed->tokens = stats.tokens;
 }
 
 /** One call's outputs copied into host memory. */
@@ -420,7 +418,7 @@ static heads_t read_heads(inputs_t const* inputs, uform_model_t model, uform_exe
     uform_outcome_t outcome = {0};
     uform_tape_view_t const texts = {inputs->texts, inputs->text_offsets, uform_scalar_u8_k};
     uform_rows_tape_view_t token_vectors = {0};
-    uform_text_encode_stats_t stats = {0};
+    uform_encode_stats_t stats = {0};
     uform_text_encode(&(uform_text_encode_t) {.model = model,
                                               .executor = executor,
                                               .outcome = &outcome,

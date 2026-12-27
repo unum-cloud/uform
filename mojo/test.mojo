@@ -175,7 +175,8 @@ def test_library_reports_its_version_and_capabilities() raises:
         _skipped(library_missing_k)
         return
     var library = Library()
-    assert_equal(library.version()[0], 4)
+    var version = library.version()
+    assert_equal(version[0], 4)
     assert_true(library.version_name().byte_length() > 0)
     assert_true(library.capabilities_compiled().byte_length() > 0)
     assert_true(library.capabilities_available().byte_length() > 0)
@@ -253,6 +254,7 @@ def test_executors_and_arenas_open_and_drain() raises:
     var executor = Executor.for_ram(library, RamOptions(), threads=2)
     executor.drain(Mood.SPINNING)
     executor.drain()
+    assert_true(executor.residency() == Residency.RAM and Executor(library).residency() == Residency.RAM)
     var inline_arena = Arena(library)
     var pooled_arena = Arena(executor, Residency.RAM)
     assert_true(inline_arena.residency() == Residency.RAM and pooled_arena.residency() == Residency.RAM)
@@ -506,7 +508,8 @@ def test_texts_land_one_embedding_per_item_and_one_state_per_byte() raises:
     assert_equal(len(embeddings.row[DType.float32](1)), dimensions)
     assert_equal(len(embeddings.values[DType.float32]()), 2 * dimensions)
     var states = encoded.states().value()
-    assert_equal(Int(states.offsets()[2]), Int(stats.tokens))
+    var state_offsets = states.offsets()
+    assert_equal(Int(state_offsets[2]), Int(stats.tokens))
     assert_false(Bool(encoded.token_vectors()))
 
 
@@ -527,6 +530,7 @@ def test_arenas_serve_only_their_executors_calls() raises:
     var host = Executor.for_ram(library, threads=2)
     var gpu = Executor.for_vram(library)
     var second = Executor.for_vram(library)
+    assert_true(gpu.residency() == Residency.VRAM)
     var model = Model.load_ram(host, path)
     var texts = "a cat".as_bytes()
     var offsets: List[UInt] = [0, 5]
@@ -699,10 +703,8 @@ def test_results_are_stamped_before_their_call_is_submitted() raises:
         _skipped(library_missing_k)
         return
     var library = Library()
-    assert_equal(_block(library, _StampedCall(), NULL_ADDRESS, NULL_ADDRESS, NULL_ADDRESS), 1)
-    var deferred = Deferred[_StampedCall, ImmStaticOrigin](
-        library, _StampedCall(), NULL_ADDRESS, NULL_ADDRESS, NULL_ADDRESS
-    )
+    assert_equal(_block(library, _StampedCall(), NULL_ADDRESS, NULL_ADDRESS), 1)
+    var deferred = Deferred[_StampedCall, ImmStaticOrigin](library, _StampedCall(), NULL_ADDRESS, NULL_ADDRESS)
     assert_equal(deferred.wait(), 1)
 
 
@@ -734,8 +736,10 @@ def test_deferred_encoding_matches_the_blocking_one() raises:
     var expected = blocking.embeddings().value()
     for _ in range(2):
         var waited = call.wait().embeddings().value()
+        var waited_row = waited.row[DType.float32](0)
+        var expected_row = expected.row[DType.float32](0)
         for position in range(expected.columns()):
-            assert_equal(waited.row[DType.float32](0)[position], expected.row[DType.float32](0)[position])
+            assert_equal(waited_row[position], expected_row[position])
 
 
 async def _encode_both[

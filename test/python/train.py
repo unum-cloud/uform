@@ -99,7 +99,7 @@ def test_training_enums_spell_the_header():
 
 def test_mesh_and_trainer_need_a_gpu(executor: uform.Executor, tmp_path: Path, wait_limit: int, seed: int):
     """A build with training raises DeviceError for RAM, and a build without it raises UnsupportedError."""
-    training_refusal = uform.DeviceError if uform.training_compiled() else uform.UnsupportedError
+    training_refusal = uform.DeviceError if uform.training_compiled else uform.UnsupportedError
     # A path crosses as the OS's bytes, so one that is not UTF-8 reaches the library too.
     for directory in (tmp_path, bytes(tmp_path) + b"/\xff"):
         options = uform.MeshOptions(host_domain_count=1, directory=directory, job="run-17", timeout_seconds=wait_limit)
@@ -122,7 +122,7 @@ def test_mesh_and_trainer_need_a_gpu(executor: uform.Executor, tmp_path: Path, w
         )
 
 
-@pytest.mark.skipif(not uform.training_compiled() or not uform.gpu_devices(), reason="needs training and a GPU")
+@pytest.mark.skipif(not uform.training_compiled or not uform.gpu_devices, reason="needs training and a GPU")
 def test_trainers_take_only_their_executor_and_its_arenas(seed: int, residency: uform.Residency):
     """Another executor, or an arena of another, is refused here, as C leaves either undefined."""
     batch = uform.BatchShape(

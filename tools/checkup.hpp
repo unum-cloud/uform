@@ -128,7 +128,7 @@ inline uform_continuation_t checkup_tick_(std::size_t, std::size_t, void* state)
     uform_rows_view_t embeddings {};
     uform_progress_t const ticks {checkup_tick_, &progress, 1}; // one step, one slice, one forward
     if (items.modality == checkup_modality_t::text_k) {
-        uform_text_encode_stats_t stats {};
+        uform_encode_stats_t stats {};
         uform_text_encode_t arguments {.model = on.model,
                                        .executor = on.executor,
                                        .outcome = &outcome,
@@ -143,7 +143,7 @@ inline uform_continuation_t checkup_tick_(std::size_t, std::size_t, void* state)
         rows.truncated = stats.truncated, rows.tokens = stats.tokens;
     }
     else if (items.modality == checkup_modality_t::image_k) {
-        uform_image_encode_stats_t stats {};
+        uform_encode_stats_t stats {};
         uform_image_encode_pixels_t arguments {
             .model = on.model,
             .executor = on.executor,
@@ -161,7 +161,7 @@ inline uform_continuation_t checkup_tick_(std::size_t, std::size_t, void* state)
         rows.truncated = stats.truncated, rows.tokens = stats.tokens;
     }
     else {
-        uform_audio_encode_stats_t stats {};
+        uform_encode_stats_t stats {};
         uform_audio_encode_samples_t arguments {
             .model = on.model,
             .executor = on.executor,

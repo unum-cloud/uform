@@ -10,7 +10,7 @@
 import UFormC
 
 /// Whether the linked library was built with training. Calls `uform_training_compiled`.
-public func trainingCompiled() -> Bool { uform_training_compiled() != 0 }
+public var trainingCompiled: Bool { uform_training_compiled() != 0 }
 
 // MARK: - Closed Sets
 

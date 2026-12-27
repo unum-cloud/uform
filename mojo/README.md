@@ -138,7 +138,9 @@ model.on(executor).text_encode(texts, Outputs.EMBEDDINGS, arena)             # b
 var call = model.deferred(executor).text_encode(texts, Outputs.EMBEDDINGS, arena)  # running now
 other_work()
 ref encoded = call.wait()                                                    # blocks until final
-print(encoded.embeddings().value().row[DType.float32](0)[0])
+var embeddings = encoded.embeddings().value()
+var first = embeddings.row[DType.float32](0)
+print(first[0])
 ```
 
 `ModelOn` and `ModelDeferredOn` offer the same verbs with the same arguments, and the blocking verbs are written once, in the `ModelVerbs` trait the model and `ModelOn` conform to.
@@ -201,6 +203,7 @@ threads.drain(Mood.SPINNING)                                                # wa
 ```
 
 Filling in `library.gpu_devices` opens every GPU in the list, while naming one, such as "cuda:1", and making an executor for it opens that GPU alone.
+`executor.residency()` answers `Residency.VRAM` for an executor driving GPUs and `Residency.RAM` for any other.
 What an executor owns, and why two overlapping threads take one apiece, is in the [C guide](../c/README.md#executors).
 
 ## Arenas

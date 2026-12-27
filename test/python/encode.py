@@ -154,7 +154,7 @@ def test_choices_sum_to_one_or_are_refused(model: uform.Model, arena: uform.Aren
         with pytest.raises(uform.UnsupportedError):
             model.text_choose(texts, choices, arena)
         return
-    stats = uform.TextEncodeStats()
+    stats = uform.EncodeStats()
     probabilities = model.text_choose(texts, choices, arena, temperature_groups=[0, 0, 0], stats=stats)
     offsets, values = memoryview(probabilities.offsets).tolist(), memoryview(probabilities).tolist()
     assert offsets == [0, 2, 5, 6]
@@ -198,17 +198,17 @@ def test_outputs_scalar_picks_the_exported_format(
 def test_texts_past_the_context_are_truncated(model: uform.Model, arena: uform.Arena):
     """A text past the context keeps its first `context` tokens, and the stats count it as truncated."""
     context = model.describe().context
-    stats = uform.TextEncodeStats()
+    stats = uform.EncodeStats()
     encoded = model.text_encode(["x" * (context + 9), "y"], arena, outputs=uform.Outputs.STATES, stats=stats)
     assert (stats.truncated, stats.tokens) == (1, context + 1)
     assert memoryview(encoded.states.offsets).tolist() == [0, context, context + 1]
 
 
 def test_stats_type_is_checked(model: uform.Model, arena: uform.Arena):
-    """Each verb fills its own report type, and a stranger is refused before the call."""
+    """Every verb fills the one report type, and a stranger is refused before the call."""
     with pytest.raises(TypeError):
-        model.text_encode(TEXTS, arena, stats=uform.ImageEncodeStats())
-    assert uform.ImageEncodeStats().tokens == 0
+        model.text_encode(TEXTS, arena, stats=uform.TrainerStepStats())
+    assert uform.EncodeStats().tokens == 0
 
 
 def test_a_tape_pair_is_read_in_place(model: uform.Model, arena: uform.Arena):
@@ -404,12 +404,14 @@ def test_close_lets_a_pending_call_take_the_gil(model: uform.Model, executor: uf
 
 
 def test_pixels_encode_with_their_tokens_split_by_offsets(model: uform.Model, arena: uform.Arena):
-    """Pixels arrive as [height, width, 3] uint8 buffers, and their tokens split by offsets."""
+    """Pixels arrive as [height, width, 3] uint8 buffers, their tokens split by offsets, and their report overwrites a text call's."""
     images = [
         memoryview(bytearray(17 * 9 * 3)).cast("B", (17, 9, 3)),
         memoryview(bytearray(8 * 8 * 3)).cast("B", (8, 8, 3)),
     ]
-    stats = uform.ImageEncodeStats()
+    stats = uform.EncodeStats()
+    model.text_encode(["x" * (model.describe().context + 9)], arena, stats=stats)
+    assert stats.truncated == 1
     encoded = model.image_encode_pixels(
         images, arena, outputs=uform.Outputs.EMBEDDINGS | uform.Outputs.STATES, stats=stats
     )
@@ -417,6 +419,7 @@ def test_pixels_encode_with_their_tokens_split_by_offsets(model: uform.Model, ar
     offsets = memoryview(encoded.states.offsets).tolist()
     assert len(offsets) == 3
     assert offsets[-1] == len(encoded.states) == stats.tokens
+    assert stats.truncated == 0
 
 
 def test_image_encode_pixels_refuses_other_shapes(model: uform.Model, arena: uform.Arena):
@@ -586,7 +589,7 @@ def test_dlpack_stream_argument_is_checked(model: uform.Model, arena: uform.Aren
         embeddings.__dlpack__(dl_device=(2, 0))
 
 
-@pytest.mark.skipif(not uform.gpu_devices(), reason="needs a drivable GPU")
+@pytest.mark.skipif(not uform.gpu_devices, reason="needs a drivable GPU")
 def test_arenas_serve_only_their_executors_calls(
     model: uform.Model, executor: uform.Executor, residency: uform.Residency
 ):
@@ -604,7 +607,7 @@ def test_arenas_serve_only_their_executors_calls(
 def test_an_executors_arena_names_its_residency(executor: uform.Executor):
     """An arena on an executor is refused without its residency, and `VRAM` needs a GPU executor."""
     assert uform.Arena(executor, residency=uform.Residency.RAM).residency is uform.Residency.RAM
-    assert uform.Arena().residency is uform.Residency.RAM
+    assert uform.Arena().residency is executor.residency is uform.Residency.RAM
     with pytest.raises(uform.InvalidArgumentError):
         uform.Arena(executor)
     for owner in (executor, None):
@@ -612,7 +615,7 @@ def test_an_executors_arena_names_its_residency(executor: uform.Executor):
             uform.Arena(owner, residency=uform.Residency.VRAM)
 
 
-@pytest.mark.skipif(not uform.gpu_devices() or not numpy_available, reason="needs a drivable GPU and NumPy")
+@pytest.mark.skipif(not uform.gpu_devices or not numpy_available, reason="needs a drivable GPU and NumPy")
 @pytest.mark.parametrize("residency", [None, *uform.Residency])
 def test_gpu_outputs_land_in_either_residency(
     checkpoint: Path, model: uform.Model, arena: uform.Arena, residency: uform.Residency | None
@@ -620,6 +623,7 @@ def test_gpu_outputs_land_in_either_residency(
     """A GPU call's rows match the host's, read in place from a `RAM` arena or none, or from `VRAM` after a copy."""
     expected = numpy.asarray(model.text_encode(TEXTS, arena).embeddings)
     with uform.Executor.for_vram([0]) as gpu:
+        assert gpu.residency is uform.Residency.VRAM
         on_gpu = uform.Model.load_vram(checkpoint, devices=[0], executor=gpu)
         landing = uform.Arena(gpu, residency=residency) if residency is not None else None
         assert landing is None or landing.residency is residency
@@ -691,21 +695,20 @@ def test_outputs_round_trip_through_arrow(model: uform.Model, arena: uform.Arena
     encoded = model.text_encode(TEXTS, arena, outputs=uform.Outputs.EMBEDDINGS | uform.Outputs.STATES)
     embeddings = pyarrow.array(encoded.embeddings)
     assert (embeddings.type.list_size, embeddings.type.value_type) == (dimensions, pyarrow.float32())
-    assert embeddings.values.buffers()[1].to_pybytes() == bytes(memoryview(encoded.embeddings))
+    _, values = embeddings.values.buffers()
+    assert values.to_pybytes() == bytes(memoryview(encoded.embeddings))
     states = pyarrow.chunked_array(encoded.states)
     assert pyarrow.types.is_large_list(states.type)
     assert states.type.value_type.list_size == memoryview(encoded.states).shape[1]
-    assert [len(item) for item in states.chunk(0)] == [
-        end - start
-        for start, end in zip(memoryview(encoded.states.offsets)[:-1], memoryview(encoded.states.offsets)[1:])
-    ]
+    offsets = memoryview(encoded.states.offsets).tolist()
+    assert [len(item) for item in states.chunk(0)] == [end - start for start, end in zip(offsets[:-1], offsets[1:])]
     assert pyarrow.array(encoded.states.offsets).type == pyarrow.uint64()
     schema, device_array = encoded.embeddings.__arrow_c_device_array__()
     imported = pyarrow.Array._import_from_c_device_capsule(schema, device_array)
     assert imported.equals(embeddings)
     with pytest.raises(uform.ContendedError):
         model.text_encode(TEXTS, arena)
-    del embeddings, states, imported
+    del embeddings, values, states, imported
     model.text_encode(TEXTS, arena)
 
 

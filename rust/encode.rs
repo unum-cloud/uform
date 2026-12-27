@@ -32,10 +32,7 @@ use crate::types::{
 
 // region: Raw Declarations
 
-pub type uform_text_encode_stats_t = TextEncodeStats;
-pub type uform_image_encode_stats_t = ImageEncodeStats;
-pub type uform_video_encode_stats_t = VideoEncodeStats;
-pub type uform_audio_encode_stats_t = AudioEncodeStats;
+pub type uform_encode_stats_t = EncodeStats;
 
 #[repr(C)]
 pub struct uform_text_encode_t {
@@ -51,7 +48,7 @@ pub struct uform_text_encode_t {
     pub arena: uform_arena_t,
     pub outputs_scalar: uform_scalar_t,
     pub progress: uform_progress_t,
-    pub stats: *mut uform_text_encode_stats_t,
+    pub stats: *mut uform_encode_stats_t,
 }
 
 #[repr(C)]
@@ -68,7 +65,7 @@ pub struct uform_image_encode_t {
     pub arena: uform_arena_t,
     pub outputs_scalar: uform_scalar_t,
     pub progress: uform_progress_t,
-    pub stats: *mut uform_image_encode_stats_t,
+    pub stats: *mut uform_encode_stats_t,
 }
 
 #[repr(C)]
@@ -87,7 +84,7 @@ pub struct uform_image_encode_pixels_t {
     pub arena: uform_arena_t,
     pub outputs_scalar: uform_scalar_t,
     pub progress: uform_progress_t,
-    pub stats: *mut uform_image_encode_stats_t,
+    pub stats: *mut uform_encode_stats_t,
 }
 
 #[repr(C)]
@@ -104,7 +101,7 @@ pub struct uform_video_encode_t {
     pub arena: uform_arena_t,
     pub outputs_scalar: uform_scalar_t,
     pub progress: uform_progress_t,
-    pub stats: *mut uform_video_encode_stats_t,
+    pub stats: *mut uform_encode_stats_t,
 }
 
 #[repr(C)]
@@ -121,7 +118,7 @@ pub struct uform_audio_encode_t {
     pub arena: uform_arena_t,
     pub outputs_scalar: uform_scalar_t,
     pub progress: uform_progress_t,
-    pub stats: *mut uform_audio_encode_stats_t,
+    pub stats: *mut uform_encode_stats_t,
 }
 
 #[repr(C)]
@@ -139,7 +136,7 @@ pub struct uform_audio_encode_samples_t {
     pub arena: uform_arena_t,
     pub outputs_scalar: uform_scalar_t,
     pub progress: uform_progress_t,
-    pub stats: *mut uform_audio_encode_stats_t,
+    pub stats: *mut uform_encode_stats_t,
 }
 
 #[repr(C)]
@@ -155,7 +152,7 @@ pub struct uform_text_choose_t {
     pub probabilities: *mut uform_tape_view_t,
     pub arena: uform_arena_t,
     pub progress: uform_progress_t,
-    pub stats: *mut uform_text_encode_stats_t,
+    pub stats: *mut uform_encode_stats_t,
 }
 
 unsafe extern "C" {
@@ -310,66 +307,28 @@ impl Surfaces {
 
 // region: Configs
 
-/// What a text call reports beside its outputs, overwritten by the call.
+/// What an encode call of any modality reports beside its outputs, overwritten by the call.
 ///
-/// Mirrors `uform_text_encode_stats_t`.
+/// Mirrors `uform_encode_stats_t`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(C)]
 #[non_exhaustive]
-pub struct TextEncodeStats {
+pub struct EncodeStats {
     /// Items cut at the model's context.
     pub truncated: usize,
-    /// Tokens the call encoded, after truncation.
+    /// Tokens the call encoded, after truncation: bytes, patches, tubes or frames.
     pub tokens: usize,
 }
 
-/// What an image call reports beside its outputs, overwritten by the call.
-///
-/// Mirrors `uform_image_encode_stats_t`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[repr(C)]
-#[non_exhaustive]
-pub struct ImageEncodeStats {
-    /// Items whose patch grid was cut at the model's context.
-    pub truncated: usize,
-    /// Patches the call encoded, after truncation.
-    pub tokens: usize,
-}
-
-/// What a video call reports beside its outputs, overwritten by the call.
-///
-/// Mirrors `uform_video_encode_stats_t`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[repr(C)]
-#[non_exhaustive]
-pub struct VideoEncodeStats {
-    /// Items cut at the model's context in tubes.
-    pub truncated: usize,
-    /// Tubes the call encoded, after truncation.
-    pub tokens: usize,
-}
-
-/// What an audio call reports beside its outputs, overwritten by the call.
-///
-/// Mirrors `uform_audio_encode_stats_t`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[repr(C)]
-#[non_exhaustive]
-pub struct AudioEncodeStats {
-    /// Items cut at the model's context in frames.
-    pub truncated: usize,
-    /// Frames the call encoded, after truncation.
-    pub tokens: usize,
-}
-
-/// The scalar and the knobs of [`EncodeVerbs::text_encode`]; a bare [`Scalar`] is the whole config.
+/// The scalar and the knobs of every verb of [`EncodeVerbs`] that answers an [`Encoded`]; a bare
+/// [`Scalar`] is the whole config.
 ///
 /// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
 /// its handler for `'static` and owns its stats, which
 /// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
 ///
-/// Mirrors `uform_text_encode_t`.
-pub struct TextEncodeConfig<'config, Stats> {
+/// Rust-only; its fields end every encode argument struct, such as `uform_text_encode_t`.
+pub struct EncodeConfig<'config, Stats = &'config mut EncodeStats> {
     /// The scalar type every output lands as.
     pub outputs_scalar: Scalar,
     /// Reports the items encoded and stops wherever it says to; a stopped call reports
@@ -381,134 +340,9 @@ pub struct TextEncodeConfig<'config, Stats> {
     pub stats: Option<Stats>,
 }
 
-impl<'config> From<Scalar> for TextEncodeConfig<'config, &'config mut TextEncodeStats> {
+impl From<Scalar> for EncodeConfig<'_> {
     fn from(outputs_scalar: Scalar) -> Self {
-        TextEncodeConfig { outputs_scalar, progress: None, progress_steps: 0, stats: None }
-    }
-}
-
-/// The scalar and the knobs of [`EncodeVerbs::image_encode`]; a bare [`Scalar`] is
-/// the whole config.
-///
-/// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
-/// its handler for `'static` and owns its stats, which
-/// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
-///
-/// Mirrors `uform_image_encode_t`.
-pub struct ImageEncodeConfig<'config, Stats> {
-    /// The scalar type every output lands as.
-    pub outputs_scalar: Scalar,
-    /// Reports the items encoded and stops wherever it says to.
-    pub progress: Option<Progress<'config>>,
-    /// Reports the call makes at most, the last at completion; zero derives to ten.
-    pub progress_steps: usize,
-    /// Where the truncation report lands, overwritten by the call.
-    pub stats: Option<Stats>,
-}
-
-impl<'config> From<Scalar> for ImageEncodeConfig<'config, &'config mut ImageEncodeStats> {
-    fn from(outputs_scalar: Scalar) -> Self {
-        ImageEncodeConfig { outputs_scalar, progress: None, progress_steps: 0, stats: None }
-    }
-}
-
-/// The scalar and the knobs of [`EncodeVerbs::image_encode_pixels`]; a bare [`Scalar`] is
-/// the whole config.
-///
-/// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
-/// its handler for `'static` and owns its stats, which
-/// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
-///
-/// Mirrors `uform_image_encode_pixels_t`.
-pub struct ImageEncodePixelsConfig<'config, Stats> {
-    /// The scalar type every output lands as.
-    pub outputs_scalar: Scalar,
-    /// Reports the items encoded and stops wherever it says to.
-    pub progress: Option<Progress<'config>>,
-    /// Reports the call makes at most, the last at completion; zero derives to ten.
-    pub progress_steps: usize,
-    /// Where the truncation report lands, overwritten by the call.
-    pub stats: Option<Stats>,
-}
-
-impl<'config> From<Scalar> for ImageEncodePixelsConfig<'config, &'config mut ImageEncodeStats> {
-    fn from(outputs_scalar: Scalar) -> Self {
-        ImageEncodePixelsConfig { outputs_scalar, progress: None, progress_steps: 0, stats: None }
-    }
-}
-
-/// The scalar and the knobs of [`EncodeVerbs::video_encode`]; a bare [`Scalar`] is
-/// the whole config.
-///
-/// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
-/// its handler for `'static` and owns its stats, which
-/// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
-///
-/// Mirrors `uform_video_encode_t`.
-pub struct VideoEncodeConfig<'config, Stats> {
-    /// The scalar type every output lands as.
-    pub outputs_scalar: Scalar,
-    /// Reports the items encoded and stops wherever it says to.
-    pub progress: Option<Progress<'config>>,
-    /// Reports the call makes at most, the last at completion; zero derives to ten.
-    pub progress_steps: usize,
-    /// Where the truncation report lands, overwritten by the call.
-    pub stats: Option<Stats>,
-}
-
-impl<'config> From<Scalar> for VideoEncodeConfig<'config, &'config mut VideoEncodeStats> {
-    fn from(outputs_scalar: Scalar) -> Self {
-        VideoEncodeConfig { outputs_scalar, progress: None, progress_steps: 0, stats: None }
-    }
-}
-
-/// The scalar and the knobs of [`EncodeVerbs::audio_encode`]; a bare [`Scalar`] is
-/// the whole config.
-///
-/// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
-/// its handler for `'static` and owns its stats, which
-/// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
-///
-/// Mirrors `uform_audio_encode_t`.
-pub struct AudioEncodeConfig<'config, Stats> {
-    /// The scalar type every output lands as.
-    pub outputs_scalar: Scalar,
-    /// Reports the items encoded and stops wherever it says to.
-    pub progress: Option<Progress<'config>>,
-    /// Reports the call makes at most, the last at completion; zero derives to ten.
-    pub progress_steps: usize,
-    /// Where the truncation report lands, overwritten by the call.
-    pub stats: Option<Stats>,
-}
-
-impl<'config> From<Scalar> for AudioEncodeConfig<'config, &'config mut AudioEncodeStats> {
-    fn from(outputs_scalar: Scalar) -> Self {
-        AudioEncodeConfig { outputs_scalar, progress: None, progress_steps: 0, stats: None }
-    }
-}
-
-/// The scalar and the knobs of [`EncodeVerbs::audio_encode_samples`]; a bare [`Scalar`] is
-/// the whole config.
-///
-/// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
-/// its handler for `'static` and owns its stats, which
-/// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
-///
-/// Mirrors `uform_audio_encode_samples_t`.
-pub struct AudioEncodeSamplesConfig<'config, Stats> {
-    /// The scalar type every output lands as.
-    pub outputs_scalar: Scalar,
-    /// Reports the items encoded and stops wherever it says to.
-    pub progress: Option<Progress<'config>>,
-    /// Reports the call makes at most, the last at completion; zero derives to ten.
-    pub progress_steps: usize,
-    /// Where the truncation report lands, overwritten by the call.
-    pub stats: Option<Stats>,
-}
-
-impl<'config> From<Scalar> for AudioEncodeSamplesConfig<'config, &'config mut AudioEncodeStats> {
-    fn from(outputs_scalar: Scalar) -> Self {
-        AudioEncodeSamplesConfig { outputs_scalar, progress: None, progress_steps: 0, stats: None }
+        EncodeConfig { outputs_scalar, progress: None, progress_steps: 0, stats: None }
     }
 }
 
@@ -520,7 +354,7 @@ impl<'config> From<Scalar> for AudioEncodeSamplesConfig<'config, &'config mut Au
 /// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
 ///
 /// Mirrors `uform_text_choose_t`.
-pub struct TextChooseConfig<'config, Stats = &'config mut TextEncodeStats> {
+pub struct TextChooseConfig<'config, Stats = &'config mut EncodeStats> {
     /// The question type of each item, below the model's `choice_temperature_groups`; empty puts
     /// every item in group zero.
     pub temperature_groups: &'config [u32],
@@ -539,13 +373,8 @@ impl Default for TextChooseConfig<'_> {
     }
 }
 
-impl<Stats: 'static> Accepts<TextEncodeConfig<'static, Stats>> for Deferring {}
+impl<Stats: 'static> Accepts<EncodeConfig<'static, Stats>> for Deferring {}
 impl<Stats: 'static> Accepts<TextChooseConfig<'static, Stats>> for Deferring {}
-impl<Stats: 'static> Accepts<ImageEncodeConfig<'static, Stats>> for Deferring {}
-impl<Stats: 'static> Accepts<ImageEncodePixelsConfig<'static, Stats>> for Deferring {}
-impl<Stats: 'static> Accepts<VideoEncodeConfig<'static, Stats>> for Deferring {}
-impl<Stats: 'static> Accepts<AudioEncodeConfig<'static, Stats>> for Deferring {}
-impl<Stats: 'static> Accepts<AudioEncodeSamplesConfig<'static, Stats>> for Deferring {}
 
 // endregion: Configs
 
@@ -565,15 +394,15 @@ pub trait EncodeVerbs<'model>: ModelVerbs<'model> {
     /// Encodes UTF-8 texts through one forward, a token per byte.
     ///
     /// Calls `uform_text_encode`.
-    fn text_encode<'config, 'arena, Texts: TapeView<u8>, Stats: BorrowMut<TextEncodeStats>>(
+    fn text_encode<'config, 'arena, Texts: TapeView<u8>, Stats: BorrowMut<EncodeStats>>(
         self,
         texts: Texts,
         outputs: Outputs,
-        config: impl Into<TextEncodeConfig<'config, Stats>>,
+        config: impl Into<EncodeConfig<'config, Stats>>,
         arena: &'arena mut Arena<'_>,
     ) -> Deferrable<'model, Self, TextEncode<'config, 'arena, Texts, Stats>>
     where
-        Self::Completion: Accepts<Texts> + Accepts<TextEncodeConfig<'config, Stats>>,
+        Self::Completion: Accepts<Texts> + Accepts<EncodeConfig<'config, Stats>>,
     {
         <Self::Completion as Completion>::answer(TextEncode {
             handles: self.handles(),
@@ -594,7 +423,7 @@ pub trait EncodeVerbs<'model>: ModelVerbs<'model> {
     /// the byte decoder fails the call with [`Status::Unsupported`].
     ///
     /// Calls `uform_text_choose`.
-    fn text_choose<'config, 'arena, Texts: TapeView<u8>, Choices: TapeView<u8>, Stats: BorrowMut<TextEncodeStats>>(
+    fn text_choose<'config, 'arena, Texts: TapeView<u8>, Choices: TapeView<u8>, Stats: BorrowMut<EncodeStats>>(
         self,
         texts: Texts,
         choices: Choices,
@@ -621,15 +450,15 @@ pub trait EncodeVerbs<'model>: ModelVerbs<'model> {
     /// [`Status::Malformed`].
     ///
     /// Calls `uform_image_encode`.
-    fn image_encode<'config, 'arena, Images: TapeView<u8>, Stats: BorrowMut<ImageEncodeStats>>(
+    fn image_encode<'config, 'arena, Images: TapeView<u8>, Stats: BorrowMut<EncodeStats>>(
         self,
         images: Images,
         outputs: Outputs,
-        config: impl Into<ImageEncodeConfig<'config, Stats>>,
+        config: impl Into<EncodeConfig<'config, Stats>>,
         arena: &'arena mut Arena<'_>,
     ) -> Deferrable<'model, Self, ImageEncode<'config, 'arena, Images, Stats>>
     where
-        Self::Completion: Accepts<Images> + Accepts<ImageEncodeConfig<'config, Stats>>,
+        Self::Completion: Accepts<Images> + Accepts<EncodeConfig<'config, Stats>>,
     {
         <Self::Completion as Completion>::answer(ImageEncode {
             handles: self.handles(),
@@ -651,19 +480,18 @@ pub trait EncodeVerbs<'model>: ModelVerbs<'model> {
         Pixels: TapeView<u8>,
         Heights: AsRef<[u32]>,
         Widths: AsRef<[u32]>,
-        Stats: BorrowMut<ImageEncodeStats>,
+        Stats: BorrowMut<EncodeStats>,
     >(
         self,
         pixels: Pixels,
         heights: Heights,
         widths: Widths,
         outputs: Outputs,
-        config: impl Into<ImageEncodePixelsConfig<'config, Stats>>,
+        config: impl Into<EncodeConfig<'config, Stats>>,
         arena: &'arena mut Arena<'_>,
     ) -> Deferrable<'model, Self, ImageEncodePixels<'config, 'arena, Pixels, Heights, Widths, Stats>>
     where
-        Self::Completion:
-            Accepts<Pixels> + Accepts<Heights> + Accepts<Widths> + Accepts<ImageEncodePixelsConfig<'config, Stats>>,
+        Self::Completion: Accepts<Pixels> + Accepts<Heights> + Accepts<Widths> + Accepts<EncodeConfig<'config, Stats>>,
     {
         <Self::Completion as Completion>::answer(ImageEncodePixels {
             handles: self.handles(),
@@ -680,15 +508,15 @@ pub trait EncodeVerbs<'model>: ModelVerbs<'model> {
     /// Decodes and encodes MP4 or WebM clips.
     ///
     /// Calls `uform_video_encode`.
-    fn video_encode<'config, 'arena, Videos: TapeView<u8>, Stats: BorrowMut<VideoEncodeStats>>(
+    fn video_encode<'config, 'arena, Videos: TapeView<u8>, Stats: BorrowMut<EncodeStats>>(
         self,
         videos: Videos,
         outputs: Outputs,
-        config: impl Into<VideoEncodeConfig<'config, Stats>>,
+        config: impl Into<EncodeConfig<'config, Stats>>,
         arena: &'arena mut Arena<'_>,
     ) -> Deferrable<'model, Self, VideoEncode<'config, 'arena, Videos, Stats>>
     where
-        Self::Completion: Accepts<Videos> + Accepts<VideoEncodeConfig<'config, Stats>>,
+        Self::Completion: Accepts<Videos> + Accepts<EncodeConfig<'config, Stats>>,
     {
         <Self::Completion as Completion>::answer(VideoEncode {
             handles: self.handles(),
@@ -703,15 +531,15 @@ pub trait EncodeVerbs<'model>: ModelVerbs<'model> {
     /// Decodes and encodes WAV, FLAC, MP3 or Opus recordings, resampled to mono.
     ///
     /// Calls `uform_audio_encode`.
-    fn audio_encode<'config, 'arena, Recordings: TapeView<u8>, Stats: BorrowMut<AudioEncodeStats>>(
+    fn audio_encode<'config, 'arena, Recordings: TapeView<u8>, Stats: BorrowMut<EncodeStats>>(
         self,
         recordings: Recordings,
         outputs: Outputs,
-        config: impl Into<AudioEncodeConfig<'config, Stats>>,
+        config: impl Into<EncodeConfig<'config, Stats>>,
         arena: &'arena mut Arena<'_>,
     ) -> Deferrable<'model, Self, AudioEncode<'config, 'arena, Recordings, Stats>>
     where
-        Self::Completion: Accepts<Recordings> + Accepts<AudioEncodeConfig<'config, Stats>>,
+        Self::Completion: Accepts<Recordings> + Accepts<EncodeConfig<'config, Stats>>,
     {
         <Self::Completion as Completion>::answer(AudioEncode {
             handles: self.handles(),
@@ -727,16 +555,16 @@ pub trait EncodeVerbs<'model>: ModelVerbs<'model> {
     /// where it differs.
     ///
     /// Calls `uform_audio_encode_samples`.
-    fn audio_encode_samples<'config, 'arena, Samples: TapeView<f32>, Stats: BorrowMut<AudioEncodeStats>>(
+    fn audio_encode_samples<'config, 'arena, Samples: TapeView<f32>, Stats: BorrowMut<EncodeStats>>(
         self,
         samples: Samples,
         sample_rate: u32,
         outputs: Outputs,
-        config: impl Into<AudioEncodeSamplesConfig<'config, Stats>>,
+        config: impl Into<EncodeConfig<'config, Stats>>,
         arena: &'arena mut Arena<'_>,
     ) -> Deferrable<'model, Self, AudioEncodeSamples<'config, 'arena, Samples, Stats>>
     where
-        Self::Completion: Accepts<Samples> + Accepts<AudioEncodeSamplesConfig<'config, Stats>>,
+        Self::Completion: Accepts<Samples> + Accepts<EncodeConfig<'config, Stats>>,
     {
         <Self::Completion as Completion>::answer(AudioEncodeSamples {
             handles: self.handles(),
@@ -764,16 +592,16 @@ pub struct TextEncode<'config, 'arena, Texts, Stats> {
     texts: Texts,
     gathered: Gathered<u8>,
     surfaces: Surfaces,
-    config: TextEncodeConfig<'config, Stats>,
+    config: EncodeConfig<'config, Stats>,
     arena: &'arena Arena<'arena>,
 }
 
-impl<'config, 'arena, Texts: TapeView<u8>, Stats: BorrowMut<TextEncodeStats>> Calling
+impl<'config, 'arena, Texts: TapeView<u8>, Stats: BorrowMut<EncodeStats>> Calling
     for TextEncode<'config, 'arena, Texts, Stats>
 {
     type Arguments = uform_text_encode_t;
     type Output = Encoded<'arena>;
-    type Inputs = (Texts, TextEncodeConfig<'config, Stats>);
+    type Inputs = (Texts, EncodeConfig<'config, Stats>);
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
         let batch = self.texts.tape(&mut self.gathered)?;
@@ -821,7 +649,7 @@ pub struct TextChoose<'config, 'arena, Texts, Choices, Stats> {
     arena: &'arena Arena<'arena>,
 }
 
-impl<'config, 'arena, Texts: TapeView<u8>, Choices: TapeView<u8>, Stats: BorrowMut<TextEncodeStats>> Calling
+impl<'config, 'arena, Texts: TapeView<u8>, Choices: TapeView<u8>, Stats: BorrowMut<EncodeStats>> Calling
     for TextChoose<'config, 'arena, Texts, Choices, Stats>
 {
     type Arguments = uform_text_choose_t;
@@ -875,16 +703,16 @@ pub struct ImageEncode<'config, 'arena, Images, Stats> {
     images: Images,
     gathered: Gathered<u8>,
     surfaces: Surfaces,
-    config: ImageEncodeConfig<'config, Stats>,
+    config: EncodeConfig<'config, Stats>,
     arena: &'arena Arena<'arena>,
 }
 
-impl<'config, 'arena, Images: TapeView<u8>, Stats: BorrowMut<ImageEncodeStats>> Calling
+impl<'config, 'arena, Images: TapeView<u8>, Stats: BorrowMut<EncodeStats>> Calling
     for ImageEncode<'config, 'arena, Images, Stats>
 {
     type Arguments = uform_image_encode_t;
     type Output = Encoded<'arena>;
-    type Inputs = (Images, ImageEncodeConfig<'config, Stats>);
+    type Inputs = (Images, EncodeConfig<'config, Stats>);
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
         let batch = self.images.tape(&mut self.gathered)?;
@@ -927,22 +755,16 @@ pub struct ImageEncodePixels<'config, 'arena, Pixels, Heights, Widths, Stats> {
     widths: Widths,
     gathered: Gathered<u8>,
     surfaces: Surfaces,
-    config: ImageEncodePixelsConfig<'config, Stats>,
+    config: EncodeConfig<'config, Stats>,
     arena: &'arena Arena<'arena>,
 }
 
-impl<
-    'config,
-    'arena,
-    Pixels: TapeView<u8>,
-    Heights: AsRef<[u32]>,
-    Widths: AsRef<[u32]>,
-    Stats: BorrowMut<ImageEncodeStats>,
-> Calling for ImageEncodePixels<'config, 'arena, Pixels, Heights, Widths, Stats>
+impl<'config, 'arena, Pixels: TapeView<u8>, Heights: AsRef<[u32]>, Widths: AsRef<[u32]>, Stats: BorrowMut<EncodeStats>>
+    Calling for ImageEncodePixels<'config, 'arena, Pixels, Heights, Widths, Stats>
 {
     type Arguments = uform_image_encode_pixels_t;
     type Output = Encoded<'arena>;
-    type Inputs = (Pixels, Heights, Widths, ImageEncodePixelsConfig<'config, Stats>);
+    type Inputs = (Pixels, Heights, Widths, EncodeConfig<'config, Stats>);
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
         let batch = self.pixels.tape(&mut self.gathered)?;
@@ -989,16 +811,16 @@ pub struct VideoEncode<'config, 'arena, Videos, Stats> {
     videos: Videos,
     gathered: Gathered<u8>,
     surfaces: Surfaces,
-    config: VideoEncodeConfig<'config, Stats>,
+    config: EncodeConfig<'config, Stats>,
     arena: &'arena Arena<'arena>,
 }
 
-impl<'config, 'arena, Videos: TapeView<u8>, Stats: BorrowMut<VideoEncodeStats>> Calling
+impl<'config, 'arena, Videos: TapeView<u8>, Stats: BorrowMut<EncodeStats>> Calling
     for VideoEncode<'config, 'arena, Videos, Stats>
 {
     type Arguments = uform_video_encode_t;
     type Output = Encoded<'arena>;
-    type Inputs = (Videos, VideoEncodeConfig<'config, Stats>);
+    type Inputs = (Videos, EncodeConfig<'config, Stats>);
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
         let batch = self.videos.tape(&mut self.gathered)?;
@@ -1039,16 +861,16 @@ pub struct AudioEncode<'config, 'arena, Recordings, Stats> {
     recordings: Recordings,
     gathered: Gathered<u8>,
     surfaces: Surfaces,
-    config: AudioEncodeConfig<'config, Stats>,
+    config: EncodeConfig<'config, Stats>,
     arena: &'arena Arena<'arena>,
 }
 
-impl<'config, 'arena, Recordings: TapeView<u8>, Stats: BorrowMut<AudioEncodeStats>> Calling
+impl<'config, 'arena, Recordings: TapeView<u8>, Stats: BorrowMut<EncodeStats>> Calling
     for AudioEncode<'config, 'arena, Recordings, Stats>
 {
     type Arguments = uform_audio_encode_t;
     type Output = Encoded<'arena>;
-    type Inputs = (Recordings, AudioEncodeConfig<'config, Stats>);
+    type Inputs = (Recordings, EncodeConfig<'config, Stats>);
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
         let batch = self.recordings.tape(&mut self.gathered)?;
@@ -1090,16 +912,16 @@ pub struct AudioEncodeSamples<'config, 'arena, Samples, Stats> {
     sample_rate: u32,
     gathered: Gathered<f32>,
     surfaces: Surfaces,
-    config: AudioEncodeSamplesConfig<'config, Stats>,
+    config: EncodeConfig<'config, Stats>,
     arena: &'arena Arena<'arena>,
 }
 
-impl<'config, 'arena, Samples: TapeView<f32>, Stats: BorrowMut<AudioEncodeStats>> Calling
+impl<'config, 'arena, Samples: TapeView<f32>, Stats: BorrowMut<EncodeStats>> Calling
     for AudioEncodeSamples<'config, 'arena, Samples, Stats>
 {
     type Arguments = uform_audio_encode_samples_t;
     type Output = Encoded<'arena>;
-    type Inputs = (Samples, AudioEncodeSamplesConfig<'config, Stats>);
+    type Inputs = (Samples, EncodeConfig<'config, Stats>);
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
         let batch = self.samples.tape(&mut self.gathered)?;
@@ -1149,7 +971,9 @@ mod tests {
     use super::*;
     use crate::model::{Model, ModelLoadVramBufferConfig};
     use crate::testing;
-    use crate::types::{Executor, GPUDevice, GPUVendor, Mood, Residency, gpu_devices};
+    use crate::types::{
+        Executor, ExecutorForRamConfig, ExecutorForVramConfig, GPUDevice, GPUVendor, Mood, Residency, gpu_devices,
+    };
 
     /// The shared model in BFloat16, or none in a build leaving bf16 out.
     fn model() -> Option<Model> {
@@ -1238,8 +1062,8 @@ mod tests {
         let dimensions = model.describe().unwrap().dimensions;
         let texts = ["a caption", "", "another, longer caption"];
         let mut arena = Arena::new().unwrap();
-        let mut stats = TextEncodeStats::default();
-        let config = TextEncodeConfig { stats: Some(&mut stats), ..TextEncodeConfig::from(Scalar::F32) };
+        let mut stats = EncodeStats::default();
+        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(Scalar::F32) };
         let encoded = model.text_encode(&texts, Outputs::EMBEDDINGS | Outputs::STATES, config, &mut arena).unwrap();
 
         let embeddings = encoded.embeddings.as_ref().expect("no embeddings");
@@ -1253,10 +1077,8 @@ mod tests {
         assert_eq!(states.offsets().unwrap(), [0, 9, 9, 32]);
         assert_eq!(states.rows().unwrap().count(), 32);
         assert_eq!(states.item(1).unwrap().count(), 0);
-        assert_eq!(
-            states.item(2).unwrap().values::<f32>().unwrap(),
-            &states.rows().unwrap().values::<f32>().unwrap()[9 * dimensions..]
-        );
+        let values: &[f32] = states.rows().unwrap().values().unwrap();
+        assert_eq!(states.item(2).unwrap().values::<f32>().unwrap(), &values[9 * dimensions..]);
         assert_eq!(states.item(3).err().map(|error| error.status), Some(Status::InvalidArgument));
         let local = embeddings_of(&encoded);
         assert_eq!((stats.truncated, stats.tokens), (0, 32));
@@ -1274,7 +1096,8 @@ mod tests {
     #[test]
     fn texts_encoded_on_a_gpu_land_where_the_arena_is() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
-        let Ok(gpu) = (unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }) else {
+        let Ok(gpu) = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })
+        else {
             return testing::skipped("no GPU device");
         };
         let checkpoint = testing::checkpoint();
@@ -1307,7 +1130,8 @@ mod tests {
     #[test]
     fn deferred_choices_on_a_gpu_match_the_host() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
-        let Ok(gpu) = (unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }) else {
+        let Ok(gpu) = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })
+        else {
             return testing::skipped("no GPU device");
         };
         if model.describe().unwrap().choice_temperature_groups == 0 {
@@ -1422,8 +1246,8 @@ mod tests {
     fn texts_past_the_context_are_truncated() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let context = model.describe().unwrap().context;
-        let mut stats = TextEncodeStats::default();
-        let config = TextEncodeConfig { stats: Some(&mut stats), ..TextEncodeConfig::from(Scalar::F32) };
+        let mut stats = EncodeStats::default();
+        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(Scalar::F32) };
         let long = "u".repeat(context + 7);
         let mut arena = Arena::new().unwrap();
         let encoded = model.text_encode(&[long.as_str(), "short"], Outputs::STATES, config, &mut arena).unwrap();
@@ -1455,9 +1279,8 @@ mod tests {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let mut arena = Arena::new().unwrap();
         let samples = vec![vec![0.25f32; 1000], vec![-0.5f32; 10]];
-        let mut stats = AudioEncodeStats::default();
-        let config =
-            AudioEncodeSamplesConfig { stats: Some(&mut stats), ..AudioEncodeSamplesConfig::from(Scalar::F32) };
+        let mut stats = EncodeStats::default();
+        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(Scalar::F32) };
         let encoded = model.audio_encode_samples(&samples, 16_000, Outputs::EMBEDDINGS, config, &mut arena).unwrap();
         assert_eq!(encoded.embeddings.map(|rows| rows.count()), Some(2));
         assert!(stats.tokens >= 2, "every recording spans a frame");
@@ -1473,8 +1296,7 @@ mod tests {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let mut arena = Arena::new().unwrap();
         let mut stop = |_, _| ControlFlow::Break(());
-        let config =
-            TextEncodeConfig { progress: Some(Progress::new(&mut stop)), ..TextEncodeConfig::from(Scalar::F32) };
+        let config = EncodeConfig { progress: Some(Progress::new(&mut stop)), ..EncodeConfig::from(Scalar::F32) };
         let stopped = model.text_encode(&["a", "b"], Outputs::EMBEDDINGS, config, &mut arena);
         assert_eq!(stopped.err().map(|error| error.status), Some(Status::Cancelled));
     }
@@ -1519,11 +1341,11 @@ mod tests {
                 ControlFlow::Continue(())
             }
         }));
-        let config = TextEncodeConfig {
+        let config = EncodeConfig {
             outputs_scalar: Scalar::F32,
             progress: Some(Progress::new(gate)),
             progress_steps: 0,
-            stats: None::<TextEncodeStats>,
+            stats: None::<EncodeStats>,
         };
         let call =
             model.deferred(&executor).text_encode(vec!["uform"], Outputs::EMBEDDINGS, config, &mut arena).unwrap();
@@ -1548,11 +1370,11 @@ mod tests {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
-        let config = TextEncodeConfig {
+        let config = EncodeConfig {
             outputs_scalar: Scalar::F32,
             progress: Some(Progress::new(Box::leak(Box::new(|_: usize, _: usize| ControlFlow::Continue(()))))),
             progress_steps: 0,
-            stats: Some(TextEncodeStats::default()),
+            stats: Some(EncodeStats::default()),
         };
         let call =
             model.deferred(&executor).text_encode(vec!["uform"], Outputs::EMBEDDINGS, config, &mut arena).unwrap();
@@ -1602,7 +1424,7 @@ mod tests {
     /// it prints.
     #[test]
     fn readme_quickstart() -> core::result::Result<(), Box<dyn std::error::Error>> {
-        let executor = Executor::for_ram(&[], None, 0, 0)?;
+        let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
         let mut texts_arena = Arena::new_in(&executor, Residency::Ram)?;
         let mut images_arena = Arena::new_in(&executor, Residency::Ram)?;
         let Some(model) = model() else {

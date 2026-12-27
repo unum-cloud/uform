@@ -48,7 +48,7 @@ Encode two captions and a photo into one space, then pick the caption closest to
 use uform::*;
 
 fn main() -> core::result::Result<(), Box<dyn std::error::Error>> {
-    let executor = Executor::for_ram(&[], None, 0, 0)?; // the threads every receiver names
+    let executor = Executor::for_ram(ExecutorForRamConfig::default())?; // the threads every receiver names
     let mut texts_arena = Arena::new_in(&executor, Residency::Ram)?; // a call rewinds its arena, so two outputs need two
     let mut images_arena = Arena::new_in(&executor, Residency::Ram)?;
     let model = Model::load_ram("model.safetensors")?; // BFloat16 blocks, as the checkpoint stores them
@@ -98,9 +98,9 @@ Token vectors are the token head's unit rows, one per state, which late-interact
 Every bare `Scalar` converts into the verb's config, the scalar every output lands as; the config's other fields reach the knobs:
 
 ```rust
-let mut stats = TextEncodeStats::default();
+let mut stats = EncodeStats::default();
 let mut handler = |completed: usize, total: usize| if completed * 2 < total { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
-let config = TextEncodeConfig { stats: Some(&mut stats), progress: Some(Progress::new(&mut handler)), ..TextEncodeConfig::from(Scalar::F32) };
+let config = EncodeConfig { stats: Some(&mut stats), progress: Some(Progress::new(&mut handler)), ..EncodeConfig::from(Scalar::F32) };
 let encoded = model.text_encode(&texts, Outputs::EMBEDDINGS, config, &mut arena);
 ```
 
@@ -144,7 +144,7 @@ Training is GPU-only.
 The configuration arrives as structs mirroring the C ones field by field, so a field left at its default is zero, which the library derives:
 
 ```rust
-let executor = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 0, 0)? };
+let executor = Executor::for_vram(ExecutorForVramConfig { devices: &[0, 1], ..ExecutorForVramConfig::default() })?;
 let mesh = Mesh::bootstrap(&executor, &MeshOptions {
     host_domain_index: rank,
     host_domain_count: nodes,
@@ -207,14 +207,14 @@ async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec
 
 fn main() -> Result<()> {
     let model = Model::load_ram("model.safetensors")?;
-    let executor = Executor::for_ram(&[], None, 0, 0)?;
+    let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
     let mut arena = Arena::new_in(&executor, Residency::Ram)?;                       // Arena<'_> refers to the executor
     let texts = vec![String::from("a cat on a mat"), String::from("a dog in the fog")];
     let local = model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut Arena::new()?)?;        // the calling thread
     let pooled = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?; // blocks on the executor
     let call = model.deferred(&executor).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
     let encoded = call.wait()?;                                                       // or, inside async: call.await?
-    let (east, west) = (Executor::for_ram(&[], None, 0, 0)?, Executor::for_ram(&[], None, 0, 0)?);
+    let (east, west) = (Executor::for_ram(ExecutorForRamConfig::default())?, Executor::for_ram(ExecutorForRamConfig::default())?);
     let both = futures::executor::block_on(encode_both(&model, &east, &west, texts))?;
     Ok(())
 }
@@ -246,20 +246,28 @@ The rules every binding shares, such as contention and when the library reads in
 `Executor::for_ram` spawns host threads, `Executor::for_vram` opens device streams, and `Executor::default()` runs every call on the calling thread:
 
 ```rust
-let threads = Executor::for_ram(&[], None, 8, 0)?;                                       // eight threads, where zero takes 7/8 of the cores
-let domains = Executor::for_ram(&[0, 1], None, 0, 0)?;                                   // threads interleaved across two NUMA nodes
-let serial = Executor::for_ram(&[], Some(CPUClass::Serial), 0, 0)?;                      // dispatches as the portable floor
-let capped = Executor::for_ram(&[], None, 0, 64 << 20)?;                                 // 64 MB of scratch per thread, past which calls fail
-let streams = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 1 << 30, 4)? }; // a stream per device, 1 GB of scratch each, 4 decoders
-let local = Executor::default();                                                         // owns nothing, runs on the calling thread
+let host = ExecutorForRamConfig::default();
+let threads = Executor::for_ram(ExecutorForRamConfig { threads: 8, ..host })?;                               // zero takes 7/8 of the cores
+let domains = Executor::for_ram(ExecutorForRamConfig { memory_domains: &[0, 1], ..host })?;                  // threads interleaved across two NUMA nodes
+let serial = Executor::for_ram(ExecutorForRamConfig { cpu_class_ceiling: Some(CPUClass::Serial), ..host })?; // dispatches as the portable floor
+let capped = Executor::for_ram(ExecutorForRamConfig { scratch_limit: 64 << 20, ..host })?;                   // 64 MB of scratch per thread, past which calls fail
+let local = Executor::default();                                                                             // owns nothing, runs on the calling thread
 
-threads.drain(Mood::Spinning)?;                                         // waits until no call holds it, then keeps spinning
+let streams = Executor::for_vram(ExecutorForVramConfig {
+    devices: &[0, 1],       // a stream per device
+    scratch_limit: 1 << 30, // 1 GB of scratch each
+    threads: 4,             // host decoders
+    ..ExecutorForVramConfig::default()
+})?;
+
+threads.drain(Mood::Spinning)?; // waits until no call holds it, then keeps spinning
 ```
 
-The second argument is a `CPUClass` or `GPUClass` ceiling: calls dispatch as the best class under it the hardware runs, and `None` sets no ceiling.
+`cpu_class_ceiling` and `gpu_class_ceiling` cap the dispatch: calls run as the best class under them the hardware runs, and `None` sets no ceiling.
 `gpu_devices(&mut devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and `for_vram` and `load_vram` name a device by its position there.
 Filling in that list opens every GPU in it, while `device_from_name("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
-`for_vram` is `unsafe`, since it takes raw stream handles: `streams` is empty or holds one per device in `devices` order, and a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it, while a Metal queue is retained and stays the caller's to release too.
+`unsafe` appears only where you hand over streams of your own, as `Executor::for_vram_adopting(config, &streams)`, with one per device in `devices` order: a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it, while a Metal queue is retained and stays the caller's to release too.
+`Executor::residency` answers `Residency::Vram` when the executor drives GPUs, else `Residency::Ram`.
 An executor is `Send` but not `Sync`, so two threads that overlap take one apiece, while models stay freely shared.
 An arena borrows the executor that made it, so every arena drops before it, and dropping an executor drains it.
 What an executor owns and how it serves models of its residency is in the [C guide](../c/README.md#executors).

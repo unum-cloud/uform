@@ -33,7 +33,7 @@
 #include <span> // `std::span`
 
 #include "uform/model.h"    // `uform_model_*` verbs and their argument structs
-#include "uform/encode.hpp" // `encoded_t`, `encode_outputs_t`, `kept_surfaces_`, `encode_config`
+#include "uform/encode.hpp" // `encoded_t`, `encode_outputs_t`, `kept_surfaces_`, `encode_config_t`
 #include "uform/types.hpp"  // `deferrable`, `answered_`, `opened_`, `owner`, `executor_t`, `arena_t`
 
 namespace unum::uform {
@@ -46,23 +46,16 @@ namespace unum::uform {
  *  Each verb is written once, filling its C struct with the result as its output. Every input,
  *  handler, report and arena a deferred call names stays the caller's until it is final.
  */
-template <typename receiver_type_>
+template <a_receiver receiver_type_>
 class model {
     static constexpr uform_completion_t completion_k = receiver_type_::completion;
     template <typename value_type_ = void>
     using deferrable = uform::deferrable<value_type_, completion_k>;
     receiver_type_ receiver_;
 
-    template <typename>
+    template <a_receiver>
     friend class model;
     explicit model(receiver_type_ receiver) noexcept : receiver_(std::move(receiver)) {}
-
-    /** Refuses @p arena where C leaves the pairing undefined: a GPU arena serves only its own
-     *  executor's calls, and host pages none on a GPU. */
-    status_t serves_(arena_t const& arena) const noexcept {
-        if (arena.vram_executor() == receiver_.vram_executor()) return {};
-        return {status_code_t::device_k, "The arena serves another executor's calls"};
-    }
 
   public:
     model() noexcept
@@ -80,15 +73,13 @@ class model {
 
     /** The same handle, whose verbs block on @p executor. */
     model<caller_owned<uform_model_t, uform_completion_blocking_k>> on(executor_t const& executor) const noexcept {
-        return model<caller_owned<uform_model_t, uform_completion_blocking_k>>(
-            {receiver_.handle(), executor.handle(), executor.vram_handle()});
+        return model<caller_owned<uform_model_t, uform_completion_blocking_k>>({receiver_.handle(), executor.handle()});
     }
 
     /** The same handle, whose verbs submit to @p executor, each answering a @c deferred call. */
     model<caller_owned<uform_model_t, uform_completion_deferred_k>> deferred(
         executor_t const& executor) const noexcept {
-        return model<caller_owned<uform_model_t, uform_completion_deferred_k>>(
-            {receiver_.handle(), executor.handle(), executor.vram_handle()});
+        return model<caller_owned<uform_model_t, uform_completion_deferred_k>>({receiver_.handle(), executor.handle()});
     }
 
     /** Reports the model's geometry, placement, classes and heads in one call. */
@@ -103,9 +94,10 @@ class model {
 
     /** Encodes UTF-8 @p texts through one forward, a token per byte, keeping the surfaces @p kept
      *  names in @p arena. */
-    deferrable<encoded_t> text_encode(tape_view<char> texts, encode_outputs_t kept, text_encode_config_t const& config,
+    deferrable<encoded_t> text_encode(tape_view<char> texts, encode_outputs_t kept, encode_config_t const& config,
                                       arena_t& arena) const noexcept {
-        if (status_t const refusal = serves_(arena); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
+        if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
+            return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = texts.check(); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
         return answered_<deferrable<encoded_t>>([&](uform_outcome_t* outcome, outputs<encoded_t>* written) noexcept {
             uform_text_encode_t arguments {
@@ -129,7 +121,7 @@ class model {
      *  answering one probability per choice in @p arena, a softmax over the item's choices. */
     deferrable<tape_view<float>> text_choose(tape_view<char> texts, tape_view<char> choices,
                                              text_choose_config_t const& config, arena_t& arena) const noexcept {
-        if (status_t const refusal = serves_(arena); refusal.failed())
+        if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
             return answered_<deferrable<tape_view<float>>>(refusal);
         if (status_t const refusal = texts.check(); refusal.failed())
             return answered_<deferrable<tape_view<float>>>(refusal);
@@ -164,8 +156,9 @@ class model {
     /** Decodes and encodes JPEG, PNG or WebP @p images; an undecodable file fails the call with
      *  @c status_code_t::malformed_k. */
     deferrable<encoded_t> image_encode(tape_view<std::uint8_t> images, encode_outputs_t kept,
-                                       image_encode_config_t const& config, arena_t& arena) const noexcept {
-        if (status_t const refusal = serves_(arena); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
+                                       encode_config_t const& config, arena_t& arena) const noexcept {
+        if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
+            return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = images.check(); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
         return answered_<deferrable<encoded_t>>([&](uform_outcome_t* outcome, outputs<encoded_t>* written) noexcept {
             uform_image_encode_t arguments {
@@ -189,8 +182,9 @@ class model {
      *  @p widths [i] pixels. */
     deferrable<encoded_t> image_encode_pixels(tape_view<std::uint8_t> pixels, std::span<std::uint32_t const> heights,
                                               std::span<std::uint32_t const> widths, encode_outputs_t kept,
-                                              image_encode_config_t const& config, arena_t& arena) const noexcept {
-        if (status_t const refusal = serves_(arena); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
+                                              encode_config_t const& config, arena_t& arena) const noexcept {
+        if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
+            return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = pixels.check(); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
         // The call has one count, so only this side sees the pixels and their shapes disagree.
         if (heights.size() != pixels.count() || widths.size() != pixels.count())
@@ -218,8 +212,9 @@ class model {
 
     /** Decodes and encodes MP4 or WebM @p videos. */
     deferrable<encoded_t> video_encode(tape_view<std::uint8_t> videos, encode_outputs_t kept,
-                                       video_encode_config_t const& config, arena_t& arena) const noexcept {
-        if (status_t const refusal = serves_(arena); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
+                                       encode_config_t const& config, arena_t& arena) const noexcept {
+        if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
+            return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = videos.check(); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
         return answered_<deferrable<encoded_t>>([&](uform_outcome_t* outcome, outputs<encoded_t>* written) noexcept {
             uform_video_encode_t arguments {
@@ -241,8 +236,9 @@ class model {
 
     /** Decodes and encodes WAV, FLAC, MP3 or Opus @p recordings, resampled to mono. */
     deferrable<encoded_t> audio_encode(tape_view<std::uint8_t> recordings, encode_outputs_t kept,
-                                       audio_encode_config_t const& config, arena_t& arena) const noexcept {
-        if (status_t const refusal = serves_(arena); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
+                                       encode_config_t const& config, arena_t& arena) const noexcept {
+        if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
+            return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = recordings.check(); refusal.failed())
             return answered_<deferrable<encoded_t>>(refusal);
         return answered_<deferrable<encoded_t>>([&](uform_outcome_t* outcome, outputs<encoded_t>* written) noexcept {
@@ -266,9 +262,10 @@ class model {
     /** Encodes decoded mono @p samples sharing one @p sample_rate, resampled to the model's rate
      *  where it differs. */
     deferrable<encoded_t> audio_encode_samples(tape_view<float> samples, std::uint32_t sample_rate,
-                                               encode_outputs_t kept, audio_encode_config_t const& config,
+                                               encode_outputs_t kept, encode_config_t const& config,
                                                arena_t& arena) const noexcept {
-        if (status_t const refusal = serves_(arena); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
+        if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
+            return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = samples.check(); refusal.failed())
             return answered_<deferrable<encoded_t>>(refusal);
         return answered_<deferrable<encoded_t>>([&](uform_outcome_t* outcome, outputs<encoded_t>* written) noexcept {

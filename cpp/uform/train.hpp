@@ -96,7 +96,7 @@ struct trainer_step_config_t {
 
 /** A trainer and its verbs, completed as @p receiver_type_ says: the owning handle and @c on block,
  *  while @c deferred answers deferred calls, whose every input stays the caller's until final. */
-template <typename receiver_type_>
+template <a_receiver receiver_type_>
 class trainer {
     static constexpr uform_completion_t completion_k = receiver_type_::completion;
     template <typename value_type_ = void>
@@ -107,7 +107,7 @@ class trainer {
      *  undefined. */
     uform_executor_t made_on_ = nullptr;
 
-    template <typename>
+    template <a_receiver>
     friend class trainer;
     explicit trainer(receiver_type_ receiver, uform_executor_t made_on) noexcept
         : receiver_(std::move(receiver)), made_on_(made_on) {}
@@ -121,10 +121,7 @@ class trainer {
         if (!receiver_.handle()) return {}; // the library refuses a trainer never made
         if (receiver_.executor() && receiver_.executor() != made_on_)
             return {status_code_t::invalid_argument_k, "The trainer runs on its own executor"};
-        uform_executor_t const vram_executor = receiver_.executor() ? receiver_.vram_executor() : made_on_;
-        if (arena && arena->vram_executor() != vram_executor)
-            return {status_code_t::device_k, "The arena serves another executor's calls"};
-        return {};
+        return arena ? arena->serves_(executor_()) : status_t {};
     }
 
   public:
@@ -144,14 +141,14 @@ class trainer {
     /** The same handle, whose verbs block on @p executor. */
     trainer<caller_owned<uform_trainer_t, uform_completion_blocking_k>> on(executor_t const& executor) const noexcept {
         return trainer<caller_owned<uform_trainer_t, uform_completion_blocking_k>>(
-            {receiver_.handle(), executor.handle(), executor.vram_handle()}, made_on_);
+            {receiver_.handle(), executor.handle()}, made_on_);
     }
 
     /** The same handle, whose verbs submit to @p executor, each answering a @c deferred call. */
     trainer<caller_owned<uform_trainer_t, uform_completion_deferred_k>> deferred(
         executor_t const& executor) const noexcept {
         return trainer<caller_owned<uform_trainer_t, uform_completion_deferred_k>>(
-            {receiver_.handle(), executor.handle(), executor.vram_handle()}, made_on_);
+            {receiver_.handle(), executor.handle()}, made_on_);
     }
 
     /** Applies one optimizer step over this process's items, tagged by @p modalities, and every

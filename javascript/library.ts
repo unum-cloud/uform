@@ -15,7 +15,7 @@ import build from "node-gyp-build";
 import * as path from "path";
 import { existsSync } from "fs";
 import { getFileName, getRoot } from "bindings";
-import type { GpuVendor, LateInteractionSide, MultimemTier, Residency } from "./types.js";
+import type { GPUVendor, LateInteractionSide, MultimemTier, Residency } from "./types.js";
 
 /** The C `uform_completion_t` a verb is submitted with: `0` blocks, `1` defers. */
 export type Completion = 0 | 1;
@@ -30,6 +30,7 @@ export type Offsets = BigUint64Array | Uint32Array;
 
 /** The threads or streams a verb runs on. */
 export interface CompiledExecutor {
+  readonly residency: Residency;
   drain(mood?: string): void;
   close(): void;
   free(): void;
@@ -61,7 +62,7 @@ export interface CompiledRows {
 
 /** The final-norm states or the token vectors a call landed inside its arena, with
  *  `count + 1` row offsets. */
-export interface CompiledStates extends CompiledRows {
+export interface CompiledRowsTape extends CompiledRows {
   offsets: BigUint64Array | null;
 }
 
@@ -74,8 +75,8 @@ export interface CompiledEncodeStats {
 /** The surfaces one encode call kept, present as they were asked for. */
 export interface CompiledEncoded {
   embeddings?: CompiledRows;
-  states?: CompiledStates;
-  tokenVectors?: CompiledStates;
+  states?: CompiledRowsTape;
+  tokenVectors?: CompiledRowsTape;
   stats: CompiledEncodeStats;
 }
 
@@ -100,8 +101,8 @@ export interface CompiledDescription {
 }
 
 /** One GPU this process can drive, which VRAM placements name by its position in the listing. */
-export interface CompiledGpuDevice {
-  vendor: GpuVendor;
+export interface CompiledGPUDevice {
+  vendor: GPUVendor;
   vendorOrdinal: number;
   gpuClass: string | null;
   computeUnits: number;
@@ -280,7 +281,7 @@ export interface Compiled {
   trainingCompiled(): boolean;
   encoderDTypesCompiled(): number;
   capabilitiesAvailable(): string;
-  gpuDevices(): CompiledGpuDevice[];
+  gpuDevices(): CompiledGPUDevice[];
   deviceFromName(name: string): number;
 }
 

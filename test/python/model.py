@@ -26,9 +26,12 @@ FAILING_STATUSES = [status for status in uform.Status if status not in (uform.St
 
 
 def test_capabilities_are_reported():
-    """Both capability lists are non-empty strings."""
-    assert uform.capabilities_compiled()
-    assert uform.capabilities_available()
+    """Both capability lists are non-empty strings, and a name the package lacks is refused as any module's."""
+    assert uform.capabilities_compiled.split(",")
+    assert uform.capabilities_available.split(",")
+    assert isinstance(uform.training_compiled, bool)
+    with pytest.raises(AttributeError):
+        _ = uform.capabilities
 
 
 @pytest.mark.parametrize(
@@ -87,7 +90,8 @@ def test_classes_are_spelled_by_the_library():
 
 def test_gpu_devices_list_the_drivable_ones():
     """Every listed device names its vendor and memory, and only vendors the build drives list any, so a build without GPUs lists none."""
-    devices = uform.gpu_devices()
+    assert "gpu_devices" not in vars(uform)  # listed on each read, never at import
+    devices = uform.gpu_devices
     assert isinstance(devices, tuple)
     assert all(isinstance(device.vendor, uform.GPUVendor) and device.memory_bytes > 0 for device in devices)
     assert {device.vendor for device in devices} <= gpu_vendors_compiled
@@ -131,18 +135,18 @@ raise SystemExit(f"read {read}, open {is_open.value}" if read or is_open.value e
 
 
 @pytest.mark.skipif(
-    not any(device.vendor == uform.GPUVendor.NVIDIA for device in uform.gpu_devices()), reason="needs an NVIDIA GPU"
+    not any(device.vendor == uform.GPUVendor.NVIDIA for device in uform.gpu_devices), reason="needs an NVIDIA GPU"
 )
 def test_a_refused_placement_opens_no_gpu():
     """A device or NUMA node out of reach or another vendor's ceiling is refused before the first GPU opens."""
     subprocess.run([sys.executable, "-c", REFUSED_PLACEMENTS], check=True, timeout=60)
 
 
-@pytest.mark.skipif(not uform.gpu_devices() or not numpy_available, reason="needs a drivable GPU and NumPy")
+@pytest.mark.skipif(not uform.gpu_devices or not numpy_available, reason="needs a drivable GPU and NumPy")
 def test_a_named_device_loads_as_its_position_does(checkpoint: Path, residency: uform.Residency):
     """An executor and a model placed on `cuda:N` compute what the same device's position computes."""
     runtimes = {uform.GPUVendor.NVIDIA: "cuda", uform.GPUVendor.AMD: "rocm", uform.GPUVendor.APPLE: "metal"}
-    device = uform.gpu_devices()[0]
+    device, *_ = uform.gpu_devices
     name = f"{runtimes[device.vendor]}:{device.vendor_ordinal}"
     assert uform.device_from_name(name) == 0
     outputs = []

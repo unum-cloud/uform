@@ -323,7 +323,7 @@ struct Mood(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
 
 @fieldwise_init
 struct Residency(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """Where an arena's outputs live, as `Arena` takes and reports it, `uform_residency_t`."""
+    """Where an arena's outputs live or an executor computes, `uform_residency_t`."""
 
     var code: c_int
     """The raw `uform_residency_t` value the ABI exchanges."""
@@ -543,8 +543,8 @@ comptime StatusRelease = def(Address) thin abi("C") -> c_int
 comptime ArenaGeneration = def(Address) thin abi("C") -> UInt64
 """`uform_arena_generation`: the calls that landed outputs in an arena, advanced once by each as it rewinds it."""
 
-comptime ArenaResidency = def(Address) thin abi("C") -> c_int
-"""`uform_arena_residency`: the residency an arena was made with."""
+comptime ResidencyOf = def(Address) thin abi("C") -> c_int
+"""`uform_arena_residency` and `uform_executor_residency`: where an arena's outputs live or an executor computes."""
 
 comptime ArenaExportDevice = def(Address, Pointer[Int32, MutAnyOrigin], Pointer[Int64, MutAnyOrigin]) thin abi(
     "C"
@@ -1110,8 +1110,6 @@ struct Executor:
     """The loaded engine, held so its symbol table outlives every call made through the handle."""
     var address: Address
     """The opaque `uform_executor_t` every verb hands back to the engine; `NULL_ADDRESS` runs inline."""
-    var residency: Residency
-    """Where it computes: on GPUs, whose arenas serve only its own calls, or on the host."""
 
     def __init__(out self, library: Library):
         """The caller-thread executor, which every verb accepts whatever the model's residency.
@@ -1119,19 +1117,17 @@ struct Executor:
         Args:
             library: The loaded engine, kept so the shared object stays mapped.
         """
-        self = Self(library=library, address=NULL_ADDRESS, residency=Residency.RAM)
+        self = Self(library=library, address=NULL_ADDRESS)
 
-    def __init__(out self, *, library: Library, address: Address, residency: Residency):
+    def __init__(out self, *, library: Library, address: Address):
         """Adopts a handle that is already spawned, which is how the factories hand one back."""
         self.library = library
         self.address = address
-        self.residency = residency
 
-    def vram_address(self) -> Address:
-        """The handle when the executor computes on GPUs, else `NULL_ADDRESS`, as arenas and calls compare it."""
-        if self.residency == Residency.VRAM:
-            return self.address
-        return NULL_ADDRESS
+    def residency(self) -> Residency:
+        """`VRAM` where it drives GPUs, whose arenas serve only its own calls, else `RAM`.
+        Calls `uform_executor_residency`."""
+        return Residency(self.library.symbols().executor_residency(self.address))
 
     def __deinit__(deinit self):
         """Drains every thread or stream, releases the scratch, and frees the executor.
@@ -1189,7 +1185,6 @@ struct Executor:
         return Self(
             library=library,
             address=created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0],
-            residency=Residency.RAM,
         )
 
     @staticmethod
@@ -1251,7 +1246,6 @@ struct Executor:
         return Self(
             library=library,
             address=created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0],
-            residency=Residency.VRAM,
         )
 
     def drain(self, mood: Mood = Mood.PARKED) raises Error:
@@ -1284,6 +1278,13 @@ struct ArenaInitArguments(ImplicitlyCopyable):
     var executor: Address
     var residency: Residency
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
+
+
+def _on_gpu(library: Library, executor: Address) -> Address:
+    """`executor` where it drives GPUs, else `NULL_ADDRESS`, as arenas and calls compare it."""
+    if Residency(library.symbols().executor_residency(executor)) == Residency.VRAM:
+        return executor
+    return NULL_ADDRESS
 
 
 def _arena_init(library: Library, executor: Address, residency: Residency) raises Error -> Address:
@@ -1327,9 +1328,8 @@ struct Arena[origin: ImmOrigin]:
     """The loaded engine, held so the release can still reach `uform_arena_free`."""
     var _address: Address
     """The `uform_arena_t`, never null."""
-    var _vram_executor: Address
-    """The GPU executor whose calls alone it serves, or `NULL_ADDRESS` for host pages, which serve every call
-    on the host; C leaves any other pairing undefined."""
+    var _executor: Address
+    """The executor it was made on, or `NULL_ADDRESS` for none."""
     var _device_type: Int32
     """Arrow's device type of the outputs, read once as it never changes. Calls `uform_arena_export_device`."""
 
@@ -1338,7 +1338,7 @@ struct Arena[origin: ImmOrigin]:
         var address = _arena_init(library, NULL_ADDRESS, Residency.RAM)
         self._library = library
         self._address = address
-        self._vram_executor = NULL_ADDRESS
+        self._executor = NULL_ADDRESS
         self._device_type = ARROW_DEVICE_CPU
 
     def __init__(out self, ref[Self.origin] executor: Executor, residency: Residency) raises Error:
@@ -1352,7 +1352,7 @@ struct Arena[origin: ImmOrigin]:
         var address = _arena_init(executor.library, executor.address, residency)
         self._library = executor.library
         self._address = address
-        self._vram_executor = executor.vram_address()
+        self._executor = executor.address
         var device_type = stack_allocation[1, Int32]().unsafe_origin_cast[MutAnyOrigin]()
         var device_id = stack_allocation[1, Int64]().unsafe_origin_cast[MutAnyOrigin]()
         executor.library.symbols().arena_export_device(address, device_type, device_id)
@@ -1371,6 +1371,13 @@ struct Arena[origin: ImmOrigin]:
         what a value's own origin names, but not what the arena's type names."""
         comptime combined = _UnionOrigin[origin_of(self), Self.origin]
         return Pointer[Self, combined](to=self).unsafe_bitcast[Arena[ImmUntrackedOrigin]]()
+
+    def _refusal(self, executor: Address) -> Optional[Status]:
+        """`DEVICE` where a call on `executor` may not write it: a GPU executor's arena serves only that executor's
+        calls, and host pages serve none on a GPU. C leaves any other pairing undefined."""
+        if _on_gpu(self._library, self._executor) != _on_gpu(self._library, executor):
+            return Status.DEVICE
+        return None
 
     def residency(self) -> Residency:
         """The residency it was made with. Calls `uform_arena_residency`."""
@@ -1474,11 +1481,9 @@ trait Call(Deinitable, Movable):
         call's result; arena-free calls keep none."""
         return 0
 
-    def refusal(self, executor: Address, vram_executor: Address) -> Optional[Status]:
-        """The status the binding refuses the call with on `executor`, whose handle is `vram_executor` where it
-        computes on GPUs and `NULL_ADDRESS` otherwise, where C leaves the pairing undefined: a GPU arena serves
-        only its own executor's calls, host pages none on a GPU, and a trainer only its own executor. Most calls
-        take any executor."""
+    def refusal(self, executor: Address) -> Optional[Status]:
+        """The status the binding refuses the call with on `executor`, where C leaves the pairing undefined: an
+        arena answers `_refusal`, and a trainer serves only its own executor. Most calls take any executor."""
         return None
 
     def conclude(deinit self, outputs: Self.Outputs, generation: Int) -> Self.Result:
@@ -1491,16 +1496,13 @@ def _refuse(outcome: Pointer[Outcome, MutUntrackedOrigin], status: Status):
     outcome.unsafe_origin_cast[MutAnyOrigin]()[] = Outcome(c_int(status.code), None)
 
 
-def _block[
-    C: Call
-](library: Library, var call: C, handle: Address, executor: Address, vram_executor: Address) raises Error -> C.Result:
-    """Runs one call to its final status, its slots on the stack, and answers its result or raises; `vram_executor`
-    is `executor` where it computes on GPUs, else `NULL_ADDRESS`."""
+def _block[C: Call](library: Library, var call: C, handle: Address, executor: Address) raises Error -> C.Result:
+    """Runs one call to its final status, its slots on the stack, and answers its result or raises."""
     var slots = stack_allocation[1, CallSlots[C.Outputs]]()
     slots[unsafe_offset=0] = CallSlots[C.Outputs]()
     var mutable_slots = slots.unsafe_origin_cast[MutAnyOrigin]()
     var generation = call.served()
-    if case .some(status) = call.refusal(executor, vram_executor):
+    if case .some(status) = call.refusal(executor):
         _refuse(Pointer(to=mutable_slots[unsafe_offset=0].outcome).unsafe_origin_cast[MutUntrackedOrigin](), status)
     else:
         call.submit(
@@ -1554,11 +1556,9 @@ struct Deferred[C: Call, origin: ImmOrigin]:
     var generation: Int
     """The stamp `served` answered before submission, so a result waited on late still reads as stale."""
 
-    def __init__(
-        out self, library: Library, var call: Self.C, handle: Address, executor: Address, vram_executor: Address
-    ):
+    def __init__(out self, library: Library, var call: Self.C, handle: Address, executor: Address):
         """Submits `call` deferred, on the receiver's executor, or refuses it final at once where it refuses
-        `vram_executor`, `executor` where it computes on GPUs, else `NULL_ADDRESS`."""
+        `executor`."""
         self.library = library
         self.slots = CallSlots[Self.C.Outputs]()
         self.state = .pending(call^)
@@ -1566,7 +1566,7 @@ struct Deferred[C: Call, origin: ImmOrigin]:
         var slots = self._slots()
         guard case .pending(ref pending) = self.state else:
             abort()
-        if case .some(status) = pending.value().refusal(executor, vram_executor):
+        if case .some(status) = pending.value().refusal(executor):
             _refuse(Pointer(to=slots[].outcome).unsafe_origin_cast[MutUntrackedOrigin](), status)
             return
         # Read before the submission, after which the engine's own thread may rewind the arena

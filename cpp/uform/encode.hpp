@@ -19,7 +19,7 @@
 
 #include <span> // `std::span`
 
-#include "uform/encode.h"  // `uform_*_encode_stats_t`, `uform_tape_view_t`
+#include "uform/encode.h"  // `uform_encode_stats_t`, `uform_tape_view_t`
 #include "uform/types.hpp" // `outputs`, `progress_t`, `tape_view`, `written_rows_t`, `written_rows_tape_t`
 
 namespace unum::uform {
@@ -81,10 +81,9 @@ void kept_surfaces_(arguments_type_& arguments, encode_outputs_t kept, encoded_t
     }
 }
 
-/** The knobs of an encode verb reporting @p stats_type_: the scalar every output lands as, which a
- *  bare @c uform_scalar_t converts into, a handler, and a report. */
-template <typename stats_type_>
-struct encode_config {
+/** The knobs of an encode verb: the scalar every output lands as, which a bare @c uform_scalar_t
+ *  converts into, a handler, and a report. */
+struct encode_config_t {
 
     /** The scalar type every output lands as. */
     uform_scalar_t outputs_scalar = uform_scalar_unknown_k;
@@ -93,23 +92,11 @@ struct encode_config {
     progress_t progress {};
 
     /** The report the call overwrites; @c nullptr skips it. */
-    stats_type_* stats = nullptr;
+    uform_encode_stats_t* stats = nullptr;
 
-    encode_config(uform_scalar_t scalar, progress_t handler = {}, stats_type_* report = nullptr) noexcept
+    encode_config_t(uform_scalar_t scalar, progress_t handler = {}, uform_encode_stats_t* report = nullptr) noexcept
         : outputs_scalar(scalar), progress(handler), stats(report) {}
 };
-
-/** The knobs of @c text_encode. */
-using text_encode_config_t = encode_config<uform_text_encode_stats_t>;
-
-/** The knobs of @c image_encode and @c image_encode_pixels. */
-using image_encode_config_t = encode_config<uform_image_encode_stats_t>;
-
-/** The knobs of @c video_encode. */
-using video_encode_config_t = encode_config<uform_video_encode_stats_t>;
-
-/** The knobs of @c audio_encode and @c audio_encode_samples. */
-using audio_encode_config_t = encode_config<uform_audio_encode_stats_t>;
 
 /** The knobs of @c text_choose. */
 struct text_choose_config_t {
@@ -122,7 +109,7 @@ struct text_choose_config_t {
     progress_t progress {};
 
     /** The report the call overwrites; @c nullptr skips it. */
-    uform_text_encode_stats_t* stats = nullptr;
+    uform_encode_stats_t* stats = nullptr;
 };
 
 /** Where @c text_choose writes one probability per choice: the C tape and its count, from which

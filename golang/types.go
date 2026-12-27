@@ -393,21 +393,21 @@ func (tape RowsTape) Item(item uint) (Rows, error) {
 
 // region: Tapes
 
-// Tape views a ragged batch as Apache Arrow lays one out: elements end to end, and one more
+// TapeView views a ragged batch as Apache Arrow lays one out: elements end to end, and one more
 // offset than entries around them, entry i spanning offsets[i] up to offsets[i+1]. An element is
 // a byte of UTF-8 text or of an encoded file, or a sample of a recording.
 //
-// A Tape views and never owns, and the binding pins both slices until each call it crosses is
+// A TapeView views and never owns, and the binding pins both slices until each call it crosses is
 // final, so neither may change until then.
-type Tape struct {
+type TapeView struct {
 	pointer unsafe.Pointer
 	offsets []uint
 	scalar  Scalar
 }
 
-// TapeOf gathers separate texts or files end to end into a fresh Tape, one entry apiece, copying
-// each once.
-func TapeOf[Item ~string | ~[]byte](items []Item) Tape {
+// TapeOf gathers separate texts or files end to end into a fresh TapeView, one entry apiece,
+// copying each once.
+func TapeOf[Item ~string | ~[]byte](items []Item) TapeView {
 	offsets := make([]uint, len(items)+1)
 	for position, item := range items {
 		offsets[position+1] = offsets[position] + uint(len(item))
@@ -423,10 +423,10 @@ func TapeOf[Item ~string | ~[]byte](items []Item) Tape {
 //
 // Panics when the offsets overrun the bytes, which names a caller's arithmetic mistake rather
 // than a condition the library could report.
-func BytesTape(data []byte, offsets []uint) Tape { return tapeOf(data, offsets) }
+func BytesTape(data []byte, offsets []uint) TapeView { return tapeOf(data, offsets) }
 
-// SamplesOf gathers separate mono recordings end to end into a fresh Tape, one entry apiece.
-func SamplesOf(recordings [][]float32) Tape {
+// SamplesOf gathers separate mono recordings end to end into a fresh TapeView, one entry apiece.
+func SamplesOf(recordings [][]float32) TapeView {
 	offsets := make([]uint, len(recordings)+1)
 	for position, recording := range recordings {
 		offsets[position+1] = offsets[position] + uint(len(recording))
@@ -441,21 +441,21 @@ func SamplesOf(recordings [][]float32) Tape {
 // SamplesTape views mono samples end to end around len(offsets) - 1 recordings, without a copy.
 //
 // Panics when the offsets overrun the samples.
-func SamplesTape(data []float32, offsets []uint) Tape { return tapeOf(data, offsets) }
+func SamplesTape(data []float32, offsets []uint) TapeView { return tapeOf(data, offsets) }
 
 // tapeOf views data around offsets.
-func tapeOf[Value Element](data []Value, offsets []uint) Tape {
+func tapeOf[Value Element](data []Value, offsets []uint) TapeView {
 	if len(offsets) == 0 {
 		panic("uform: a tape needs one more offset than entries")
 	}
 	if last := offsets[len(offsets)-1]; last > uint(len(data)) {
 		panic(fmt.Sprintf("uform: offsets ending at %d overrun %d elements", last, len(data)))
 	}
-	return Tape{pointer: unsafe.Pointer(unsafe.SliceData(data)), offsets: offsets, scalar: scalarOf[Value]()}
+	return TapeView{pointer: unsafe.Pointer(unsafe.SliceData(data)), offsets: offsets, scalar: scalarOf[Value]()}
 }
 
-// Entries reports how many entries the tape spans, zero for the zero Tape.
-func (tape Tape) Entries() uint {
+// Entries reports how many entries the tape spans, zero for the zero TapeView.
+func (tape TapeView) Entries() uint {
 	if len(tape.offsets) == 0 {
 		return 0
 	}
@@ -463,11 +463,11 @@ func (tape Tape) Entries() uint {
 }
 
 // Scalar reports the scalar type the elements hold.
-func (tape Tape) Scalar() Scalar { return tape.scalar }
+func (tape TapeView) Scalar() Scalar { return tape.scalar }
 
-// lower pins the tape as the batch view a verb reads; the zero Tape passes no offsets, which a
+// lower pins the tape as the batch view a verb reads; the zero TapeView passes no offsets, which a
 // verb's optional tapes read as none.
-func (tape Tape) lower(call *call) C.uform_tape_view_t {
+func (tape TapeView) lower(call *call) C.uform_tape_view_t {
 	if tape.pointer != nil {
 		call.pinner.Pin(tape.pointer)
 	}
@@ -478,24 +478,24 @@ func (tape Tape) lower(call *call) C.uform_tape_view_t {
 	}
 }
 
-// TapeView is a ragged batch a call wrote into its arena, readable until the arena serves another
+// Tape is a ragged batch a call wrote into its arena, readable until the arena serves another
 // call: one probability per choice, item by item, for TextChoose.
 //
 // Mirrors uform_tape_view_t, beside the count the call was given.
-type TapeView struct {
+type Tape struct {
 	raw   C.uform_tape_view_t
 	count uint
 }
 
 // Entries reports how many entries the call wrote.
-func (tape TapeView) Entries() uint { return tape.count }
+func (tape Tape) Entries() uint { return tape.count }
 
 // Scalar reports the scalar type the elements were written as.
-func (tape TapeView) Scalar() Scalar { return Scalar(tape.raw.scalar) }
+func (tape Tape) Scalar() Scalar { return Scalar(tape.raw.scalar) }
 
 // TapeEntry views one entry's elements in the arena, refused with StatusInvalidArgument when
 // Value is not the scalar type they were written as or entry is not below Entries.
-func TapeEntry[Value Element](tape TapeView, entry uint) ([]Value, error) {
+func TapeEntry[Value Element](tape Tape, entry uint) ([]Value, error) {
 	if scalar := scalarOf[Value](); scalar != tape.Scalar() {
 		return nil, fail(StatusInvalidArgument, "elements written as "+tape.Scalar().String()+" cannot be read as "+scalar.String())
 	}
@@ -557,11 +557,9 @@ func (call *call) progress(progress ProgressCallback, steps uint) C.uform_progre
 // StatusContended, and nothing queues.
 type Executor struct {
 	handle C.uform_executor_t
-	// vram is whether the executor computes on GPUs, whose arenas serve only its own calls.
-	vram bool
 }
 
-// Residency is where an arena's outputs live.
+// Residency is where an arena's outputs live, or where an executor's calls compute.
 type Residency int32
 
 const (
@@ -785,45 +783,78 @@ func DeviceFromName(name string) (int32, error) {
 	return int32(device), nil
 }
 
-// ExecutorForRam spawns host threads for RAM-resident models near the one memory domain
-// memoryDomains names, or interleaved across the machine for none or several; the list is the one
-// the models were loaded with, and an empty list derives it from the machine.
+// ExecutorForRamConfig is how ExecutorForRam places and limits its threads; nil derives every
+// field.
 //
-// Zero threads takes seven eighths of the cores those domains carry. A cpuClassCeiling intersects
-// with what the machine runs, so a class the machine lacks narrows rather than refuses. Zero
-// scratchLimit lets each thread's scratch grow to the largest batch, and a call past a nonzero one
-// fails with StatusOutOfMemory.
-func ExecutorForRam(memoryDomains []int32, cpuClassCeiling CPUClass, threads uint, scratchLimit uint) (*Executor, error) {
+// Mirrors uform_executor_for_ram_t.
+type ExecutorForRamConfig struct {
+	// MemoryDomains are the NUMA nodes the models were loaded on: the threads spawn near the one
+	// named, or interleaved across the machine for none or several.
+	MemoryDomains []int32
+	// CPUClassCeiling is the newest class to dispatch as, capped by what the machine runs; zero
+	// sets no ceiling.
+	CPUClassCeiling CPUClass
+	// Threads is how many threads to spawn; zero takes seven eighths of the cores the domains carry.
+	Threads uint
+	// ScratchLimit is the scratch bytes each thread may hold, past which a call fails with
+	// StatusOutOfMemory; zero lets scratch grow to the largest batch.
+	ScratchLimit uint
+}
+
+// ExecutorForRam spawns host threads for RAM-resident models.
+//
+// Calls uform_executor_for_ram.
+func ExecutorForRam(config *ExecutorForRamConfig) (*Executor, error) {
+	options := configOf(config)
 	var call callWithResult[C.uform_executor_t]
 	arguments := open[C.uform_executor_for_ram_t](&call)
 	*arguments = C.uform_executor_for_ram_t{
 		executor:          call.result,
 		outcome:           call.outcome(),
-		ram:               call.ram(memoryDomains),
-		cpu_class_ceiling: C.uform_cpu_class_t(cpuClassCeiling),
-		threads:           C.size_t(threads),
-		scratch_limit:     C.size_t(scratchLimit),
+		ram:               call.ram(options.MemoryDomains),
+		cpu_class_ceiling: C.uform_cpu_class_t(options.CPUClassCeiling),
+		threads:           C.size_t(options.Threads),
+		scratch_limit:     C.size_t(options.ScratchLimit),
 	}
 	C.uform_executor_for_ram(arguments)
 	return executorOf(block(&call, nil))
 }
 
-// ExecutorForVram opens one submission stream on every named device, all driven by the one host
-// thread that calls the verbs, beside host threads on memoryDomains for the decoding the devices
-// leave to the host.
+// ExecutorForVramConfig is which devices ExecutorForVram drives, and how it places the host threads
+// decoding beside them; nil derives every field.
 //
-// Streams is empty, or holds one stream per device in devices order: a CUDA or HIP stream becomes
-// the executor's, which synchronizes and destroys it; a Metal queue is retained, the executor
-// releasing its own reference while the caller keeps and releases theirs. Zero scratchLimit lets
-// scratch grow as batches ask, and zero threads takes the default decoder count, the caller
-// included, near the one domain memoryDomains names.
-func ExecutorForVram(
-	devices []int32, gpuClassCeiling GPUClass, memoryDomains []int32, cpuClassCeiling CPUClass,
-	streams []unsafe.Pointer, scratchLimit uint, threads uint,
-) (*Executor, error) {
+// Mirrors uform_executor_for_vram_t.
+type ExecutorForVramConfig struct {
+	// Devices are positions in what GPUDevices lists; empty drives every listed device of the first
+	// vendor with a known class.
+	Devices []int32
+	// GPUClassCeiling is the newest class every device dispatches as, the best all of them load;
+	// zero sets no ceiling.
+	GPUClassCeiling GPUClass
+	// MemoryDomains names the NUMA node the host decoders run near; empty derives it.
+	MemoryDomains []int32
+	// CPUClassCeiling is the newest class the host decoders dispatch as; zero sets no ceiling.
+	CPUClassCeiling CPUClass
+	// Streams holds one stream per device in Devices order, or is empty to open new ones. A CUDA or
+	// HIP stream becomes the executor's, which synchronizes and destroys it; a Metal queue is
+	// retained, the executor releasing its own reference while the caller keeps and releases theirs.
+	Streams []unsafe.Pointer
+	// ScratchLimit is the scratch bytes each device may hold; zero lets scratch grow as batches ask.
+	ScratchLimit uint
+	// Threads is how many threads decode on the host, the caller included; zero takes the default.
+	Threads uint
+}
+
+// ExecutorForVram opens one submission stream on every named device, or adopts the caller's, all
+// driven by the one host thread that calls the verbs, beside host threads for the decoding the
+// devices leave to the host.
+//
+// Calls uform_executor_for_vram.
+func ExecutorForVram(config *ExecutorForVramConfig) (*Executor, error) {
+	options := configOf(config)
 	// The library reads one stream per device from any non-nil pointer, so only this side sees a
 	// short list.
-	if len(streams) != 0 && len(streams) != len(devices) {
+	if len(options.Streams) != 0 && len(options.Streams) != len(options.Devices) {
 		return nil, fail(StatusShapeMismatch, "pass no streams or one per device")
 	}
 	var call callWithResult[C.uform_executor_t]
@@ -831,20 +862,16 @@ func ExecutorForVram(
 	*arguments = C.uform_executor_for_vram_t{
 		executor:          call.result,
 		outcome:           call.outcome(),
-		vram:              call.vram(devices),
-		gpu_class_ceiling: C.uform_gpu_class_t(gpuClassCeiling),
-		ram:               call.ram(memoryDomains),
-		cpu_class_ceiling: C.uform_cpu_class_t(cpuClassCeiling),
-		streams:           (*unsafe.Pointer)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(streams)), len(streams))),
-		scratch_limit:     C.size_t(scratchLimit),
-		threads:           C.size_t(threads),
+		vram:              call.vram(options.Devices),
+		gpu_class_ceiling: C.uform_gpu_class_t(options.GPUClassCeiling),
+		ram:               call.ram(options.MemoryDomains),
+		cpu_class_ceiling: C.uform_cpu_class_t(options.CPUClassCeiling),
+		streams:           (*unsafe.Pointer)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(options.Streams)), len(options.Streams))),
+		scratch_limit:     C.size_t(options.ScratchLimit),
+		threads:           C.size_t(options.Threads),
 	}
 	C.uform_executor_for_vram(arguments)
-	executor, err := executorOf(block(&call, nil))
-	if executor != nil {
-		executor.vram = true
-	}
-	return executor, err
+	return executorOf(block(&call, nil))
 }
 
 // executorOf wraps the handle an executor factory wrote.
@@ -855,6 +882,18 @@ func executorOf(handle C.uform_executor_t, err error) (*Executor, error) {
 	executor := &Executor{handle: handle}
 	runtime.SetFinalizer(executor, (*Executor).free)
 	return executor, nil
+}
+
+// Residency reports where the executor's calls compute: ResidencyVram when it drives GPUs, else
+// ResidencyRam, as for a nil executor; it also answers once the executor is closed.
+//
+// Calls uform_executor_residency.
+func (executor *Executor) Residency() Residency {
+	if executor == nil {
+		return ResidencyRam
+	}
+	defer runtime.KeepAlive(executor)
+	return Residency(C.uform_executor_residency(executor.handle))
 }
 
 // Drain waits until no call holds this executor, then adopts mood until the next call; it only
@@ -1160,7 +1199,7 @@ func (receiver receiver[Handle]) lowerInto(arena *Arena) (Handle, C.uform_execut
 
 // onGPU is the executor when it computes on GPUs, else nil, as arenas and calls compare it.
 func (executor *Executor) onGPU() *Executor {
-	if executor != nil && executor.vram {
+	if executor.Residency() == ResidencyVram {
 		return executor
 	}
 	return nil
