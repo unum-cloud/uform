@@ -209,7 +209,8 @@ struct Model(ModelVerbs, Movable):
         Args:
             executor: The executor the load runs on, whose engine the load also uses.
             path: A safetensors checkpoint, read in full and closed before the load completes.
-            ram: The memory domains to place the weights in.
+            ram: The memory domains to place a replica of the block weights on apiece; none takes the
+                executor's.
             cpu_class_ceiling: The newest class to pack and dispatch as, never above the executor's;
                 `UNKNOWN` sets none of its own.
             quantization: `BF16` as the checkpoint stores it, or `E4M3` quantized at load.

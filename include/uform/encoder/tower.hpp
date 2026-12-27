@@ -138,6 +138,15 @@ struct packed_weight_t {
 
     /** The same E4M3 descale where the products read their operands, for the fused products. */
     placed_array<f32_t> placed_descale {};
+
+    /** The same pack on each memory domain a host tower names past its first. */
+    st::basic_vector<packed_bytes_t> copies {};
+
+    /** The pack a fused product reads: copy @p copy of a host tower's, @ref bytes the first. */
+    [[nodiscard]] scaled_pack_view_t view(std::size_t copy = 0) const noexcept {
+        packed_bytes_t const& read = copy ? copies[copy - 1] : bytes;
+        return {b8r1_view_t {util::bytes_view_t {read}}, f32r1_view_t {std::span<f32_t const> {placed_descale}}};
+    }
 };
 
 /** One block's weights: the four products in the load's dtype, and the two norm gains
@@ -196,6 +205,18 @@ struct tower_weights_t {
     /** The rotary grids, copied into the tower's memory, and the views over that copy. */
     placed_array<f32_t> angles {};
     rope_grids_t angle_grids {};
+};
+
+/** Where a host tower keeps its weights. */
+struct ram_placement_t {
+
+    /** The memory domains holding a copy of the block products apiece, the first of them the rest
+     *  of the weights too; empty for one copy in NumKong's aligned heap. */
+    st::basic_vector<fu_memory_domain_id_t> memory_domains {};
+
+    /** The copy the threads of each compute domain read, by the index the topology gives it; a
+     *  compute domain past the end reads the first. */
+    st::basic_vector<u32_t> near_copies {};
 };
 
 /** Rows one product tile spans, so threads share each streamed weight panel across a
@@ -803,10 +824,6 @@ template <a_tower_steps steps_type_>
         return e4m3r2_span_t {bytes.data(), tokens, 3 * hidden};
     };
 
-    auto pack_of = [&](packed_weight_t const& weight) noexcept {
-        f32r1_view_t const descale = wide_residual_k ? f32r1_view_t {} : f32r1_view_t {weight.placed_descale.data(), 1};
-        return scaled_pack_view_t {b8r1_view_t {util::bytes_view_t {weight.bytes}}, descale};
-    };
     auto bf16_rows = [&](bf16r2_view_t values) noexcept { return scaled_rows_view<nk_bf16_t> {values, {}}; };
     auto e4m3_rows = [&](std::size_t width) noexcept {
         return scaled_rows_view<nk_e4m3_t> {e4m3r2_view_t {a.shadow.data(), tokens, width}, a.token_scales};
@@ -817,19 +834,18 @@ template <a_tower_steps steps_type_>
         packed_weight_t const* const products = block.products;
         staged = rmscast(a.wide_residual, block.pre_norm, a.normalized, 1, hidden);
         if (staged)
-            staged = fused.qk_norm_rope_product(bf16_rows(a.normalized), pack_of(products[product_qkv_k]),
-                                                weights.angle_grids, a.coords, head_width, epsilon, a.qkv);
+            staged = fused.qk_norm_rope_product(bf16_rows(a.normalized), products[product_qkv_k], weights.angle_grids,
+                                                a.coords, head_width, epsilon, a.qkv);
         if (staged) staged = attend({a.qkv, nk_bf16_k});
         if (staged) staged = cast({products_of(tokens, hidden), nk_f32_k}, {a.normalized, nk_bf16_k});
         if (staged)
-            staged = fused.residual_product(bf16_rows(a.normalized), pack_of(products[product_out_k]),
+            staged = fused.residual_product(bf16_rows(a.normalized), products[product_out_k],
                                             f32r2_view_t {a.wide_residual}, a.wide_joined);
         if (staged) staged = rmscast(a.wide_joined, block.post_norm, a.normalized, 1, hidden);
         if (staged)
-            staged = fused.swiglu_product(bf16_rows(a.normalized), pack_of(products[product_gate_up_k]),
-                                          a.narrow_activated);
+            staged = fused.swiglu_product(bf16_rows(a.normalized), products[product_gate_up_k], a.narrow_activated);
         if (staged)
-            staged = fused.residual_product(bf16_rows(a.narrow_activated), pack_of(products[product_down_k]),
+            staged = fused.residual_product(bf16_rows(a.narrow_activated), products[product_down_k],
                                             f32r2_view_t {a.wide_joined}, a.wide_residual);
     };
     auto run_fused_e4m3_block = [&]<typename block_type_>(block_type_ const& block, auto& fused) noexcept {
@@ -837,23 +853,22 @@ template <a_tower_steps steps_type_>
         staged = rmsnorm(a.narrow_residual, block.pre_norm, a.normalized, 1, hidden);
         if (staged) staged = quantize(a.normalized);
         if (staged)
-            staged = fused.qk_norm_rope_product(e4m3_rows(hidden), pack_of(products[product_qkv_k]),
-                                                weights.angle_grids, a.coords, head_width, epsilon, narrow_qkv());
+            staged = fused.qk_norm_rope_product(e4m3_rows(hidden), products[product_qkv_k], weights.angle_grids,
+                                                a.coords, head_width, epsilon, narrow_qkv());
         if (staged) staged = attend({narrow_qkv(), nk_e4m3_k});
         if (staged)
             staged = steps.quantize(f32r2_view_t {products_of(tokens, hidden)},
                                     e4m3r2_span_t {a.shadow.data(), tokens, hidden}, a.token_scales);
         if (staged)
-            staged = fused.residual_product(e4m3_rows(hidden), pack_of(products[product_out_k]),
+            staged = fused.residual_product(e4m3_rows(hidden), products[product_out_k],
                                             bf16r2_view_t {a.narrow_residual}, a.narrow_joined);
         if (staged) staged = rmsnorm(a.narrow_joined, block.post_norm, a.normalized, 1, hidden);
         if (staged) staged = quantize(a.normalized);
-        if (staged)
-            staged = fused.swiglu_product(e4m3_rows(hidden), pack_of(products[product_gate_up_k]), a.narrow_activated);
+        if (staged) staged = fused.swiglu_product(e4m3_rows(hidden), products[product_gate_up_k], a.narrow_activated);
         if (staged) staged = quantize(a.narrow_activated);
         if (staged)
-            staged = fused.residual_product(e4m3_rows(ffn), pack_of(products[product_down_k]),
-                                            bf16r2_view_t {a.narrow_joined}, a.narrow_residual);
+            staged = fused.residual_product(e4m3_rows(ffn), products[product_down_k], bf16r2_view_t {a.narrow_joined},
+                                            a.narrow_residual);
     };
     auto run_bf16_block = [&]<typename block_type_>(block_type_ const& block) noexcept {
         packed_weight_t const* const products = block.products;

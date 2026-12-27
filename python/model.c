@@ -139,8 +139,9 @@ static char const doc_Model_load_ram[] =                                        
     "\n"                                                                                           //
     "Args:\n"                                                                                      //
     "  path (str | bytes | os.PathLike): The checkpoint, read in full and closed.\n"               //
-    "  memory_domains (Sequence[int], optional): NUMA node IDs to place the weights in; None\n"    //
-    "    derives every node.\n"                                                                    //
+    "  memory_domains (Sequence[int], optional): NUMA node IDs to place a replica of the\n"        //
+    "    block weights on apiece; None takes the executor's, or without one a single replica\n"    //
+    "    where the load allocates.\n"                                                              //
     "  cpu_class_ceiling (CPUClass, optional): The newest class to pack for; the load runs the\n"  //
     "    newest compiled class this CPU runs under it, and None sets no ceiling.\n"                //
     "  executor (Executor, optional): The executor the load runs on; None loads on the\n"          //
@@ -200,7 +201,7 @@ static char const doc_Model_load_ram_buffer[] =                                 
     "\n"                                                                                         //
     "Args:\n"                                                                                    //
     "  buffer (buffer): The checkpoint itself, any contiguous bytes-like object.\n"              //
-    "  memory_domains (Sequence[int], optional): NUMA node IDs to place the weights in.\n"       //
+    "  memory_domains (Sequence[int], optional): NUMA node IDs, as for `load_ram`.\n"            //
     "  cpu_class_ceiling (CPUClass, optional): The newest class to pack for.\n"                  //
     "  executor (Executor, optional): The executor the load runs on.\n"                          //
     "  quantization (Scalar, optional): The scalar the transformer blocks run in.\n"             //
@@ -261,7 +262,7 @@ static char const doc_Model_load_vram[] =                                       
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as; None\n" //
     "    sets no ceiling.\n"                                                                        //
     "  executor (Executor, optional): The executor the upload runs on, one stream per\n"            //
-    "    device.\n"                                                                                 //
+    "    device; None uploads on each device's null legacy stream.\n"                               //
     "  quantization (Scalar, optional): The scalar the transformer blocks run in.\n"                //
     "  progress (callable, optional): Called with (completed, total) tensors placed.\n"             //
     "  progress_steps (int, optional): Reports the load makes at most; 0 derives to ten.\n"         //

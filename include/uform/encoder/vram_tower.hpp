@@ -157,36 +157,37 @@ struct vram_steps {
 
     /** @c silu(gate) · up of @p a against the paired @c [gate|up] pack @p packed , into
      *  @p silu_up . */
-    [[nodiscard]] expected_t swiglu_product(scaled_rows_view<block_scalar_t> a, scaled_pack_view_t packed,
+    [[nodiscard]] expected_t swiglu_product(scaled_rows_view<block_scalar_t> a, packed_weight_t const& packed,
                                             bf16r2_span_t silu_up) noexcept
         requires fused_k
     {
-        return checked(block_products_kit_t::swiglu_product(*products, a, packed, silu_up, {}, *stream_record),
+        return checked(block_products_kit_t::swiglu_product(*products, a, packed.view(), silu_up, {}, *stream_record),
                        "SwiGLU product");
     }
 
     /** @c a · Bᵀ plus @p residual into @p output , Float32 for BFloat16 blocks and BFloat16 for
      *  E4M3 ones. */
     template <std::same_as<fused_residual_t> residual_type_>
-    [[nodiscard]] expected_t residual_product(scaled_rows_view<block_scalar_t> a, scaled_pack_view_t packed,
+    [[nodiscard]] expected_t residual_product(scaled_rows_view<block_scalar_t> a, packed_weight_t const& packed,
                                               nk::tensor_view<residual_type_, 2> residual,
                                               nk::tensor_span<residual_type_, 2> output) noexcept
         requires fused_k
     {
-        return checked(block_products_kit_t::residual_product(*products, a, packed, residual, output, *stream_record),
-                       "residual product");
+        return checked(
+            block_products_kit_t::residual_product(*products, a, packed.view(), residual, output, *stream_record),
+            "residual product");
     }
 
     /** The Q|K|V product into @p qkv over the paired pack @p packed , every Q and K head
      *  RMS-normalized and turned by M-RoPE; the kernels tile whole 128-wide heads, the only width
      *  @ref vram_tower::make lets a fused tower load. */
-    [[nodiscard]] expected_t qk_norm_rope_product(scaled_rows_view<block_scalar_t> a, scaled_pack_view_t packed,
+    [[nodiscard]] expected_t qk_norm_rope_product(scaled_rows_view<block_scalar_t> a, packed_weight_t const& packed,
                                                   rope_grids_t angles, i16r2_view_t coords, std::size_t, f32_t epsilon,
                                                   nk::tensor_span<block_scalar_t, 2> qkv) noexcept
         requires fused_k
     {
         return checked(
-            block_products_kit_t::qk_norm_rope_product(*products, a, packed, angles.temporal, angles.height,
+            block_products_kit_t::qk_norm_rope_product(*products, a, packed.view(), angles.temporal, angles.height,
                                                        angles.width, coords, epsilon, qkv, {}, *stream_record),
             "QK-norm product");
     }

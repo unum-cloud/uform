@@ -10,7 +10,7 @@ Each file or folder holds one part of the path from an exported verb to a tower:
 
 - `lib.hpp`: what every verb shares, the CPU and GPU classes with their ladders, each CPU class's waiter and atomic reference, the outcome and progress crossings, the executor, arena and model handles, and the deferred calls; it closes by aliasing `unum::uform` as `uf`.
 - `types.cpp`: the verbs of `types.h`, outcomes, executors, arenas, the name tables, the probes, and the registry of deferred calls.
-- `model.cpp`: the verbs of `model.h`, picking a variant at load and packing one host tower or one tower per GPU.
+- `model.cpp`: the verbs of `model.h`, picking a variant at load and packing one host tower, its block products copied onto every memory domain the load names, or one tower per GPU.
 - `encode.hpp` and `encode.cpp`: the verbs of `encode.h` over decoded inputs, and the body every one runs once its packer is chosen.
 - `encode_media.cpp`: the verbs over encoded files, decoded on the host by `media/`, replaced by `encode_media_absent.cpp` in builds without the codecs.
 - `train.cpp`: the verbs of `train.h` over the mesh and the trainer, replaced by `train_absent.cpp` in builds without CUDA.

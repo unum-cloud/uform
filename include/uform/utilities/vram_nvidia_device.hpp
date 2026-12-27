@@ -987,4 +987,27 @@ struct cuda_executor_t {
 
 #pragma endregion Shared VRAM Executor
 
+/** The null legacy stream of the current context, which nobody creates or destroys, for a call
+ *  without an executor. */
+inline expected<cuda_stream_t> cuda_default_stream(cuda_api_t const& api) noexcept {
+    return {cuda_stream_t {api, nullptr}, status_code_t::success_k};
+}
+
+/**
+ *  @brief Spawns an executor ordering a call without one on the null legacy stream of every
+ *      entry of @p devices, opening none, so the call is final once its work drains.
+ *
+ *  Each stream's memory opens with @p memory_arguments.
+ *
+ *  @par Statuses:
+ *  - @c invalid_argument_k No device is named, or more than a listing holds.
+ *  - @c device_k A device could not be bound.
+ *  - @c out_of_memory_k A stream record or its memory could not be allocated.
+ */
+template <typename... memory_arguments_>
+expected<cuda_executor_t> on_default_streams(cuda_api_t& api, std::span<int const> devices,
+                                             memory_arguments_&... memory_arguments) noexcept {
+    return cuda_executor_t::build(api, devices, &cuda_default_stream, memory_arguments...);
+}
+
 } // namespace unum::uform::utilities

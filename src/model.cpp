@@ -7,8 +7,9 @@
  *
  *  A load maps the checkpoint or views the caller's buffer, reads the geometry from its metadata,
  *  and packs every tower from it, so the mapping is closed and the buffer released before the load
- *  completes. A RAM model packs once for the CPU and serves every RAM executor; a VRAM model packs
- *  once per device its load names, each copy placed by that device's capabilities and stream.
+ *  completes. A RAM model packs once for the CPU, copies its block weights onto every further
+ *  memory domain, and serves every RAM executor; a VRAM model packs once per device its load names,
+ *  each copy placed by that device's capabilities and stream.
  */
 #include <cstring> // `std::memchr` - a NUL inside a checkpoint path
 
@@ -87,11 +88,12 @@ static failure_t validate_quantization(uform_scalar_t quantization) noexcept {
 /** Bytes one tower of @p geometry holds with its blocks in @p quantization : the block products
  *  in its dtype, the entries, pool and head in BFloat16, the norm gains and pixel statistics
  *  widened to Float32, and the rotary angle grids. */
-static std::size_t tower_bytes(ue::geometry_t const& geometry, uform_scalar_t quantization) noexcept {
+static std::size_t tower_bytes(ue::geometry_t const& geometry, uform_scalar_t quantization,
+                               std::size_t copies = 1) noexcept {
     std::size_t const hidden = geometry.hidden, ffn = geometry.ffn();
     std::size_t const product_bytes = quantization == uform_scalar_e4m3_k ? 1 : 2;
     std::size_t const block = (3 * hidden * hidden + hidden * hidden + 2 * ffn * hidden + hidden * ffn) *
-                                  product_bytes +
+                                  product_bytes * copies +
                               2 * hidden * sizeof(float);
     std::size_t const entries = (geometry.vocabulary + geometry.image_scalars() + geometry.video_scalars() +
                                  geometry.audio_chunk_samples) *
@@ -143,23 +145,26 @@ static failure_t host_ceiling(uform_executor_t executor, uform_cpu_class_t const
     return {};
 }
 
-/** Packs a RAM model from @p loaded with its blocks in @p quantization for the newest class under
- *  @p cpu_class_ceiling , and publishes it into @p output once the handler lets the load finish. */
-static failure_t load_ram(uform_model_t* output, uform_executor_t executor, uform_cpu_class_t const& cpu_class_ceiling,
-                          util::expected<util::checkpoint_to_load_t> loaded, uform_scalar_t quantization,
-                          uform_progress_t progress) noexcept {
+/** Packs a RAM model from @p loaded where @p ram names, with its blocks in @p quantization for the
+ *  newest class under @p cpu_class_ceiling , and publishes it into @p output once the handler lets
+ *  the load finish. */
+static failure_t load_ram(uform_model_t* output, uform_executor_t executor, uform_ram_options_t const& ram,
+                          uform_cpu_class_t const& cpu_class_ceiling, util::expected<util::checkpoint_to_load_t> loaded,
+                          uform_scalar_t quantization, uform_progress_t progress) noexcept {
     cpu_ceiling_t ceiling;
     if (failure_t const refused = host_ceiling(executor, cpu_class_ceiling, ceiling); refused.message) return refused;
     auto [verbs, status] = pick_cpu_variant(cpu_ladder_t {}, quantization, ceiling);
     if (!status) return failure_of(status.status_);
     if (!verbs) return {uform_status_unsupported_k, "No compiled class fits both ceilings"};
+    ue::ram_placement_t placement;
+    if (failure_t const refused = place_in_ram(ram, executor, placement); refused.message) return refused;
+    std::size_t const copies = fu::max_of<std::size_t>(placement.memory_domains.size(), 1);
     util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model;
     if (failure_t const refused = start_model(loaded, quantization, model); refused.message) return refused;
     model->tables = verbs;
-    fu::pool_t caller; // a host tower packs on the calling thread
-    auto [tower, pack_status] = verbs->create(*loaded, model->geometry, caller);
+    auto [tower, pack_status] = verbs->create(*loaded, model->geometry, std::move(placement));
     if (!pack_status) return load_failure(pack_status.status_, load_stage_t::packing_k);
-    model->memory_usage += tower_bytes(model->geometry, quantization);
+    model->memory_usage += tower_bytes(model->geometry, quantization, copies);
     if (model->towers.push_back(vram_replica_t {-1, tower}) != util::status_code_t::success_k)
         return verbs->destroy(tower), failure_t {uform_status_out_of_memory_k, "Failed to list the tower"};
     if (progress_ticks_t {progress, 1}(1) == continuation_t::cancel_k)
@@ -203,18 +208,25 @@ static failure_t load_replicas(uform_model_handle_t& model, util::checkpoint_to_
 }
 
 /** Packs a VRAM model from @p loaded on every device of @p executor that @p options names, all
- *  of them when it names none, under @p gpu_class_ceiling , and publishes it into @p output . */
+ *  of them when it names none, under @p gpu_class_ceiling , and publishes it into @p output .
+ *  Without @p executor it runs on the null stream of each of those devices. */
 static failure_t load_vram(uform_model_t* output, uform_executor_t executor, uform_vram_options_t const& options,
                            uform_gpu_class_t const& gpu_class_ceiling,
                            util::expected<util::checkpoint_to_load_t> loaded, uform_scalar_t quantization,
                            uform_progress_t progress) noexcept {
-    if (!executor || std::holds_alternative<std::monostate>(executor->device))
-        return {uform_status_device_k, "A VRAM load needs a VRAM executor"};
     if (options.devices_count && !options.devices)
         return {uform_status_invalid_argument_k, "The devices must not be null"};
     if (util::stored_enum_value(gpu_class_ceiling) != uform_gpu_class_unknown_k &&
         !listed_in(gpu_classes_k, gpu_class_ceiling))
         return {uform_status_invalid_argument_k, "No GPU class has that value"};
+    uform_executor_handle_t own; // the null streams of a load without an executor
+    if (!executor) {
+        if (failure_t const refused = on_default_streams(options, gpu_class_ceiling, own); refused.message)
+            return refused;
+        executor = &own;
+    }
+    if (std::holds_alternative<std::monostate>(executor->device))
+        return {uform_status_device_k, "A VRAM load needs a VRAM executor or none"};
     std::size_t streams = 0;
     bool const named = std::visit(
         [&]<typename executor_type_>(executor_type_ const& gpus) noexcept {
@@ -288,13 +300,13 @@ static failure_t validate_load(arguments_type_ const& arguments, uform_bytes_vie
 
 static prepared_call_t serve_model_load_ram(uform_model_load_ram_t& arguments) noexcept {
     if (failure_t const refused = validate_load(arguments, arguments.path); refused.message) return {refused};
-    return {load_ram(arguments.model, arguments.executor, arguments.cpu_class_ceiling, map_checkpoint(arguments.path),
-                     arguments.quantization, arguments.progress)};
+    return {load_ram(arguments.model, arguments.executor, arguments.ram, arguments.cpu_class_ceiling,
+                     map_checkpoint(arguments.path), arguments.quantization, arguments.progress)};
 }
 
 static prepared_call_t serve_model_load_ram_buffer(uform_model_load_ram_buffer_t& arguments) noexcept {
     if (failure_t const refused = validate_load(arguments, arguments.buffer); refused.message) return {refused};
-    return {load_ram(arguments.model, arguments.executor, arguments.cpu_class_ceiling,
+    return {load_ram(arguments.model, arguments.executor, arguments.ram, arguments.cpu_class_ceiling,
                      view_checkpoint(arguments.buffer), arguments.quantization, arguments.progress)};
 }
 

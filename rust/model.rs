@@ -155,7 +155,8 @@ pub struct ModelLoadRamConfig<'config> {
     pub path: &'config Path,
     /// The executor the load runs on; `None` loads on the calling thread.
     pub executor: Option<&'config Executor>,
-    /// NUMA node IDs to place the weights in; empty derives every node the process may allocate on.
+    /// NUMA node IDs to place a replica of the block weights on apiece; empty takes the executor's,
+    /// or without one a single replica where the load allocates.
     pub memory_domains: &'config [i32],
     /// The newest class to pack and dispatch as: the load runs the newest compiled class this CPU
     /// runs at or under it, and `None` sets no ceiling.
@@ -190,10 +191,10 @@ pub struct ModelLoadVramConfig<'config> {
     /// A safetensors checkpoint, read in full and closed before the load completes.
     pub path: &'config Path,
     /// The executor the upload runs on, one stream per device; `None` uploads on
-    /// the calling thread.
+    /// each device's null legacy stream.
     pub executor: Option<&'config Executor>,
     /// Positions in what [`gpu_devices`](crate::gpu_devices) lists, each holding a replica; empty
-    /// places one on every device of the executor.
+    /// places one on every device of the executor, or without one on every GPU of the first vendor.
     pub devices: &'config [i32],
     /// The newest class every device dispatches as; `None` sets no ceiling.
     pub gpu_class_ceiling: Option<GPUClass>,
@@ -228,7 +229,8 @@ pub struct ModelLoadRamBufferConfig<'config> {
     pub buffer: &'config [u8],
     /// The executor the load runs on; `None` loads on the calling thread.
     pub executor: Option<&'config Executor>,
-    /// NUMA node IDs to place the weights in; empty derives every node the process may allocate on.
+    /// NUMA node IDs to place a replica of the block weights on apiece; empty takes the executor's,
+    /// or without one a single replica where the load allocates.
     pub memory_domains: &'config [i32],
     /// The newest class to pack and dispatch as, as for [`ModelLoadRamConfig::cpu_class_ceiling`].
     pub cpu_class_ceiling: Option<CPUClass>,
@@ -268,10 +270,10 @@ pub struct ModelLoadVramBufferConfig<'config> {
     /// the load completes.
     pub buffer: &'config [u8],
     /// The executor the upload runs on, one stream per device; `None` uploads on
-    /// the calling thread.
+    /// each device's null legacy stream.
     pub executor: Option<&'config Executor>,
     /// Positions in what [`gpu_devices`](crate::gpu_devices) lists, each holding a replica; empty
-    /// places one on every device of the executor.
+    /// places one on every device of the executor, or without one on every GPU of the first vendor.
     pub devices: &'config [i32],
     /// The newest class every device dispatches as, as for
     /// [`ModelLoadVramConfig::gpu_class_ceiling`].

@@ -12,11 +12,12 @@
  */
 #include <cstring> // `std::memcpy` - a listed device's name
 
-#include <charconv> // `std::from_chars` - the ordinal a device name carries
-#include <concepts> // `std::same_as` - the Metal stream an arming takes
-#include <iterator> // `std::size` - the GPU vendors
-#include <span>     // `std::span` - the devices a VRAM executor names
-#include <utility>  // `std::exchange` - the holds a call's end lets go of
+#include <algorithm> // `std::find` - a memory domain or a device already taken
+#include <charconv>  // `std::from_chars` - the ordinal a device name carries
+#include <concepts>  // `std::same_as` - the Metal stream an arming takes
+#include <iterator>  // `std::size` - the GPU vendors
+#include <span>      // `std::span` - the devices a VRAM executor names
+#include <utility>   // `std::exchange` - the holds a call's end lets go of
 
 #include <stringzilla/compare.hpp> // `sz::starts_with` - the runtime a device name opens with
 
@@ -288,6 +289,33 @@ static bool adopt_memory_domains(st::basic_vector<util::i32_t>& domains, uform_r
     return true;
 }
 
+failure_t uf::place_in_ram(uform_ram_options_t const& ram, uform_executor_t executor,
+                           ue::ram_placement_t& placement) noexcept {
+    if (!ram.memory_domains_count && (!executor || executor->memory_domains.empty())) return {};
+    uform_ram_options_t const named = ram.memory_domains_count ? ram
+                                                               : uform_ram_options_t {executor->memory_domains.data(),
+                                                                                      executor->memory_domains.size()};
+    fu::topology_t topology;
+    if (fu::status_t const harvested = topology.harvest(); fu::failed(harvested))
+        return failure_of(util::status_from_(harvested), "Topology discovery failed");
+    uform_outcome_t refused {};
+    st::basic_vector<util::i32_t> adopted;
+    if (!adopt_memory_domains(adopted, named, topology, &refused)) return {refused.status, refused.message};
+    failure_t const unlisted {uform_status_out_of_memory_k, "Failed to list the memory domains"};
+    st::basic_vector<fu_memory_domain_id_t>& domains = placement.memory_domains;
+    for (util::i32_t const domain : adopted)
+        if (std::find(domains.begin(), domains.end(), domain) == domains.end() &&
+            st::failed(domains.push_back(fu_memory_domain_id_t {domain})))
+            return unlisted;
+    if (st::failed(placement.near_copies.resize(topology.compute_domains_count()))) return unlisted;
+    for (std::size_t compute = 0; compute != placement.near_copies.size(); ++compute) {
+        auto const nearest = std::find(domains.begin(), domains.end(), topology.memory_domain_near(compute));
+        placement.near_copies[compute] = nearest == domains.end() ? 0
+                                                                  : static_cast<util::u32_t>(nearest - domains.begin());
+    }
+    return {};
+}
+
 /** The threads a pool spawned near @p memory_domains takes when its caller names none: seven
  *  eighths of the cores of the compute domains nearest one of them, leaving the rest to the
  *  system, or of the whole machine when none is listed, and one in a build without OS threads. */
@@ -367,6 +395,15 @@ static void every_known_gpu(util::per_gpu_array<util::i32_t>& every, uform_gpu_c
     }
 }
 
+/** The devices @p vram names by position in the listing, or when it names none those
+ *  @ref every_known_gpu puts into @p every . */
+static std::span<util::i32_t const> named_gpus(uform_vram_options_t const& vram, uform_gpu_class_t ceiling,
+                                               util::per_gpu_array<util::i32_t>& every) noexcept {
+    if (vram.devices_count) return {vram.devices, vram.devices_count};
+    every_known_gpu(every, ceiling);
+    return every.view();
+}
+
 /** Whether @p vram names one device twice, which adopted streams refuse, one stream per device. */
 static bool names_a_device_twice(uform_vram_options_t const& vram) noexcept {
     for (std::size_t index = 0; index != vram.devices_count; ++index)
@@ -421,6 +458,38 @@ static bool resolve_placement(std::span<util::i32_t const> listed, std::span<voi
             return propagate_error(uform_status_device_k, outcome, "A named GPU could not be opened");
         shared &= gpu_classes_loaded(static_cast<std::size_t>(listed[index]));
     }
+}
+
+failure_t uf::on_default_streams(uform_vram_options_t const& vram, uform_gpu_class_t const& ceiling,
+                                 uform_executor_handle_t& executor) noexcept {
+    if (!gpu_runtime().devices_count) return {uform_status_device_k, "No GPU this build drives answers"};
+    util::per_gpu_array<util::i32_t> every;
+    std::span<util::i32_t const> const listed = named_gpus(vram, ceiling, every);
+    if (listed.empty()) return {uform_status_unsupported_k, "No GPU runs a class this build compiled"};
+    util::gpu_device_t rows[util::gpu_devices_capacity_k];
+    uform_outcome_t refused {};
+    if (!resolve_placement(listed, {}, ceiling, rows, executor.gpu_class, &refused))
+        return {refused.status, refused.message};
+    int ordinals[util::gpu_devices_capacity_k] = {};
+    std::size_t count = 0;
+    for (std::size_t index = 0; index != listed.size(); ++index) {
+        int const ordinal = static_cast<int>(rows[index].vendor_ordinal);
+        if (std::find(ordinals, ordinals + count, ordinal) == ordinals + count) ordinals[count++] = ordinal;
+    }
+    util::status_t opening {util::status_code_t::device_k, "The build drives no executor of the vendor"};
+    visit_vram_residency(numkong_vendor_of(rows[0].vendor), [&]<vendored_residency_t residency_, typename>() noexcept {
+        if constexpr (gpu_vendor_compiled(vendor_of(residency_))) {
+            using executor_t = executor_of<residency_>;
+            std::size_t no_limit = 0;
+            auto [opened, status] = util::on_default_streams(
+                util::driver_of(gpu_drivers(), std::type_identity<executor_t> {}),
+                std::span<int const> {ordinals, count}, gpu_runtime(), no_limit);
+            if (status.succeeded()) executor.device.template emplace<executor_t>(std::move(opened));
+            opening = status;
+        }
+        return true;
+    });
+    return opening.failed() ? failure_of(opening, "The devices refused their null streams") : failure_t {};
 }
 
 #pragma endregion Executors
@@ -529,7 +598,7 @@ UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
     if (!executor)
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the executor"), void();
     executor->cpu_ceiling = ceiling;
-    st::basic_vector<util::i32_t> memory_domains;
+    st::basic_vector<util::i32_t>& memory_domains = executor->memory_domains;
     if (!adopt_memory_domains(memory_domains, arguments->ram, topology, outcome)) return;
     // Deferred calls are handed to the pool's own threads, the submitting thread only coordinating
     fu_memory_domain_id_t const near_domain = memory_domains.size() == 1 ? memory_domains[0] : util::no_memory_domain_k;
@@ -574,11 +643,7 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
     st::basic_vector<util::i32_t> memory_domains;
     if (!adopt_memory_domains(memory_domains, arguments->ram, topology, outcome)) return;
     util::per_gpu_array<util::i32_t> every;
-    if (!requested.devices_count) every_known_gpu(every, gpu_class_ceiling);
-    std::span<util::i32_t const> const listed = requested.devices_count
-                                                    ? std::span<util::i32_t const> {requested.devices,
-                                                                                    requested.devices_count}
-                                                    : every.view();
+    std::span<util::i32_t const> const listed = named_gpus(requested, gpu_class_ceiling, every);
     if (listed.empty())
         return propagate_error(uform_status_unsupported_k, outcome, "No GPU runs a class this build compiled"), void();
     util::gpu_device_t rows[util::gpu_devices_capacity_k];

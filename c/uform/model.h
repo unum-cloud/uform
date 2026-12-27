@@ -63,7 +63,7 @@ typedef struct uform_model_load_ram_t {
     /** Output for the new model, written once the call completes. */
     uform_model_t* model;
 
-    /** The executor the load runs on. */
+    /** The @b optional executor the load runs on; @c NULL loads on the calling thread. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -75,7 +75,10 @@ typedef struct uform_model_load_ram_t {
     /** Path to a safetensors checkpoint, read in full and closed before the load completes. */
     uform_bytes_view_t path;
 
-    /** The memory domains to place the weights in. */
+    /** The memory domains to place one replica on apiece. A replica holds the block weights,
+     *  while the norms, entries and heads beside them stay on the first domain. Naming none takes
+     *  the domains of @c executor, or without one places a single replica wherever the calling
+     *  thread would allocate. */
     uform_ram_options_t ram;
 
     /** The newest class to pack and dispatch as, as @c uform_executor_for_ram_t reads it, and
@@ -101,7 +104,7 @@ typedef struct uform_model_load_ram_buffer_t {
     /** Output for the new model, written once the call completes. */
     uform_model_t* model;
 
-    /** The executor the load runs on. */
+    /** The @b optional executor the load runs on; @c NULL loads on the calling thread. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -114,7 +117,10 @@ typedef struct uform_model_load_ram_buffer_t {
      *  it is kept. */
     uform_bytes_view_t buffer;
 
-    /** The memory domains to place the weights in. */
+    /** The memory domains to place one replica on apiece. A replica holds the block weights,
+     *  while the norms, entries and heads beside them stay on the first domain. Naming none takes
+     *  the domains of @c executor, or without one places a single replica wherever the calling
+     *  thread would allocate. */
     uform_ram_options_t ram;
 
     /** The newest class to pack and dispatch as, as for @c uform_model_load_ram. */
@@ -136,7 +142,9 @@ typedef struct uform_model_load_vram_t {
     /** Output for the new model, written once the call completes. */
     uform_model_t* model;
 
-    /** The executor the upload runs on, one stream per device. */
+    /** The @b optional executor the upload runs on, one stream per device; @c NULL runs it on
+     *  each named device's null legacy stream, or on those of every GPU of the first vendor when
+     *  none is named, and synchronizes before returning. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -172,7 +180,9 @@ typedef struct uform_model_load_vram_buffer_t {
     /** Output for the new model, written once the call completes. */
     uform_model_t* model;
 
-    /** The executor the upload runs on, one stream per device. */
+    /** The @b optional executor the upload runs on, one stream per device; @c NULL runs it on
+     *  each named device's null legacy stream, or on those of every GPU of the first vendor when
+     *  none is named, and synchronizes before returning. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */

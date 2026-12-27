@@ -129,8 +129,10 @@ A checkpoint stores one inverse temperature per question type as `choices.invers
 
 Residency is in the verb name, as in USearch and UStore, so a residency a build lacks has no verb to call:
 
-- __RAM__: `uform_model_load_ram` and `uform_model_load_ram_buffer` place the weights in host memory, on the NUMA nodes `uform_ram_options_t` names, and every build includes them.
+- __RAM__: `uform_model_load_ram` and `uform_model_load_ram_buffer` place the weights in host memory, and every build includes them.
+  Each NUMA node `uform_ram_options_t` names holds a replica of the block weights, which the threads near it read; naming none takes the executor's nodes.
 - __NVIDIA__: `uform_model_load_vram` and `uform_model_load_vram_buffer` place them on the CUDA devices `uform_vram_options_t` names, in builds with `UFORM_CUDA_ARCH`.
+  Without an executor, the load runs on each device's null legacy stream and synchronizes before returning.
 - __AMD__: the same VRAM verbs place them on ROCm devices, in builds with `UFORM_ROCM_ARCH`.
 
 On NVIDIA, text and JPEG images never leave the device; container demux, PNG and WebP, audio, and every modality on AMD decode on host threads the executor spawns beside its streams.

@@ -60,11 +60,12 @@ public final class Model: @unchecked Sendable {
     /// frees what remains. Calls `uform_model_close`.
     public func close() { uform_model_close(raw) }
 
-    /// Copies a safetensors checkpoint file into host memory on `memoryDomains`, an empty list
-    /// deriving every node the process may allocate on, and packs it for the CPU. `quantization` is
-    /// the scalar the blocks run in: `bf16` as stored, or `e4m3` quantized at load. A
-    /// `cpuClassCeiling` packs for the newest compiled class the CPU runs at or under it; nil sets
-    /// no ceiling. `progress` hears tensors placed. Calls `uform_model_load_ram`.
+    /// Copies a safetensors checkpoint file into host memory, a replica of its block weights on
+    /// each of `memoryDomains`, and packs it for the CPU. An empty list takes the executor's
+    /// domains, or without one a single replica where the load allocates. `quantization` is the
+    /// scalar the blocks run in: `bf16` as stored, or `e4m3` quantized at load. A `cpuClassCeiling`
+    /// packs for the newest compiled class the CPU runs at or under it; nil sets no ceiling.
+    /// `progress` hears tensors placed. Calls `uform_model_load_ram`.
     public static func loadRam(
         path: String,
         executor: Executor? = nil,
@@ -121,10 +122,11 @@ public final class Model: @unchecked Sendable {
         return try adopted(model, landing)
     }
 
-    /// Copies a checkpoint file onto the named GPUs, replicated on each, an empty list taking
-    /// every device of the executor, and packs it there. A `gpuClassCeiling` dispatches every
-    /// device as the best class all of them load at or under it; nil sets no ceiling. Calls
-    /// `uform_model_load_vram`.
+    /// Copies a checkpoint file onto the named GPUs, replicated on each, an empty list taking every
+    /// device of the executor, and packs it there. Without an executor the load runs on the null
+    /// legacy stream of each named device, or of every GPU of the first vendor. A `gpuClassCeiling`
+    /// dispatches every device as the best class all of them load at or under it; nil sets no
+    /// ceiling. Calls `uform_model_load_vram`.
     public static func loadVram(
         path: String,
         executor: Executor? = nil,

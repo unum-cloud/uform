@@ -1412,6 +1412,16 @@ class lifetime_call_t {
     bool entered() const noexcept { return lifetime_ != nullptr; }
 };
 
+/** Answers into @p placement where a RAM load places its weights: on the NUMA nodes @p ram names, a
+ *  repeated one once, else on those of @p executor , else wherever the calling thread allocates. */
+failure_t place_in_ram(uform_ram_options_t const& ram, uform_executor_t executor,
+                       encoder::ram_placement_t& placement) noexcept;
+
+/** Opens @p executor , a load's own, over the null stream of every device @p vram names, or of
+ *  every GPU of the first vendor when it names none, for the best class under @p ceiling. */
+failure_t on_default_streams(uform_vram_options_t const& vram, uform_gpu_class_t const& ceiling,
+                             uform_executor_handle_t& executor) noexcept;
+
 /** Takes @p executor for one call; false while another call holds it. */
 bool take_call_claim(uform_executor_handle_t& executor) noexcept;
 
@@ -1680,6 +1690,10 @@ struct uform_executor_handle_t {
      *  under the executor's ceiling, whose capabilities name the vendor every NumKong call
      *  dispatches on; unknown on a RAM executor. */
     uf::gpu_class_t gpu_class = uf::gpu_class_t::unknown_k;
+
+    /** The NUMA nodes a RAM executor was made for, where a load naming none places its weights;
+     *  empty on a VRAM executor. */
+    uf::st::basic_vector<util::i32_t> memory_domains;
 
     /** A RAM executor's ceiling on each thread's scratch, zero for none. */
     std::size_t scratch_limit = 0;

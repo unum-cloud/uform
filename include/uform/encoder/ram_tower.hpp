@@ -14,7 +14,8 @@
 
 #include <cstring> // `std::memcpy`, `std::memset`
 
-#include <span> // `std::span` — the scratch a call writes, owned by its caller
+#include <concepts> // `std::convertible_to`
+#include <span>     // `std::span` — the scratch a call writes, owned by its caller
 
 #include "uform/encoder/ram_kits.hpp"     // the host entries
 #include "uform/encoder/tower.hpp"        // `tower_weights_t`, `pack_weights`, `encode_steps`
@@ -73,6 +74,13 @@ struct ram_placer_t {
     }
 };
 
+/** The thread a pool runs a task on, by its index in the pool and that of its compute domain. */
+template <typename thread_type_>
+concept a_placed_thread = requires(thread_type_ const& at) {
+    { at.thread } -> std::convertible_to<std::size_t>;
+    { at.compute_domain } -> std::convertible_to<std::size_t>;
+};
+
 /** The steps of @c encode_steps over host memory, split across the threads of a @p pool_type_ ,
  *  through the kits a CPU class picked; a step's first failure latches through
  *  @p atomic_ref_template_ . The host entries are @c inline @c static templates over the
@@ -93,6 +101,9 @@ struct ram_steps {
 
     pool_type_& pool;
     entries_rows_t rows;
+
+    /** @ref ram_placement_t::near_copies of the tower. */
+    std::span<u32_t const> near_copies {};
 
     [[nodiscard]] nk_stream_t stream() const noexcept { return nullptr; }
 
@@ -130,20 +141,22 @@ struct ram_steps {
     }
 
     /** Run @p body over @p tasks rows in strips of up to @ref product_tile_rows_k , each with its
-     *  first row, its rows, its thread's strip of @ref entries_rows_t::tiles and its thread's row
-     *  of @ref entries_rows_t::workers , reporting the first NumKong failure. */
+     *  first row, its rows, its thread's strip of @ref entries_rows_t::tiles , its thread's row of
+     *  @ref entries_rows_t::workers and the copy of the block products nearest its thread,
+     *  reporting the first NumKong failure. */
     template <typename body_type_>
     [[nodiscard]] expected_t tiles(std::size_t tasks, sz::string_view_t what, body_type_ const& body) noexcept {
         std::size_t const tile = fu::min_of<std::size_t>(product_tile_rows_k, share(tasks));
         std::size_t const width = rows.tiles.extent(1), workers_width = rows.workers.extent(1);
         nk_status_t failure = nk_success_k;
         fu::status_t const status = fu::dispatched_status(
-            pool.for_n(util::divide_round_up(tasks, tile), [&](std::size_t index, std::size_t thread) noexcept {
+            pool.for_n(util::divide_round_up(tasks, tile), [&](std::size_t index, a_placed_thread auto at) noexcept {
                 std::size_t const first = index * tile;
-                f32r2_span_t const strip {rows.tiles.row(thread * product_tile_rows_k).data(), product_tile_rows_k,
+                f32r2_span_t const strip {rows.tiles.row(at.thread * product_tile_rows_k).data(), product_tile_rows_k,
                                           width};
-                f32r1_span_t const wide {rows.workers.row(thread).data(), workers_width};
-                nk_status_t const step = body(first, fu::min_of(tile, tasks - first), strip, wide);
+                f32r1_span_t const wide {rows.workers.row(at.thread).data(), workers_width};
+                std::size_t const copy = at.compute_domain < near_copies.size() ? near_copies[at.compute_domain] : 0;
+                nk_status_t const step = body(first, fu::min_of(tile, tasks - first), strip, wide, copy);
                 if (step != nk_success_k)
                     atomic_ref_template_<nk_status_t> {failure}.store(step, std::memory_order_relaxed);
             }));
@@ -153,38 +166,42 @@ struct ram_steps {
 
     /** @c silu(gate) · up of @p a against the @c [gate|up] pack @p packed into @p silu_up . */
     [[nodiscard]] expected_t swiglu_product(scaled_rows_view<typename block_products_kit_type_::scalar_t> a,
-                                            scaled_pack_view_t packed, bf16r2_span_t silu_up) noexcept {
-        return tiles(a.values.extent(0), "SwiGLU product",
-                     [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t) noexcept {
-                         return swiglu_product_tile<block_products_kit_type_, elementwise_kit_type_>(
-                             a, packed, first, count, tile, silu_up);
-                     });
+                                            packed_weight_t const& packed, bf16r2_span_t silu_up) noexcept {
+        return tiles(
+            a.values.extent(0), "SwiGLU product",
+            [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t, std::size_t copy) noexcept {
+                return swiglu_product_tile<block_products_kit_type_, elementwise_kit_type_>(a, packed.view(copy), first,
+                                                                                            count, tile, silu_up);
+            });
     }
 
     /** @c a · Bᵀ plus @p residual into @p output , Float32 for BFloat16 blocks and BFloat16 for
      *  E4M3 ones. */
     template <typename residual_type_>
     [[nodiscard]] expected_t residual_product(scaled_rows_view<typename block_products_kit_type_::scalar_t> a,
-                                              scaled_pack_view_t packed, nk::tensor_view<residual_type_, 2> residual,
+                                              packed_weight_t const& packed,
+                                              nk::tensor_view<residual_type_, 2> residual,
                                               nk::tensor_span<residual_type_, 2> output) noexcept {
-        return tiles(a.values.extent(0), "residual product",
-                     [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t wide) noexcept {
-                         return residual_product_tile<block_products_kit_type_, elementwise_kit_type_>(
-                             a, packed, first, count, tile, residual, output, wide);
-                     });
+        return tiles(
+            a.values.extent(0), "residual product",
+            [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t wide, std::size_t copy) noexcept {
+                return residual_product_tile<block_products_kit_type_, elementwise_kit_type_>(
+                    a, packed.view(copy), first, count, tile, residual, output, wide);
+            });
     }
 
     /** The Q|K|V product into @p qkv , every Q and K head RMS-normalized and turned by M-RoPE, in
      *  BFloat16 for BFloat16 blocks and E4M3 for E4M3 ones. */
     [[nodiscard]] expected_t qk_norm_rope_product(
-        scaled_rows_view<typename block_products_kit_type_::scalar_t> a, scaled_pack_view_t packed, rope_grids_t angles,
-        i16r2_view_t coords, std::size_t head_width, f32_t epsilon,
+        scaled_rows_view<typename block_products_kit_type_::scalar_t> a, packed_weight_t const& packed,
+        rope_grids_t angles, i16r2_view_t coords, std::size_t head_width, f32_t epsilon,
         nk::tensor_span<typename block_products_kit_type_::scalar_t, 2> qkv) noexcept {
-        return tiles(a.values.extent(0), "QK-norm product",
-                     [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t wide) noexcept {
-                         return qk_norm_rope_product_tile<block_products_kit_type_, elementwise_kit_type_>(
-                             a, packed, first, count, tile, angles, coords, head_width, epsilon, qkv, wide);
-                     });
+        return tiles(
+            a.values.extent(0), "QK-norm product",
+            [&](std::size_t first, std::size_t count, f32r2_span_t tile, f32r1_span_t wide, std::size_t copy) noexcept {
+                return qk_norm_rope_product_tile<block_products_kit_type_, elementwise_kit_type_>(
+                    a, packed.view(copy), first, count, tile, angles, coords, head_width, epsilon, qkv, wide);
+            });
     }
 
     [[nodiscard]] expected_t zero(util::bytes_span_t target) noexcept {
@@ -285,24 +302,30 @@ struct ram_tower {
                             block_attention_kit_type_, elementwise_kit_type_, atomic_ref_template_, pool_type_>;
 
     /**
-     *  @brief Pack every weight of @p checkpoint into NumKong's aligned heap, the block products in
-     *      the scalar of @p block_products_kit_type_ .
+     *  @brief Pack every weight of @p checkpoint where @p placement names, the block products in
+     *      the scalar of @p block_products_kit_type_ and copied onto each domain past the first.
      *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k A tensor is missing or misshapen.
      */
     [[nodiscard]] static expected<ram_tower> make(util::checkpoint_to_load_t const& checkpoint,
-                                                  geometry_t const& geometry) noexcept {
+                                                  geometry_t const& geometry, ram_placement_t placement) noexcept {
+        std::span<fu_memory_domain_id_t const> const domains {placement.memory_domains};
         nk_allocator_t policy {};
         if (nk_status_t const status = nk_allocator_init_heap(&policy, nk_default_alignment_k); status != nk_success_k)
             return expected<ram_tower>::fail(tower_status_of(status), "tower memory setup failed: {}",
                                              nk_status_name(status));
+        if (!domains.empty()) policy = util::memory_domain_policy(domains.front());
         ram_placer_t const placer {nk::allocator<b8_t> {policy, nullptr}, nullptr};
         auto [weights, pack_status] = pack_weights<products_kit_type_, block_products_kit_type_, elementwise_kit_type_>(
             checkpoint, geometry, placer);
         if (!pack_status) return expected<ram_tower>::fail(std::move(pack_status));
+        for (std::size_t index = 1; index < domains.size(); ++index)
+            if (expected_t copied = copy_products(weights, util::memory_domain_policy(domains[index])); !copied)
+                return expected<ram_tower>::fail(std::move(copied));
         ram_tower tower;
         tower.weights_ = std::move(weights);
+        tower.near_copies_ = std::move(placement.near_copies);
         return expected<ram_tower> {std::move(tower)};
     }
 
@@ -323,7 +346,8 @@ struct ram_tower {
     [[nodiscard]] expected_t encode(multimodal_batch_view_t batch, outputs_t outputs, bytes_span_t scratch,
                                     pool_type_& pool) const noexcept {
         scratch_cursor_t cursor {scratch};
-        steps<pool_type_> pooled {pool, reserve_entries(cursor, weights_.geometry, pool.threads_count())};
+        steps<pool_type_> pooled {pool, reserve_entries(cursor, weights_.geometry, pool.threads_count()),
+                                  std::span<u32_t const> {near_copies_}};
         if (scratch.size() < cursor.used)
             return expected_t::fail(util::status_code_t::out_of_memory_k,
                                     "the scratch holds {} bytes, the entries need {}", scratch.size(), cursor.used);
@@ -333,7 +357,24 @@ struct ram_tower {
     [[nodiscard]] tower_weights_t const& weights() const noexcept { return weights_; }
 
   private:
+    /** Appends a copy of every block product of @p weights in memory @p policy allocates. */
+    [[nodiscard]] static expected_t copy_products(tower_weights_t& weights, nk_allocator_t policy) noexcept {
+        for (block_weights_t& block : weights.blocks)
+            for (packed_weight_t& product : block.products) {
+                packed_bytes_t copy {nk::allocator<b8_t> {policy, nullptr}};
+                if (st::failed(copy.resize(st::assume_uninitialized, product.bytes.size())))
+                    return expected_t::fail(util::status_code_t::out_of_memory_k,
+                                            "pack copy allocation failed ({} bytes)", product.bytes.size());
+                std::memcpy(copy.data(), product.bytes.data(), copy.size());
+                if (st::failed(product.copies.push_back(std::move(copy))))
+                    return expected_t::fail(util::status_code_t::out_of_memory_k,
+                                            "The pack copies could not be listed");
+            }
+        return {};
+    }
+
     tower_weights_t weights_ {};
+    st::basic_vector<u32_t> near_copies_ {};
 };
 
 } // namespace unum::uform::encoder

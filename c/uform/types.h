@@ -777,7 +777,8 @@ typedef struct uform_vram_options_t {
  *  An executor runs one call at a time, holding nothing for later, so submitting never allocates.
  *
  *  Every verb accepts a @c NULL executor and then runs on the calling thread, blocking whatever its
- *  @c completion says: RAM work runs single-threaded, and VRAM verbs answer
+ *  @c completion says: RAM work runs single-threaded, a VRAM load runs on each device's null legacy
+ *  stream and synchronizes before returning, and every other VRAM verb answers
  *  @c uform_status_device_k. Its outputs land in an arena made without an executor.
  *
  *  The library stages only to change layout on the side that computes, or to make pageable memory DMA-able:

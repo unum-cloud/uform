@@ -12,6 +12,7 @@
 #pragma once
 
 #include <span>        // `std::span` — the scratch a call writes, owned by its caller
+#include <type_traits> // `std::conditional_t`
 #include <utility>     // `std::move`
 
 #include "uform/encoder/vram_kits.hpp" // `vram_nvidia_entries_kit_t`, `vram_amd_entries_kit_t`, `vram_apple_entries_kit_t`
@@ -24,12 +25,16 @@ namespace unum::uform {
  *  @brief The verbs one encoder variant compiles in its class unit, over its tower passed as
  *      @c void* , which only these entries cast back to its type.
  *
- *  A host tower ignores the pool its @c create is handed; a device tower queues its packs on the
- *  stream and returns once they landed, whether it succeeded or failed.
+ *  A host tower's @c create packs on the calling thread where its placement names; a device tower's
+ *  queues its packs on the stream and returns once they landed, whether it succeeded or failed.
  */
 template <vendored_residency_t residency_>
 struct encoder_verbs {
     using executor_t = typename vendored_residency_executor<residency_>::type;
+
+    /** What a tower packs into: a host one's placement, or the stream of a device. */
+    using placement_t =
+        std::conditional_t<residency_ == vendored_residency_t::ram_k, encoder::ram_placement_t, executor_t>;
 
     /** The CPU class a host variant's kits compile for; @c unknown_k on a device. */
     cpu_class_t cpu_class;
@@ -38,7 +43,7 @@ struct encoder_verbs {
     gpu_class_t gpu_class;
 
     util::expected<void*> (*create)(util::checkpoint_to_load_t const& checkpoint, encoder::geometry_t const& geometry,
-                                    executor_t executor) noexcept;
+                                    placement_t placement) noexcept;
     void (*destroy)(void* tower) noexcept;
     util::expected<std::size_t> (*scratch_bytes)(void const* tower, std::size_t tokens, std::size_t segments,
                                                  executor_t executor) noexcept;

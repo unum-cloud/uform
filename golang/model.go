@@ -59,7 +59,8 @@ type ModelDescription struct {
 type ModelLoadRamConfig struct {
 	// Executor is the one the load runs on; nil loads on the calling goroutine.
 	Executor *Executor
-	// MemoryDomains are the NUMA nodes to place the weights in; empty derives every node.
+	// MemoryDomains are the NUMA nodes to place a replica of the block weights on apiece; empty
+	// takes the executor's, or without one a single replica where the load allocates.
 	MemoryDomains []int32
 	// CPUClassCeiling is the newest class to pack and dispatch as; zero sets no ceiling.
 	CPUClassCeiling CPUClass
@@ -77,11 +78,11 @@ type ModelLoadRamConfig struct {
 //
 // Mirrors uform_model_load_vram_t and uform_model_load_vram_buffer_t beside their path or buffer.
 type ModelLoadVramConfig struct {
-	// Executor is the one the upload runs on, one stream per device; nil uploads on the calling
-	// goroutine.
+	// Executor is the one the upload runs on, one stream per device; nil uploads on
+	// each device's null legacy stream.
 	Executor *Executor
 	// Devices are positions in what GPUDevices lists, each holding a replica; empty places one on
-	// every device of the executor.
+	// every device of the executor, or without one on every GPU of the first vendor.
 	Devices []int32
 	// GPUClassCeiling is the newest class every device dispatches as; zero sets no ceiling.
 	GPUClassCeiling GPUClass

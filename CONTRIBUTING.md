@@ -194,12 +194,13 @@ The hook refuses a ForkUnion pool or topology class under `include/uform/`, a `f
 The binary's root spawns one pool and passes it to every loader and data source, which never spawn one.
 KvikIO is set up at one site, sized from the cores the root's pools left idle.
 An executor spawns its threads near the memory domain the caller names, and the library never names cores of its own.
+A RAM tower holds a copy of its block products on every memory domain its load names, and `ram_steps::tiles` alone picks the copy on the domain of the thread running it.
 A VRAM executor owns one stream per device, opened with it or adopted from the caller's `streams` as its last step, so a refused creation leaves them the caller's, and destroyed by it; every per-device step makes its device current first.
 A C verb holds its executor through `take_call_claim` alone; code in `include/` driving an executor of its own takes `claim()` once, at its top, and answers `contended_k` while another call holds it; code handed only a stream takes none.
 Freeing an arena is the one exception: it takes no claim, since it first waits out every call naming the arena, so its chunks belong to no running call, and a stream accepts their frees from any thread.
 Those streams are the shared `cuda_stream_t`, `hip_stream_t` and `metal_stream_t` inside the vendor executors, which wait on their events; `gpu_runtime_t` lists the devices once, and the entries kits launch and copy through UForm's own driver tables, never through NumKong.
 Naming no devices drives every listed device of the first vendor with a known class.
-A GPU verb without an executor answers `uform_status_device_k`, since such a call has no device memory for its scratch.
+A GPU verb without an executor answers `uform_status_device_k`, since such a call has no device memory for its scratch; a VRAM load needs none, so it runs on each device's null legacy stream and synchronizes before returning.
 GPU-scheduling types, the runtime, the vendor stream and event owners, `stream_t`, the vendor executors and their concepts, live in the `Shared VRAM` regions of `include/uform/utilities/vram_device.hpp`, its vendor headers and `src/lib.hpp`, the same text in USearch, UForm and UStore apart from the project prefix, which `.githooks/selftest --siblings` compares.
 A stream queues and a device describes: a `stream_t` holds one listed GPU's queuing state, and every device fact lives once in `gpu_runtime_t`, never copied into an executor.
 

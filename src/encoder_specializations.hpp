@@ -189,8 +189,9 @@ template <typename tower_type_>
     requires encoder::a_tower_steps<typename tower_type_::template steps<fu::pool_t>>
 struct ram_bodies {
     static util::expected<void*> create(util::checkpoint_to_load_t const& checkpoint,
-                                        encoder::geometry_t const& geometry, fu::pool_t&) noexcept {
-        auto [tower, status] = tower_type_::make(checkpoint, geometry);
+                                        encoder::geometry_t const& geometry,
+                                        encoder::ram_placement_t placement) noexcept {
+        auto [tower, status] = tower_type_::make(checkpoint, geometry, std::move(placement));
         if (!status) return util::expected<void*>::fail(std::move(status));
         util::allocated_pointer<tower_type_, st::default_allocator_t> handle = util::allocate_unique<tower_type_>(
             st::default_allocator_t {}, std::move(tower));

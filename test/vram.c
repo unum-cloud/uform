@@ -908,6 +908,45 @@ static void test_page_locked_arena_appends_when_outgrown(loaded_model_t gpu) {
     uform_arena_free(arena);
 }
 
+/** A load without an executor returns final, even deferred, and its model encodes on @p gpu 's
+ *  executor what @p gpu 's model does. */
+static void test_model_loads_without_an_executor(loaded_model_t gpu, uform_bytes_view_t path, int32_t device) {
+    static inputs_t inputs;
+    fill_inputs(&inputs);
+    uform_outcome_t outcome = {0};
+    uform_model_t alone = NULL;
+    uform_model_load_vram(&(uform_model_load_vram_t) {.model = &alone,
+                                                      .outcome = &outcome,
+                                                      .completion = uform_completion_deferred_k,
+                                                      .path = path,
+                                                      .vram = {&device, 1},
+                                                      .quantization = uform_scalar_bf16_k});
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return;
+    uform_model_t const models[2] = {gpu.model, alone};
+    uform_arena_t arenas[2] = {NULL, NULL};
+    uform_rows_view_t rows[2] = {{0}, {0}};
+    for (size_t side = 0; side != 2; ++side) {
+        uform_arena_init(&(uform_arena_init_t) {.arena = &arenas[side],
+                                                .executor = gpu.executor,
+                                                .residency = uform_residency_ram_k,
+                                                .outcome = &outcome});
+        expect_success_at(&outcome, __FILE__, __LINE__);
+        uform_text_encode(&(uform_text_encode_t) {.model = models[side],
+                                                  .executor = gpu.executor,
+                                                  .outcome = &outcome,
+                                                  .count = items_count,
+                                                  .texts = {inputs.texts, inputs.text_offsets, uform_scalar_u8_k},
+                                                  .embeddings = &rows[side],
+                                                  .arena = arenas[side],
+                                                  .outputs_scalar = uform_scalar_f32_k});
+        expect_success_at(&outcome, __FILE__, __LINE__);
+    }
+    if (expect_(rows[0].data && rows[1].data))
+        expect_(memcmp(rows[0].data, rows[1].data, rows[0].columns * sizeof(float)) == 0);
+    uform_arena_free(arenas[0]), uform_arena_free(arenas[1]);
+    uform_model_free(alone);
+}
+
 /** Holds a stream for @p milliseconds , a @c long , so work queued behind it runs late. */
 static void CUDA_CB hold_stream(void* milliseconds) {
     long const* const limit = milliseconds;
@@ -1163,6 +1202,9 @@ int main(int argc, char* argv[]) {
     char const* const model_skip = is_bf16_compiled ? NULL : "needs bf16 in UFORM_ENCODER_DTYPES";
     start_test_case("test_model_loads_on_every_listed_position");
     if (!model_skip) test_model_loads_on_every_listed_position(path);
+    finish_test_case(model_skip);
+    start_test_case("test_model_loads_without_an_executor");
+    if (!model_skip) test_model_loads_without_an_executor(gpu, path, device);
     finish_test_case(model_skip);
     start_test_case("test_calls_leave_the_callers_context");
     if (!model_skip) test_calls_leave_the_callers_context(path);

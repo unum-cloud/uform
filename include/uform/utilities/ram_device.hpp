@@ -11,6 +11,7 @@
 
 #include <cassert> // `assert` - an arena dies with no chunk left
 #include <cstddef> // `std::size_t`
+#include <cstdint> // `std::intptr_t` - a memory domain as an allocator's handle
 
 #include <limits>      // `std::numeric_limits` - an allocation's count overflowing
 #include <new>         // `std::align_val_t`, `std::nothrow` - host chunks
@@ -105,6 +106,21 @@ inline fu_memory_domain_id_t memory_domain_of_pci(char const* bus_id) noexcept {
 /** Frees @p memory , which @ref allocate_on_memory_domain placed on @p domain . */
 inline void free_on_memory_domain(fu_memory_domain_id_t domain, bytes_span_t memory) noexcept {
     fu_free_on_domain_id(domain, memory.data(), memory.size());
+}
+
+/** NumKong's allocation policy for pages of the memory domain @p domain . */
+[[nodiscard]] inline nk_allocator_t memory_domain_policy(fu_memory_domain_id_t domain) noexcept {
+    nk_allocator_t policy {};
+    policy.handle = reinterpret_cast<void*>(static_cast<std::intptr_t>(domain)); // the ID itself, owning nothing
+    policy.allocate = [](nk_size_t bytes, void* handle, nk_stream_t) noexcept -> void* {
+        auto const named = static_cast<fu_memory_domain_id_t>(reinterpret_cast<std::intptr_t>(handle));
+        return allocate_on_memory_domain(named, bytes).data();
+    };
+    policy.free = [](void* memory, nk_size_t bytes, void* handle, nk_stream_t) noexcept {
+        auto const named = static_cast<fu_memory_domain_id_t>(reinterpret_cast<std::intptr_t>(handle));
+        free_on_memory_domain(named, {static_cast<b8_t*>(memory), bytes});
+    };
+    return policy;
 }
 
 /** How page-locked host pages were made, which names the verb that frees them. */

@@ -54,7 +54,8 @@
 #include "uform/utilities/safetensors_format.hpp"
 #include "uform/encoder/multimodal_batch.hpp"
 #include "uform/encoder/geometry.hpp"
-#include "uform/encoder/tower.hpp" // `tower_status_of`
+#include "uform/encoder/ram_tower.hpp" // `ram_steps`
+#include "uform/encoder/tower.hpp"     // `tower_status_of`
 
 #include "uform/uform.h" // `uform_model_load_ram`, `uform_text_encode` - the class cells' path
 
@@ -147,7 +148,10 @@ template <vendored_residency_t residency_, typename wait_type_>
 static case_result_t encode(encoder_verbs<residency_> const& verbs, checkpoint_to_load_t const& checkpoint,
                             geometry_t const& geometry, typename vendored_residency_executor<residency_>::type executor,
                             nk_stream_t stream, nk_allocator_t shared, wait_type_ const& wait, encoded_t& encoded) {
-    auto [tower, create_status] = verbs.create(checkpoint, geometry, executor);
+    auto [tower, create_status] = [&]() noexcept {
+        if constexpr (residency_ == vendored_residency_t::ram_k) return verbs.create(checkpoint, geometry, {});
+        else return verbs.create(checkpoint, geometry, executor);
+    }();
     if (!expect_true(create_status, "tower: {}", create_status.description_)) return {};
     if (!expect_true(wait(), "tower: the packs failed to land")) return verbs.destroy(tower), case_result_t {};
 
@@ -1104,6 +1108,63 @@ static case_result_t test_rescale_edges() {
     return {};
 }
 
+/** A pool of four threads, two in each of two compute domains, run in turn on the caller. */
+struct two_domain_pool_t {
+    std::size_t threads_count() const noexcept { return 4; }
+
+    template <typename task_type_>
+    fu::status_t for_n(std::size_t tasks, task_type_&& task) noexcept {
+        for (std::size_t index = 0; index != tasks; ++index)
+            task(index, fu::thread_in_domain_t {index % 4, index % 4 / 2});
+        return fu::status_t::success_k;
+    }
+};
+
+/** A block product whose second copy packs doubled weights: each compute domain's threads multiply
+ *  by the copy the table names, and one past the table by the first. */
+static case_result_t test_threads_read_their_near_copy() {
+    using products_t = bf16_serial_products_kit_t;
+    using steps_t = ram_steps<products_t, bf16_serial_attention_kit_t, products_t, bf16_serial_attention_kit_t,
+                              serial_elementwise_kit_t, fu::standard_atomic_ref, two_domain_pool_t>;
+    constexpr std::size_t rows = 4 * product_tile_rows_k, width = 64;
+    std::vector<nk_bf16_t> ones(rows * width, nk_bf16_t {0x3F80}), twos(width * width, nk_bf16_t {0x4000});
+    auto const pack = [&](std::vector<nk_bf16_t> const& weights, packed_bytes_t& bytes) {
+        nk_size_t size = 0;
+        return products_t::pack_size(width, width, &size) == nk_success_k &&
+               !st::failed(bytes.resize(st::assume_uninitialized, size)) &&
+               products_t::pack(weights.data(), width, width, width * sizeof(nk_bf16_t), bytes.data(), 0, width,
+                                nullptr) == nk_success_k;
+    };
+    nk_allocator_t heap {};
+    packed_weight_t weight;
+    if (!expect_true(nk_allocator_init_heap(&heap, nk_default_alignment_k) == nk_success_k, "no heap policy"))
+        return {};
+    weight.bytes = packed_bytes_t {nk::allocator<b8_t> {heap, nullptr}};
+    packed_bytes_t doubled {nk::allocator<b8_t> {heap, nullptr}};
+    if (!expect_true(
+            pack(ones, weight.bytes) && pack(twos, doubled) && !st::failed(weight.copies.push_back(std::move(doubled))),
+            "the copies failed to pack"))
+        return {};
+
+    std::vector<f32_t> workers(4 * width), tiles(rows * width), residual(rows * width), sums(rows * width);
+    two_domain_pool_t pool;
+    std::vector<u32_t> const tables[] = {{0, 1}, {1, 0}, {1}, {}};
+    for (std::vector<u32_t> const& near_copies : tables) {
+        steps_t steps {pool, {{workers.data(), 4, width}, {tiles.data(), rows, width}, {}}, near_copies};
+        expected_t const ran = steps.residual_product(scaled_rows_view<nk_bf16_t> {{ones.data(), rows, width}, {}},
+                                                      weight, f32r2_view_t {residual.data(), rows, width},
+                                                      f32r2_span_t {sums.data(), rows, width});
+        expect_true(ran, "residual product: {}", ran.description_);
+        for (std::size_t row = 0; row != rows; ++row) {
+            std::size_t const domain = row / product_tile_rows_k / 2;
+            f32_t const wanted = domain < near_copies.size() && near_copies[domain] ? 2.0f * width : 1.0f * width;
+            expect_true(sums[row * width] == wanted, "row {} of domain {} summed {} for {}", row, domain,
+                        sums[row * width], wanted);
+        }
+    }
+    return {};
+}
+
 /** Runs @ref test_class_parity under a ceiling naming each class of the ladder this build compiled,
  *  in both precisions, and requires WebAssembly's fixed-width SIMD to serve BFloat16 even where it
  *  is the floor itself. */
@@ -1152,6 +1213,7 @@ int main(int argc, char** argv) {
     run_test_case("test_fused_products(uform_scalar_bf16_k)", test_fused_products<bf16_serial_products_kit_t>);
     run_test_case("test_fused_products(uform_scalar_e4m3_k)", test_fused_products<e4m3_serial_products_kit_t>);
     run_test_case("test_rescale_edges", test_rescale_edges);
+    run_test_case("test_threads_read_their_near_copy", test_threads_read_their_near_copy);
     auto [geometry, read_status] = geometry_t::from(checkpoint);
     if (!expect_true(read_status, "geometry: {}", read_status.description_)) return finish_test_run();
 

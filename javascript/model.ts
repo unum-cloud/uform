@@ -40,7 +40,8 @@ import {
 export interface ModelLoadRamConfig {
   /** The executor the load runs on; absent loads on the calling thread. */
   executor?: Executor;
-  /** NUMA node IDs to place the weights in; absent derives every node. */
+  /** NUMA node IDs to place a replica of the block weights on apiece; absent takes the
+   *  executor's, or without one a single replica where the load allocates. */
   memoryDomains?: number[];
   /** The newest CPU class to pack the tower for, spelled like "intel-haswell": the load runs
    *  the newest compiled class the CPU runs at or under it; absent sets no ceiling. */
@@ -52,11 +53,11 @@ export interface ModelLoadRamConfig {
 
 /** Where a checkpoint loaded into device memory lands. Mirrors `uform_model_load_vram_t`. */
 export interface ModelLoadVramConfig {
-  /** The executor the upload runs on, one stream per device; absent uploads on
-   *  the calling thread. */
+  /** The executor the upload runs on, one stream per device; absent uploads
+   *  on each device's null legacy stream. */
   executor?: Executor;
   /** Positions in `Library.gpuDevices` to replicate the weights on; absent takes
-   *  every device of the executor. */
+   *  every device of the executor, or without one every GPU of the first vendor. */
   devices?: number[];
   /** The newest GPU class every replica runs as, spelled like "nvidia-hopper"; absent sets no
    *  ceiling. */

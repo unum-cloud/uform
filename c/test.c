@@ -718,6 +718,28 @@ static void test_model_load(uform_scalar_t quantization) {
     expect_(buffered_description.dimensions == description.dimensions);
 
     uform_model_t refused = NULL;
+#if !UFORM_TEST_STUB // the stand-in places nothing, so it reads no memory domain
+    // A node named twice holds one replica; a node the machine lacks is refused
+    int32_t const repeated[] = {0, 0}, missing = -7;
+    uform_model_load_ram_t placed = {.model = &refused,
+                                     .outcome = &outcome,
+                                     .path = view_of(checkpoint_path),
+                                     .ram = {repeated, 2},
+                                     .quantization = quantization};
+    uform_model_load_ram(&placed);
+    expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
+    uform_model_t alone = NULL;
+    placed.model = &alone, placed.ram.memory_domains_count = 0;
+    uform_model_load_ram(&placed);
+    uform_model_description_t twice = {0}, once = {0};
+    uform_model_describe(&(uform_model_describe_t) {.model = refused, .outcome = &outcome, .description = &twice});
+    uform_model_describe(&(uform_model_describe_t) {.model = alone, .outcome = &outcome, .description = &once});
+    expect_(once.memory_usage != 0 && twice.memory_usage == once.memory_usage);
+    uform_model_free(alone), uform_model_free(refused), refused = NULL;
+    placed.model = &refused, placed.ram = (uform_ram_options_t) {&missing, 1};
+    uform_model_load_ram(&placed);
+    expect_(outcome.status == uform_status_invalid_argument_k && refused == NULL);
+#endif
     uform_model_load_ram(&(uform_model_load_ram_t) {.model = &refused,
                                                     .executor = executor,
                                                     .outcome = &outcome,
@@ -2119,6 +2141,9 @@ int main(int argc, char* argv[]) {
     char const* scratch = NULL;
     checkpoint_path = setting_text(argc, argv, "UFORM_TEST_CHECKPOINT", "--checkpoint");
     if (!checkpoint_path) checkpoint_path = scratch = write_scratch_checkpoint();
+    FILE* const checkpoint = fopen(checkpoint_path, "rb");
+    if (!checkpoint) return fprintf(stderr, "The checkpoint %s could not be opened\n", checkpoint_path), EXIT_FAILURE;
+    fclose(checkpoint);
     printf("- Checkpoint: %s\n", checkpoint_path);
 
     bool keeps_all = true, keeps_none = true;
