@@ -49,6 +49,40 @@ The data root is typically a large scratch volume; keep headroom.
 Over-pulls are trimmed by deleting the unwanted split or shards (`snapshot_download` only adds, never removes) — e.g. AudioSet's `unbal_train` (2.2 TB) is dropped so audio stays curated.
 Audio is intentionally the thinnest modality (`MODALITY_WEIGHTS` gives it the smallest share); growing it into AudioSet's `unbal_train` (2.2 TB) is available via a larger `--fraction`, but deliberately down-weighted.
 
+## Corpus Tools
+
+The Rust tools in this folder build training shards, check them against the frozen tests and name their rows.
+They are one package, `corpus-tools`, and each is a binary of it, run from `scripts/data/`:
+
+```sh
+cargo run --release --bin identities -- --input corpus --output named --state state --cuts matches/mr-tydi.tsv
+cargo run --release --bin overlap-check -- 'mr-tydi/**/*.parquet' --root corpus --evals evals --miracl-sources miracl --output matches
+cargo run --release --bin picture-check -- 'open-images/*/train/*.parquet' --root corpus --tests evals/flickr30k --output matches
+cargo run --release --bin key-check -- 'docci/v1/train/*.parquet' 'docci/v1/test/*.parquet' --root corpus --output matches
+cargo run --release --bin append-keys -- overlap-keys.tsv matches/mr-tydi.tsv
+cargo run --release --bin wikipedia-pairs -- export --source wiki --exclude held-out.tsv --out-root corpus --scratch scratch
+cargo run --release --bin pair-sets -- stackexchange s2orc --sources downloads --output corpus
+```
+
+The first build needs CMake, a C++ compiler and `cargo`.
+
+`identities` adds the columns `item` and `source` to finished shards and leaves their other bytes as they are.
+It can also withhold the rows that a list names, which go to a shard of excluded rows beside the dataset's tests.
+It refuses a listed row that has changed since the list was made.
+It also refuses to cut a shard whose rows list others by their position, in `partner_rows` or `negative_indices`, since a cut would shift them.
+
+Three tools list the training rows that hold a part of a frozen test, for `identities` to withhold: `overlap-check` compares texts, `picture-check` compares pictures, and `key-check` compares the keys of pictures within one dataset.
+`append-keys` adds new lists to the record of all rows found so far.
+`picture-check` finds a picture that was resized, encoded again or lightly cropped, but not one that is mirrored, rotated or cropped by about 15% on each side.
+`key-check` misses a picture that was encoded again, as its key is another one.
+
+`wikipedia-pairs` exports three sets from the articles of USearchWiki: a section's title with its text, the words of links with the lead they reach, and a subject's title with its lead in many languages.
+Its other verb, `hold-out`, lists the articles that never train, and `export` leaves them out.
+
+`pair-sets` shapes downloaded text pairs into ten sets: `stackexchange`, `hackernews`, `s2orc`, `c4-200m`, `google-text-norm`, `github-typo`, `msmarco`, `webfaq`, `webfaq-aligned` and `webfaq-negatives`.
+The three WebFAQ sets are made from its earlier releases, whose folder `--webfaq` names.
+It does not remove rows that match a test, so `overlap-check` comes after it.
+
 ## Text
 
 The text stack spans masked-language pretraining (`MLM`), contrastive retrieval `pairs`, and hard-negative `triplets`, across 40+ natural languages and several programming languages.
