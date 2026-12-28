@@ -26,11 +26,11 @@ using namespace ul;
  *  @brief Write one batch's audio-segment geometry with the serial cursor model (the
  *      tokens loader's walk).
  *
- *  Thread 0 packs each clip's @ref media_cells frames into half rows (two clips share a row, at its
- *  start and its middle), and records @c segment_offsets / @c segment_lengths and @c audio_k into
- *  @p segment_modality . Audio is 1-D, so there is no shape descriptor. A segment that overflows
- *  the rectangle is dropped (zero length) and counted into @p dropped ; PAD segments hold zero
- *  length, the repeated cursor, and @c text_k .
+ *  Thread 0 packs each clip's frames from a multiple of @ref media_cells , so several clips share a
+ *  row and none crosses its end, and records @c segment_offsets / @c segment_lengths and @c audio_k
+ *  into @p segment_modality . Audio is 1-D, so there is no shape descriptor. A segment that
+ *  overflows the rectangle is dropped (zero length) and counted into @p dropped ; PAD segments hold
+ *  zero length, the repeated cursor, and @c text_k .
  *
  *  __grid_size__ @c [1,1,1] , one thread live; no dynamic shared memory.
  */
@@ -84,7 +84,7 @@ expected_t ul::decode_audios(fu_pool_t pool, column_view_t tape, u64r1_view_t dr
     u32_t const clip_cells = media_cells(modality_t::audio_k, columns);
     if (segment_lengths.extent(0) < job_count || job_count * clip_cells > std::size_t {rows} * columns)
         return expected_t::fail(status_code_t::unsupported_k, "audio geometry cannot hold {} segments", job_count);
-    // One clip fills half a row: `clip_cells` frames, each of `chunk_samples` raw samples.
+    // One clip fills `clip_cells` frames, each of `chunk_samples` raw samples.
     u32_t const clip_samples = clip_cells * chunk_samples;
 
     // Hop each drawn clip's encoded bytes device → pinned back to back — the decoder's host-side
@@ -117,8 +117,7 @@ expected_t ul::decode_audios(fu_pool_t pool, column_view_t tape, u64r1_view_t dr
     column_view_t const staged_tape {bytes_view_t {encoded}, std::span<u64_t const> {encoded_offsets}};
 
     // Decode + resample to mono Float32 across the run's pool, into a pinned waveform landing
-    // already carrying the grid's cell layout: clip `c` fills the half row at cell `c·clip_cells`
-    // (a clip is exactly `clip_samples`).
+    // already carrying the grid's cell layout: clips stand back to back, `clip_samples` each.
     std::size_t const waveform_samples = job_count * static_cast<std::size_t>(clip_samples);
     st::basic_vector<f32_t, pinned_alloc<f32_t>> waveforms;
     st::basic_vector<i32_t> statuses;
@@ -156,7 +155,7 @@ expected_t ul::decode_audios(fu_pool_t pool, column_view_t tape, u64r1_view_t dr
                                 job_count);
 
     // Climb onto the GPU: one contiguous copy lands the decoded PCM into the grid's leading
-    // `job_count` half rows — the decode buffer already matches those cells, so there is no
+    // `job_count` clips — the decode buffer already matches those cells, so there is no
     // reshape or scatter — then the geometry kernel writes the segment table. Both retire at
     // the closing synchronize.
     f32r1_span_t const landing {audio_samples.data(), waveform_samples};
@@ -194,16 +193,15 @@ expected<audio_loader_parquet_t> audio_loader_parquet_t::make(gpu_direct_storage
     loader.audio_ = audio;
 
     // Footer only, host-side: every shard's row groups, the weighted draw's table.
-    std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
         auto [footer, read_status] = parquet_file_t::read_footer(session, path);
         if (!read_status) return result_t::fail(std::move(read_status));
         if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
+        if (expected_t appended = loader.table_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += footer.row_groups.size();
     }
-    if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
+    if (expected_t reserved = loader.table_.reserve(loader.pick_); !reserved)
+        return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
 }
 
@@ -219,9 +217,8 @@ expected_t audio_loader_parquet_t::fill(executor_stream_t& gpu_stream, audio_loa
 
     // The loader's single flat `audio_batch_shape_t` is the one representation (the shape is the
     // single source of geometry) — a size-1 span today, cross-product-ready for a future multi-rate
-    // config. Each clip emits one half-row segment per representation; the clip count is one
-    // representation-set per half row, capped by the segment capacity, so the serial cursor packs
-    // without overflowing.
+    // config. Each clip emits one segment per representation, and the clip count is what the rows
+    // and the segment capacity hold, so the serial cursor packs without overflowing.
     std::span<audio_batch_shape_t const> const representations {&audio_, 1};
     std::size_t const max_segments = batches[0].segment_lengths.extent(0);
     std::size_t const per_row = columns / media_cells(modality_t::audio_k, static_cast<u32_t>(columns));
@@ -231,18 +228,21 @@ expected_t audio_loader_parquet_t::fill(executor_stream_t& gpu_stream, audio_loa
 
     // Row groups, drawn by their rows and keyed by (seed,step,rank), until they cover the fill;
     // from at least two shards unless the dataset is one.
-    if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, total_clips, 2); !picked)
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_clips, 2, {},
+                                        pick_);
+        !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
-    auto [reservoir, status] = parquet_file_t::make(
-        *storage_, groups_.picked_paths(), std::span<sz::string_view_t const> {&config.column, 1},
-        groups_.picked_groups(), gpu_stream, every_column_k, groups_.media_place());
+    auto [reservoir, status] = parquet_file_t::make(*storage_, std::span<sz::string_view_t const> {pick_.paths},
+                                                    std::span<sz::string_view_t const> {&config.column, 1},
+                                                    pick_.shard_groups(), gpu_stream, every_column_k,
+                                                    table_.media_place());
     if (!status) return expected_t::fail(std::move(status));
     std::size_t const pooled_rows = reservoir.rows();
     if (pooled_rows < total_clips)
         return expected_t::fail(status_code_t::unsupported_k,
                                 "{} pooled rows across {} files cover fewer than the {} clips this fill needs",
-                                pooled_rows, groups_.picked_paths().size(), total_clips);
+                                pooled_rows, pick_.paths.size(), total_clips);
 
     [[maybe_unused]] status_t const gpu_scope = (gpu_stream).bind();
     if (gpu_scope.failed())
@@ -268,7 +268,7 @@ expected_t audio_loader_parquet_t::fill(executor_stream_t& gpu_stream, audio_loa
     if (st::failed(record_indices.resize(st::assume_uninitialized, total_clips)))
         return expected_t::fail(status_code_t::out_of_memory_k, "row index allocation failed ({} draws)", total_clips);
     for (std::size_t segment = 0; segment != total_clips; ++segment)
-        record_indices[segment] = epoch_permutation(row_key, data_epoch_t {training_step}, segment, pooled_rows);
+        record_indices[segment] = epoch_permutation(row_key, data_step_t {training_step}, segment, pooled_rows);
 
     column_view_t const tape {column.payload, std::span<u64_t const> {reservoir_offsets}};
     u64r2_view_t const batch_records {record_indices.data(), unroll, clips_per_batch};

@@ -98,6 +98,9 @@ struct encoder_tower_config_t {
      *  spread the frames over the whole clip. */
     u32_t video_frame_stride = 0;
 
+    /** The frames a clip keeps, recorded for inference beside the stride; 0 when unset. */
+    u32_t video_frames = 0;
+
     /** The channel count every video pixel has — independent of image, the innermost content
      *  rank. */
     u32_t video_channels = 3;

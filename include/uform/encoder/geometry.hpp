@@ -47,7 +47,11 @@ struct geometry_t {
     u32_t image_patch_side = 0, image_channels = 0;
     f32_t image_pixel_mean[pixel_channels_max_k] = {}, image_pixel_std[pixel_channels_max_k] = {};
 
-    u32_t video_patch_side = 0, video_tube_frames = 0, video_frame_stride = 0, video_channels = 0;
+    u32_t video_patch_side = 0, video_tube_frames = 0, video_frame_stride = 0, video_frames = 0, video_channels = 0;
+
+    /** The tubes a clip may fill, at most @ref columns . */
+    u32_t video_cells = 0;
+
     f32_t video_pixel_mean[pixel_channels_max_k] = {}, video_pixel_std[pixel_channels_max_k] = {};
 
     u32_t audio_chunk_samples = 0, audio_sample_rate = 0;

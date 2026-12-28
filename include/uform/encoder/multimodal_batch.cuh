@@ -73,20 +73,23 @@ using multimodal_batch_on_cpu_t = multimodal_batch<pinned_alloc_t>;
  *  @param[in] filled The batches one fill packed, at most @ref max_gpus_per_host_k .
  *  @param[in] destination Which of the @c filled.size() destinations @p mixed is.
  *  @param[in] shape The batches' shape, whose clique budget the bijection spans.
- *  @param[in] data_epoch The fill's data epoch the bijection folds with @p seed .
+ *  @param[in] data_step The fill's data step the bijection folds with @p seed .
  *  @param[in] seed The run's routing seed.
  *  @param[out] routes @b [max_segments_per_gpu] scratch of each mixed segment's source.
  *  @param[out] clique_cells At least @b [filled.size(),max_cliques_per_gpu] scratch of every filled
  *      clique's cells, which the routing shares out.
  *  @param[out] clique_first Scratch shaped as @p clique_cells of every filled
  *      clique's first segment.
- *  @param[out] mixed The destination batch, distinct storage from every @p filled .
+ *  @param[out] text_rows @b [3,max_rows_per_gpu+1] scratch of the rows the texts open.
+ *  @param[out] mixed The destination batch, distinct storage from every @p filled . Its segments
+ *      number clique by clique, so their offsets may descend, and only another mix may read it.
  *  @param[in] stream The GPU's stream.
  */
 [[nodiscard]] expected_t mix_batches(std::span<multimodal_batch_on_gpu_t const> filled, std::size_t destination,
-                                     multimodal_batch_shape_t const& shape, data_epoch_t data_epoch, u64_t seed,
+                                     multimodal_batch_shape_t const& shape, data_step_t data_step, u64_t seed,
                                      u32r1_span_t routes, u32r2_span_t clique_cells, u32r2_span_t clique_first,
-                                     multimodal_batch_on_gpu_t& mixed, executor_stream_t& stream) noexcept;
+                                     u32r2_span_t text_rows, multimodal_batch_on_gpu_t& mixed,
+                                     executor_stream_t& stream) noexcept;
 
 /**
  *  @brief Shuffles the loaded batches between the GPUs of one multimem_domain — and, once wired,
@@ -146,18 +149,18 @@ struct multimodal_batch_mixer_t {
      *  @param[in] local This GPU's index among the process's members — domain member
      *      @c multimem.member_offset()+local , world GPU
      *      @c first_gpu_index_in_colocated_domain_+that .
-     *  @param[in] data_epoch The keyed-draw counter the routing bijection folds with
+     *  @param[in] data_step The keyed-draw counter the routing bijection folds with
      *      the run's seed.
      *  @param[in] loaded Every local member's freshly loaded batch, in local order.
      *  @param[out] mixed This member's destination batch — distinct storage from every @p loaded .
      *  @param[in] stream This member's stream; the caller holds no context around the call.
      */
-    [[nodiscard]] expected_t operator()(std::size_t local, data_epoch_t data_epoch,
+    [[nodiscard]] expected_t operator()(std::size_t local, data_step_t data_step,
                                         std::span<multimodal_batch_on_gpu_t const> loaded,
                                         multimodal_batch_on_gpu_t& mixed, executor_stream_t& stream) noexcept;
 
     /** The eager convenience: every member's slice in order over the per-GPU streams. */
-    [[nodiscard]] expected_t operator()(data_epoch_t data_epoch, std::span<multimodal_batch_on_gpu_t const> loaded,
+    [[nodiscard]] expected_t operator()(data_step_t data_step, std::span<multimodal_batch_on_gpu_t const> loaded,
                                         std::span<multimodal_batch_on_gpu_t> mixed, cuda_executor_t& streams) noexcept;
 
     /** Local member @p local 's @b [world_gpus,max_segments_per_gpu] mixed lengths of every world
@@ -189,7 +192,7 @@ struct multimodal_batch_mixer_t {
      *  mix. */
     multimem_domain_t* multimem_ = nullptr;
 
-    /** The run's routing seed; combined with the per-call data epoch inside
+    /** The run's routing seed; combined with the per-call data step inside
      *  the routing bijection. */
     u64_t seed_ = 0;
 
@@ -214,6 +217,10 @@ struct multimodal_batch_mixer_t {
     /** Per-member @b [world_gpus,max_cliques_per_gpu] cells and first segment of every source
      *  clique, which the routing shares out by cells. */
     per_gpu_array<u32r2_tensor_arena_t> clique_cells_ {}, clique_first_ {};
+
+    /** Per-member @b [world_gpus,3,max_rows_per_gpu+1] rows the texts of every world GPU's
+     *  mix open. */
+    per_gpu_array<nk::tensor<u32_t, gpu_arena_alloc<u32_t>, 3>> text_rows_ {};
 
     /** Per-member @b [world_gpus,max_segments_per_gpu] identities and modalities of every world
      *  GPU's mix, read through the sources once the world pass completes them. */

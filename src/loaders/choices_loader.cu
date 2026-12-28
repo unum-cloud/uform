@@ -69,21 +69,20 @@ expected<choices_loader_parquet_t> choices_loader_parquet_t::make(gpu_direct_sto
         sz::failed(loader.targets_.assign(config.targets)))
         return result_t::fail(status_code_t::out_of_memory_k, "Column name staging failed");
     sz::string_view_t const columns[3] = {config.state, config.choices, config.targets};
-    std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
         auto [footer, read_status] = parquet_file_t::read_footer(session, path,
                                                                  std::span<sz::string_view_t const> {columns});
         if (!read_status) return result_t::fail(std::move(read_status));
         if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
+        if (expected_t appended = loader.table_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += footer.row_groups.size();
-        loader.reservoir_.charge(footer);
+        if (expected_t charged = loader.reservoir_.charge(footer); !charged) return result_t::fail(std::move(charged));
     }
     if (loader.rows() == 0)
         return result_t::fail(status_code_t::invalid_argument_k, "{} holds no row with a state, choices and targets",
                               path_or_glob);
-    if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
+    if (expected_t reserved = loader.table_.reserve(loader.pick_); !reserved)
+        return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
 }
 
@@ -96,12 +95,14 @@ expected_t choices_loader_parquet_t::fill(executor_stream_t& gpu_stream, u32_t g
     std::size_t const width = batches[0].segment_choices.extent(1), total_segments = unroll * segments;
     if (width == 0) return expected_t::fail(status_code_t::unsupported_k, "The batches have no choice columns");
 
-    if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, total_segments, 2); !picked)
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_segments, 2,
+                                        {}, pick_);
+        !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
     sz::string_view_t const names[3] = {state_.view(), choices_.view(), targets_.view()};
-    auto [reservoir, status] = parquet_file_t::make(*storage_, groups_.picked_paths(),
-                                                    std::span<sz::string_view_t const> {names}, groups_.picked_groups(),
+    auto [reservoir, status] = parquet_file_t::make(*storage_, std::span<sz::string_view_t const> {pick_.paths},
+                                                    std::span<sz::string_view_t const> {names}, pick_.shard_groups(),
                                                     gpu_stream);
     if (!status) return expected_t::fail(std::move(status));
     std::size_t const pooled_rows = reservoir.rows();
@@ -146,14 +147,14 @@ expected_t choices_loader_parquet_t::fill(executor_stream_t& gpu_stream, u32_t g
             found_before_pass = found;
         }
         u64_t const pass_key = pass == 0 ? row_key : hash(row_key, pass);
-        u64_t const row = epoch_permutation(pass_key, data_epoch_t {training_step}, position, pooled_rows);
+        u64_t const row = epoch_permutation(pass_key, data_step_t {training_step}, position, pooled_rows);
         if (well_formed(row)) drawn[found++] = row;
     }
     if (found != total_segments)
         return expected_t::fail(status_code_t::unsupported_k,
                                 "{} pooled rows across {} files hold no choice of at most {} distinct bytes with " //
                                 "a target each",
-                                pooled_rows, groups_.picked_paths().size(), width);
+                                pooled_rows, pick_.paths.size(), width);
 
     // Each batch's tables are laid out on the host, one batch at a time, and reused once uploaded.
     st::basic_vector<u32_t> offsets, lengths;

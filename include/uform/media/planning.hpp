@@ -98,17 +98,18 @@ struct video_grid_t {
  *
  *  The rows and columns tile the native frame at the shape's @c patch_side ; the temporal groups
  *  pack the frames into @c tube_frames -deep tubes, every frame of the clip when the shape's
- *  @c frame_stride is 0 and every @c frame_stride -th otherwise. A footprint under @p columns grows
- *  its frame until the clip fills the row; one over it is scaled toward its own shape by a cube
- *  root, then trimmed on its largest axis until it fits one row.
+ *  @c frame_stride is 0 and every @c frame_stride -th otherwise. A footprint under @p cells grows
+ *  its frame until the clip fills them; one over it is scaled toward its own shape by a cube root,
+ *  then trimmed on its largest axis until it fits. A nonzero @c frames of the shape keeps so many,
+ *  or all of a shorter clip, and scales only the picture.
  *
  *  @param[in] frames The clip's native frame count, 0 when unknown.
  *  @param[in] native The clip's native frame extent.
- *  @param[in] shape The video modality's geometry: patch side, tube depth and frame stride.
- *  @param[in] columns The batch row width in patches.
+ *  @param[in] shape The video modality's geometry: patch side, tube depth, frame stride and frames.
+ *  @param[in] cells The clip's budget in tubes, from the row's media cells or a checkpoint.
  */
 [[nodiscard]] video_grid_t video_tube_grid(u32_t frames, image_extent_t native, video_batch_shape_t const& shape,
-                                           u32_t columns) noexcept;
+                                           u32_t cells) noexcept;
 
 /**
  *  @brief The source frame that compact frame @p index of a segment samples, so the GPU and host

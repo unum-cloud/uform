@@ -809,8 +809,8 @@ struct cursor_plan_t {
  *  @brief Stage 2 — the serial token-cursor repack scan.
  *
  *  Walk every segment: derive each live (clip,representation) segment's footprint from the clip's
- *  decoded native resolution, clamped to a row ( @ref um::video_tube_grid ), jump the cursor past a
- *  row boundary it would cross, drop-with-diagnostic a segment once the grid is full, and record
+ *  decoded native resolution, clamped to a span ( @ref um::video_tube_grid ), jump the cursor to a
+ *  span boundary it starts from, drop-with-diagnostic a segment once the grid is full, and record
  *  the segment geometry plus the per-job tile placement. Each live job binds to its clip's decode
  *  group ( @ref decode_group_t ) — one NVDEC decode per distinct grid and sampling, shared across
  *  the clip's representations that agree on both. A second pass lays the groups out in the shared
@@ -833,7 +833,7 @@ struct cursor_plan_t {
                               max_segments);
     nk::tensor_span<u16_t, 2> const shapes {plan.shapes.data(), job_count, 3};
 
-    u32_t const columns = geometry.columns;
+    u32_t const columns = geometry.columns, clip_cells = media_cells(modality_t::video_k, columns);
     u32_t const capacity = geometry.rows * geometry.columns;
     u32_t const patch_size = geometry.patch_size;
     u32_t const tube_frames = geometry.tube_frames;
@@ -851,14 +851,14 @@ struct cursor_plan_t {
             std::size_t const clip = segment / reps_count;
             video_batch_shape_t const& rep = representations[segment % reps_count];
             demuxed_t const& decoded = demuxed[clip];
-            video_grid_t const grid = um::video_tube_grid(decoded.frames, decoded.extent, rep, columns);
+            video_grid_t const grid = um::video_tube_grid(decoded.frames, decoded.extent, rep, clip_cells);
             length = decoded.annex_b.empty()
                          ? 0u
                          : static_cast<u32_t>(grid.temporal_groups) * grid.patch_rows * grid.patch_columns;
             modality = modality_t::video_k;
-            // Every clip owns one row from its start. `video_tube_grid` already clamped `length` to
-            // one row, so a drop here means the grid ran out of rows, not an oversized clip.
-            cursor = static_cast<u32_t>(divide_round_up(cursor, columns) * columns);
+            // Every clip owns one span from its start. `video_tube_grid` already clamped `length`
+            // to it, so a drop here means the grid ran out of rows, not an oversized clip.
+            cursor = round_up_to_multiple(cursor, clip_cells);
             if (cursor + length > capacity) {
                 sz::string_t line;
                 if (format_into(line, "uform: loaded video batch full at segment {} — dropped\n", segment)) {
@@ -1367,16 +1367,15 @@ expected<video_loader_parquet_t> video_loader_parquet_t::make(gpu_direct_storage
     loader.video_ = video;
 
     // Footer only, host-side: every shard's row groups, the weighted draw's table.
-    std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
         auto [footer, read_status] = parquet_file_t::read_footer(session, path);
         if (!read_status) return result_t::fail(std::move(read_status));
         if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
+        if (expected_t appended = loader.table_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += footer.row_groups.size();
     }
-    if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
+    if (expected_t reserved = loader.table_.reserve(loader.pick_); !reserved)
+        return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
 }
 
@@ -1394,10 +1393,11 @@ expected_t video_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_ses
     // single source of a step's geometry) — a size-1 span today, cross-product-ready for a future
     // multi-representation config. Each drawn clip emits one segment per representation, sized from
     // its decoded native resolution; conservatively budget each representation-segment at a whole
-    // row so the token cursor never overflows (a small clip leaves its row slack — pack density is
-    // a production-tuning knob, not a correctness one).
+    // span so the token cursor never overflows (a small clip leaves it slack — pack density is a
+    // production-tuning knob, not a correctness one).
     std::span<video_batch_shape_t const> const representations {&video_, 1};
-    std::size_t const per_clip_estimate = representations.size() * columns_per_row; // worst case: each rep fills a row
+    std::size_t const per_clip_estimate = representations.size() * // worst case: each rep fills a span
+                                          media_cells(modality_t::video_k, static_cast<u32_t>(columns_per_row));
     std::size_t const clips_per_batch = fu::min_of(max_segments / representations.size(),
                                                    (rows * columns_per_row) / per_clip_estimate);
     if (clips_per_batch == 0)
@@ -1408,18 +1408,21 @@ expected_t video_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_ses
 
     // Row groups, drawn by their rows and keyed by (seed,step,rank), until they cover the fill;
     // from at least two shards unless the dataset is one.
-    if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, total_clips, 2); !picked)
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_clips, 2, {},
+                                        pick_);
+        !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
-    auto [reservoir, status] = parquet_file_t::make(
-        *storage_, groups_.picked_paths(), std::span<sz::string_view_t const> {&config.clip_column, 1},
-        groups_.picked_groups(), gpu_stream, every_column_k, groups_.media_place());
+    auto [reservoir, status] = parquet_file_t::make(*storage_, std::span<sz::string_view_t const> {pick_.paths},
+                                                    std::span<sz::string_view_t const> {&config.clip_column, 1},
+                                                    pick_.shard_groups(), gpu_stream, every_column_k,
+                                                    table_.media_place());
     if (!status) return expected_t::fail(std::move(status));
     std::size_t const pooled_rows = reservoir.rows();
     if (pooled_rows < total_clips)
         return expected_t::fail(status_code_t::unsupported_k,
                                 "{} pooled rows across {} files cover fewer than the {} clips this fill needs",
-                                pooled_rows, groups_.picked_paths().size(), total_clips);
+                                pooled_rows, pick_.paths.size(), total_clips);
 
     [[maybe_unused]] status_t const gpu_scope = (gpu_stream).bind();
     if (gpu_scope.failed())
@@ -1442,7 +1445,7 @@ expected_t video_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_ses
     if (st::failed(record_indices.resize(st::assume_uninitialized, total_clips)))
         return expected_t::fail(status_code_t::out_of_memory_k, "row index allocation failed ({} draws)", total_clips);
     for (std::size_t index = 0; index != total_clips; ++index)
-        record_indices[index] = epoch_permutation(row_key, data_epoch_t {training_step}, index, pooled_rows);
+        record_indices[index] = epoch_permutation(row_key, data_step_t {training_step}, index, pooled_rows);
 
     column_view_t const tape {column.payload, std::span<u64_t const> {reservoir_offsets}};
     u64r2_view_t const batch_records {record_indices.data(), unroll, clips_per_batch};

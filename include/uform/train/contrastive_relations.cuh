@@ -54,7 +54,7 @@
 
 #include <cstdint> // `std::uint32_t`
 
-#include <algorithm> // `std::lower_bound`, a clique's run in the other band
+#include <algorithm> // `std::fill_n`
 #include <memory>    // `std::allocator_traits`, the edge owner's per-type rebinding
 #include <utility>   // `std::to_underlying`, a role's row of the table
 
@@ -352,7 +352,9 @@ struct contrastive_edges {
             nk::tensor<u32_t, rebound<u32_t>, 2>::uninitialized({3u, max_edges}, rebound<u32_t> {allocator}).value;
         edges.weights_ =
             nk::tensor<f32_t, rebound<f32_t>, 2>::uninitialized({2u, max_edges}, rebound<f32_t> {allocator}).value;
-        if (!edges.offsets_ || (max_edges != 0u && (!edges.ids_ || !edges.weights_)))
+        if (!edges.offsets_ ||
+            !allocate_uninitialized(edges.clique_chains_, {std::size_t {2}, rows}, rebound<u32_t> {allocator}) ||
+            (max_edges != 0u && (!edges.ids_ || !edges.weights_)))
             return result_t::fail(status_code_t::out_of_memory_k,
                                   "edge sets of {} rows and {} edges failed to allocate", rows, max_edges);
         return result_t {std::move(edges)};
@@ -380,6 +382,9 @@ struct contrastive_edges {
         return weights_.row(static_cast<std::size_t>(set)).template flatten<1>();
     }
 
+    /** @b [2,rows] scratch @ref relate_roles chains the cliques in. */
+    [[nodiscard]] u32r2_span_t clique_chains() noexcept { return clique_chains_.span(); }
+
     /** The attract set over its live edges. */
     [[nodiscard]] contrastive_edges_view_t attract() const noexcept { return live_(contrastive_edge_set_t::attract_k); }
 
@@ -399,6 +404,9 @@ struct contrastive_edges {
      *  @ref contrastive_edge_set_t order. */
     nk::tensor<u32_t, rebound<u32_t>, 2> offsets_ {}, ids_ {};
     nk::tensor<f32_t, rebound<f32_t>, 2> weights_ {};
+
+    /** Every clique's first segment, then every segment's next one in its clique. */
+    nk::tensor<u32_t, rebound<u32_t>, 2> clique_chains_ {};
 };
 
 /** The pinned owner the trainer stages from. */
@@ -434,11 +442,9 @@ static_assert(
 
 /**
  *  @brief One GPU's relation graph from its cliques, a pure host function over the mixed columns,
- *      which the mixer lands whole on one GPU, as at most one run per band.
+ *      which the mixer lands whole on one GPU, its segments anywhere in the columns.
  *
- *  The mixer lays the media out first and the texts after them, each band ascending by clique, so
- *  the columns descend at most once, where the text band starts, and a clique's partners are its
- *  run in each band, named in ascending position as each set keeps a row's IDs sorted.
+ *  A clique's segments chain in ascending position, as each set keeps a row's IDs sorted.
  *
  *  Inside a clique, positive anchors and positive targets attract each other, a negative of one
  *  side repels the positives of the other at its own weight, and every other pair is ignored. An
@@ -457,8 +463,8 @@ static_assert(
  *  @param[out] edges The three sets, refilled over the @b [segments] rows.
  *
  *  @par Statuses:
- *  - @c status_code_t::invalid_argument_k Columns of other extents, cliques descending more than
- *    once, or more edges than a set holds.
+ *  - @c status_code_t::invalid_argument_k Columns of other extents, a live segment's clique past
+ *    the rows, or more edges than a set holds.
  */
 template <st::an_allocator<b8_t> alloc_type_>
 [[nodiscard]] expected_t relate_roles(u32r1_view_t cliques, nk::tensor_view<segment_role_t, 1> roles,
@@ -471,13 +477,15 @@ template <st::an_allocator<b8_t> alloc_type_>
         return expected_t::fail(status_code_t::invalid_argument_k,
                                 "{} cliques, {} roles, {} lengths, {} weights and {} rows disagree", cliques.extent(0),
                                 roles.extent(0), segments, weights.extent(0), edges.rows());
-    u32_t band = segments;
-    for (u32_t segment = 1; segment < segments; ++segment) {
-        if (cliques[segment] >= cliques[segment - 1u]) continue;
-        if (band != segments)
-            return expected_t::fail(status_code_t::invalid_argument_k, "a GPU's cliques descend at {} and again at {}",
-                                    band, segment);
-        band = segment;
+    u32r2_span_t const chains = edges.clique_chains();
+    u32r1_span_t const first_of = chains[0, nk::slice], next_of = chains[1, nk::slice];
+    std::fill_n(first_of.data(), segments, segments);
+    for (u32_t segment = segments; segment-- != 0u;) {
+        if (lengths[segment] == 0u) continue;
+        if (cliques[segment] >= segments)
+            return expected_t::fail(status_code_t::invalid_argument_k, "segment {} names clique {} of {}", segment,
+                                    cliques[segment], segments);
+        next_of[segment] = first_of[cliques[segment]], first_of[cliques[segment]] = segment;
     }
     u32_t written[3] = {};
     for (set_t const set : {set_t::attract_k, set_t::repel_k, set_t::ignore_k}) {
@@ -485,40 +493,20 @@ template <st::an_allocator<b8_t> alloc_type_>
         offsets[0] = 0u;
     }
     for (u32_t segment = 0; segment != segments; ++segment) {
-        bool const live = lengths[segment] != 0u;
-        u32_t begin = segment, end = segment + 1u, other_begin = 0, other_end = 0;
-        if (live) {
-            while (begin != 0u && cliques[begin - 1u] == cliques[segment] && lengths[begin - 1u] != 0u) --begin;
-            while (end != segments && cliques[end] == cliques[segment] && lengths[end] != 0u) ++end;
-        }
-        if (live && band != segments) {
-            u32_t const first = segment < band ? band : 0u, last = segment < band ? segments : band;
-            other_begin = static_cast<u32_t>(
-                std::lower_bound(cliques.data() + first, cliques.data() + last, cliques[segment]) - cliques.data());
-            for (other_end = other_begin; other_end != last && cliques[other_end] == cliques[segment];) ++other_end;
-        }
-        bool const other_first = other_begin != other_end && other_begin < begin;
-        u32_t const runs[2][2] = {{other_first ? other_begin : begin, other_first ? other_end : end},
-                                  {other_first ? begin : other_begin, other_first ? end : other_end}};
-        u32_t const first_run = runs[0][1] - runs[0][0], partners = live ? first_run + runs[1][1] - runs[1][0] : 0u;
+        u32_t const first = lengths[segment] != 0u ? first_of[cliques[segment]] : segments;
         segment_role_t const role = roles[segment];
-        auto const nth_partner = [&](u32_t step) noexcept {
-            return step < first_run ? runs[0][0] + step : runs[1][0] + (step - first_run);
-        };
         u32_t anchors = 0, targets = 0; // the positives of either side
-        for (u32_t step = 0; step != partners; ++step) {
-            u32_t const member = nth_partner(step);
-            anchors += lengths[member] != 0u && roles[member] == segment_role_t::positive_anchor_k;
-            targets += lengths[member] != 0u && roles[member] == segment_role_t::positive_target_k;
+        for (u32_t member = first; member != segments; member = next_of[member]) {
+            anchors += roles[member] == segment_role_t::positive_anchor_k;
+            targets += roles[member] == segment_role_t::positive_target_k;
         }
         // Captions of one item read alike, so each keeps at least half its pull on the targets.
         bool const splits = role == segment_role_t::positive_anchor_k && targets != 0u && anchors > targets + 1u;
         f32_t const half = splits ? 0.5f * static_cast<f32_t>(anchors + targets - 1u) : 0.0f;
         f32_t const target_weight = splits ? half / static_cast<f32_t>(targets) : 1.0f;
         f32_t const sibling_weight = splits ? half / static_cast<f32_t>(anchors - 1u) : 1.0f;
-        for (u32_t step = 0; step != partners; ++step) {
-            u32_t const partner_segment = nth_partner(step);
-            if (partner_segment == segment || lengths[partner_segment] == 0u) continue;
+        for (u32_t partner_segment = first; partner_segment != segments; partner_segment = next_of[partner_segment]) {
+            if (partner_segment == segment) continue;
             u32_t const partner = vertex_base + partner_segment;
             segment_role_t const partner_role = roles[partner_segment];
             set_t const set = edge_set_of_roles_k[std::to_underlying(role)][std::to_underlying(partner_role)];

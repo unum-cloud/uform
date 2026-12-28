@@ -138,24 +138,23 @@ inline constexpr f64_t finite_difference_tolerance_k = 0x1.0p-4;
     return config;
 }
 
-/** Build and seed a replica for @p config over @p arena , then draw and corrupt the batch of epoch
- *  @p epoch . */
+/** Build and seed a replica for @p config over @p arena , then draw and corrupt the batch of step
+ *  @p step . */
 [[nodiscard]] static expected<base_replica_t> make_replica_(gpu_arena_t& arena, device_t& device,
-                                                            trainer_config_t const& config,
-                                                            data_epoch_t epoch) noexcept {
+                                                            trainer_config_t const& config, data_step_t step) noexcept {
     auto [replica, status] = base_replica_t::make(arena, config, 0, device.numerics, device.stream);
     expected_t staged = status ? seed_weights(replica.weights, device.stream) : expected_t::fail(std::move(status));
-    if (staged) staged = replica.draw(config, 0, epoch, device.stream);
-    if (staged) staged = replica.prepare(config, epoch, device.stream);
+    if (staged) staged = replica.draw(config, 0, step, device.stream);
+    if (staged) staged = replica.prepare(config, step, device.stream);
     if (!staged) return expected<base_replica_t>::fail(std::move(staged));
     return expected<base_replica_t> {std::move(replica)};
 }
 
-/** Draw and corrupt the batch of epoch @p epoch into an existing @p replica . */
-[[nodiscard]] static expected_t redraw_(base_replica_t& replica, trainer_config_t const& config, data_epoch_t epoch,
+/** Draw and corrupt the batch of step @p step into an existing @p replica . */
+[[nodiscard]] static expected_t redraw_(base_replica_t& replica, trainer_config_t const& config, data_step_t step,
                                         executor_stream_t& stream) noexcept {
-    expected_t staged = replica.draw(config, 0, epoch, stream);
-    if (staged) staged = replica.prepare(config, epoch, stream);
+    expected_t staged = replica.draw(config, 0, step, stream);
+    if (staged) staged = replica.prepare(config, step, stream);
     return staged;
 }
 
@@ -204,7 +203,7 @@ static void finite_differences(device_t& device, bool is_omni) {
     config.seed = test_run.settings.seed;
     auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
-    auto [replica, make_replica_status] = make_replica_(arena, device, config, data_epoch_t {0});
+    auto [replica, make_replica_status] = make_replica_(arena, device, config, data_step_t {0});
     if (!expect_true(make_replica_status, "replica: {}", make_replica_status.description_)) return;
     auto [base_loss, forward_base_loss_status] = forward_loss_(replica, config, device.stream);
     if (!expect_true(forward_base_loss_status, "forward: {}", forward_base_loss_status.description_)) return;
@@ -328,7 +327,7 @@ static void test_token_head_finite_differences(device_t& device) {
                                                                device.numerics, device.stream);
     expected_t staged = make_replica_status ? seed_weights(replica.weights, device.stream)
                                             : expected_t::fail(std::move(make_replica_status));
-    if (staged) staged = replica.draw(config, 0, data_epoch_t {0}, device.stream);
+    if (staged) staged = replica.draw(config, 0, data_step_t {0}, device.stream);
     if (!expect_true(staged, "replica: {}", staged.description_)) return;
     cuStreamSynchronize(native_stream(device.stream));
 
@@ -490,13 +489,12 @@ static void test_masked_text_rows(device_t& device) {
     config.seed = test_run.settings.seed;
     auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
-    auto [replica, make_replica_status] = make_replica_(arena, device, config, data_epoch_t {0});
+    auto [replica, make_replica_status] = make_replica_(arena, device, config, data_step_t {0});
     if (!expect_true(make_replica_status, "replica: {}", make_replica_status.description_)) return;
     st::basic_vector<u32_t> weights;
-    for (u32_t epoch = 0; epoch != 8u; ++epoch) {
-        if (expected_t drawn = epoch == 0 ? expected_t {}
-                                          : redraw_(replica, config, data_epoch_t {epoch}, device.stream);
-            !expect_true(drawn, "epoch {}: {}", epoch, drawn.description_))
+    for (u32_t step = 0; step != 8u; ++step) {
+        if (expected_t drawn = step == 0 ? expected_t {} : redraw_(replica, config, data_step_t {step}, device.stream);
+            !expect_true(drawn, "step {}: {}", step, drawn.description_))
             return;
         cuStreamSynchronize(native_stream(device.stream));
         std::size_t const tokens = replica.token_loss_weights.extent(0);
@@ -511,7 +509,7 @@ static void test_masked_text_rows(device_t& device) {
                 masked += weights[segments.offsets[segment] + column];
             unmasked += masked == 0 ? 1u : 0u;
         }
-        expect_true(unmasked == 0, "epoch {}: {} of {} text rows have no masked byte", epoch, unmasked,
+        expect_true(unmasked == 0, "step {}: {} of {} text rows have no masked byte", step, unmasked,
                     segments.lengths.size());
     }
 }
@@ -524,13 +522,13 @@ static void test_masked_media_rows(device_t& device) {
     config.seed = test_run.settings.seed;
     auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
-    auto [replica, make_replica_status] = make_replica_(arena, device, config, data_epoch_t {0});
+    auto [replica, make_replica_status] = make_replica_(arena, device, config, data_step_t {0});
     if (!expect_true(make_replica_status, "replica: {}", make_replica_status.description_)) return;
-    for (u32_t epoch = 0; epoch != 4u; ++epoch) {
-        expected_t drawn = epoch == 0 ? expected_t {} : redraw_(replica, config, data_epoch_t {epoch}, device.stream);
+    for (u32_t step = 0; step != 4u; ++step) {
+        expected_t drawn = step == 0 ? expected_t {} : redraw_(replica, config, data_step_t {step}, device.stream);
         auto [loss, forward_status] = drawn ? forward_loss_(replica, config, device.stream)
                                             : expected<f64_t>::fail(std::move(drawn));
-        if (!expect_true(forward_status, "epoch {}: {}", epoch, forward_status.description_)) return;
+        if (!expect_true(forward_status, "step {}: {}", step, forward_status.description_)) return;
         host_segments_t const segments = read_segments_(replica.batch);
         f64_t cells[4] = {0, 0, 0, 0};
         for (std::size_t segment = 0; segment != segments.lengths.size(); ++segment)
@@ -546,7 +544,7 @@ static void test_masked_media_rows(device_t& device) {
         for (head_t const& head : heads) {
             f64_t const scored = read_pair_(head.summands).count;
             f64_t const live = cells[static_cast<u32_t>(head.modality)];
-            expect_true(scored > 0 && scored <= live, "epoch {}: the {} head scored {} cells of {} {} cells", epoch,
+            expect_true(scored > 0 && scored <= live, "step {}: the {} head scored {} cells of {} {} cells", step,
                         head.name, scored, live, head.name);
         }
     }
@@ -563,7 +561,7 @@ static void test_chance_cross_entropy(device_t& device) {
     config.seed = test_run.settings.seed;
     auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
-    auto [replica, make_replica_status] = make_replica_(arena, device, config, data_epoch_t {0});
+    auto [replica, make_replica_status] = make_replica_(arena, device, config, data_step_t {0});
     if (!expect_true(make_replica_status, "replica: {}", make_replica_status.description_)) return;
     auto [loss, forward_status] = forward_loss_(replica, config, device.stream);
     if (!expect_true(forward_status, "forward: {}", forward_status.description_)) return;

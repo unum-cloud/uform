@@ -233,29 +233,30 @@ static void test_caption_cliques() {
                 "two positive targets and two captions all attract at one");
 }
 
-/** The mixer's two bands: two pairs' media lead, their captions trail, then PAD, from vertex 100.
- *  Each caption still attracts its own pair's media across the bands, in ascending vertex order,
- *  and cliques that descend twice are refused. */
-static void test_clique_bands() {
-    constexpr u32_t segments = 5, base = 100;
+/** The mixer's order: two pairs' media lead, their captions follow by offset, one clique's inside
+ *  the other's, then PAD, from vertex 100. Each caption still attracts its own pair's media and its
+ *  sibling, in ascending vertex order, and a live segment of no clique is refused. */
+static void test_scattered_cliques() {
+    constexpr u32_t segments = 6, base = 100;
     using role_t = segment_role_t;
-    u32_t const cliques[segments] = {0, 1, 0, 1, 2};
-    u32_t const lengths[segments] = {2048, 2048, 12, 9, 0};
+    u32_t const cliques[segments] = {0, 1, 0, 1, 0, 7};
+    u32_t const lengths[segments] = {2048, 2048, 12, 9, 4, 0};
     role_t const roles[segments] = {role_t::positive_target_k, role_t::positive_target_k, role_t::positive_anchor_k,
-                                    role_t::positive_anchor_k, role_t::positive_anchor_k};
+                                    role_t::positive_anchor_k, role_t::positive_anchor_k, role_t::positive_anchor_k};
     auto [edges, status] = host_edges_t::make(segments, 8);
     if (!expect_true(status, "edges: {}", status.description_)) return;
     expected_t related = relate_roles(u32r1_view_t {cliques, segments}, {roles, segments},
                                       u32r1_view_t {lengths, segments}, {}, base, edges);
     if (!expect_true(related, "relate: {}", related.description_)) return;
     contrastive_edges_view_t const attract = edges.attract();
-    expect_true(row_is_(attract, 0, {102}, {1}) && row_is_(attract, 1, {103}, {1}) && row_is_(attract, 2, {100}, {1}) &&
-                    row_is_(attract, 3, {101}, {1}) && row_is_(attract, 4, {}, {}),
-                "a clique split across the bands relates whole, and PAD names nothing");
-    u32_t const twice[segments] = {0, 1, 0, 1, 0};
-    expect_true(!relate_roles(u32r1_view_t {twice, segments}, {roles, segments}, u32r1_view_t {lengths, segments}, {},
+    expect_true(row_is_(attract, 0, {102, 104}, {1, 1}) && row_is_(attract, 1, {103}, {1}) &&
+                    row_is_(attract, 2, {100, 104}, {1, 1}) && row_is_(attract, 3, {101}, {1}) &&
+                    row_is_(attract, 4, {100, 102}, {1, 1}) && row_is_(attract, 5, {}, {}),
+                "a clique whose segments stand apart relates whole, and PAD names nothing");
+    u32_t const live[segments] = {2048, 2048, 12, 9, 4, 1};
+    expect_true(!relate_roles(u32r1_view_t {cliques, segments}, {roles, segments}, u32r1_view_t {live, segments}, {},
                               base, edges),
-                "cliques descending twice are refused");
+                "a live segment past the cliques is refused");
 }
 
 /** The derived capacity is exact: four cliques of an anchor and two positive targets
@@ -337,7 +338,7 @@ int main(int argc, char** argv) {
     run_test_case("test_slices_match_world(4, 8, 16)", test_slices_match_world, 4u, 8u, 16u);
     run_test_case("test_clique_roles", test_clique_roles);
     run_test_case("test_caption_cliques", test_caption_cliques);
-    run_test_case("test_clique_bands", test_clique_bands);
+    run_test_case("test_scattered_cliques", test_scattered_cliques);
     run_test_case("test_clique_capacity", test_clique_capacity);
     run_test_case("test_identity_relations", test_identity_relations);
     return finish_test_run();

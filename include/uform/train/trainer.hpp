@@ -201,12 +201,12 @@ struct retrieval_t {
 struct trainer_t;
 
 /** The one place data enters a step: a fill and the state it is called with, which fills every
- *  replica's batch, and the relations when the objective contrasts, for one data epoch. */
+ *  replica's batch, and the relations when the objective contrasts, for one data step. */
 struct batch_source_t {
 
-    /** Fill every replica's batch of @p trainer for @p data_epoch , counting cut items into
+    /** Fill every replica's batch of @p trainer for @p data_step , counting cut items into
      *  @p report . */
-    expected_t (*fill)(void* state, trainer_t& trainer, data_epoch_t data_epoch,
+    expected_t (*fill)(void* state, trainer_t& trainer, data_step_t data_step,
                        step_report_t& report) noexcept = nullptr;
 
     /** The source @ref fill casts back to its type. */
@@ -217,8 +217,8 @@ struct batch_source_t {
  *  result. */
 template <typename source_type_>
 [[nodiscard]] batch_source_t batch_source_of(source_type_& source) noexcept {
-    return {[](void* state, trainer_t& trainer, data_epoch_t data_epoch, step_report_t& report) noexcept {
-                return static_cast<source_type_*>(state)->fill(trainer, data_epoch, report);
+    return {[](void* state, trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept {
+                return static_cast<source_type_*>(state)->fill(trainer, data_step, report);
             },
             &source};
 }
@@ -226,7 +226,7 @@ template <typename source_type_>
 /** The keyed synthetic draw: every world GPU draws distinct data from the run seed,
  *  with self-edge relations. */
 struct synthetic_source_t {
-    [[nodiscard]] expected_t fill(trainer_t& trainer, data_epoch_t data_epoch, step_report_t& report) noexcept;
+    [[nodiscard]] expected_t fill(trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept;
 };
 
 /** One edge set over a step's items as compressed sparse rows, each item's neighbours an entry of
@@ -283,7 +283,7 @@ struct items_source_t {
     /** Allocate the routing state from @p trainer 's arenas and wire the mixer through its mesh. */
     [[nodiscard]] static expected_t make(items_source_t& placed, trainer_t& trainer) noexcept;
 
-    [[nodiscard]] expected_t fill(trainer_t& trainer, data_epoch_t data_epoch, step_report_t& report) noexcept;
+    [[nodiscard]] expected_t fill(trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept;
 
     /** The mesh-wide vertex item @p item landed on in the last step, or @c ~0u when it
      *  had no tokens. */
@@ -448,9 +448,9 @@ struct trainer_t {
     [[nodiscard]] expected_t step(batch_source_t source, optimizer_step_t optimizer_step,
                                   step_report_t& report) noexcept;
 
-    /** Fill every replica from @p source at @p data_epoch , encode it forward only, and score the
+    /** Fill every replica from @p source at @p data_step , encode it forward only, and score the
      *  pooled vertices' retrieval over the world without a loss or an update. */
-    [[nodiscard]] expected<retrieval_t> evaluate(batch_source_t source, data_epoch_t data_epoch) noexcept;
+    [[nodiscard]] expected<retrieval_t> evaluate(batch_source_t source, data_step_t data_step) noexcept;
 
     /** Re-seed every replica's weights and temperatures to the identical deterministic init. */
     [[nodiscard]] expected_t reseed() noexcept;

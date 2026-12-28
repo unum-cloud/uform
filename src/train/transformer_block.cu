@@ -138,11 +138,11 @@ __global__ void ut::rmscast_backward_kernel(f32r2_view_t input, bf16r1_view_t sc
 }
 
 /** Inverted keyed dropout, in place — external linkage; see the header. The @p salt selects
- *  the site (per layer, per residual join) and @p data_epoch , read from device memory,
+ *  the site (per layer, per residual join) and @p data_step , read from device memory,
  *  advances the mask per step; @ref splitmix64_hash_t re-derives the identical keep decision
  *  wherever this runs. */
-__global__ void ut::dropout_kernel(bf16r1_span_t values, u32r1_view_t data_epoch, u32_t salt, f32_t drop_probability) {
-    u32_t const key = salt ^ (data_epoch[0] * 2654435761u);
+__global__ void ut::dropout_kernel(bf16r1_span_t values, u32r1_view_t data_step, u32_t salt, f32_t drop_probability) {
+    u32_t const key = salt ^ (data_step[0] * 2654435761u);
     f32_t const keep_scale = 1.0f / (1.0f - drop_probability);
     std::size_t const total = values.extent(0);
     std::size_t const stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;

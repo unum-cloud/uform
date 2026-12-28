@@ -35,7 +35,7 @@
 #include "uform/encoder/multimodal_batch.cuh"       // `multimodal_batch_on_gpu_t`, `byte_pad_k`, `byte_mask_k`
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/types.hpp"                // `expected`, `status_t`, `token_id_t`, `epoch_permutation`
-#include "uform/loaders/dataset_shards.hpp"         // `parquet_file_t`, `row_group_draw_t`, `expand_glob`
+#include "uform/loaders/dataset_shards.hpp"         // `parquet_file_t`, `row_group_table_t`, `expand_glob`
 #include "uform/loaders/direct_storage.hpp"         // `gpu_direct_storage_session_t`
 
 namespace unum::uform::loaders {
@@ -94,10 +94,13 @@ struct choices_loader_parquet_t {
                                   std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
     /** The device bytes a fill's reservoir can take outside the arena. */
-    [[nodiscard]] reservoir_bound_t reservoir() const noexcept { return reservoir_; }
+    [[nodiscard]] reservoir_bound_t const& reservoir() const noexcept { return reservoir_; }
 
     /** The rows holding every column across the shards, the ones a fill draws. */
-    [[nodiscard]] std::size_t rows() const noexcept { return groups_.rows(); }
+    [[nodiscard]] std::size_t rows() const noexcept { return table_.rows(); }
+
+    /** The shards' row groups, which a mixture's epochs count against. */
+    [[nodiscard]] row_group_table_t const& table() const noexcept { return table_; }
 
   private:
 
@@ -112,7 +115,8 @@ struct choices_loader_parquet_t {
     u64_t seed_ = 0;
 
     /** The shards' row groups holding all three columns, and each fill's pick of them. */
-    row_group_draw_t groups_ {};
+    row_group_table_t table_ {};
+    row_group_pick_t pick_ {};
 
     /** The device bytes a fill's reservoir can take, from the footers. */
     reservoir_bound_t reservoir_ {};

@@ -150,8 +150,8 @@ ut::gpu_numerics_t ut::gpu_numerics_of(nk_capability_t capabilities) noexcept {
 /** A vertex, item or segment index that names nothing. */
 static constexpr u32_t absent_k = (std::numeric_limits<u32_t>::max)();
 
-/** Where an item of @p kept cells and @p modality starts from @p cursor : media on their own half
- *  or whole row, text at the cursor unless it would cross a row. */
+/** Where an item of @p kept cells and @p modality starts from @p cursor : media on a multiple of
+ *  their own cells, text at the cursor unless it would cross a row. */
 [[nodiscard]] static u32_t placed_cursor_(u32_t cursor, u32_t kept, modality_t modality, u32_t columns) noexcept {
     if (u32_t const cells = media_cells(modality, columns); cells != 0u) return round_up_to_multiple(cursor, cells);
     u32_t const room = columns - cursor % columns;
@@ -390,7 +390,7 @@ struct device_budget_t {
         for (std::size_t member = 0; member != devices.size(); ++member) {
             [[maybe_unused]] status_t const gpu_scope = (probe.streams->stream(member)).bind();
             if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-            // A held-out source refills per eval; a fill of several batches mixes into one more.
+            // A held-out source holds its one fill; a fill of several batches mixes into one more.
             std::size_t const fill = config.batches_per_fill;
             std::size_t const batches = source_index != 0 ? 1 : fill + (fill > 1 ? 1 : 0);
             if (expected_t allocated = allocate_batches_(probe.arenas[member], config.batch, batches, filled);
@@ -537,10 +537,14 @@ struct device_budget_t {
         measured.pair_bytes = static_cast<std::size_t>(device.pair);
         measured.fixed_bytes = static_cast<std::size_t>(fu::max_of(device.fixed, 0.0));
         measured.margin_bytes = high.device_bytes - fu::min_of(high.device_bytes, high.arena_bytes);
-        device.fixed += static_cast<f64_t>(config.reservoir_fixed_bytes);
-        device.row += static_cast<f64_t>(config.reservoir_row_bytes);
-        u64_t const fitting_rows = device.rows_within(static_cast<f64_t>(measured.free_bytes) -
-                                                      static_cast<f64_t>(measured.margin_bytes));
+        // The reservoir grows with the rows but not along a line, so the rows give way one by one.
+        f64_t const budget = static_cast<f64_t>(measured.free_bytes) - static_cast<f64_t>(measured.margin_bytes);
+        auto const footprint_at = [&](u64_t rows) noexcept {
+            multimodal_batch_shape_t const batch = batch_capacity(config.batch, rows, segments_per_row_(config));
+            return device.at(static_cast<f64_t>(rows)) + static_cast<f64_t>(config.reservoir_bytes(batch));
+        };
+        u64_t fitting_rows = device.rows_within(budget);
+        while (fitting_rows != 0 && footprint_at(fitting_rows) > budget) --fitting_rows;
         measured.rows = configured_rows ? configured_rows
                                         : static_cast<u32_t>(fu::min_of(fitting_rows, representable_rows));
         if (measured.rows == 0 || measured.rows > fitting_rows)
@@ -886,16 +890,16 @@ expected_t trainer_t::capture() noexcept {
 }
 
 expected_t trainer_t::step(batch_source_t source, optimizer_step_t optimizer_step, step_report_t& report) noexcept {
-    data_epoch_t const data_epoch {optimizer_step.ordinal};
+    data_step_t const data_step {optimizer_step.ordinal};
     report.optimizer_step = optimizer_step;
     report.learning_rate = config.learning_rate_for(optimizer_step);
     report.truncated = 0;
-    if (expected_t filled = source.fill(source.state, *this, data_epoch, report); !filled) return filled;
+    if (expected_t filled = source.fill(source.state, *this, data_step, report); !filled) return filled;
     std::size_t const gpus = replicas.size();
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-        expected_t stepped = replicas[member].prepare(config, data_epoch, streams->stream(member));
+        expected_t stepped = replicas[member].prepare(config, data_step, streams->stream(member));
         if (stepped)
             stepped = forward_graphs.size() ? forward_graphs[member].launch(native_stream(streams->stream(member)))
                                             : replicas[member].forward_region(config, streams->stream(member));
@@ -956,12 +960,12 @@ expected_t trainer_t::step(batch_source_t source, optimizer_step_t optimizer_ste
     return {};
 }
 
-expected<retrieval_t> trainer_t::evaluate(batch_source_t source, data_epoch_t data_epoch) noexcept {
+expected<retrieval_t> trainer_t::evaluate(batch_source_t source, data_step_t data_step) noexcept {
     using result_t = expected<retrieval_t>;
     if (!config.contrasts())
         return result_t::fail(status_code_t::invalid_argument_k, "Only a contrastive run pools vertices");
     step_report_t report;
-    if (expected_t filled = source.fill(source.state, *this, data_epoch, report); !filled)
+    if (expected_t filled = source.fill(source.state, *this, data_step, report); !filled)
         return result_t::fail(std::move(filled));
     std::size_t const gpus = replicas.size(), columns = std::size_t(retrieval_column_t::count_k);
     for (std::size_t member = 0; member != gpus; ++member) {
@@ -1203,7 +1207,7 @@ void retrieval_t::report() const noexcept {
 
 #pragma region Sources
 
-expected_t synthetic_source_t::fill(trainer_t& trainer, data_epoch_t data_epoch, step_report_t&) noexcept {
+expected_t synthetic_source_t::fill(trainer_t& trainer, data_step_t data_step, step_report_t&) noexcept {
     trainer_config_t const& config = trainer.config;
     u32_t const first = trainer.mesh->topology.first_gpu_index();
     u32_t const segments = config.batch.max_segments_per_gpu;
@@ -1212,7 +1216,7 @@ expected_t synthetic_source_t::fill(trainer_t& trainer, data_epoch_t data_epoch,
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
         base_replica_t& replica = trainer.replicas[member];
         u32_t const gpu_index = first + static_cast<u32_t>(member);
-        if (expected_t drawn = replica.draw(config, gpu_index, data_epoch, trainer.streams->stream(member)); !drawn)
+        if (expected_t drawn = replica.draw(config, gpu_index, data_step, trainer.streams->stream(member)); !drawn)
             return drawn;
         if (!config.contrasts()) continue;
         if (expected_t related = replica.relations.upload_self_edges(
@@ -1283,7 +1287,8 @@ expected_t synthetic_source_t::fill(trainer_t& trainer, data_epoch_t data_epoch,
     else if (modality == modality_t::video_k) {
         auto [clip, status] = um::demux_video(bytes);
         if (!status) return expected_t::fail(std::move(status));
-        um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video, columns);
+        um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video,
+                                                          media_cells(modality, columns));
         std::size_t const side = video.patch_side;
         staged.video_shapes[segment, 0] = grid.temporal_groups;
         staged.video_shapes[segment, 1] = grid.patch_rows;
@@ -1365,11 +1370,11 @@ expected_t items_source_t::make(items_source_t& placed, trainer_t& trainer) noex
     return {};
 }
 
-expected_t items_source_t::fill(trainer_t& trainer, data_epoch_t data_epoch, step_report_t& report) noexcept {
+expected_t items_source_t::fill(trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept {
     if (expected_t packed = pack_(trainer, report); !packed) return packed;
     std::span<multimodal_batch_on_gpu_t const> const loaded = loaded_.view();
     for (std::size_t member = 0; member != trainer.replicas.size(); ++member)
-        if (expected_t mixed = mixer_(member, data_epoch, loaded, trainer.replicas[member].batch,
+        if (expected_t mixed = mixer_(member, data_step, loaded, trainer.replicas[member].batch,
                                       trainer.streams->stream(member));
             !mixed)
             return mixed;
@@ -1417,7 +1422,8 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
         else if (modality == modality_t::video_k) {
             auto [clip, status] = um::demux_video(bytes);
             if (!status) return expected_t::fail(std::move(status));
-            um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video, columns);
+            um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video,
+                                                              media_cells(modality, columns));
             std::size_t const sampled = divide_round_up(clip.frames ? clip.frames : 1u,
                                                         video.frame_stride ? video.frame_stride : 1u);
             kept = std::size_t {grid.temporal_groups} * grid.patch_rows * grid.patch_columns;

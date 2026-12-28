@@ -15,8 +15,8 @@
  *  no per-modality caps — and assigns the rows in the @ref modality_t order (tokens, image, video,
  *  audio), each row modality-uniform with one segment, so projections tile contiguous row runs. The
  *  partition, the contents, and the corruption are all pure functions of
- *  @c (seed,data_epoch,gpu_index_in_colocated_domain) — the mesh's global world coordinate, so
- *  every world GPU trains on distinct data: every run and the capture-vs-eager parity re-run draw
+ *  @b (seed,data_step,gpu_index_in_colocated_domain) — the mesh's global world coordinate, so every
+ *  world GPU trains on distinct data: every run and the capture-vs-eager parity re-run draw
  *  bitwise-identically, with no files.
  *
  *  @section base_impl_schedule The learning-rate schedule
@@ -63,17 +63,17 @@ namespace ut = unum::uform::train;
 
 /**
  *  @brief Fill the token grid with a keyed synthetic byte corpus — every row, media rows included
- *      (their bytes are simply never read); the draw is a pure function of
- *      @c (seed,data_epoch,gpu_index,row,column) with the @b world GPU coordinate.
+ *      (their bytes are simply never read); the draw is a pure function of @p seed , @p data_step ,
+ *      the row, the column and the @b world GPU coordinate.
  *
  *  @b grid_size @c [rows,1,1] , one CTA per row; no dynamic shared memory.
  */
 static __global__ void synthetic_tokens_kernel_(nk::tensor_span<token_id_t, 2> tokens, u64_t seed,
-                                                data_epoch_t data_epoch, u32_t gpu_index_in_colocated_domain) {
+                                                data_step_t data_step, u32_t gpu_index_in_colocated_domain) {
     u32_t const columns = static_cast<u32_t>(tokens.extent(1));
     u32_t const row = blockIdx.x;
     for (u32_t column = threadIdx.x; column < columns; column += blockDim.x) {
-        u64_t const draw = splitmix64_hash_t {}(seed, data_epoch.ordinal, gpu_index_in_colocated_domain, row, column);
+        u64_t const draw = splitmix64_hash_t {}(seed, data_step.ordinal, gpu_index_in_colocated_domain, row, column);
         tokens[row, column] = static_cast<token_id_t>(draw % 256u);
     }
 }
@@ -135,7 +135,7 @@ static __global__ void synthetic_segments_kernel_(u32r1_span_t segment_offsets, 
  *
  *  @b grid_size capped grid-stride over @c rows · patch_scalars scalars; no dynamic shared memory.
  */
-static __global__ void synthetic_pixels_kernel_(nk::tensor_span<pixel_t, 2> media, u64_t seed, data_epoch_t data_epoch,
+static __global__ void synthetic_pixels_kernel_(nk::tensor_span<pixel_t, 2> media, u64_t seed, data_step_t data_step,
                                                 u32_t gpu_index_in_colocated_domain, u32_t salt) {
     u32_t const width = static_cast<u32_t>(media.extent(1));
     std::size_t const total = static_cast<std::size_t>(media.extent(0)) * width;
@@ -144,7 +144,7 @@ static __global__ void synthetic_pixels_kernel_(nk::tensor_span<pixel_t, 2> medi
          index += stride) {
         u32_t const row = static_cast<u32_t>(index / width);
         u32_t const column = static_cast<u32_t>(index % width);
-        u64_t const draw = splitmix64_hash_t {}(seed, data_epoch.ordinal + salt, gpu_index_in_colocated_domain, row,
+        u64_t const draw = splitmix64_hash_t {}(seed, data_step.ordinal + salt, gpu_index_in_colocated_domain, row,
                                                 column);
         media[row, column] = static_cast<pixel_t>(draw & 0xFFu);
     }
@@ -157,7 +157,7 @@ static __global__ void synthetic_pixels_kernel_(nk::tensor_span<pixel_t, 2> medi
  *  @b grid_size capped grid-stride over @c frames · chunk_samples scalars; no
  *      dynamic shared memory.
  */
-static __global__ void synthetic_audio_kernel_(f32r2_span_t frames, u64_t seed, data_epoch_t data_epoch,
+static __global__ void synthetic_audio_kernel_(f32r2_span_t frames, u64_t seed, data_step_t data_step,
                                                u32_t gpu_index_in_colocated_domain, u32_t salt) {
     u32_t const width = static_cast<u32_t>(frames.extent(1));
     std::size_t const total = static_cast<std::size_t>(frames.extent(0)) * width;
@@ -166,7 +166,7 @@ static __global__ void synthetic_audio_kernel_(f32r2_span_t frames, u64_t seed, 
          index += stride) {
         u32_t const row = static_cast<u32_t>(index / width);
         u32_t const column = static_cast<u32_t>(index % width);
-        u64_t const draw = splitmix64_hash_t {}(seed, data_epoch.ordinal + salt, gpu_index_in_colocated_domain, row,
+        u64_t const draw = splitmix64_hash_t {}(seed, data_step.ordinal + salt, gpu_index_in_colocated_domain, row,
                                                 column);
         f32_t const uniform = static_cast<f32_t>(draw >> 40) * 0x1.0p-24f;
         frames[row, column] = uniform * 2.0f - 1.0f;
@@ -298,7 +298,7 @@ struct row_partition_t {
  *  deterministically leaves most heads with zero live rows — the dynamic-M edge). */
 [[nodiscard]] static row_partition_t partition_rows_(trainer_config_t const& config,
                                                      u32_t gpu_index_in_colocated_domain,
-                                                     data_epoch_t data_epoch) noexcept {
+                                                     data_step_t data_step) noexcept {
     multimodal_batch_shape_t const& shape = config.batch;
     bool const live[4] = {true, shape.contains(modality_t::image_k), shape.contains(modality_t::video_k),
                           shape.contains(modality_t::audio_k)};
@@ -306,7 +306,7 @@ struct row_partition_t {
     for (bool flag : live) live_count += flag ? 1u : 0u;
     u32_t const total = shape.max_rows_per_gpu;
     u32_t const floor_rows = total / live_count, extra = total % live_count;
-    u64_t const draw = splitmix64_hash_t {}(config.seed, data_epoch.ordinal, gpu_index_in_colocated_domain, 5u, 0u);
+    u64_t const draw = splitmix64_hash_t {}(config.seed, data_step.ordinal, gpu_index_in_colocated_domain, 5u, 0u);
     u32_t const rotation = static_cast<u32_t>(draw % live_count);
 
     row_partition_t partition;
@@ -348,6 +348,7 @@ struct row_partition_t {
     if (batch.contains(modality_t::video_k)) {
         tower.video_tube_frames = batch.video.tube_frames;
         tower.video_frame_stride = batch.video.frame_stride;
+        tower.video_frames = batch.video.frames;
         tower.video_patch_height = batch.video.patch_side;
         tower.video_patch_width = batch.video.patch_side;
         tower.video_channels = batch.video.channels;
@@ -481,12 +482,14 @@ expected_t ut::save_weights(checkpoint_to_save_t& checkpoint, trainer_config_t c
         record("rms_epsilon", tower.block.rms_eps) && record("rope_temporal", tower.rope.temporal) &&
         record("rope_height", tower.rope.height) && record("rope_width", tower.rope.width) &&
         record("rope_base", tower.rope_base) && record("context", tower.rope_max_positions) &&
-        record("columns", config.batch.max_columns_per_row) && record("image_patch_side", tower.image_patch_height) &&
-        record("image_channels", tower.image_channels) &&
+        record("columns", config.batch.max_columns_per_row) &&
+        record("video_cells", media_cells(modality_t::video_k, config.batch.max_columns_per_row)) &&
+        record("image_patch_side", tower.image_patch_height) && record("image_channels", tower.image_channels) &&
         record_list("image_pixel_mean", {tower.image_pixel_mean, tower.image_channels}) &&
         record_list("image_pixel_std", {tower.image_pixel_std, tower.image_channels}) &&
         record("video_patch_side", tower.video_patch_height) && record("video_tube_frames", tower.video_tube_frames) &&
-        record("video_frame_stride", tower.video_frame_stride) && record("video_channels", tower.video_channels) &&
+        record("video_frame_stride", tower.video_frame_stride) && record("video_frames", tower.video_frames) &&
+        record("video_channels", tower.video_channels) &&
         record_list("video_pixel_mean", {tower.video_pixel_mean, tower.video_channels}) &&
         record_list("video_pixel_std", {tower.video_pixel_std, tower.video_channels}) &&
         record("audio_chunk_samples", tower.audio_chunk_samples) &&
@@ -662,9 +665,9 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
 }
 
 expected_t base_replica_t::draw(trainer_config_t const& config, u32_t gpu_index_in_colocated_domain,
-                                data_epoch_t data_epoch, executor_stream_t& stream) noexcept {
+                                data_step_t data_step, executor_stream_t& stream) noexcept {
     multimodal_batch_shape_t const& shape = config.batch;
-    row_partition_t const partition = partition_rows_(config, gpu_index_in_colocated_domain, data_epoch);
+    row_partition_t const partition = partition_rows_(config, gpu_index_in_colocated_domain, data_step);
     grid_factor_t const factor = square_factor_(shape.max_columns_per_row);
     dim3 const row_grid {shape.max_rows_per_gpu, 1u, 1u};
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
@@ -672,7 +675,7 @@ expected_t base_replica_t::draw(trainer_config_t const& config, u32_t gpu_index_
 
     // The keyed byte grid, then every row's segment descriptor from the drawn partition.
     if (expected_t drawn = launch_kernel(&synthetic_tokens_kernel_, row_grid, block_shape, stream, batch.tokens.span(),
-                                         config.seed, data_epoch, gpu_index_in_colocated_domain);
+                                         config.seed, data_step, gpu_index_in_colocated_domain);
         !drawn)
         return drawn;
     if (expected_t laid = launch_kernel(&synthetic_segments_kernel_, row_grid, block_shape, stream,
@@ -700,7 +703,7 @@ expected_t base_replica_t::draw(trainer_config_t const& config, u32_t gpu_index_
         nk::tensor_span<pixel_t, 2> const raw = batch.images.span().reshape<2>({max_tokens, patch_pixels});
         dim3 const grid {grid_size_for(raw.extent(0) * raw.extent(1)), 1u, 1u};
         if (expected_t filled = launch_kernel(&synthetic_pixels_kernel_, grid, block_shape, stream, raw, config.seed,
-                                              data_epoch, gpu_index_in_colocated_domain, 101u);
+                                              data_step, gpu_index_in_colocated_domain, 101u);
             !filled)
             return filled;
     }
@@ -710,7 +713,7 @@ expected_t base_replica_t::draw(trainer_config_t const& config, u32_t gpu_index_
         nk::tensor_span<pixel_t, 2> const raw = batch.videos.span().reshape<2>({max_tokens, patch_pixels});
         dim3 const grid {grid_size_for(raw.extent(0) * raw.extent(1)), 1u, 1u};
         if (expected_t filled = launch_kernel(&synthetic_pixels_kernel_, grid, block_shape, stream, raw, config.seed,
-                                              data_epoch, gpu_index_in_colocated_domain, 202u);
+                                              data_step, gpu_index_in_colocated_domain, 202u);
             !filled)
             return filled;
     }
@@ -718,16 +721,16 @@ expected_t base_replica_t::draw(trainer_config_t const& config, u32_t gpu_index_
         f32r2_span_t const raw = batch.audio_samples.span().reshape<2>({max_tokens, shape.audio.chunk_samples});
         dim3 const grid {grid_size_for(raw.extent(0) * raw.extent(1)), 1u, 1u};
         if (expected_t filled = launch_kernel(&synthetic_audio_kernel_, grid, block_shape, stream, raw, config.seed,
-                                              data_epoch, gpu_index_in_colocated_domain, 303u);
+                                              data_step, gpu_index_in_colocated_domain, 303u);
             !filled)
             return filled;
     }
     return {};
 }
 
-expected_t base_replica_t::prepare(trainer_config_t const& config, data_epoch_t data_epoch,
+expected_t base_replica_t::prepare(trainer_config_t const& config, data_step_t data_step,
                                    executor_stream_t& stream) noexcept {
-    if (config.report_every != 0 && data_epoch.ordinal % config.report_every == 0) // the step after a report
+    if (config.report_every != 0 && data_step.ordinal % config.report_every == 0) // the step after a report
         for (f32r1_tensor_arena_t* pair : summand_pairs_()) {
             if (pair->empty()) continue;
             if (expected_t zeroed = zero_async(pair->span(), stream); !zeroed) return zeroed;
@@ -747,7 +750,7 @@ expected_t base_replica_t::prepare(trainer_config_t const& config, data_epoch_t 
     if (expected_t corrupted = tokens.corrupt(clean_tokens.view(), tokens_flat, token_loss_weights.span(),
                                               batch.segment_offsets.view(), batch.segment_lengths.view(),
                                               batch.segment_modality.view(), batch.segment_choices.view(), recipe,
-                                              data_epoch, stream);
+                                              data_step, stream);
         !corrupted)
         return corrupted;
     if (!image_live && !video_live && !audio_live) return {};
@@ -771,7 +774,7 @@ expected_t base_replica_t::prepare(trainer_config_t const& config, data_epoch_t 
     u32r1_view_t const segment_lengths = batch.segment_lengths.view();
     modality_view_t const segment_modality = batch.segment_modality.view();
     if (image_live) {
-        if (expected_t sampled = image.sample_mask(recipe, data_epoch, segment_offsets, segment_lengths,
+        if (expected_t sampled = image.sample_mask(recipe, data_step, segment_offsets, segment_lengths,
                                                    segment_modality, stream);
             !sampled)
             return sampled;
@@ -780,7 +783,7 @@ expected_t base_replica_t::prepare(trainer_config_t const& config, data_epoch_t 
         if (expected_t corrupted = image.corrupt_raw(raw, stream); !corrupted) return corrupted;
     }
     if (video_live) {
-        if (expected_t sampled = video.sample_mask(recipe, data_epoch, segment_offsets, segment_lengths,
+        if (expected_t sampled = video.sample_mask(recipe, data_step, segment_offsets, segment_lengths,
                                                    segment_modality, stream);
             !sampled)
             return sampled;
@@ -790,7 +793,7 @@ expected_t base_replica_t::prepare(trainer_config_t const& config, data_epoch_t 
         if (expected_t corrupted = video.corrupt_raw(raw, stream); !corrupted) return corrupted;
     }
     if (audio_live) {
-        if (expected_t sampled = audio.sample_mask(recipe, data_epoch, segment_offsets, segment_lengths,
+        if (expected_t sampled = audio.sample_mask(recipe, data_step, segment_offsets, segment_lengths,
                                                    segment_modality, stream);
             !sampled)
             return sampled;

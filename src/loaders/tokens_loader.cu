@@ -27,13 +27,13 @@ namespace ul = unum::uform::loaders;
  *
  *  __grid_size__ grid-stride over @c record_indices ; no dynamic shared memory.
  */
-static __global__ void sample_rows_kernel_(u64r1_span_t record_indices, u64_t seed, data_epoch_t data_epoch,
+static __global__ void sample_rows_kernel_(u64r1_span_t record_indices, u64_t seed, data_step_t data_step,
                                            std::size_t pooled_rows) {
     std::size_t const total = record_indices.extent(0);
     std::size_t const stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     for (std::size_t draw = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; draw < total;
          draw += stride)
-        record_indices[draw] = epoch_permutation(seed, data_epoch, draw, pooled_rows);
+        record_indices[draw] = epoch_permutation(seed, data_step, draw, pooled_rows);
 }
 
 /**
@@ -107,6 +107,21 @@ static __global__ void tokens_gather_kernel_(b8r1_view_t reservoir_payload, u64r
     }
 }
 
+expected_t ul::gather_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view_t prefix,
+                             u32r1_view_t segment_offsets, u32r1_view_t segment_lengths, tokens_matrix_span_t tokens,
+                             executor_stream_t& gpu_stream) noexcept {
+    if (elements.extent(0) > segment_lengths.extent(0) || elements.extent(0) > segment_offsets.extent(0))
+        return expected_t::fail(status_code_t::unsupported_k, "{} texts exceed {} offsets and {} lengths",
+                                elements.extent(0), segment_offsets.extent(0), segment_lengths.extent(0));
+    if (elements.empty()) return {};
+    [[maybe_unused]] status_t const gpu_scope = (gpu_stream).bind();
+    if (gpu_scope.failed())
+        return expected_t::fail(status_code_t::device_k, "Context entry failed for the loader stream");
+    return launch_kernel(&tokens_gather_kernel_, dim3 {static_cast<u32_t>(elements.extent(0)), 1u, 1u},
+                         dim3 {kernel_block_size_default_k, 1u, 1u}, gpu_stream, texts.payload, texts.offsets, elements,
+                         prefix, segment_offsets, segment_lengths, tokens);
+}
+
 expected_t ul::pack_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view_t prefix, tokens_matrix_span_t tokens,
                            u32r1_span_t segment_offsets, u32r1_span_t segment_lengths, modality_span_t segment_modality,
                            u32r1_span_t dropped, executor_stream_t& gpu_stream) noexcept {
@@ -122,10 +137,7 @@ expected_t ul::pack_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view
     expected_t packed = launch_kernel(&tokens_geometry_kernel_, one_block, one_block, gpu_stream, texts.offsets,
                                       elements, prefix.extent(0), segment_offsets, segment_lengths, segment_modality,
                                       dropped, tokens);
-    if (packed)
-        packed = launch_kernel(&tokens_gather_kernel_, dim3 {static_cast<u32_t>(elements.extent(0)), 1u, 1u},
-                               dim3 {kernel_block_size_default_k, 1u, 1u}, gpu_stream, texts.payload, texts.offsets,
-                               elements, prefix, segment_offsets, segment_lengths, tokens);
+    if (packed) packed = gather_tokens(texts, elements, prefix, segment_offsets, segment_lengths, tokens, gpu_stream);
     return packed;
 }
 
@@ -135,7 +147,7 @@ expected_t ul::pack_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view
  *  reservoir is obtained differs (a footer-known Parquet read vs a JSONL decode + concat). A pure
  *  enqueue on @p gpu_stream . */
 [[nodiscard]] static expected_t pack_reservoir_(column_view_t reservoir_column, std::size_t pool_rows, u64_t row_key,
-                                                data_epoch_t data_epoch, std::span<multimodal_batch_on_gpu_t> batches,
+                                                data_step_t data_step, std::span<multimodal_batch_on_gpu_t> batches,
                                                 executor_stream_t& gpu_stream) noexcept {
     std::size_t const unroll = batches.size();
     std::size_t const documents = batches[0].segment_lengths.extent(0);
@@ -153,7 +165,7 @@ expected_t ul::pack_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view
     nk::tensor_span<u64_t, 2> const batch_records {record_indices.data(), unroll, documents};
     if (expected_t drawn = launch_kernel(&sample_rows_kernel_, dim3 {grid_size_for(total_segments), 1u, 1u},
                                          dim3 {kernel_block_size_default_k, 1u, 1u}, gpu_stream,
-                                         batch_records.flatten<1>(), row_key, data_epoch, pool_rows);
+                                         batch_records.flatten<1>(), row_key, data_step, pool_rows);
         !drawn)
         return drawn;
 
@@ -184,17 +196,16 @@ expected<tokens_loader_parquet_t> tokens_loader_parquet_t::make(gpu_direct_stora
 
     // Footer only — host-side, no GPU, column-agnostic: the column is chosen per fill, so a footer
     // naming no column counts every row of a group complete.
-    std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
         auto [footer, read_status] = parquet_file_t::read_footer(session, path);
         if (!read_status) return result_t::fail(std::move(read_status));
         if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
+        if (expected_t appended = loader.table_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += footer.row_groups.size();
-        loader.reservoir_.charge(footer);
+        if (expected_t charged = loader.reservoir_.charge(footer); !charged) return result_t::fail(std::move(charged));
     }
-    if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
+    if (expected_t reserved = loader.table_.reserve(loader.pick_); !reserved)
+        return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
 }
 
@@ -209,31 +220,35 @@ expected_t tokens_loader_parquet_t::fill(executor_stream_t& gpu_stream, tokens_b
 
     // Draw row groups by the keyed weighted pick shared with `drawn_shards`, then decode only them
     // into one device reservoir; the true pool size is the decoded row count.
-    if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, total_segments, 2); !picked)
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_segments, 2,
+                                        {}, pick_);
+        !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
 
-    auto [reservoir, status] = parquet_file_t::make(*storage_, groups_.picked_paths(),
+    auto [reservoir, status] = parquet_file_t::make(*storage_, std::span<sz::string_view_t const> {pick_.paths},
                                                     std::span<sz::string_view_t const> {&config.column, 1},
-                                                    groups_.picked_groups(), gpu_stream);
+                                                    pick_.shard_groups(), gpu_stream);
     if (!status) return expected_t::fail(std::move(status));
     std::size_t const pooled_rows = reservoir.rows();
     if (pooled_rows < total_segments)
         return expected_t::fail(status_code_t::unsupported_k,
                                 "{} pooled rows across {} files cover fewer than the {} segments this fill needs",
-                                pooled_rows, groups_.picked_paths().size(), total_segments);
+                                pooled_rows, pick_.paths.size(), total_segments);
 
     // Draw the pool's rows and pack every batch — shared with the JSONL loader.
     return pack_reservoir_(reservoir.column(0), pooled_rows, hash(seed_, gpu_rank, row_draw_salt_k),
-                           data_epoch_t {training_step}, batches, gpu_stream);
+                           data_step_t {training_step}, batches, gpu_stream);
 }
 
 expected<sz::strings_view_t> tokens_loader_parquet_t::drawn_shards(u32_t gpu_rank, u32_t training_step,
                                                                    std::size_t target_segments) noexcept {
     using result_t = expected<sz::strings_view_t>;
-    if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, target_segments, 2); !picked)
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, target_segments, 2,
+                                        {}, pick_);
+        !picked)
         return result_t::fail(std::move(picked));
-    return result_t {groups_.picked_paths()};
+    return result_t {std::span<sz::string_view_t const> {pick_.paths}};
 }
 
 /** Weigh footerless @p paths by byte size, POSIX @c stat , into @p byte_prefix , the weighted file
@@ -318,7 +333,7 @@ expected_t tokens_loader_jsonl_t::fill(executor_stream_t& gpu_stream, tokens_bas
     auto [reservoir, status] = jsonl_file_t::concat(parts, gpu_stream);
     if (!status) return expected_t::fail(std::move(status));
     return pack_reservoir_(reservoir.column(), reservoir.rows(), hash(seed_, gpu_rank, row_draw_salt_k),
-                           data_epoch_t {training_step}, batches, gpu_stream);
+                           data_step_t {training_step}, batches, gpu_stream);
 }
 
 expected<tokens_loader_csv_t> tokens_loader_csv_t::make(gpu_direct_storage_session_t& session,
@@ -385,5 +400,5 @@ expected_t tokens_loader_csv_t::fill(executor_stream_t& gpu_stream, tokens_base_
     auto [reservoir, status] = csv_file_t::concat(parts, gpu_stream);
     if (!status) return expected_t::fail(std::move(status));
     return pack_reservoir_(reservoir.column(), reservoir.rows(), hash(seed_, gpu_rank, row_draw_salt_k),
-                           data_epoch_t {training_step}, batches, gpu_stream);
+                           data_step_t {training_step}, batches, gpu_stream);
 }

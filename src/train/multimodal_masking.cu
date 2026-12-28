@@ -50,14 +50,14 @@ template <unsigned block_size_>
 /** Cover one token at @p column of @p segment : write its keyed distortion (MASK / random / kept
  *  clean) and a loss weight of one. */
 static __device__ void mask_token_(tokens_span_t distorted, u32r1_span_t loss_weights, u32_t position, u64_t seed,
-                                   data_epoch_t data_epoch, u32_t segment, u32_t column, f32_t replace_fraction,
+                                   data_step_t data_step, u32_t segment, u32_t column, f32_t replace_fraction,
                                    f32_t random_fraction) noexcept {
-    f32_t const action = masking_draw(seed, data_epoch, segment, column,
+    f32_t const action = masking_draw(seed, data_step, segment, column,
                                       static_cast<u32_t>(masking_draw_purpose_t::token_action_k));
     if (action < replace_fraction) { distorted[position] = byte_mask_k; }
     else if (action < replace_fraction + random_fraction)
         distorted[position] = static_cast<token_id_t>(
-            masking_draw(seed, data_epoch, segment, column, static_cast<u32_t>(masking_draw_purpose_t::random_byte_k)) *
+            masking_draw(seed, data_step, segment, column, static_cast<u32_t>(masking_draw_purpose_t::random_byte_k)) *
             256.0f);
     loss_weights[position] = 1u; // the remaining fraction keeps the clean byte, still scored
 }
@@ -81,7 +81,7 @@ static __global__ void masked_token_corrupt_kernel_(tokens_view_t clean, tokens_
                                                     u32r1_span_t loss_weights, u32r1_view_t segment_offsets,
                                                     u32r1_view_t segment_lengths, modality_view_t segment_modality,
                                                     nk::tensor_view<token_id_t, 2> segment_choices, u64_t seed,
-                                                    data_epoch_t data_epoch, f32_t open_rate, f32_t continue_rate,
+                                                    data_step_t data_step, f32_t open_rate, f32_t continue_rate,
                                                     f32_t replace_fraction, f32_t random_fraction) {
     u32_t const segment = blockIdx.x * blockDim.x + threadIdx.x;
     if (segment >= segment_lengths.extent(0)) return;
@@ -97,19 +97,19 @@ static __global__ void masked_token_corrupt_kernel_(tokens_view_t clean, tokens_
             continue;
         }
         if (in_span)
-            in_span = masking_draw(seed, data_epoch, segment, column,
+            in_span = masking_draw(seed, data_step, segment, column,
                                    static_cast<u32_t>(masking_draw_purpose_t::span_continue_k)) < continue_rate;
         if (!in_span)
-            in_span = masking_draw(seed, data_epoch, segment, column,
+            in_span = masking_draw(seed, data_step, segment, column,
                                    static_cast<u32_t>(masking_draw_purpose_t::span_open_k)) < open_rate;
         if (!in_span) continue;
-        mask_token_(distorted, loss_weights, position, seed, data_epoch, segment, column, replace_fraction,
+        mask_token_(distorted, loss_weights, position, seed, data_step, segment, column, replace_fraction,
                     random_fraction);
         covered = true;
     }
     if (covered || length == 0u) return;
     u32_t const anchor = static_cast<u32_t>(
-        masking_draw(seed, data_epoch, segment, 0u, static_cast<u32_t>(masking_draw_purpose_t::span_anchor_k)) *
+        masking_draw(seed, data_step, segment, 0u, static_cast<u32_t>(masking_draw_purpose_t::span_anchor_k)) *
         static_cast<f32_t>(length));
     u32_t column = anchor;
     while (clean[base + column] == byte_pad_k) {
@@ -117,11 +117,11 @@ static __global__ void masked_token_corrupt_kernel_(tokens_view_t clean, tokens_
         if (column == anchor) return; // all PAD
     }
     do {
-        mask_token_(distorted, loss_weights, base + column, seed, data_epoch, segment, column, replace_fraction,
+        mask_token_(distorted, loss_weights, base + column, seed, data_step, segment, column, replace_fraction,
                     random_fraction);
         ++column;
     } while (column != length && clean[base + column] != byte_pad_k &&
-             masking_draw(seed, data_epoch, segment, column,
+             masking_draw(seed, data_step, segment, column,
                           static_cast<u32_t>(masking_draw_purpose_t::span_continue_k)) < continue_rate);
 }
 
@@ -378,7 +378,7 @@ expected_t masked_tokens_t::pack_weights(executor_stream_t& stream) noexcept {
 expected_t masked_tokens_t::corrupt(tokens_view_t clean, tokens_span_t distorted, u32r1_span_t loss_weights,
                                     u32r1_view_t segment_offsets, u32r1_view_t segment_lengths,
                                     modality_view_t segment_modality, nk::tensor_view<token_id_t, 2> segment_choices,
-                                    masking_recipe_t recipe, data_epoch_t data_epoch,
+                                    masking_recipe_t recipe, data_step_t data_step,
                                     executor_stream_t& stream) noexcept {
     std::size_t const tokens = clean.extent(0);
     if (distorted.extent(0) != tokens || loss_weights.extent(0) != tokens)
@@ -399,7 +399,7 @@ expected_t masked_tokens_t::corrupt(tokens_view_t clean, tokens_span_t distorted
     dim3 const segment_grid {grid_size_for(segments), 1u, 1u};
     return launch_kernel(&masked_token_corrupt_kernel_, segment_grid, block_shape, stream, clean, distorted,
                          loss_weights, segment_offsets, segment_lengths, segment_modality, segment_choices, recipe.seed,
-                         data_epoch, open_rate, continue_rate, recipe.replace_fraction, recipe.random_fraction);
+                         data_step, open_rate, continue_rate, recipe.replace_fraction, recipe.random_fraction);
 }
 
 expected_t masked_tokens_t::operator()(bf16r2_view_t normalized, tokens_view_t clean_targets, u32r1_view_t loss_weights,
@@ -531,7 +531,7 @@ inline constexpr f32_t patch_variance_epsilon_k = 1.0e-6f;
  */
 static __global__ void media_mask_sample_kernel_(u32r1_span_t mask, u32r1_view_t segment_offsets,
                                                  u32r1_view_t segment_lengths, modality_view_t segment_modality,
-                                                 modality_t modality, u64_t seed, data_epoch_t data_epoch,
+                                                 modality_t modality, u64_t seed, data_step_t data_step,
                                                  f32_t mask_ratio, u32_t spatial_cells,
                                                  masking_draw_purpose_t purpose) {
     u32_t const segment = blockIdx.x;
@@ -539,7 +539,7 @@ static __global__ void media_mask_sample_kernel_(u32r1_span_t mask, u32r1_view_t
     u32_t const offset = segment_offsets[segment], length = segment_lengths[segment];
     for (u32_t column = threadIdx.x; column < length; column += blockDim.x) {
         u32_t const cell = offset + column;
-        f32_t const draw = masking_draw(seed, data_epoch, cell % spatial_cells, 0u, static_cast<u32_t>(purpose));
+        f32_t const draw = masking_draw(seed, data_step, cell % spatial_cells, 0u, static_cast<u32_t>(purpose));
         mask[cell] = draw < mask_ratio ? 1u : 0u;
     }
 }
@@ -548,15 +548,15 @@ static __global__ void media_mask_sample_kernel_(u32r1_span_t mask, u32r1_view_t
  *  media heads share. */
 [[nodiscard]] static expected_t sample_media_mask_(u32r1_span_t mask, u32r1_view_t segment_offsets,
                                                    u32r1_view_t segment_lengths, modality_view_t segment_modality,
-                                                   modality_t modality, masking_recipe_t recipe,
-                                                   data_epoch_t data_epoch, f32_t mask_ratio, u32_t spatial_cells,
+                                                   modality_t modality, masking_recipe_t recipe, data_step_t data_step,
+                                                   f32_t mask_ratio, u32_t spatial_cells,
                                                    masking_draw_purpose_t purpose, executor_stream_t& stream) noexcept {
     if (expected_t zeroed = zero_async(mask, stream); !zeroed) return zeroed;
     dim3 const segment_grid {static_cast<u32_t>(segment_lengths.extent(0)), 1u, 1u};
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
     return launch_kernel(&media_mask_sample_kernel_, segment_grid, block_shape, stream, mask, segment_offsets,
-                         segment_lengths, segment_modality, modality, recipe.seed, data_epoch, mask_ratio,
-                         spatial_cells, purpose);
+                         segment_lengths, segment_modality, modality, recipe.seed, data_step, mask_ratio, spatial_cells,
+                         purpose);
 }
 
 /**
@@ -672,11 +672,11 @@ expected_t masked_patches_t::pack_weights(executor_stream_t& stream) noexcept {
                                 stream);
 }
 
-expected_t masked_patches_t::sample_mask(masking_recipe_t recipe, data_epoch_t data_epoch, u32r1_view_t segment_offsets,
+expected_t masked_patches_t::sample_mask(masking_recipe_t recipe, data_step_t data_step, u32r1_view_t segment_offsets,
                                          u32r1_view_t segment_lengths, modality_view_t segment_modality,
                                          executor_stream_t& stream) noexcept {
     return sample_media_mask_(mask_.span(), segment_offsets, segment_lengths, segment_modality, config_.modality,
-                              recipe, data_epoch, config_.mask_ratio, config_.max_patches / config_.temporal_groups,
+                              recipe, data_step, config_.mask_ratio, config_.max_patches / config_.temporal_groups,
                               masking_draw_purpose_t::patch_mask_k, stream);
 }
 
@@ -874,11 +874,11 @@ expected_t masked_frames_t::pack_weights(executor_stream_t& stream) noexcept {
                                 stream);
 }
 
-expected_t masked_frames_t::sample_mask(masking_recipe_t recipe, data_epoch_t data_epoch, u32r1_view_t segment_offsets,
+expected_t masked_frames_t::sample_mask(masking_recipe_t recipe, data_step_t data_step, u32r1_view_t segment_offsets,
                                         u32r1_view_t segment_lengths, modality_view_t segment_modality,
                                         executor_stream_t& stream) noexcept {
     return sample_media_mask_(mask_.span(), segment_offsets, segment_lengths, segment_modality, modality_t::audio_k,
-                              recipe, data_epoch, config_.mask_ratio, config_.max_frames,
+                              recipe, data_step, config_.mask_ratio, config_.max_frames,
                               masking_draw_purpose_t::frame_mask_k, stream);
 }
 

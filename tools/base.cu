@@ -103,7 +103,7 @@ using namespace unum::uform::train;
             trainer.telemetry(optimizer_step_t {ordinal}).report();
         if (config.eval_every && completed % config.eval_every == 0u) {
             // One key past the training steps, so every evaluation scores the same rows.
-            auto [evaluation, status] = trainer.evaluate(held_out, data_epoch_t {config.steps});
+            auto [evaluation, status] = trainer.evaluate(held_out, data_step_t {config.steps});
             if (!status) return fail_saved(status);
             evaluation.report();
         }
@@ -201,21 +201,20 @@ struct base_gpu_t {
         config.contrastive.temperature_groups = groups;
     }
     dataset_source_t datasets, held_out;
+    u32_t const domain_gpus = static_cast<u32_t>(mesh.topology.shape.gpus_per_colocated_domain);
     if (!config.mixture.empty())
         if (expected_t opened = dataset_source_t::open(datasets, config, storage, std::move(mixture), decoders.get(),
-                                                       config.batches_per_fill, 1);
+                                                       {static_cast<u32_t>(config.batches_per_fill), domain_gpus},
+                                                       entry_draw_t::by_weight_k, loads.stream(0));
             !opened)
             return fail_out_(opened.description_.view());
     if (config.eval_every && !config.eval_mixture.empty()) {
-        // Each source charges its own reservoir, so the envelope makes room for both.
-        std::size_t const training_fixed = config.reservoir_fixed_bytes, training_row = config.reservoir_row_bytes;
         // An evaluation scores one batch per GPU, so its fill packs no more than that.
-        std::size_t const world_gpus = mesh.topology.shape.gpus_per_colocated_domain;
         if (expected_t opened = dataset_source_t::open(held_out, config, storage, std::move(held_out_mixture),
-                                                       decoders.get(), 1, world_gpus);
+                                                       decoders.get(), {1u, domain_gpus}, entry_draw_t::by_gpu_k,
+                                                       loads.stream(0));
             !opened)
             return fail_out_(opened.description_.view());
-        config.reservoir_fixed_bytes += training_fixed, config.reservoir_row_bytes += training_row;
     }
 
     trainer_t trainer;
@@ -225,14 +224,12 @@ struct base_gpu_t {
         return fail_out_(built.description_.view());
     envelope_t const& envelope = trainer.envelope;
     f64_t const mebibyte = 1024.0 * 1024.0;
-    fmt::println(
-        "uform_base: {} rows of {} columns and {} segments per GPU: {:.1f} MiB free, {:.1f} MiB fixed + "      //
-        "{:.1f} MiB per row, {:.1f} MiB margin, {:.1f} MiB + {:.1f} MiB per row for the reservoir, the arena " //
-        "reserves {:.1f} MiB",
-        envelope.rows, config.batch.max_columns_per_row, trainer.config.batch.max_segments_per_gpu,
-        envelope.free_bytes / mebibyte, envelope.fixed_bytes / mebibyte, envelope.row_bytes / mebibyte,
-        envelope.margin_bytes / mebibyte, config.reservoir_fixed_bytes / mebibyte,
-        config.reservoir_row_bytes / mebibyte, envelope.reserve_bytes / mebibyte);
+    fmt::println("uform_base: {} rows of {} columns and {} segments per GPU: {:.1f} MiB free, {:.1f} MiB fixed + " //
+                 "{:.1f} MiB per row, {:.1f} MiB margin, {:.1f} MiB for the reservoirs, the arena reserves {:.1f} MiB",
+                 envelope.rows, config.batch.max_columns_per_row, trainer.config.batch.max_segments_per_gpu,
+                 envelope.free_bytes / mebibyte, envelope.fixed_bytes / mebibyte, envelope.row_bytes / mebibyte,
+                 envelope.margin_bytes / mebibyte, config.reservoir_bytes(trainer.config.batch) / mebibyte,
+                 envelope.reserve_bytes / mebibyte);
     fmt::println("uform_base: multimem tier {}", trainer.domain.description());
     if (!config.resume.empty()) {
         if (expected_t resumed = trainer.resume(config.resume); !resumed) return fail_out_(resumed.description_.view());
@@ -245,13 +242,13 @@ struct base_gpu_t {
     }
     int stepped = 0;
     if (!config.eval_mixture.empty() && config.eval_every)
-        if (expected_t made = dataset_source_t::make(held_out, trainer, loads, 1); !made)
+        if (expected_t made = dataset_source_t::make(held_out, trainer, loads); !made)
             return fail_out_(made.description_.view());
     synthetic_source_t synthetic;
     batch_source_t const evaluated = config.eval_mixture.empty() ? batch_source_of(synthetic)
                                                                  : batch_source_of(held_out);
     if (config.mixture.empty()) stepped = step_(trainer, config, batch_source_of(synthetic), evaluated);
-    else if (expected_t made = dataset_source_t::make(datasets, trainer, loads, config.batches_per_fill); !made)
+    else if (expected_t made = dataset_source_t::make(datasets, trainer, loads); !made)
         return fail_out_(made.description_.view());
     else stepped = step_(trainer, config, batch_source_of(datasets), evaluated);
     // No host tears its queue pairs down while a peer still awaits its last acknowledgement; a
@@ -303,9 +300,9 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     std::string_view tier_name, mixture, eval_mixture, checkpoint, resume, telemetry;
     count_t steps {config.steps, 0, u32_max_k}, rows {0, 0, u32_max_k},
         warmup_steps {config.warmup_steps, 0, u32_max_k}, cycle_start {config.cycle_start, 0, u32_max_k},
-        nvdec_engines {config.nvdec_engines, 0, u32_max_k}, batches_per_fill {config.batches_per_fill},
-        checkpoint_every {config.checkpoint_every, 0, u32_max_k}, report_every {config.report_every, 0, u32_max_k},
-        eval_every {config.eval_every, 0, u32_max_k};
+        nvdec_engines {config.nvdec_engines, 0, u32_max_k}, video_frames {0, 0, u32_max_k},
+        batches_per_fill {config.batches_per_fill}, checkpoint_every {config.checkpoint_every, 0, u32_max_k},
+        report_every {config.report_every, 0, u32_max_k}, eval_every {config.eval_every, 0, u32_max_k};
     // A negative rate is no value a flag parses to, so it stands for the tier's own.
     double learning_rate = -1, late_interaction_weight = config.late_interaction.weight,
            choices_weight = config.choices.weight, brier_weight = config.choices.brier_weight,
@@ -315,7 +312,7 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     choice_t objective_choice {objective_names_k};
     choice_t pair_loss_choice {pair_loss_names_k};
     switch_t eager = switch_t::absent_k;
-    std::array<flag_t, 27> const flags {{
+    std::array<flag_t, 28> const flags {{
         {"--tier", "name", "tiny, small, medium, large or xl: the width, depth, rows and learning rate", &tier_name},
         {"--mixture", "path", "a mixture JSON, or the synthetic tokens or omni draw", &mixture},
         {"--objective", "name", "masked, contrastive or joint: which losses a step relaxes", &objective_choice},
@@ -326,7 +323,10 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
         {"--cycle-start", "step", "the completed step the warmup and the cosine start over from", &cycle_start},
         {"--seed", "seed", "the run's base seed, which every draw derives from", &seed},
         {"--nvdec-engines", "count", "the NVDEC engines a GPU has, which a video mixture needs", &nvdec_engines},
-        {"--batches-per-fill", "count", "steps' batches one data fill packs per GPU", &batches_per_fill},
+        {"--video-frames", "count", "frames a clip keeps while its picture alone scales, zero to scale both",
+         &video_frames},
+        {"--batches-per-fill", "count", "steps' batches one data fill packs per GPU and mixes, at most 32",
+         &batches_per_fill},
         {"--pair-loss", "name", "the contrastive pair loss, each starting at its own logit scale", &pair_loss_choice},
         {"--late-interaction-weight", "real", "the late-interaction loss's weight, zero for none",
          &late_interaction_weight},
@@ -412,6 +412,9 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     config.cycle_start = static_cast<u32_t>(cycle_start.value);
     config.seed = seed;
     config.nvdec_engines = static_cast<u32_t>(nvdec_engines.value);
+    config.batch.video.frames = static_cast<u32_t>(video_frames.value);
+    if (batches_per_fill.value > max_gpus_per_host_k)
+        exit_unparsed_("--batches-per-fill", batches_per_fill.value, "at most 32 batches, as many as one mix takes");
     config.batches_per_fill = batches_per_fill.value;
     config.checkpoint_every = static_cast<u32_t>(checkpoint_every.value);
     config.report_every = static_cast<u32_t>(report_every.value);
@@ -441,10 +444,11 @@ int main(int argc, char** argv) {
         mixture = std::move(training_mixture);
         bool queried = false;
         for (mixture_entry_t const& entry : mixture.datasets)
-            for (late_interaction_side_t const side :
-                 {entry.sides.anchor, entry.sides.positive_target, entry.sides.negative_target})
-                queried |= side == late_interaction_side_t::query_k ||
-                           side == late_interaction_side_t::query_and_document_k;
+            if (auto const* const paired = std::get_if<paired_columns_t>(&entry.columns))
+                for (late_interaction_side_t const side :
+                     {paired->sides.anchor, paired->sides.positive_target, paired->sides.negative_target})
+                    queried |= side == late_interaction_side_t::query_k ||
+                               side == late_interaction_side_t::query_and_document_k;
         if (config.late_interacts() && !queried) {
             fmt::println(stderr,
                          "uform_base: late interaction needs query rows, but no entry of {} names a `query` side; " //
@@ -458,8 +462,7 @@ int main(int argc, char** argv) {
     }
     if (config.chooses() && !config.batch.max_choices_per_segment)
         return fail_out_("--choices-weight needs a mixture with a \"choices\" entry; pass one or --choices-weight 0");
-    // Media runs take rows of two images or recordings; text-only runs take long documents.
-    config.batch.max_columns_per_row = config.batch.media_live() ? config.tier.media_columns : config.tier.text_columns;
+    config.batch.max_columns_per_row = config.tier.columns;
     fmt::println("uform_base: tier {}: hidden {}, depth {}, {} columns", config.tier.name, config.hidden, config.depth,
                  config.batch.max_columns_per_row);
     // The library never reads the environment, so the launcher contract places this process here.

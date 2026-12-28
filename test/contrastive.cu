@@ -133,15 +133,17 @@ struct host_cliques_t {
         identities.push_back(identity);
     }
 
-    /** Relate @c [first,first+count) of these segments as one GPU's rows over all of them
-     *  as the world. */
+    /** Relate @c [first,first+count) of these segments as one GPU's rows over all of them as the
+     *  world, their cliques numbered from the first one's, as the mixer numbers a GPU's. */
     [[nodiscard]] expected_t relate(host_edges_t& edges, u32_t first, u32_t count) const {
         auto const rows = nk::range(first, first + count);
-        u32r1_view_t const clique_column = std::span {cliques}, length_column = std::span {lengths};
+        std::vector<u32_t> numbered(cliques.begin() + first, cliques.begin() + first + count);
+        for (u32_t& clique : numbered) clique -= cliques[first];
+        u32r1_view_t const clique_column = std::span {numbered}, length_column = std::span {lengths};
         nk::tensor_view<segment_role_t, 1> const role_column = std::span {roles};
         f32r1_view_t const weight_column = std::span {weights};
-        return relate_roles(clique_column[rows, nk::slice], role_column[rows, nk::slice],
-                            length_column[rows, nk::slice], weight_column[rows, nk::slice], first, edges);
+        return relate_roles(clique_column, role_column[rows, nk::slice], length_column[rows, nk::slice],
+                            weight_column[rows, nk::slice], first, edges);
     }
 };
 

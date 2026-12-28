@@ -73,7 +73,7 @@
 #include "uform/encoder/multimodal_batch.cuh"       // `multimodal_batch_on_gpu_t`
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/ram_device.hpp"           // `fu_pool_t` — the root-owned CPU demux / decode-drive pool
-#include "uform/utilities/types.hpp"                // `expected`, `status_t`, `data_epoch_t`, `epoch_permutation`
+#include "uform/utilities/types.hpp"                // `expected`, `status_t`, `data_step_t`, `epoch_permutation`
 #include "uform/loaders/dataset_shards.hpp"         // `parquet_file_t`, `expand_glob`, `column_view_t`
 #include "uform/loaders/direct_storage.hpp"         // `gpu_direct_storage_session_t`
 #include "uform/media/video.hpp"                    // `pixel_tubes_span_t`
@@ -256,8 +256,9 @@ struct video_loader_parquet_t {
     /** The run seed keying the random file and row draws. */
     u64_t seed_ = 0;
 
-    /** The shards' row groups and each fill's pick of them. */
-    row_group_draw_t groups_ {};
+    /** The shards' row groups, and each fill's pick of them. */
+    row_group_table_t table_ {};
+    row_group_pick_t pick_ {};
 
     /** The video modality's geometry ( @c tube_frames , @c patch_side , @c frame_stride ) every
      *  @ref unum::uform::loaders::video_loader_parquet_t::fill sources its one representation from

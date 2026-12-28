@@ -226,6 +226,10 @@ struct video_batch_shape_t {
     /** Sample every Nth source frame from the start of the clip, or with 0 spread the segment's
      *  frames evenly over the whole clip, however long it is. */
     u32_t frame_stride = 0;
+
+    /** The frames a clip keeps, rounded up to whole tubes, or all of a shorter one, while its
+     *  picture alone scales to the clip's cells; 0 scales frames and picture together. */
+    u32_t frames = 0;
 };
 
 /**
@@ -311,19 +315,28 @@ struct multimodal_batch_shape_t {
         }
         return false;
     }
-
-    /** Whether any media modality participates, which sets a run's row width. */
-    [[nodiscard]] constexpr bool media_live() const noexcept {
-        return contains(modality_t::image_k) || contains(modality_t::video_k) || contains(modality_t::audio_k);
-    }
 };
 
-/** The cells one media item fills: half a row for an image or audio clip, so two share a row at
- *  columns 0 and columns/2, and the whole row for a video clip; zero for freely packed text. */
+/** The cells of a video clip, and of an image or audio clip, in rows that hold whole clips. */
+inline constexpr u32_t video_cells_k = 4096u, still_cells_k = 512u;
+
+/** The cells one media item fills, zero for freely packed text. Rows that hold no whole number of
+ *  @ref video_cells_k give a clip the whole row, and those that hold no whole number of pairs of
+ *  @ref still_cells_k give an image or audio clip half of it. */
 [[nodiscard]] constexpr u32_t media_cells(modality_t modality, u32_t columns) noexcept {
-    if (modality == modality_t::video_k) return columns;
-    if (modality == modality_t::image_k || modality == modality_t::audio_k) return columns / 2u;
+    if (modality == modality_t::video_k) return columns % video_cells_k == 0u ? video_cells_k : columns;
+    if (modality == modality_t::image_k || modality == modality_t::audio_k)
+        return columns % (2u * still_cells_k) == 0u ? still_cells_k : columns / 2u;
     return 0u;
+}
+
+/** The first of the @p rows rows whose free cells, @p room , hold @p columns more, or @p rows , the
+ *  next one to open: how the paired loader places a text, and the rule the mixer's clique routing
+ *  repeats on the GPU. */
+[[nodiscard]] constexpr u32_t first_row_with_room(u32_t const* room, u32_t rows, u32_t columns) noexcept {
+    u32_t row = 0;
+    while (row != rows && room[row] < columns) ++row;
+    return row;
 }
 
 /** @p content viewed as @b [rows,scalars] , one row per grid cell or per segment, so a run of

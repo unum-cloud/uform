@@ -135,21 +135,28 @@ struct late_interaction_config_t {
     u32_t max_document_tokens_per_gpu = 0;
 };
 
-/** One tier: width and depth, each step of the ladder doubling exactly one, the row widths of
- *  text-only and media runs, and the peak learning rate. */
+/** One tier: width and depth, each step of the ladder doubling exactly one, the row width,
+ *  and the peak learning rate. */
 struct trainer_tier_t {
     char const* name = "";
-    u32_t hidden = 0, depth = 0, text_columns = 0, media_columns = 0;
+    u32_t hidden = 0, depth = 0, columns = 0;
     f32_t learning_rate = 0.0f;
 };
 
 /** Learning rates follow the 2026-10-21 width sweep at depth 12, deeper tiers' probed at launch. */
 inline constexpr trainer_tier_t trainer_tiers_k[] = {
-    {"tiny", 512u, 12u, 4096u, 1024u, 5.0e-4f},    //
-    {"small", 1024u, 12u, 4096u, 1024u, 2.0e-4f},  //
-    {"medium", 1024u, 24u, 4096u, 1024u, 2.0e-4f}, //
-    {"large", 2048u, 24u, 4096u, 1024u, 1.0e-4f},  //
-    {"xl", 2048u, 48u, 4096u, 1024u, 1.0e-4f},
+    {"tiny", 512u, 12u, 4096u, 5.0e-4f},    //
+    {"small", 1024u, 12u, 4096u, 2.0e-4f},  //
+    {"medium", 1024u, 24u, 4096u, 2.0e-4f}, //
+    {"large", 2048u, 24u, 4096u, 1.0e-4f},  //
+    {"xl", 2048u, 48u, 4096u, 1.0e-4f},
+};
+
+/** A data source's claim on the device outside the arena: @c bytes answers for @c source what a
+ *  fill of batches of one shape can take. */
+struct reservoir_source_t {
+    void const* source = nullptr;
+    std::size_t (*bytes)(void const* source, multimodal_batch_shape_t const& shape) noexcept = nullptr;
 };
 
 /** One run's whole description, parsed once and threaded by const reference. The modality mixture
@@ -271,14 +278,21 @@ struct trainer_config_t {
     /** The NVDEC engines a GPU has, which no query reports; a mixture with video needs it. */
     u32_t nvdec_engines = 0;
 
-    /** How many steps' batches one data fill packs per GPU from one shard read, so the read is paid
-     *  once per that many steps. */
+    /** How many steps' batches one data fill packs per GPU, so its reads are paid once per that
+     *  many steps, which each train on a share of every batch. At most @c max_gpus_per_host_k . */
     std::size_t batches_per_fill = 16;
 
-    /** The device bytes a data source's reservoir takes outside the arena at @c rows
-     *  rows, @c reservoir_fixed_bytes+rows · reservoir_row_bytes , charged by the source
-     *  from its shards. */
-    std::size_t reservoir_fixed_bytes = 0, reservoir_row_bytes = 0;
+    /** The training and the held-out data source, whose reservoirs the envelope leaves room for;
+     *  a null one takes none. */
+    reservoir_source_t reservoirs[2] {};
+
+    /** The device bytes both sources' fills of batches of @p shape can take outside the arena. */
+    [[nodiscard]] std::size_t reservoir_bytes(multimodal_batch_shape_t const& shape) const noexcept {
+        std::size_t bytes = 0;
+        for (reservoir_source_t const& reservoir : reservoirs)
+            if (reservoir.source) bytes += reservoir.bytes(reservoir.source, shape);
+        return bytes;
+    }
 
     /** How many segments a row of the mixture's densest entry holds, charged by the source from
      *  its footers like the reservoir; @ref batch_capacity multiplies the rows by it. */
@@ -410,16 +424,16 @@ struct base_replica_t {
                                                        executor_stream_t& stream) noexcept;
 
     /** Draw the keyed synthetic mixture into @ref batch — row partition and contents, pure
-     *  functions of @c config.seed , @p data_epoch , and @p gpu_index_in_colocated_domain ,
+     *  functions of @c config.seed , @p data_step , and @p gpu_index_in_colocated_domain ,
      *  the world coordinate, so every world GPU draws distinct data. Pure enqueue onto
      *  @p stream ; never captured. */
     [[nodiscard]] expected_t draw(trainer_config_t const& config, u32_t gpu_index_in_colocated_domain,
-                                  data_epoch_t data_epoch, executor_stream_t& stream) noexcept;
+                                  data_step_t data_step, executor_stream_t& stream) noexcept;
 
     /** The eager preamble over a filled @ref batch : snapshot every live head's clean
      *  target, and corrupt each modality in place into the tower's distorted input. A no-op
      *  without masked heads. */
-    [[nodiscard]] expected_t prepare(trainer_config_t const& config, data_epoch_t data_epoch,
+    [[nodiscard]] expected_t prepare(trainer_config_t const& config, data_step_t data_step,
                                      executor_stream_t& stream) noexcept;
 
     /** The captured forward region: tower forward, pooling into @ref vertices when they exist, then

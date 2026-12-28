@@ -35,7 +35,7 @@
 #include "uform/utilities/vram_nvidia_memory.hpp"   // `gpu_alloc` — the per-fill scratch allocator
 #include "uform/encoder/multimodal_batch.cuh"       // `multimodal_batch_on_gpu_t` — the packing target
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`, `grid_size_for`
-#include "uform/utilities/types.hpp"        // `expected`, `status_t`, `token_id_t`, `data_epoch_t`, `epoch_permutation`
+#include "uform/utilities/types.hpp"        // `expected`, `status_t`, `token_id_t`, `data_step_t`, `epoch_permutation`
 #include "uform/loaders/dataset_shards.hpp" // `parquet_file_t`, `jsonl_file_t`, `expand_glob`, `column_view_t`
 #include "uform/loaders/direct_storage.hpp" // `gpu_direct_storage_session_t`
 
@@ -70,6 +70,13 @@ using tokens_matrix_span_t = nk::tensor_span<token_id_t, 2>;
                                      tokens_matrix_span_t tokens, u32r1_span_t segment_offsets,
                                      u32r1_span_t segment_lengths, modality_span_t segment_modality,
                                      u32r1_span_t dropped, executor_stream_t& gpu_stream) noexcept;
+
+/** Copy @p elements of @p texts into @p tokens , each behind @p prefix , at the offsets and to the
+ *  lengths already in the segment table; what @ref pack_tokens runs behind its cursor. Pure
+ *  enqueue on @p gpu_stream . */
+[[nodiscard]] expected_t gather_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view_t prefix,
+                                       u32r1_view_t segment_offsets, u32r1_view_t segment_lengths,
+                                       tokens_matrix_span_t tokens, executor_stream_t& gpu_stream) noexcept;
 
 /** The Parquet tokens loader's baked knobs — a different config is a different loader. */
 struct tokens_base_loader_parquet_config_t {
@@ -147,7 +154,8 @@ struct tokens_loader_parquet_t {
     u64_t seed_ = 0;
 
     /** The shards' row groups weighted by their rows, and each fill's pick of them. */
-    row_group_draw_t groups_ {};
+    row_group_table_t table_ {};
+    row_group_pick_t pick_ {};
 
     /** The device bytes a fill's reservoir can take, from the footers. */
     reservoir_bound_t reservoir_ {};
@@ -155,10 +163,13 @@ struct tokens_loader_parquet_t {
   public:
 
     /** The device bytes a fill's reservoir can take outside the arena. */
-    [[nodiscard]] reservoir_bound_t reservoir() const noexcept { return reservoir_; }
+    [[nodiscard]] reservoir_bound_t const& reservoir() const noexcept { return reservoir_; }
 
     /** The rows across the shards, from their footers. */
-    [[nodiscard]] std::size_t rows() const noexcept { return groups_.rows(); }
+    [[nodiscard]] std::size_t rows() const noexcept { return table_.rows(); }
+
+    /** The shards' row groups, which a mixture's epochs count against. */
+    [[nodiscard]] row_group_table_t const& table() const noexcept { return table_; }
 };
 
 /** The JSONL tokens loader's baked knobs — a different config is a different loader. */
@@ -230,7 +241,7 @@ struct tokens_loader_jsonl_t {
   public:
 
     /** The device bytes a fill's reservoir takes at least, outside the arena. */
-    [[nodiscard]] reservoir_bound_t reservoir() const noexcept { return reservoir_; }
+    [[nodiscard]] reservoir_bound_t const& reservoir() const noexcept { return reservoir_; }
 };
 
 /** The CSV tokens loader's baked knobs — a different config is a different loader. */
@@ -308,7 +319,7 @@ struct tokens_loader_csv_t {
   public:
 
     /** The device bytes a fill's reservoir takes at least, outside the arena. */
-    [[nodiscard]] reservoir_bound_t reservoir() const noexcept { return reservoir_; }
+    [[nodiscard]] reservoir_bound_t const& reservoir() const noexcept { return reservoir_; }
 };
 
 } // namespace unum::uform::loaders

@@ -661,7 +661,7 @@ static case_result_t test_packed_rows(world_health_t& health, tier_t tier) {
     [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(0)).bind();
     if (!expect_true(gpu_scope.succeeded(), "packed context entry")) return {};
     base_replica_t& lead = trainer.replicas[0];
-    if (expected_t drawn = lead.draw(config, 0u, data_epoch_t {0u}, trainer.streams->stream(0));
+    if (expected_t drawn = lead.draw(config, 0u, data_step_t {0u}, trainer.streams->stream(0));
         !expect_true(drawn, "packed draw: {}", drawn.description_))
         return {};
     std::size_t const rows = config.batch.max_rows_per_gpu, columns = config.batch.max_columns_per_row;
@@ -713,8 +713,8 @@ static case_result_t test_graph_capture(world_health_t& health, tier_t tier) {
     [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(0)).bind();
     if (!expect_true(gpu_scope.succeeded(), "capture context entry")) return {};
     base_replica_t& lead = trainer.replicas[0];
-    expected_t prepared = lead.draw(config, 0u, data_epoch_t {0u}, trainer.streams->stream(0));
-    if (prepared) prepared = lead.prepare(config, data_epoch_t {0u}, trainer.streams->stream(0));
+    expected_t prepared = lead.draw(config, 0u, data_step_t {0u}, trainer.streams->stream(0));
+    if (prepared) prepared = lead.prepare(config, data_step_t {0u}, trainer.streams->stream(0));
     if (!expect_true(prepared, "capture preamble: {}", prepared.description_)) return {};
     if (expected_t first = trainer.forward_graphs[0].launch(native_stream(trainer.streams->stream(0)));
         !expect_true(first, "first replay: {}", first.description_))

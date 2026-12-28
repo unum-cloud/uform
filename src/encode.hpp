@@ -66,9 +66,10 @@ struct item_plan_t {
 };
 
 /** Cells one item of @p modality may fill, its stride in the batch grid: the whole context for
- *  text, else its media cells. */
-inline std::size_t item_cells(modality_t modality, u32_t columns) noexcept {
-    return modality == modality_t::text_k ? columns : ue::media_cells(modality, columns);
+ *  text, the checkpoint's budget for a clip, else its media cells. */
+inline std::size_t item_cells(modality_t modality, ue::geometry_t const& geometry) noexcept {
+    if (modality == modality_t::video_k) return geometry.video_cells;
+    return modality == modality_t::text_k ? geometry.columns : ue::media_cells(modality, geometry.columns);
 }
 
 inline nk_dtype_t output_dtype(uform_scalar_t scalar) noexcept {
@@ -684,7 +685,7 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     for (std::size_t item = 0; item != count; ++item) plans[item] = {};
     // Each item stages at its own stride of the grid, so its plan needs no dispatch of its own, and
     // the outputs a token count sizes take the grid's bound
-    std::size_t const stride = item_cells(packer_type_::modality_k, geometry.columns);
+    std::size_t const stride = item_cells(packer_type_::modality_k, geometry);
     if (wraps_on_multiply(count, stride))
         return {{uform_status_out_of_memory_k, "The batch's grid overflows the address space"}};
     std::size_t const bound = count * stride;

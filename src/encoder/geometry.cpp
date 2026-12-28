@@ -81,6 +81,14 @@ expected<geometry_t> geometry_t::from(checkpoint_to_load_t const& checkpoint) no
     if (read) read = read_(checkpoint, "video_patch_side", geometry.video_patch_side);
     if (read) read = read_(checkpoint, "video_tube_frames", geometry.video_tube_frames);
     if (read) read = read_(checkpoint, "video_frame_stride", geometry.video_frame_stride);
+    // Checkpoints from before the key scaled a clip's frames together with its picture.
+    if (read && !checkpoint.metadata("video_frames").empty())
+        read = read_(checkpoint, "video_frames", geometry.video_frames);
+    // Checkpoints from before the key gave a clip 1,024 cells, or a narrower row whole.
+    if (read)
+        read = checkpoint.metadata("video_cells").empty()
+                   ? (geometry.video_cells = fu::min_of<u32_t>(geometry.columns, 1024u), expected_t {})
+                   : read_(checkpoint, "video_cells", geometry.video_cells);
     if (read) read = read_(checkpoint, "video_channels", geometry.video_channels);
     if (read) read = read_(checkpoint, "audio_chunk_samples", geometry.audio_chunk_samples);
     if (read) read = read_(checkpoint, "audio_sample_rate", geometry.audio_sample_rate);
@@ -103,6 +111,9 @@ expected<geometry_t> geometry_t::from(checkpoint_to_load_t const& checkpoint) no
         return result_t::fail(status_code_t::invalid_argument_k,
                               "depth {} hidden {} head_width {} context {} build no tower", geometry.depth,
                               geometry.hidden, geometry.head_width, geometry.context);
+    if (geometry.video_cells == 0 || geometry.video_cells > geometry.columns)
+        return result_t::fail(status_code_t::invalid_argument_k, "clips of {} cells fit no row of {}",
+                              geometry.video_cells, geometry.columns);
     if (geometry.rope_temporal + geometry.rope_height + geometry.rope_width != geometry.head_width ||
         geometry.rope_temporal % 2 != 0 || geometry.rope_height % 2 != 0 || geometry.rope_width % 2 != 0)
         return result_t::fail(status_code_t::invalid_argument_k,

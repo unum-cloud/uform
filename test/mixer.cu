@@ -18,19 +18,21 @@
 #include <cstddef> // `std::size_t`
 #include <cstdlib> // `::setenv`, `std::getenv`, `std::atoi` — eager module loading, the host_domain contract
 
-#include <utility> // `std::move`, `std::to_underlying`
-#include <span>    // `std::span`
+#include <algorithm> // `std::sort`, `std::equal`
+#include <utility>   // `std::move`, `std::pair`, `std::to_underlying`
+#include <span>      // `std::span`
+#include <vector>    // `std::vector`
 
 #include <cuda.h> // `cuInit`, `cuDeviceGetCount`, `cuStreamSynchronize`
 
-#include "uform/utilities/array.hpp"                  // `stack_array`
 #include "uform/utilities/vram_nvidia_memory.hpp"     // `gpu_arena_t`, `gpu_arena_alloc_t`, `pinned_alloc`
 #include "uform/utilities/infiniband_collectives.cuh" // `colocated_domain_t`
 #include "uform/utilities/mesh.hpp"                   // `mesh_topology_t`, `host_domain_index_from_environment`
 #include "uform/utilities/multimem_collectives.cuh"   // `multimem_domain_t`
 #include "uform/encoder/multimodal_batch.cuh"         // `multimodal_batch_on_gpu_t`, the shape, the mixer
+#include "uform/train/contrastive_relations.cuh"      // `relate_roles`, `contrastive_edges`
 #include "uform/utilities/vram_nvidia_schedule.cuh"   // `executor_stream_t`, `copy_host_to_device`
-#include "uform/utilities/types.hpp"                  // `epoch_permutation`, `data_epoch_t`, `token_id_t`, `modality_t`
+#include "uform/utilities/types.hpp"                  // `epoch_permutation`, `data_step_t`, `token_id_t`, `modality_t`
 
 #include "harness.hpp" // `run_test_case`, `expect_true`
 
@@ -41,6 +43,7 @@ using ue::multimodal_batch_on_gpu_t;
 using ue::multimodal_batch_shape_t;
 using ue::segment_role_t;
 using namespace unum::uform::utilities;
+namespace ut = unum::uform::train;
 using namespace unum::uform::test;
 
 /** Segments per member — the routing axis; small, so the whole world permutation is
@@ -58,6 +61,10 @@ inline constexpr u32_t members_cap_k = 8u;
  *  / readback buffer. */
 template <typename value_type_>
 using pinned1_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 1>;
+
+/** The rank-2 twin of @ref pinned1_t . */
+template <typename value_type_>
+using pinned2_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 2>;
 
 /** The modality of segment @p segment of every member's batch: one picture, and texts. */
 [[nodiscard]] static modality_t segment_modality_(u32_t segment) noexcept {
@@ -130,12 +137,12 @@ using pinned1_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 1>;
  *      range's base.
  *  @param[in] member_count The world's member count — the permutation's segment span is @c S·member_count .
  *  @param[in] seed The routing seed the mixer was built with.
- *  @param[in] epoch The data epoch the mix ran at.
+ *  @param[in] step The data step the mix ran at.
  *  @param[in,out] stream The member's stream the readback enqueues on.
  */
 [[nodiscard]] static expected_t verify_mixed_(multimodal_batch_on_gpu_t& mixed,
                                               nk::tensor_view<modality_t, 2> world_modalities, u32_t member,
-                                              u32_t member_count, u64_t seed, data_epoch_t epoch,
+                                              u32_t member_count, u64_t seed, data_step_t step,
                                               executor_stream_t& stream) noexcept {
     u32_t const S = segments_per_member_k, L = tokens_per_segment_k;
     u32_t const rows = static_cast<u32_t>(mixed.tokens.extent(0));
@@ -168,7 +175,7 @@ using pinned1_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 1>;
     std::size_t const world = static_cast<std::size_t>(S) * member_count;
     for (u32_t s = 0; s != S; ++s) {
         std::size_t const destination = static_cast<std::size_t>(member) * S + s;
-        std::size_t const source = epoch_permutation(seed, epoch, destination, world);
+        std::size_t const source = epoch_permutation(seed, step, destination, world);
         u32_t const source_member = static_cast<u32_t>(source / S);
         u32_t const source_segment = static_cast<u32_t>(source % S);
         expect_true(lengths[s] == L, "member {} segment {}: mixed length {} != source length {}", member, s, lengths[s],
@@ -191,92 +198,126 @@ using pinned1_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 1>;
 /** Assert the routing is a bijection over the world's @c S·member_count segments — every destination maps
  *  to a distinct source — mirroring @ref epoch_permutation host-side so a broken permutation is caught even
  *  before the device gather. */
-static void routing_is_a_bijection(u32_t member_count, u64_t seed, data_epoch_t epoch) {
+static void routing_is_a_bijection(u32_t member_count, u64_t seed, data_step_t step) {
     std::size_t const world = static_cast<std::size_t>(segments_per_member_k) * member_count;
     st::basic_vector<u8_t> seen;
     if (!expect_true(!st::failed(seen.resize(world)), "bijection scratch alloc failed")) return;
     for (std::size_t index = 0; index != world; ++index) seen[index] = 0u;
     bool bijection = true;
     for (std::size_t destination = 0; destination != world; ++destination) {
-        std::size_t const source = epoch_permutation(seed, epoch, destination, world);
+        std::size_t const source = epoch_permutation(seed, step, destination, world);
         if (source >= world || seen[source] != 0u) bijection = false;
         else seen[source] = 1u;
     }
     expect_true(bijection, "the routing must be a bijection over {} world segments", world);
 }
 
-/** Cliques per member in the clique-cohesion tier — the latched routing capacity. */
-inline constexpr u32_t cliques_per_member_k = 3u;
+/** One segment of a clique batch: where it lies, its clique, and what it was fabricated as. */
+struct clique_segment_t {
 
-/** The clique ID a PAD segment has — one past the last valid clique, the mixer's no-clique
- *  @c end sentinel. */
-inline constexpr u32_t pad_clique_k = cliques_per_member_k;
+    /** The segment's flat pack position in its batch's grid. */
+    u32_t offset = 0;
 
-/** Clique @p clique 's live segment count — deliberately different per clique (
- *  @c {3,1,2} ), so the tier exercises the fixed-capacity / variable-degree law rather
- *  than a uniform special case. */
-[[nodiscard]] static u32_t clique_degree_(u32_t clique) noexcept {
-    u32_t const degrees[cliques_per_member_k] = {3u, 1u, 2u};
-    return degrees[clique];
-}
+    /** The segment's cells, zero for an empty member of its clique. */
+    u32_t length = 0;
 
-/** The role of a fabricated clique's segment at @p position : its positive leads and the rest
- *  are wrong captions. */
+    /** The segment's clique in its batch. */
+    u32_t clique = 0;
+
+    /** The segment's position within its clique, which tells its role. */
+    u32_t position = 0;
+
+    modality_t modality = modality_t::text_k;
+
+    /** The member and the segment that sign the tokens, whatever batches they moved through. */
+    u32_t signing_member = 0, signing_segment = 0;
+};
+
+/** A batch's clique segments in index order, without the PAD tail. */
+using clique_segments_t = std::vector<clique_segment_t>;
+
+/** The cliques and the segments one fabricated pattern takes. */
+inline constexpr u32_t pattern_cliques_k = 3u, pattern_segments_k = 7u;
+
+/** The role of a fabricated clique's segment at @p position . */
 [[nodiscard]] static segment_role_t clique_role_(u32_t position) noexcept {
-    return position == 0u ? segment_role_t::positive_target_k : segment_role_t::negative_anchor_k;
+    segment_role_t const roles[] = {segment_role_t::positive_target_k, segment_role_t::positive_anchor_k,
+                                    segment_role_t::negative_anchor_k};
+    return roles[position];
 }
 
-/** The segment index where clique @p clique 's contiguous run starts in a fabricated
- *  batch of cliques. */
-[[nodiscard]] static u32_t clique_first_segment_(u32_t clique) noexcept {
-    u32_t first = 0;
-    for (u32_t earlier = 0; earlier != clique; ++earlier) first += clique_degree_(earlier);
-    return first;
+/** The segments member @p member fabricates, @p patterns times three cliques: an image with two
+ *  texts, a text alone, and two texts around an empty member. Texts go back to earlier rows with
+ *  room. Every second image becomes a @p second_media . */
+[[nodiscard]] static clique_segments_t fabricated_segments_(u32_t member, u32_t patterns, modality_t second_media) {
+    clique_segment_t const pattern[] = {
+        {.length = 5, .clique = 0, .position = 0, .modality = modality_t::image_k},
+        {.length = 8, .clique = 0, .position = 1},
+        {.length = 7, .clique = 0, .position = 2},
+        {.length = 9, .clique = 1, .position = 0},
+        {.length = 10, .clique = 2, .position = 0},
+        {.length = 0, .clique = 2, .position = 1},
+        {.length = 6, .clique = 2, .position = 2},
+    };
+    clique_segments_t segments;
+    u32_t cursor = 0;
+    for (u32_t repeat = 0; repeat != patterns; ++repeat)
+        for (clique_segment_t segment : pattern) {
+            segment.offset = cursor, segment.clique += repeat * pattern_cliques_k;
+            segment.signing_member = member, segment.signing_segment = static_cast<u32_t>(segments.size());
+            if (repeat % 2u && segment.modality == modality_t::image_k) segment.modality = second_media;
+            cursor += segment.length;
+            segments.push_back(segment);
+        }
+    return segments;
 }
 
 /**
- *  @brief Fabricate member @p member 's loaded batch of cliques: @ref cliques_per_member_k cliques
- *      of @ref clique_degree_ segments packed contiguously in clique order, each
- *      @ref tokens_per_segment_k columns of @ref signature_token_ , the tail PAD (zero length).
- *      Mirrors @ref fabricate_loaded_ 's staging.
+ *  @brief Write @p segments into @p batch with their tokens, the tail PAD of zero length. Mirrors
+ *      @ref fabricate_loaded_ 's staging.
  *  @param[in,out] batch The member's loaded batch, its geometry, cliques, and tokens overwritten.
- *  @param[in] member This member's world coordinate, folded into every token signature.
+ *  @param[in] segments What to write.
+ *  @param[in] pad_clique The clique of a PAD, one past the batch's last.
  *  @param[in,out] stream The member's stream the staging enqueues on.
  */
-[[nodiscard]] static expected_t fabricate_cliques_(multimodal_batch_on_gpu_t& batch, u32_t member,
-                                                   executor_stream_t& stream) noexcept {
-    u32_t const S = segments_per_member_k, L = tokens_per_segment_k;
-
+[[nodiscard]] static expected_t stage_cliques_(multimodal_batch_on_gpu_t& batch, clique_segments_t const& segments,
+                                               u32_t pad_clique, executor_stream_t& stream) noexcept {
+    std::size_t const S = batch.segment_lengths.extent(0);
     [[maybe_unused]] status_t const gpu_scope = (stream).bind();
-    if (gpu_scope.failed())
-        return expected_t::fail(status_code_t::device_k, "context entry failed for member {}", member);
+    if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "context entry failed");
 
-    pinned1_t<u32_t> offsets = make_zeros<pinned1_t<u32_t>>({static_cast<std::size_t>(S) + 1u});
+    pinned1_t<u32_t> offsets = make_zeros<pinned1_t<u32_t>>({S + 1u});
     pinned1_t<u32_t> lengths = make_zeros<pinned1_t<u32_t>>({S});
     pinned1_t<modality_t> modality = make_zeros<pinned1_t<modality_t>>({S});
     pinned1_t<u32_t> cliques = make_zeros<pinned1_t<u32_t>>({S});
     pinned1_t<segment_role_t> roles = make_zeros<pinned1_t<segment_role_t>>({S});
-    pinned1_t<token_id_t> tokens = make_zeros<pinned1_t<token_id_t>>({batch.tokens.extent(0) * batch.tokens.extent(1)});
-    if (!offsets || !lengths || !modality || !cliques || !roles || !tokens)
-        return expected_t::fail(status_code_t::out_of_memory_k, "clique fabrication scratch alloc failed");
+    std::size_t const cells = batch.tokens.extent(0) * batch.tokens.extent(1), C = batch.segment_choices.extent(1);
+    pinned1_t<token_id_t> tokens = make_zeros<pinned1_t<token_id_t>>({cells});
+    pinned1_t<f32_t> samples = make_zeros<pinned1_t<f32_t>>({cells});
+    pinned2_t<token_id_t> choices = make_zeros<pinned2_t<token_id_t>>({S, C});
+    pinned2_t<f32_t> targets = make_zeros<pinned2_t<f32_t>>({S, C});
+    if (!offsets || !lengths || !modality || !cliques || !roles || !tokens || !samples || !choices || !targets)
+        return expected_t::fail(status_code_t::out_of_memory_k, "clique staging scratch alloc failed");
 
-    u32_t segment = 0;
-    for (u32_t clique = 0; clique != cliques_per_member_k; ++clique)
-        for (u32_t position = 0; position != clique_degree_(clique); ++position, ++segment) {
-            offsets[segment] = segment * L;
-            lengths[segment] = L;
-            modality[segment] = modality_t::text_k;
-            cliques[segment] = clique;
-            roles[segment] = clique_role_(position);
-            for (u32_t j = 0; j != L; ++j) tokens[offsets[segment] + j] = signature_token_(member, segment, j);
+    u32_t end = 0;
+    for (std::size_t index = 0; index != segments.size(); ++index) {
+        clique_segment_t const& segment = segments[index];
+        offsets[index] = segment.offset, lengths[index] = segment.length, cliques[index] = segment.clique;
+        modality[index] = segment.modality, roles[index] = clique_role_(segment.position);
+        end = fu::max_of(end, segment.offset + segment.length);
+        for (u32_t choice = 0; choice != C; ++choice) {
+            choices[index, choice] = signature_token_(segment.signing_member, segment.signing_segment, choice);
+            targets[index, choice] = static_cast<f32_t>(choices[index, choice]);
         }
-    for (u32_t pad = segment; pad != S; ++pad) {
-        offsets[pad] = segment * L;
-        // Keeps the fabrication self-consistent; the mixer's nonzero-length filter is what actually
-        // excludes a PAD from every clique, whatever its tag.
-        cliques[pad] = pad_clique_k;
+        for (u32_t column = 0; column != segment.length; ++column) {
+            token_id_t const token = signature_token_(segment.signing_member, segment.signing_segment, column);
+            if (segment.modality == modality_t::text_k) tokens[segment.offset + column] = token;
+            else if (segment.modality == modality_t::audio_k)
+                samples[segment.offset + column] = static_cast<f32_t>(token);
+        }
     }
-    offsets[S] = segment * L;
+    for (std::size_t pad = segments.size(); pad != S; ++pad) offsets[pad] = end, cliques[pad] = pad_clique;
+    offsets[S] = end;
 
     if (expected_t staged = copy_host_to_device(offsets.view(), batch.segment_offsets.span(), stream); !staged)
         return staged;
@@ -288,177 +329,231 @@ inline constexpr u32_t pad_clique_k = cliques_per_member_k;
         return staged;
     if (expected_t staged = copy_host_to_device(roles.view(), batch.segment_role.span(), stream); !staged)
         return staged;
-    if (expected_t staged = copy_host_to_device(tokens.view(), batch.tokens.span().flatten<1>(), stream); !staged)
-        return staged;
+    expected_t staged = copy_host_to_device(tokens.view(), batch.tokens.span().flatten<1>(), stream);
+    if (staged) staged = copy_host_to_device(samples.view(), batch.audio_samples.span().flatten<1>(), stream);
+    if (staged)
+        staged = copy_host_to_device(choices.view().flatten<1>(), batch.segment_choices.span().flatten<1>(), stream);
+    if (staged)
+        staged = copy_host_to_device(targets.view().flatten<1>(), batch.segment_choice_targets.span().flatten<1>(),
+                                     stream);
+    if (!staged) return staged;
     if (CUresult synced = cuStreamSynchronize(native_stream(stream)); synced != CUDA_SUCCESS)
-        return cuda_failure(synced, "clique fabrication sync failed for member {}", member);
+        return cuda_failure(synced, "clique staging sync failed");
     return {};
 }
 
-/** One host-mirrored mixed segment — what the geometry kernel must have written for it. */
-struct mirrored_segment_t {
+/** The order a mixed batch numbers its segments in: a step's by offset, a per-card
+ *  mix's by clique. */
+enum class numbering_t : u8_t { by_offset_k, by_clique_k };
 
-    /** The segment's flat pack position in the mixed grid. */
-    u32_t offset = 0;
-
-    /** The segment's live token count. */
-    u32_t length = 0;
-
-    /** The destination-local clique the segment was renumbered into. */
-    u32_t clique = 0;
-
-    /** The world member the segment was gathered from. */
-    u32_t source_member = 0;
-
-    /** The segment's index within its source member's batch. */
-    u32_t source_segment = 0;
+/** What a mix should deliver to one destination: the placed segments, and the live ones of the
+ *  cliques that found no room. */
+struct mirrored_mix_t {
+    clique_segments_t segments {};
+    u32_t dropped = 0;
 };
 
-/** A member's host-mirrored clique walk — each placed segment's placement and world source,
- *  index-aligned to the mixed batch; everything past @c size() is the PAD tail. */
-using mirrored_geometry_t = stack_array<mirrored_segment_t, segments_per_member_k>;
-
 /**
- *  @brief Host-mirror the clique-cohesive geometry walk for destination @p member — the same
- *      trial-then-commit cursor scan the kernel runs, over the fabrication's known degrees. A
- *      clique that cannot land whole is skipped whole, exactly as the kernel drops it.
- *  @param[in] member The destination's world coordinate — its window of the world's cells.
- *  @param[in] world_member_count The world's member count — the clique permutation spans the
- *      @c cliques_per_member_k × @p world_member_count live cliques, and each member takes an even
- *      share of their cells.
- *  @param[in] seed The routing seed the mixer was built with.
- *  @param[in] epoch The data epoch the mix ran at.
- *  @param[in] rows The mixed grid's row capacity.
- *  @param[in] columns_per_row The mixed grid's row width.
- *  @param[out] dropped The segments of the cliques skipped whole.
+ *  @brief Host-mirror the clique-cohesive geometry walk for @p destination — the same
+ *      trial-then-commit placement the kernel runs, over the loaders' own
+ *      @ref ue::first_row_with_room . A clique that cannot land whole is skipped whole, exactly as
+ *      the kernel drops it, and a later one may still land.
+ *  @param[in] sources Every source batch's segments, by world coordinate.
+ *  @param[in] destination The destination's world coordinate — its window of the world's cells.
+ *  @param[in] shape The batches' shape.
+ *  @param[in] seed The routing seed the mix ran with.
+ *  @param[in] step The data step the mix ran at.
+ *  @param[in] numbering The order the segments are numbered in.
  */
-[[nodiscard]] static mirrored_geometry_t mirror_clique_geometry_(u32_t member, u32_t world_member_count, u64_t seed,
-                                                                 data_epoch_t epoch, u32_t rows, u32_t columns_per_row,
-                                                                 u32_t& dropped) noexcept {
-    u32_t const L = tokens_per_segment_k;
-    u32_t const capacity = rows * columns_per_row;
-    std::size_t const world_cliques = static_cast<std::size_t>(cliques_per_member_k) * world_member_count;
-    u64_t const member_cells = static_cast<u64_t>(clique_first_segment_(cliques_per_member_k)) * L;
-    u64_t const total_cells = member_cells * world_member_count;
-    u64_t const window_begin = total_cells * member / world_member_count;
-    u64_t const window_end = total_cells * (member + 1u) / world_member_count;
-    mirrored_geometry_t mirror;
-    u32_t cursor = 0, landed_cliques = 0;
-    u64_t walked_cells = 0;
-    dropped = 0;
-    for (std::size_t world_rank = 0; world_rank != world_cliques && walked_cells < window_end; ++world_rank) {
-        std::size_t const source_clique_world = epoch_permutation(seed, epoch, world_rank, world_cliques);
-        u32_t const source_member = static_cast<u32_t>(source_clique_world / cliques_per_member_k);
-        u32_t const source_clique = static_cast<u32_t>(source_clique_world % cliques_per_member_k);
-        u32_t const degree = clique_degree_(source_clique);
-        u64_t const clique_begin = walked_cells;
-        walked_cells += static_cast<u64_t>(degree) * L;
-        if (clique_begin < window_begin) continue;
+[[nodiscard]] static mirrored_mix_t mirror_mix_(std::span<clique_segments_t const> sources, std::size_t destination,
+                                                multimodal_batch_shape_t const& shape, u64_t seed, data_step_t step,
+                                                numbering_t numbering) {
+    u32_t const columns_per_row = shape.max_columns_per_row;
+    auto const cells_of = [&](clique_segment_t const& segment) noexcept {
+        return segment.modality == modality_t::text_k ? segment.length
+                                                      : ue::media_cells(segment.modality, columns_per_row);
+    };
+    u64_t total_cells = 0, walked_cells = 0;
+    for (clique_segments_t const& source : sources)
+        for (clique_segment_t const& segment : source) total_cells += cells_of(segment);
+    u64_t const window_begin = total_cells * destination / sources.size();
+    u64_t const window_end = total_cells * (destination + 1u) / sources.size();
+    std::size_t const world_cliques = std::size_t {shape.max_cliques_per_gpu} * sources.size();
 
-        u32_t trial_cursor = cursor;
-        bool fits = mirror.size() + degree <= segments_per_member_k;
-        for (u32_t position = 0; position != degree && fits; ++position) {
-            u32_t const room_in_row = columns_per_row - trial_cursor % columns_per_row;
-            if (L > room_in_row) trial_cursor += room_in_row;
-            fits = trial_cursor + L <= capacity;
-            trial_cursor += L;
+    mirrored_mix_t mirror;
+    std::vector<u32_t> room;
+    u32_t clips = 0, stills = 0, landed_cliques = 0;
+    for (std::size_t world_rank = 0; world_rank != world_cliques && walked_cells < window_end; ++world_rank) {
+        std::size_t const world_clique = epoch_permutation(seed, step, world_rank, world_cliques);
+        clique_segments_t clique;
+        u64_t const clique_begin = walked_cells;
+        for (clique_segment_t const& segment : sources[world_clique / shape.max_cliques_per_gpu])
+            if (segment.clique == world_clique % shape.max_cliques_per_gpu && segment.length != 0u)
+                clique.push_back(segment), walked_cells += cells_of(segment);
+        if (clique_begin < window_begin || clique.empty()) continue;
+
+        std::vector<u32_t> trial_room = room;
+        u32_t trial_clips = clips, trial_stills = stills;
+        for (clique_segment_t& segment : clique) {
+            segment.clique = landed_cliques;
+            if (segment.modality != modality_t::text_k) {
+                u32_t& cursor = segment.modality == modality_t::video_k ? trial_clips : trial_stills;
+                segment.offset = round_up_to_multiple(cursor, cells_of(segment));
+                cursor = segment.offset + segment.length;
+                continue;
+            }
+            u32_t const opened = static_cast<u32_t>(trial_room.size());
+            u32_t const row = ue::first_row_with_room(trial_room.data(), opened, segment.length);
+            if (row == opened) trial_room.push_back(columns_per_row);
+            segment.offset = (row + 1u) * columns_per_row - trial_room[row];
+            trial_room[row] -= segment.length;
         }
-        if (!fits) { // dropped whole, exactly as the kernel drops it
-            dropped += degree;
+        if (divide_round_up(trial_clips, columns_per_row) + divide_round_up(trial_stills, columns_per_row) +
+                    trial_room.size() >
+                shape.max_rows_per_gpu ||
+            mirror.segments.size() + clique.size() > shape.max_segments_per_gpu) {
+            mirror.dropped += static_cast<u32_t>(clique.size());
             continue;
         }
-
-        for (u32_t position = 0; position != degree; ++position) {
-            u32_t const room_in_row = columns_per_row - cursor % columns_per_row;
-            if (L > room_in_row) cursor += room_in_row;
-            mirrored_segment_t placed;
-            placed.offset = cursor;
-            placed.length = L;
-            placed.clique = landed_cliques;
-            placed.source_member = source_member;
-            placed.source_segment = clique_first_segment_(source_clique) + position;
-            [[maybe_unused]] status_t const mirrored = mirror.push_back(placed);
-            cursor += L;
-        }
-        ++landed_cliques;
+        mirror.segments.insert(mirror.segments.end(), clique.begin(), clique.end());
+        room = trial_room, clips = trial_clips, stills = trial_stills, ++landed_cliques;
     }
+    // The stills' rows follow the clips', and the texts' both.
+    u32_t const stills_begin = round_up_to_multiple(clips, columns_per_row);
+    u32_t const trail_begin = stills_begin + round_up_to_multiple(stills, columns_per_row);
+    for (clique_segment_t& segment : mirror.segments)
+        if (segment.modality != modality_t::video_k)
+            segment.offset += segment.modality == modality_t::text_k ? trail_begin : stills_begin;
+    if (numbering == numbering_t::by_offset_k)
+        std::sort(
+            mirror.segments.begin(), mirror.segments.end(),
+            [](clique_segment_t const& left, clique_segment_t const& right) { return left.offset < right.offset; });
     return mirror;
 }
 
+/** Assert that a step batch's offsets ascend without overlap, and that @ref relate_roles names, for
+ *  every segment, the others of its clique that attract it and repel it, however far apart. */
+static void check_step_batch_(u32r1_view_t offsets, u32r1_view_t lengths, u32r1_view_t cliques,
+                              nk::tensor_view<segment_role_t, 1> roles) {
+    u32_t const S = static_cast<u32_t>(lengths.extent(0));
+    for (u32_t s = 0; s != S; ++s)
+        expect_true(offsets[s] + lengths[s] <= offsets[s + 1u], "segment {} ends at {}, past the next one's {}", s,
+                    offsets[s] + lengths[s], offsets[s + 1u]);
+    auto [edges, status] = ut::contrastive_edges<nk::aligned_allocator<b8_t>>::make(S,
+                                                                                    ut::relation_edges_capacity(S, 3u));
+    if (!expect_true(status, "edges: {}", status.description_)) return;
+    if (expected_t related = ut::relate_roles(cliques, roles, lengths, {}, 0u, edges);
+        !expect_true(related, "relate: {}", related.description_))
+        return;
+    ut::contrastive_edges_view_t const attract = edges.attract(), repel = edges.repel();
+    for (u32_t s = 0; s != S; ++s) {
+        std::vector<u32_t> attracted, repelled;
+        for (u32_t other = 0; other != S; ++other) {
+            if (other == s || lengths[s] == 0u || lengths[other] == 0u || cliques[s] != cliques[other]) continue;
+            bool const is_negative_anchor = roles[s] == segment_role_t::negative_anchor_k,
+                       other_is_negative_anchor = roles[other] == segment_role_t::negative_anchor_k;
+            if (!is_negative_anchor && !other_is_negative_anchor) attracted.push_back(other);
+            else if ((is_negative_anchor ? roles[other] : roles[s]) == segment_role_t::positive_target_k)
+                repelled.push_back(other);
+        }
+        u32_t const* const attract_ids = attract.ids.data();
+        u32_t const* const repel_ids = repel.ids.data();
+        expect_true(std::equal(attracted.begin(), attracted.end(), attract_ids + attract.offsets[s],
+                               attract_ids + attract.offsets[s + 1u]) &&
+                        std::equal(repelled.begin(), repelled.end(), repel_ids + repel.offsets[s],
+                                   repel_ids + repel.offsets[s + 1u]),
+                    "segment {} of clique {} names other segments than its clique's", s, cliques[s]);
+    }
+}
+
 /**
- *  @brief Read member @p member 's mixed batch of cliques back and assert it equals the
- *      host mirror exactly.
+ *  @brief Read a mixed batch of cliques back and assert it equals @p mirror exactly.
  *
- *  It checks every placed segment's offset, length, destination-local clique, and tokens;
- *  contiguous clique runs in ascending order (cohesion); and a zero-length, no-clique tail — so a
- *  dropped clique is provably dropped @b whole and a surviving one provably intact.
+ *  It checks every placed segment's offset, length, destination-local clique, modality, role,
+ *  choices and tokens or audio samples, and a zero-length, no-clique tail at the last one's end —
+ *  so a dropped clique is dropped @b whole and a surviving one is intact.
  *
- *  @param[in,out] mixed The member's mixed batch to read back.
- *  @param[in] member This member's world coordinate — its destination range's base.
- *  @param[in] world_member_count The world's member count — the clique permutation spans
- *      @c cliques_per_member_k × @p world_member_count .
- *  @param[in] seed The routing seed the mixer was built with.
- *  @param[in] epoch The data epoch the mix ran at.
+ *  @param[in,out] mixed The mixed batch to read back.
+ *  @param[in] mirror What it should hold, and the dropped segments it should have counted.
+ *  @param[in] pad_clique The clique of a PAD, one past the batch's last.
+ *  @param[in] numbering The order the segments are numbered in.
  *  @param[in,out] stream The member's stream the readback enqueues on.
  */
-[[nodiscard]] static expected_t verify_cliques_(multimodal_batch_on_gpu_t& mixed, u32_t member,
-                                                u32_t world_member_count, u64_t seed, data_epoch_t epoch,
+[[nodiscard]] static expected_t verify_cliques_(multimodal_batch_on_gpu_t& mixed, mirrored_mix_t const& mirror,
+                                                u32_t pad_clique, numbering_t numbering,
                                                 executor_stream_t& stream) noexcept {
-    u32_t const S = segments_per_member_k, L = tokens_per_segment_k;
-    u32_t const rows = static_cast<u32_t>(mixed.tokens.extent(0));
-    u32_t const columns = static_cast<u32_t>(mixed.tokens.extent(1));
-
+    std::size_t const S = mixed.segment_lengths.extent(0);
     [[maybe_unused]] status_t const gpu_scope = (stream).bind();
-    if (gpu_scope.failed())
-        return expected_t::fail(status_code_t::device_k, "context entry failed for member {}", member);
+    if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "context entry failed");
 
-    pinned1_t<u32_t> offsets = make_uninitialized<pinned1_t<u32_t>>({static_cast<std::size_t>(S) + 1u});
+    pinned1_t<u32_t> offsets = make_uninitialized<pinned1_t<u32_t>>({S + 1u});
     pinned1_t<u32_t> lengths = make_uninitialized<pinned1_t<u32_t>>({S});
     pinned1_t<u32_t> cliques = make_uninitialized<pinned1_t<u32_t>>({S});
+    pinned1_t<modality_t> modality = make_uninitialized<pinned1_t<modality_t>>({S});
     pinned1_t<segment_role_t> roles = make_uninitialized<pinned1_t<segment_role_t>>({S});
     pinned1_t<u32_t> dropped = make_uninitialized<pinned1_t<u32_t>>({3});
-    pinned1_t<token_id_t> tokens = make_uninitialized<pinned1_t<token_id_t>>(
-        {static_cast<std::size_t>(rows) * columns});
-    if (!offsets || !lengths || !cliques || !roles || !dropped || !tokens)
+    std::size_t const cells = mixed.tokens.extent(0) * mixed.tokens.extent(1), C = mixed.segment_choices.extent(1);
+    pinned1_t<token_id_t> tokens = make_uninitialized<pinned1_t<token_id_t>>({cells});
+    pinned1_t<f32_t> samples = make_uninitialized<pinned1_t<f32_t>>({cells});
+    pinned2_t<token_id_t> choices = make_uninitialized<pinned2_t<token_id_t>>({S, C});
+    pinned2_t<f32_t> targets = make_uninitialized<pinned2_t<f32_t>>({S, C});
+    if (!offsets || !lengths || !cliques || !modality || !roles || !dropped || !tokens || !samples || !choices ||
+        !targets)
         return expected_t::fail(status_code_t::out_of_memory_k, "clique readback scratch alloc failed");
 
     if (expected_t read = copy_device_to_host(mixed.segment_offsets.view(), offsets.span(), stream); !read) return read;
     if (expected_t read = copy_device_to_host(mixed.segment_lengths.view(), lengths.span(), stream); !read) return read;
     if (expected_t read = copy_device_to_host(mixed.segment_clique.view(), cliques.span(), stream); !read) return read;
+    if (expected_t read = copy_device_to_host(mixed.segment_modality.view(), modality.span(), stream); !read)
+        return read;
     if (expected_t read = copy_device_to_host(mixed.segment_role.view(), roles.span(), stream); !read) return read;
     if (expected_t read = copy_device_to_host(mixed.dropped.view(), dropped.span(), stream); !read) return read;
-    if (expected_t read = copy_device_to_host(mixed.tokens.view().flatten<1>(), tokens.span(), stream); !read)
-        return read;
+    expected_t read = copy_device_to_host(mixed.tokens.view().flatten<1>(), tokens.span(), stream);
+    if (read) read = copy_device_to_host(mixed.audio_samples.view().flatten<1>(), samples.span(), stream);
+    if (read)
+        read = copy_device_to_host(mixed.segment_choices.view().flatten<1>(), choices.span().flatten<1>(), stream);
+    if (read)
+        read = copy_device_to_host(mixed.segment_choice_targets.view().flatten<1>(), targets.span().flatten<1>(),
+                                   stream);
+    if (!read) return read;
     if (CUresult synced = cuStreamSynchronize(native_stream(stream)); synced != CUDA_SUCCESS)
-        return cuda_failure(synced, "clique readback sync failed for member {}", member);
+        return cuda_failure(synced, "clique readback sync failed");
 
-    u32_t mirrored_dropped = 0;
-    mirrored_geometry_t const mirror = mirror_clique_geometry_(member, world_member_count, seed, epoch, rows, columns,
-                                                               mirrored_dropped);
-    expect_true(dropped[0] == mirrored_dropped, "member {}: counted {} dropped segments, the mirror drops {}", member,
-                dropped[0], mirrored_dropped);
-    u32_t const placed = static_cast<u32_t>(mirror.size());
-    for (u32_t s = 0; s != placed; ++s) {
-        mirrored_segment_t const& want = mirror[s];
+    expect_true(dropped[0] == mirror.dropped, "counted {} dropped segments, the mirror drops {}", dropped[0],
+                mirror.dropped);
+    u32_t end = 0;
+    for (std::size_t s = 0; s != mirror.segments.size(); ++s) {
+        clique_segment_t const& want = mirror.segments[s];
         expect_true(offsets[s] == want.offset && lengths[s] == want.length && cliques[s] == want.clique,
-                    "member {} segment {}: placed (offset={},length={},clique={}) != mirror ({},{},{})", member, s,
-                    offsets[s], lengths[s], cliques[s], want.offset, want.length, want.clique);
-        expect_true(s == 0 || cliques[s] >= cliques[s - 1u],
-                    "member {} segment {}: clique {} breaks the cohesive order", member, s, cliques[s]);
-        bool const leads = s == 0 || cliques[s] != cliques[s - 1u];
-        expect_true(roles[s] == clique_role_(leads ? 0u : 1u), "member {} segment {}: role {} is not its source's",
-                    member, s, std::to_underlying(roles[s]));
-        for (u32_t j = 0; j != L; ++j) {
-            token_id_t const got = tokens[offsets[s] + j];
-            token_id_t const want_token = signature_token_(want.source_member, want.source_segment, j);
-            expect_true(got == want_token, "member {} segment {} column {}: token {} != source ({},{}) token {}",
-                        member, s, j, got, want.source_member, want.source_segment, want_token);
+                    "segment {}: placed (offset={},length={},clique={}) != mirror ({},{},{})", s, offsets[s],
+                    lengths[s], cliques[s], want.offset, want.length, want.clique);
+        expect_true(modality[s] == want.modality && roles[s] == clique_role_(want.position),
+                    "segment {}: modality {} and role {} are not its source's", s, std::to_underlying(modality[s]),
+                    std::to_underlying(roles[s]));
+        end = fu::max_of(end, want.offset + want.length);
+        for (u32_t choice = 0; choice != C; ++choice) {
+            token_id_t const want_choice = signature_token_(want.signing_member, want.signing_segment, choice);
+            expect_true(choices[s, choice] == want_choice && targets[s, choice] == static_cast<f32_t>(want_choice),
+                        "segment {}: choice {} and its target are not source ({},{})'s", s, choice, want.signing_member,
+                        want.signing_segment);
+        }
+        if (want.modality != modality_t::text_k && want.modality != modality_t::audio_k) continue;
+        for (u32_t column = 0; column != want.length; ++column) {
+            token_id_t const got = want.modality == modality_t::text_k
+                                       ? tokens[want.offset + column]
+                                       : static_cast<token_id_t>(samples[want.offset + column]);
+            token_id_t const want_token = signature_token_(want.signing_member, want.signing_segment, column);
+            expect_true(got == want_token, "segment {} column {}: token {} != source ({},{}) token {}", s, column, got,
+                        want.signing_member, want.signing_segment, want_token);
         }
     }
-    for (u32_t s = placed; s != S; ++s)
-        expect_true(lengths[s] == 0u && cliques[s] == pad_clique_k,
-                    "member {} segment {}: the tail must be a no-clique PAD (length={} clique={})", member, s,
-                    lengths[s], cliques[s]);
+    for (std::size_t s = mirror.segments.size(); s != S; ++s)
+        expect_true(lengths[s] == 0u && cliques[s] == pad_clique && offsets[s] == end,
+                    "segment {}: the tail must be a no-clique PAD at {} (offset={} length={} clique={})", s, end,
+                    offsets[s], lengths[s], cliques[s]);
+    expect_true(offsets[S] == end, "the table ends at {}, not {}", offsets[S], end);
+    if (numbering == numbering_t::by_offset_k)
+        check_step_batch_(offsets.view(), lengths.view(), cliques.view(), roles.view());
     return {};
 }
 
@@ -537,7 +632,7 @@ static case_result_t test_routes_segments() {
         return case_result_t::skipped(no_gpu_device_k);
     u32_t const member_count = fu::min_of<u32_t>(static_cast<u32_t>(device_count), members_cap_k);
     u64_t const seed = 0xA5A5C0FFEEULL;
-    data_epoch_t const epoch {1u};
+    data_step_t const step {1u};
 
     u32_t const host_domain_index = host_domain_index_from_environment();
     u32_t const host_domain_count = host_domain_count_from_environment();
@@ -563,7 +658,7 @@ static case_result_t test_routes_segments() {
             !expect_true(built, "fabricate loaded on GPU {}: {}", member, built.description_))
             return {};
 
-    routing_is_a_bijection(world_member_count, seed, epoch);
+    routing_is_a_bijection(world_member_count, seed, step);
 
     auto [multimem, make_multimem_status] = multimem_domain_t::make(
         topology, members.devices, 1024u + multimodal_batch_mixer_t::payload_scalars_needed(shape, topology.shape),
@@ -578,14 +673,14 @@ static case_result_t test_routes_segments() {
     if (!expect_true(make_mixer_status, "mixer make: {}", make_mixer_status.description_)) return {};
 
     std::span<multimodal_batch_on_gpu_t const> const loaded_view = members.loaded;
-    if (expected_t mixed_ok = mixer(epoch, loaded_view, members.mixed, members.streams);
+    if (expected_t mixed_ok = mixer(step, loaded_view, members.mixed, members.streams);
         !expect_true(mixed_ok, "the mix should run: {}", mixed_ok.description_))
         return {};
 
     for (u32_t member = 0; member != member_count; ++member)
         if (expected_t verified = verify_mixed_(members.mixed[member], mixer.world_modalities(member),
                                                 first_gpu_index_in_colocated_domain + member, world_member_count, seed,
-                                                epoch, members.streams.stream(member));
+                                                step, members.streams.stream(member));
             !verified)
             expect_true(false, "verify mixed on GPU {}: {}", member, verified.description_);
     return {};
@@ -596,18 +691,21 @@ static case_result_t test_routes_segments() {
  *      nonzero clique budget, clique fabrication, and the exact host mirror of the clique walk
  *      as the oracle.
  *
- *  Runs twice — @p rows × @p columns_per_row sized roomy (every clique lands) and tight (the grid
- *  barely holds one member's own load, so a permutation draw that concentrates heavy cliques on one
- *  destination forces whole-clique drops; the mirror predicts each drop exactly, so the tier is a
- *  strict oracle either way). Every source batch stays valid — only the receive side can overflow.
+ *  Runs @p rows × @p columns_per_row roomy, where cliques drop whole for want of segments alone,
+ *  tight, where they do for want of rows and later ones still land, tall, where texts open more
+ *  rows than the 32 a warp reads at once and a dropped clique's trial would mislead a later one,
+ *  and wide, where clips as the @p second_media align apart from images. Every source batch
+ *  stays valid — only the receive side can overflow. One GPU then deals its batches among
+ *  themselves, as a fill of several entries does, and a last mix routes such deals across the
+ *  GPUs into a step's batch.
  */
-static case_result_t test_routes_cliques(u32_t rows, u32_t columns_per_row) {
+static case_result_t test_routes_cliques(u32_t rows, u32_t columns_per_row, u32_t patterns, modality_t second_media) {
     int device_count = 0;
     if (cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count < 1)
         return case_result_t::skipped(no_gpu_device_k);
     u32_t const member_count = fu::min_of<u32_t>(static_cast<u32_t>(device_count), members_cap_k);
     u64_t const seed = 0xBA65C0FFEEULL;
-    data_epoch_t const epoch {2u};
+    data_step_t const step {23u}; // whose permutation drops cliques for either reason
 
     u32_t const host_domain_index = host_domain_index_from_environment();
     u32_t const host_domain_count = host_domain_count_from_environment();
@@ -620,16 +718,22 @@ static case_result_t test_routes_cliques(u32_t rows, u32_t columns_per_row) {
 
     multimodal_batch_shape_t shape;
     shape.max_rows_per_gpu = rows;
-    shape.max_segments_per_gpu = segments_per_member_k;
+    shape.max_segments_per_gpu = pattern_segments_k * patterns;
     shape.max_columns_per_row = columns_per_row;
-    shape.max_cliques_per_gpu = cliques_per_member_k;
+    shape.max_cliques_per_gpu = shape.max_segments_per_gpu; // one-text cliques fill a table as fast as segments
+    shape.max_choices_per_segment = 2u, shape.audio.chunk_samples = 1u;
+    u32_t const pad_clique = shape.max_cliques_per_gpu;
 
+    std::vector<clique_segments_t> sources;
+    for (u32_t member = 0; member != world_member_count; ++member)
+        sources.push_back(fabricated_segments_(member, patterns, second_media));
     auto [members, stand_up_status] = stand_up_members_(member_count, shape);
     if (!expect_true(stand_up_status, "member stand-up: {}", stand_up_status.description_)) return {};
     for (u32_t member = 0; member != member_count; ++member)
-        if (expected_t built = fabricate_cliques_(members.loaded[member], first_gpu_index_in_colocated_domain + member,
-                                                  members.streams.stream(member));
-            !expect_true(built, "fabricate clique on GPU {}: {}", member, built.description_))
+        if (expected_t staged = stage_cliques_(members.loaded[member],
+                                               sources[first_gpu_index_in_colocated_domain + member], pad_clique,
+                                               members.streams.stream(member));
+            !expect_true(staged, "stage clique on GPU {}: {}", member, staged.description_))
             return {};
 
     auto [multimem, make_multimem_status] = multimem_domain_t::make(
@@ -645,15 +749,77 @@ static case_result_t test_routes_cliques(u32_t rows, u32_t columns_per_row) {
     if (!expect_true(make_mixer_status, "mixer make: {}", make_mixer_status.description_)) return {};
 
     std::span<multimodal_batch_on_gpu_t const> const loaded_view = members.loaded;
-    if (expected_t mixed_ok = mixer(epoch, loaded_view, members.mixed, members.streams);
+    if (expected_t mixed_ok = mixer(step, loaded_view, members.mixed, members.streams);
         !expect_true(mixed_ok, "the clique mix should run: {}", mixed_ok.description_))
         return {};
 
     for (u32_t member = 0; member != member_count; ++member)
-        if (expected_t verified = verify_cliques_(members.mixed[member], first_gpu_index_in_colocated_domain + member,
-                                                  world_member_count, seed, epoch, members.streams.stream(member));
+        if (expected_t verified = verify_cliques_(members.mixed[member],
+                                                  mirror_mix_(sources, first_gpu_index_in_colocated_domain + member,
+                                                              shape, seed, step, numbering_t::by_offset_k),
+                                                  pad_clique, numbering_t::by_offset_k, members.streams.stream(member));
             !verified)
             expect_true(false, "verify clique on GPU {}: {}", member, verified.description_);
+
+    executor_stream_t& stream = members.streams.stream(0);
+    [[maybe_unused]] status_t const gpu_scope = (stream).bind();
+    gpu_arena_alloc<u32_t> const alloc {members.arenas[0]};
+    u32r1_tensor_arena_t routes;
+    u32r2_tensor_arena_t clique_cells, clique_first, text_rows;
+    if (!expect_true(allocate_uninitialized(routes, {std::size_t {shape.max_segments_per_gpu}}, alloc) &&
+                         allocate_uninitialized(clique_cells, {std::size_t {2}, pad_clique}, alloc) &&
+                         allocate_uninitialized(clique_first, {std::size_t {2}, pad_clique}, alloc) &&
+                         allocate_uninitialized(text_rows, {std::size_t {3}, std::size_t {rows} + 1u}, alloc),
+                     "the deal's scratch should allocate"))
+        return {};
+    auto [deals, make_deals_status] = stand_up_members_(1u, shape);
+    if (!expect_true(make_deals_status, "deal stand-up: {}", make_deals_status.description_)) return {};
+    st::basic_vector<multimodal_batch_on_gpu_t> filled;
+    if (!expect_true(!st::failed(filled.push_back(std::move(deals.loaded[0]))) &&
+                         !st::failed(filled.push_back(std::move(deals.mixed[0]))),
+                     "the filled batches should append"))
+        return {};
+    clique_segments_t const filled_segments[2] = {fabricated_segments_(0u, patterns, second_media),
+                                                  fabricated_segments_(1u, patterns, second_media)};
+    for (u32_t batch = 0; batch != 2u; ++batch)
+        if (expected_t staged = stage_cliques_(filled[batch], filled_segments[batch], pad_clique, stream);
+            !expect_true(staged, "stage filled batch {}: {}", batch, staged.description_))
+            return {};
+    // One batch dealt alone, then both of a fill, whose first deal stays loaded for the mix below.
+    for (auto const& [count, destination] : {std::pair {1u, 0u}, std::pair {2u, 1u}, std::pair {2u, 0u}}) {
+        expected_t dealt = ue::mix_batches(std::span {filled}.first(count), destination, shape, step, seed,
+                                           routes.span(), clique_cells.span(), clique_first.span(), text_rows.span(),
+                                           members.loaded[0], stream);
+        if (dealt)
+            dealt = verify_cliques_(members.loaded[0],
+                                    mirror_mix_(std::span {filled_segments}.first(count), destination, shape, seed,
+                                                step, numbering_t::by_clique_k),
+                                    pad_clique, numbering_t::by_clique_k, stream);
+        expect_true(dealt, "deal {} of {} batches: {}", destination, count, dealt.description_);
+    }
+
+    // The step's mix of every GPU's deal: GPU 0 reads its own, and the others the same as staged.
+    data_step_t const next_step {step.ordinal + 1u};
+    mirrored_mix_t const deal = mirror_mix_(filled_segments, 0u, shape, seed, step, numbering_t::by_clique_k);
+    std::vector<clique_segments_t> const deals_of_world(world_member_count, deal.segments);
+    for (u32_t member = 0; member != member_count; ++member) {
+        expected_t staged = zero_async(members.mixed[member].dropped.span(), members.streams.stream(member));
+        if (staged && member != 0u)
+            staged = stage_cliques_(members.loaded[member], deal.segments, pad_clique, members.streams.stream(member));
+        if (!expect_true(staged, "stage the deal on GPU {}: {}", member, staged.description_)) return {};
+    }
+    if (expected_t mixed_ok = mixer(next_step, loaded_view, members.mixed, members.streams);
+        !expect_true(mixed_ok, "the mix of deals should run: {}", mixed_ok.description_))
+        return {};
+    for (u32_t member = 0; member != member_count; ++member) {
+        mirrored_mix_t mirror = mirror_mix_(deals_of_world, first_gpu_index_in_colocated_domain + member, shape, seed,
+                                            next_step, numbering_t::by_offset_k);
+        mirror.dropped += member == 0u ? deal.dropped : 0u; // the loaded batch's own drops add up
+        if (expected_t verified = verify_cliques_(members.mixed[member], mirror, pad_clique, numbering_t::by_offset_k,
+                                                  members.streams.stream(member));
+            !verified)
+            expect_true(false, "verify the mix of deals on GPU {}: {}", member, verified.description_);
+    }
     return {};
 }
 
@@ -667,10 +833,9 @@ int main(int argc, char** argv) {
     start_test_run(argc, argv);
     [[maybe_unused]] CUresult const initialized = cuInit(0); // a failure leaves no device to count, so each case skips
     run_test_case("test_routes_segments", test_routes_segments);
-    run_test_case("test_routes_cliques(2, 64)", test_routes_cliques, 2u, 64u); // every clique lands whole
-    // Tight: 20 cells hold one member's own 18-token load (sources stay valid) but not every
-    // receive combination — a destination drawing two heavy cliques overflows and must drop
-    // whole, mirror-verified.
-    run_test_case("test_routes_cliques(1, 20)", test_routes_cliques, 1u, 20u);
+    run_test_case("test_routes_cliques(8, 16, 1)", test_routes_cliques, 8u, 16u, 1u, modality_t::image_k);
+    run_test_case("test_routes_cliques(4, 12, 1)", test_routes_cliques, 4u, 12u, 1u, modality_t::image_k);
+    run_test_case("test_routes_cliques(46, 18, 16)", test_routes_cliques, 46u, 18u, 16u, modality_t::audio_k);
+    run_test_case("test_routes_cliques(4, 4096, 8)", test_routes_cliques, 4u, 4096u, 8u, modality_t::video_k);
     return finish_test_run();
 }

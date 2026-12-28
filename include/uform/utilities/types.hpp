@@ -267,16 +267,16 @@ struct gpu_device_t {
     char name[64] = {};
 };
 
-/** One pass over the data — the sole key of every deterministic draw (shuffling, mixing, masking,
- *  synthetic contents). Distinct from @ref optimizer_step_t : a resumed run at the same data epoch
+/** One step of the data — the sole key of every deterministic draw (shuffling, mixing, masking,
+ *  synthetic contents). Distinct from @ref optimizer_step_t : a resumed run at the same data step
  *  reproduces the same draws regardless of how many optimizer steps preceded it. */
-struct data_epoch_t {
+struct data_step_t {
     u32_t ordinal = 0;
 };
 
 /** One optimizer iteration — the learning-rate schedule's clock and the report / checkpoint
  *  cadence. Never a draw key. Synthetic corpora key the pass on the iteration; that crossing is
- *  spelled @c data_epoch_t {optimizer_step.ordinal} exactly where it happens. */
+ *  spelled @c data_step_t {optimizer_step.ordinal} exactly where it happens. */
 struct optimizer_step_t {
     u32_t ordinal = 0;
 };
@@ -341,7 +341,7 @@ template <std::unsigned_integral integer_type_>
  *  - @c hash(word) avalanches one word (the finalizer).
  *  - @c hash(key,value) folds @p value into @p key (one mixing step).
  *  - @c hash(a,b,c,...) folds every argument left to right — the seeder over
- *    @c (seed,data_epoch,member,index,salt,...) , and the indexed draw @c hash(key,index) is just
+ *    @c (seed,data_step,member,index,salt,...) , and the indexed draw @c hash(key,index) is just
  *    the two-argument case.
  */
 struct splitmix64_hash_t {
@@ -368,13 +368,13 @@ struct splitmix64_hash_t {
 
 /** The keyed bijection over @c [0,count) : a 4-round Feistel — its round the one
  *  @c splitmix64_hash_t — over the smallest even-bit domain covering @p count , cycle-walked back
- *  into range. Identical on every host and GPU for the same @p seed and @p data_epoch , so no
+ *  into range. Identical on every host and GPU for the same @p seed and @p data_step , so no
  *  shuffle ever needs an exchange, and @b without replacement (a bijection) — the guarantee the
  *  hasher's draws, which collide, cannot give. */
-[[nodiscard]] constexpr std::size_t epoch_permutation(u64_t seed, data_epoch_t data_epoch, std::size_t index,
+[[nodiscard]] constexpr std::size_t epoch_permutation(u64_t seed, data_step_t data_step, std::size_t index,
                                                       std::size_t count) noexcept {
     splitmix64_hash_t const hash {};
-    u64_t const key = hash(seed, data_epoch.ordinal);
+    u64_t const key = hash(seed, data_step.ordinal);
     u32_t const half_bits = (ceil_log2(static_cast<u32_t>(count)) + 1u) / 2u;
     u32_t const half_mask = (1u << half_bits) - 1u;
     std::size_t value = index;

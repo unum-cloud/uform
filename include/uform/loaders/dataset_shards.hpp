@@ -29,6 +29,7 @@
 #include <limits> // `std::numeric_limits` — every column required
 #include <memory> // `std::unique_ptr` — the pimpl owning the cuDF table
 #include <span>   // `std::span`
+#include <type_traits> // `std::is_nothrow_invocable_v`
 
 #include <stringzilla/strings.hpp> // `sz::strings_view_t`
 
@@ -92,7 +93,7 @@ struct column_footer_t {
     /** The leaves holding no value, for a null or an empty list. */
     std::size_t nulls = 0;
 
-    /** The summed uncompressed bytes. */
+    /** The texts' bytes, or the summed uncompressed bytes where the writer kept no count. */
     std::size_t bytes = 0;
 };
 
@@ -111,32 +112,36 @@ struct shard_footer_t {
 /** The count that makes every named column a required one. */
 inline constexpr std::size_t every_column_k = (std::numeric_limits<std::size_t>::max)();
 
-/** The device bytes a fill's reservoir can take outside the arena, @c fixed_bytes+rows · row_bytes
- *  for a fill of @c rows rows. A fill draws row groups while its rows fall short, then at most one
- *  more for a second shard, so it reads at most two groups past what its rows need. Every byte
- *  counts thrice, as cuDF holds the compressed chunks, the decompressed pages and the decoded
- *  columns at once. */
+/** The device bytes a fill's reservoir can take outside the arena. A fill draws distinct row groups
+ *  while their complete rows fall short, then at most one more for a second shard, so all but two
+ *  hold fewer rows than it needs. Every byte counts thrice, as cuDF holds the compressed chunks,
+ *  the decompressed pages and the decoded columns at once. */
 struct reservoir_bound_t {
-    std::size_t fixed_bytes = 0, row_bytes = 0;
     static constexpr std::size_t copies_k = 3;
 
-    /** Widen the bound to cover reads of @p shard 's row groups: the largest group times the two a
-     *  fill draws past its rows, and the densest group's bytes per row. */
-    void charge(shard_footer_t const& shard) noexcept {
-        for (row_group_footer_t const& group : shard.row_groups) {
-            charge_read(group.bytes);
-            if (group.rows != 0) row_bytes = fu::max_of(row_bytes, copies_k * divide_round_up(group.bytes, group.rows));
-        }
-    }
+    /** Widen the bound to cover reads of @p shard 's drawable row groups. */
+    [[nodiscard]] expected_t charge(shard_footer_t const& shard) noexcept;
 
     /** Widen the bound to cover reads of @p bytes each: a row group, or a file without a footer. */
-    void charge_read(std::size_t bytes) noexcept { fixed_bytes = fu::max_of(fixed_bytes, 2 * copies_k * bytes); }
+    void charge_read(std::size_t bytes) noexcept { largest_bytes_ = fu::max_of(largest_bytes_, bytes); }
 
-    /** Widen the bound to cover @p other as well. */
-    void charge(reservoir_bound_t other) noexcept {
-        fixed_bytes = fu::max_of(fixed_bytes, other.fixed_bytes);
-        row_bytes = fu::max_of(row_bytes, other.row_bytes);
+    /** The bytes of the largest read a fill of @p rows rows can draw: the densest groups holding
+     *  them, the last one in part, and twice the largest group. */
+    [[nodiscard]] std::size_t bytes(std::size_t rows) const noexcept;
+
+    /** The densest group's bytes per complete row, zero without groups. */
+    [[nodiscard]] std::size_t row_bytes() const noexcept {
+        return groups_.empty() ? 0 : divide_round_up(groups_[0].bytes, groups_[0].rows);
     }
+
+  private:
+    struct group_t {
+        std::size_t rows = 0, bytes = 0;
+    };
+
+    /** Every drawable group's complete rows and bytes, the densest first. */
+    st::basic_vector<group_t> groups_ {};
+    std::size_t largest_bytes_ = 0;
 };
 
 /** Purpose salts folded through @ref splitmix64_hash_t so a loader's file draw and its row draw
@@ -144,43 +149,92 @@ struct reservoir_bound_t {
 inline constexpr u64_t file_draw_salt_k = 0x9E3779B97F4A7C15ull;
 inline constexpr u64_t row_draw_salt_k = 0xD1B54A32D192ED03ull;
 
-/** A keyed weighted draw of Parquet row groups across shards, sized by their complete rows, and
- *  the reader's arguments for the groups one fill drew. */
-struct row_group_draw_t {
+/** The fewest shards a pair loader's fill draws from. */
+inline constexpr std::size_t floor_shards_k = 2;
+
+/** What a shard's file holds, told by its extension. */
+enum class shard_format_t : u8_t {
+    unknown_k,
+    parquet_k,
+    jsonl_k,
+    csv_k,
+    lines_k, // `.txt`: one document per line
+};
+
+/** The format of the shards that @p path_or_glob names. */
+[[nodiscard]] shard_format_t shard_format_of(sz::string_view_t path_or_glob) noexcept;
+
+/** How a draw picks among the subsets of a dataset, a subset being a run of shards whose paths
+ *  agree up to the final @c -<digits> , as @c lao-00000.parquet and @c lao-00001.parquet do. */
+enum class subset_draw_t : bool {
+    by_rows_k,        // every row alike, whichever subset holds it
+    by_square_root_k, // a subset by the square root of its rows, so large ones leave room for small, then a row of it
+};
+
+/** What one fill draws with: its key, and its share of the rows that key draws. */
+struct fill_key_t {
+
+    /** The seed of the dataset's loader. */
+    u64_t seed = 0;
+
+    /** The step the fill is drawn at. */
+    data_step_t step {};
+
+    /** The stream of draws; the GPUs of one pool read the same row groups. */
+    u32_t pool = 0;
+
+    /** This GPU's place among the @c stripes GPUs that split the pool's rows. */
+    u32_t stripe = 0, stripes = 1;
+};
+
+/** The row groups one draw picked, in the storage @ref row_group_table_t::reserve made. */
+struct row_group_pick_t {
+
+    /** The drawable groups' IDs, ascending. */
+    st::basic_vector<u32_t> drawn {};
+
+    /** The shards they lie in, ascending, by their order among the drawable ones, and the paths. */
+    st::basic_vector<u32_t> shards {};
+    st::basic_vector<sz::string_view_t> paths {};
+
+    /** Each shard's drawn groups by their index within it, and @b [shards+1] where they start. */
+    st::basic_vector<u32_t> groups {};
+    st::basic_vector<std::size_t> offsets {};
+
+    /** Per picked shard, the local indices of its drawn groups, ascending. */
+    [[nodiscard]] tape_view<u32_t const> shard_groups() const noexcept { return {groups, offsets}; }
+};
+
+struct subset_epochs_t;
+
+/** Every row group a dataset can draw, weighted by its complete rows and fixed once the footers are
+ *  read. */
+struct row_group_table_t {
 
     /** Append @p path 's @p footer : its row groups with a complete row become drawable, and a
      *  shard without one is left out. Every other shard keeps its media where the first does. */
     [[nodiscard]] expected_t append_shard(sz::string_view_t path, shard_footer_t const& footer) noexcept;
 
-    /** Reserve every fill's pick storage for at most @p groups row groups, after the last shard. */
-    [[nodiscard]] expected_t reserve(std::size_t groups) noexcept;
+    /** Reserve @p pick for the largest draw of this table, so that no draw allocates. */
+    [[nodiscard]] expected_t reserve(row_group_pick_t& pick) const noexcept;
 
-    /** Draw distinct groups keyed by @p seed , @p step , @p rank and @p salt until they
-     *  hold @p rows complete rows from at least @p floor_shards shards, or every group is
-     *  drawn; allocates nothing. */
-    [[nodiscard]] expected_t draw(u64_t seed, u64_t step, std::size_t rank, u64_t salt, std::size_t rows,
-                                  std::size_t floor_shards) noexcept;
-
-    /** The shards the last draw touched, ascending. */
-    [[nodiscard]] sz::strings_view_t picked_paths() const noexcept;
-
-    /** The shards the last draw touched, by their order among the drawable shards. */
-    [[nodiscard]] std::span<u32_t const> picked_shards() const noexcept;
-
-    /** Per picked shard, the local indices of its drawn groups, ascending. */
-    [[nodiscard]] tape_view<u32_t const> picked_groups() const noexcept;
-
-    /** Complete rows across every drawable group, the draw's position range. */
-    [[nodiscard]] std::size_t rows() const noexcept;
+    /** Draw distinct groups keyed by @p key into @p pick until they hold @p rows complete rows from
+     *  at least @p floor_shards shards, or every group is drawn. A draw by the square root passes
+     *  over the subsets that @p epochs retired. */
+    [[nodiscard]] expected_t pick(fill_key_t const& key, std::size_t rows, std::size_t floor_shards,
+                                  subset_epochs_t const& epochs, row_group_pick_t& pick) const noexcept;
 
     /** Where every drawable shard keeps its media. */
-    [[nodiscard]] media_place_t media_place() const noexcept;
+    [[nodiscard]] media_place_t media_place() const noexcept { return media_place_; }
+
+    /** Complete rows across every drawable group, the draw's position range. */
+    [[nodiscard]] std::size_t rows() const noexcept { return group_prefix_.empty() ? 0 : group_prefix_.back(); }
 
   private:
+    friend struct subset_epochs_t;
 
     /** Every drawable shard's path, in glob order. */
     st::basic_vector<sz::string_t> paths_ {};
-
     media_place_t media_place_ = media_place_t::column_k;
 
     /** @b [shards+1] offsets into @c drawable_groups_ , one entry per shard. */
@@ -192,14 +246,90 @@ struct row_group_draw_t {
     /** @b [groups+1] cumulative complete rows over @c drawable_groups_ , the
      *  weighted search table. */
     st::basic_vector<std::size_t> group_prefix_ {};
+};
 
-    /** The last fill's drawn group IDs, then its picked shards, paths and their group tape,
-     *  all reserved once. */
-    st::basic_vector<u32_t> drawn_ {};
-    st::basic_vector<u32_t> picked_shards_ {};
-    st::basic_vector<sz::string_view_t> picked_paths_ {};
-    st::basic_vector<std::size_t> picked_offsets_ {};
-    st::basic_vector<u32_t> picked_groups_ {};
+/** A callback told the first shard's path of every subset that ends. */
+template <typename callback_type_>
+concept a_subset_end_callback = std::is_nothrow_invocable_v<callback_type_&, sz::string_view_t>;
+
+/** The epochs each subset of one dataset has used, and the subsets a draw may still take. A default
+ *  one draws by rows and never ends. */
+struct subset_epochs_t {
+
+    /** Count the subsets of @p table that @p draw picks among, one of every shard by rows, each
+     *  ending after @p epochs passes over its rows; zero caps none. */
+    [[nodiscard]] static expected<subset_epochs_t> make(row_group_table_t const& table, subset_draw_t draw,
+                                                        std::size_t epochs) noexcept;
+
+    /** How a draw picks among the subsets. */
+    [[nodiscard]] subset_draw_t draw() const noexcept { return draw_; }
+
+    /** Whether a draw may go on: always with no cap, as in a default draw by rows, and otherwise
+     *  while a subset has epochs left. */
+    [[nodiscard]] bool live() const noexcept {
+        if (epochs_ == 0) return true;
+        for (std::size_t subset = 0; subset != rows_.size(); ++subset)
+            if (live_(subset)) return true;
+        return false;
+    }
+
+    /** Leave the ended subsets of @p table out of every later draw, unless all ended. */
+    void retire(row_group_table_t const& table) noexcept;
+
+    /** Count @p pairs drawn from the groups of @p pick , each subset's by the rows it holds there,
+     *  and call @p ended for every subset that this ends. By rows, the one subset takes them all,
+     *  so @p pick goes unread and its end is the dataset's. */
+    template <a_subset_end_callback ended_type_>
+    void charge(row_group_table_t const& table, row_group_pick_t const& pick, std::size_t pairs,
+                ended_type_&& ended) noexcept {
+        switch (draw_) {
+        case subset_draw_t::by_rows_k: pairs_[0] += pairs; break;
+        case subset_draw_t::by_square_root_k: {
+            auto const rows_of = [&](u32_t group) noexcept {
+                return table.group_prefix_[group + 1] - table.group_prefix_[group];
+            };
+            std::size_t pooled = 0, position = 0;
+            for (u32_t const group : pick.drawn) pooled += rows_of(group);
+            for (std::size_t subset = 0; subset != rows_.size(); ++subset) {
+                std::size_t held = 0;
+                for (; position != pick.drawn.size() && pick.drawn[position] < first_group_(table, subset + 1);
+                     ++position)
+                    held += rows_of(pick.drawn[position]);
+                if (held == 0) continue;
+                bool const was_live = live_(subset);
+                pairs_[subset] += divide_round_up(pairs * held, pooled);
+                if (was_live && !live_(subset)) ended(table.paths_[first_shards_[subset]].view());
+            }
+            break;
+        }
+        }
+    }
+
+  private:
+    friend struct row_group_table_t;
+
+    /** The first drawable group of @p subset , or for the subset past the last the group count. */
+    [[nodiscard]] std::size_t first_group_(row_group_table_t const& table, std::size_t subset) const noexcept {
+        return table.shard_offsets_[first_shards_[subset]];
+    }
+
+    /** Whether @p subset is uncapped or has passes left. */
+    [[nodiscard]] bool live_(std::size_t subset) const noexcept {
+        return epochs_ == 0 || pairs_[subset] < epochs_ * rows_[subset];
+    }
+
+    /** How a draw picks among the subsets, and the passes that end one. */
+    subset_draw_t draw_ = subset_draw_t::by_rows_k;
+    std::size_t epochs_ = 0;
+
+    /** @b [subsets+1] first shards, @b [subsets] complete rows and @b [subsets] pairs drawn. */
+    st::basic_vector<std::size_t> first_shards_ {}, rows_ {}, pairs_ {};
+
+    /** @b [subsets+1] cumulative square roots of the live subsets' rows. */
+    st::basic_vector<f64_t> prefix_ {};
+
+    /** The groups and shards of the live subsets. */
+    std::size_t live_groups_ = 0, live_shards_ = 0;
 };
 
 /** One Parquet shard's requested columns, decoded and owned on device. Move-only; the cuDF table

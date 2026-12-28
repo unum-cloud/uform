@@ -120,13 +120,14 @@ static constexpr growth_t block_growths_k[] = {
     {"pre_norm", 0, columns_t::repeated_k, copy_t::kept_k}, {"post_norm", 0, columns_t::repeated_k, copy_t::kept_k},
 };
 
-/** The geometry keys that pass through unchanged; @c columns is absent from older files. */
+/** The geometry keys that pass through unchanged; older files lack @c columns ,
+ *  @c video_frames and @c video_cells . */
 static constexpr char const* kept_metadata_k[] = {
     "ffn_expansion",      "head_width",       "rms_epsilon",      "rope_temporal",    "rope_height",
     "rope_width",         "rope_base",        "context",          "columns",          "image_patch_side",
     "image_channels",     "image_pixel_mean", "image_pixel_std",  "video_patch_side", "video_tube_frames",
     "video_frame_stride", "video_channels",   "video_pixel_mean", "video_pixel_std",  "audio_chunk_samples",
-    "audio_sample_rate",
+    "audio_sample_rate",  "video_frames",     "video_cells",
 };
 
 /** Insert @p source as @p name , widened by @p row_bands and @p columns through @p staging ; zero

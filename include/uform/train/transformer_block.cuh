@@ -224,14 +224,14 @@ __global__ void rmscast_backward_kernel(f32r2_view_t input, bf16r1_view_t scale,
  *
  *  A single op serves both directions: forward runs it on the activations, backward on the same
  *  site's branch gradient, and because the keep decision is re-derived from @p salt and the device
- *  @p data_epoch it needs no stored mask — the two launches agree by construction. Keep with prob
- *  @c 1−p (a keyed draw @c ≥ p ), scale kept values by @c 1/(1−p) , zero the rest; @p data_epoch is
+ *  @p data_step it needs no stored mask — the two launches agree by construction. Keep with prob
+ *  @c 1−p (a keyed draw @c ≥ p ), scale kept values by @c 1/(1−p) , zero the rest; @p data_step is
  *  read from device memory so a captured step re-keys per replay. Launch only when
  *  @c drop_probability > 0 .
  *
  *  __grid_size__ grid-stride over the flattened extent; no dynamic shared memory.
  */
-__global__ void dropout_kernel(bf16r1_span_t values, u32r1_view_t data_epoch, u32_t salt, f32_t drop_probability);
+__global__ void dropout_kernel(bf16r1_span_t values, u32r1_view_t data_step, u32_t salt, f32_t drop_probability);
 
 /** The transients every block of a stack shares: blocks run one after another on one stream and no
  *  transient outlives the block that wrote it, so a stack's footprint is one scratch plus the

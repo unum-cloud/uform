@@ -52,18 +52,19 @@ image_extent_t um::image_decoded_extent(image_extent_t native, u32_t scale) noex
 }
 
 video_grid_t um::video_tube_grid(u32_t frames, image_extent_t native, video_batch_shape_t const& shape,
-                                 u32_t columns) noexcept {
+                                 u32_t cells) noexcept {
     u32_t const stride = fu::max_of<u32_t>(shape.frame_stride, 1u);
     u32_t const depth = fu::max_of<u32_t>(shape.tube_frames, 1u);
     u32_t const side = fu::max_of<u32_t>(shape.patch_side, 1u);
     u32_t const sampled_frames = static_cast<u32_t>(divide_round_up(fu::max_of<u32_t>(frames, 1u), stride));
-    u32_t temporal_groups = static_cast<u32_t>(divide_round_up(sampled_frames, depth));
+    u32_t const kept_frames = shape.frames ? fu::min_of<u32_t>(sampled_frames, shape.frames) : sampled_frames;
+    u32_t temporal_groups = static_cast<u32_t>(divide_round_up(kept_frames, depth));
     u32_t patch_rows = static_cast<u32_t>(divide_round_up(fu::max_of<u32_t>(native.height, 1u), side));
     u32_t patch_columns = static_cast<u32_t>(divide_round_up(fu::max_of<u32_t>(native.width, 1u), side));
-    u32_t const budget = fu::max_of<u32_t>(columns, 1u);
+    u32_t const budget = fu::max_of<u32_t>(cells, 1u);
     f64_t const product = static_cast<f64_t>(temporal_groups) * patch_rows * patch_columns;
-    if (product < budget) {
-        // A clip fills its row: the frames it has stay, and the frame grows to take the rest.
+    if (product < budget || shape.frames != 0u) {
+        // A clip fills its span: the frames it keeps stay, and the picture scales to take the rest.
         f64_t const scale = std::sqrt(static_cast<f64_t>(budget) / product);
         patch_rows = fu::max_of<u32_t>(1u, static_cast<u32_t>(patch_rows * scale));
         patch_columns = fu::max_of<u32_t>(1u, static_cast<u32_t>(patch_columns * scale));

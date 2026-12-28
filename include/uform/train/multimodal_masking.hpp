@@ -11,12 +11,12 @@
  *
  *  @section masking_two_instances Two instances of one batch
  *
- *  The objective runs on two instances of the same representation: the clean one is the reconstruction
- *  target, the distorted one is what the tower sees. Corruption is a pure function of @c (seed,data_epoch,
- *  position) through the data epoch shuffle's mixer — identical on every host_domain, bit-reproducible, no
- *  cuRAND and no state. Tokens are corrupted in vocabulary space (MASK / random byte / kept); for image /
- *  video patches and 1-D audio frames the driver zeros the masked raw media rows in place before the tower
- *  re-patchifies.
+ *  The objective runs on two instances of the same representation: the clean one is the
+ *  reconstruction target, the distorted one is what the tower sees. Corruption is a pure function
+ *  of @b (seed,data_step,position) through the data step shuffle's mixer — identical on every
+ *  host_domain, bit-reproducible, no cuRAND and no state. Tokens are corrupted in vocabulary space
+ *  (MASK / random byte / kept); for image / video patches and 1-D audio frames the driver zeros the
+ *  masked raw media rows in place before the tower re-patchifies.
  *
  *  @section masking_gradient The additive join with the tower
  *
@@ -79,9 +79,9 @@ enum class masking_draw_purpose_t : u32_t {
 /** One counter-based draw in @b [0,1) , keyed through the one @c splitmix64_hash_t — pure,
  *  stateless, device-callable, bit-reproducible on every rank. @p purpose is a
  *  @ref unum::uform::train::masking_draw_purpose_t salt cast to @c u32_t . */
-[[nodiscard]] constexpr f32_t masking_draw(u64_t seed, data_epoch_t data_epoch, u32_t sample_index, u32_t position,
+[[nodiscard]] constexpr f32_t masking_draw(u64_t seed, data_step_t data_step, u32_t sample_index, u32_t position,
                                            u32_t purpose) noexcept {
-    u64_t const mixed = splitmix64_hash_t {}(seed, data_epoch.ordinal, purpose, sample_index, position);
+    u64_t const mixed = splitmix64_hash_t {}(seed, data_step.ordinal, purpose, sample_index, position);
     return static_cast<f32_t>(mixed >> 40) * 0x1.0p-24f; // The top 24 bits as a uniform [0,1).
 }
 
@@ -222,7 +222,7 @@ struct masked_tokens_t {
     [[nodiscard]] expected_t corrupt(tokens_view_t clean, tokens_span_t distorted, u32r1_span_t loss_weights,
                                      u32r1_view_t segment_offsets, u32r1_view_t segment_lengths,
                                      modality_view_t segment_modality, nk::tensor_view<token_id_t, 2> segment_choices,
-                                     masking_recipe_t recipe, data_epoch_t data_epoch,
+                                     masking_recipe_t recipe, data_step_t data_step,
                                      executor_stream_t& stream) noexcept;
 
     /**
@@ -350,7 +350,7 @@ struct masked_patches_t {
      *  spatial cell stays masked across all its time groups; every other cell stays visible and
      *  unscored.
      */
-    [[nodiscard]] expected_t sample_mask(masking_recipe_t recipe, data_epoch_t data_epoch, u32r1_view_t segment_offsets,
+    [[nodiscard]] expected_t sample_mask(masking_recipe_t recipe, data_step_t data_step, u32r1_view_t segment_offsets,
                                          u32r1_view_t segment_lengths, modality_view_t segment_modality,
                                          executor_stream_t& stream) noexcept;
 
@@ -452,7 +452,7 @@ struct masked_frames_t {
      *  A frame of an audio segment is masked with probability @c mask_ratio , drawn independently
      *  per frame; every other cell stays visible and unscored.
      */
-    [[nodiscard]] expected_t sample_mask(masking_recipe_t recipe, data_epoch_t data_epoch, u32r1_view_t segment_offsets,
+    [[nodiscard]] expected_t sample_mask(masking_recipe_t recipe, data_step_t data_step, u32r1_view_t segment_offsets,
                                          u32r1_view_t segment_lengths, modality_view_t segment_modality,
                                          executor_stream_t& stream) noexcept;
 

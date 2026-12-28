@@ -68,9 +68,8 @@ static __global__ void image_segments_kernel_(patch_grid_t const* grids, u32_t l
             image_shapes[segment, 1] = grids[segment].columns;
             columns = static_cast<u32_t>(grids[segment].rows) * static_cast<u32_t>(grids[segment].columns);
         }
-        // Every image owns half a row from its start.
-        u32_t const half_row = media_cells(modality_t::image_k, columns_per_row);
-        cursor = round_up_to_multiple(cursor, half_row);
+        // Every image owns its cells whole, however few its patches fill.
+        cursor = round_up_to_multiple(cursor, media_cells(modality_t::image_k, columns_per_row));
         if (cursor + columns > capacity) ++overflowed, columns = 0;
         segment_offsets[segment] = cursor;
         segment_lengths[segment] = columns;
@@ -355,7 +354,7 @@ static void warn_dropped_image_(u64_t row, sz::string_view_t stage, sz::string_v
         }
         plan.format = probes[index].format;
         plan.native = probes[index].extent;
-        // Every image fills its half row at its own aspect. The grid lands in `image_shapes` on the
+        // Every image fills its cells at its own aspect. The grid lands in `image_shapes` on the
         // device (via the segment kernel), never host-written to arena memory.
         plan.grid = um::image_patch_grid(media_cells(modality_t::image_k, max_columns), plan.native);
         // Every JPEG decodes at native size and the resize alone shrinks it: a batched hardware
@@ -779,16 +778,15 @@ expected<image_loader_parquet_t> image_loader_parquet_t::make(gpu_direct_storage
     loader.image_ = image;
 
     // Footer only, host-side: every shard's row groups, the weighted draw's table.
-    std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
         auto [footer, read_status] = parquet_file_t::read_footer(session, path);
         if (!read_status) return result_t::fail(std::move(read_status));
         if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
+        if (expected_t appended = loader.table_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += footer.row_groups.size();
     }
-    if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
+    if (expected_t reserved = loader.table_.reserve(loader.pick_); !reserved)
+        return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
 }
 
@@ -807,18 +805,21 @@ expected_t image_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvjpeg_se
 
     // Row groups, drawn by their rows and keyed by (seed,step,rank), until they cover the fill;
     // from at least two shards unless the dataset is one.
-    if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, total_images, 2); !picked)
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_images, 2, {},
+                                        pick_);
+        !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
-    auto [reservoir, status] = parquet_file_t::make(
-        *storage_, groups_.picked_paths(), std::span<sz::string_view_t const> {&config.column, 1},
-        groups_.picked_groups(), gpu_stream, every_column_k, groups_.media_place());
+    auto [reservoir, status] = parquet_file_t::make(*storage_, std::span<sz::string_view_t const> {pick_.paths},
+                                                    std::span<sz::string_view_t const> {&config.column, 1},
+                                                    pick_.shard_groups(), gpu_stream, every_column_k,
+                                                    table_.media_place());
     if (!status) return expected_t::fail(std::move(status));
     std::size_t const pooled_rows = reservoir.rows();
     if (pooled_rows < total_images)
         return expected_t::fail(status_code_t::unsupported_k,
                                 "{} pooled rows across {} files cover fewer than the {} images this fill needs",
-                                pooled_rows, groups_.picked_paths().size(), total_images);
+                                pooled_rows, pick_.paths.size(), total_images);
 
     [[maybe_unused]] status_t const gpu_scope = (gpu_stream).bind();
     if (gpu_scope.failed())
@@ -845,7 +846,7 @@ expected_t image_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvjpeg_se
     if (st::failed(record_indices.resize(st::assume_uninitialized, total_images)))
         return expected_t::fail(status_code_t::out_of_memory_k, "row index allocation failed ({} draws)", total_images);
     for (std::size_t index = 0; index != total_images; ++index)
-        record_indices[index] = epoch_permutation(row_key, data_epoch_t {training_step}, index, pooled_rows);
+        record_indices[index] = epoch_permutation(row_key, data_step_t {training_step}, index, pooled_rows);
 
     // The blob column re-viewed with its offsets on host: device bytes,
     // host-indexable via `tape[row]`.
