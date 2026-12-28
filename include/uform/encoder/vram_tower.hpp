@@ -20,6 +20,7 @@
 #include "uform/encoder/vram_kits.hpp" // `an_entries_kit`
 
 namespace unum::uform::encoder {
+using namespace unum::uform::utilities;
 
 /** Places a tower's arrays in one device's memory, copying on its stream through the
  *  vendor's entries kit. */
@@ -43,7 +44,7 @@ struct vram_placer {
         target = placed_array<value_type_> {nk::allocator<value_type_> {allocator}};
         if (values.empty()) return {};
         if (st::failed(target.resize(st::assume_uninitialized, values.size())))
-            return expected_t::fail(util::status_code_t::out_of_memory_k, "{} allocation failed ({} bytes)", what,
+            return expected_t::fail(status_code_t::out_of_memory_k, "{} allocation failed ({} bytes)", what,
                                     values.size_bytes());
         return checked(entries_kit_type_::copy(std::as_writable_bytes(std::span<value_type_> {target}),
                                                std::as_bytes(values), *stream_record),
@@ -98,11 +99,11 @@ struct vram_steps {
         return checked(body(0, tasks), what);
     }
 
-    [[nodiscard]] expected_t zero(util::bytes_span_t target) noexcept {
+    [[nodiscard]] expected_t zero(bytes_span_t target) noexcept {
         return checked(entries_kit_t::zero(target, *stream_record), "zeroing");
     }
 
-    [[nodiscard]] expected_t copy(util::bytes_span_t target, util::bytes_view_t source) noexcept {
+    [[nodiscard]] expected_t copy(bytes_span_t target, bytes_view_t source) noexcept {
         return checked(entries_kit_t::copy(target, source, *stream_record), "copying");
     }
 
@@ -221,12 +222,12 @@ struct vram_tower {
      *  - @c status_code_t::invalid_argument_k A tensor is missing or misshapen.
      *  - @c status_code_t::device_k The device failed the copies.
      */
-    [[nodiscard]] static expected<vram_tower> make(util::checkpoint_to_load_t const& checkpoint,
-                                                   geometry_t const& geometry, nk_allocator_t policy,
+    [[nodiscard]] static expected<vram_tower> make(checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
+                                                   nk_allocator_t policy,
                                                    typename entries_kit_type_::stream_t& stream) noexcept {
         if constexpr (steps_t::fused_k)
             if (geometry.head_width != steps_t::fused_head_width_k)
-                return expected<vram_tower>::fail(util::status_code_t::unsupported_k,
+                return expected<vram_tower>::fail(status_code_t::unsupported_k,
                                                   "fused device products tile {}-wide heads, not {}",
                                                   steps_t::fused_head_width_k, geometry.head_width);
         // The weights allocate and free on no stream, outliving the one their packs queue on

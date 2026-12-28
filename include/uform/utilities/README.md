@@ -29,7 +29,7 @@ Each header holds one piece of vocabulary or transport:
 
 #include "uform/utilities/array.hpp" // `stack_array`
 
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 
 /** One record per device, constructed in place and never moved while the table lives. */
 struct device_entry_t {
@@ -38,7 +38,7 @@ struct device_entry_t {
 };
 
 int main() {
-    util::stack_array<device_entry_t, 8> entries;
+    stack_array<device_entry_t, 8> entries;
     for (int ordinal = 0; ordinal != 3; ++ordinal)
         if (entries.push_back({ordinal, 0}).failed()) return 1; // past 8 elements, `out_of_memory_k`
     return entries.size() == 3 && entries.capacity() == 8 ? 0 : 1;
@@ -53,8 +53,8 @@ The inference library never links `libcuda`, `libamdhip64` or Metal.
 Each vendor's header spells the types, constants and prototypes it calls, copied from the runtime's stable ABI, and resolves them into one table from a library opened at first use, so any host compiler builds the launches and a machine without the runtime lists no devices of that vendor:
 
 ```cpp
-util::cuda_api_t const cuda = util::cuda_api_t::load(); // opens the driver, resolving every entry
-if (!cuda) return 0;                                    // no driver: the empty table, so no NVIDIA devices
+cuda_api_t const cuda = cuda_api_t::load(); // opens the driver, resolving every entry
+if (!cuda) return 0;                        // no driver: the empty table, so no NVIDIA devices
 ```
 
 NVIDIA devices list first, then AMD, then Apple, and every executor names a device by its position in that listing.

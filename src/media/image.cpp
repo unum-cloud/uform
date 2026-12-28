@@ -17,16 +17,15 @@
 #include "uform/media/image.hpp"
 
 namespace um = unum::uform::media;
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 using namespace um;
-using util::shared_library_t;
 
 /** The image codecs' libraries, at the majors whose headers the build fetches. */
 struct image_libraries_t {
-    util::library_names_t png {"libpng16.so.16", "libpng16.16.dylib", "libpng16.dll", "libpng"}; // vendor-boundary
-    util::library_names_t turbojpeg {"libturbojpeg.so.0", "libturbojpeg.0.dylib", "turbojpeg.dll",
-                                     "jpeg-turbo"};                                        // vendor-boundary
-    util::library_names_t webp {"libwebp.so.7", "libwebp.7.dylib", "libwebp.dll", "webp"}; // vendor-boundary
+    library_names_t png {"libpng16.so.16", "libpng16.16.dylib", "libpng16.dll", "libpng"}; // vendor-boundary
+    library_names_t turbojpeg {"libturbojpeg.so.0", "libturbojpeg.0.dylib", "turbojpeg.dll",
+                               "jpeg-turbo"};                                        // vendor-boundary
+    library_names_t webp {"libwebp.so.7", "libwebp.7.dylib", "libwebp.dll", "webp"}; // vendor-boundary
 };
 static constexpr image_libraries_t image_libraries_k {};
 

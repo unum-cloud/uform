@@ -30,18 +30,8 @@
 
 namespace fu = ashvardanian::forkunion;
 namespace ue = unum::uform::encoder;
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 using namespace ue;
-using util::b8_t;
-using util::bytes_span_t;
-using util::bytes_view_t;
-using util::cuda_api_t;
-using util::cuda_device_address_t;
-using util::cuda_function_handle_t;
-using util::cuda_result_t;
-using util::cuda_stream_handle_t;
-using util::divide_round_up;
-using util::u8_t;
 
 /** The bundle's bytes, linked in by the assembler stub @c uform_gpu_bundle writes. */
 extern "C" b8_t const uform_encoder_nvidia_bundle_start[], uform_encoder_nvidia_bundle_end[];
@@ -84,25 +74,25 @@ template <typename enqueue_type_>
 [[nodiscard]] static nk_status_t in_context_(stream_t& stream, enqueue_type_ const& enqueue) noexcept {
     cuda_api_t const& driver = stream.handle.api();
     if (!driver) return nk_device_code_mismatch_k;
-    return enqueue(driver, static_cast<cuda_stream_handle_t>(stream.handle)) == util::cuda_success_k
+    return enqueue(driver, static_cast<cuda_stream_handle_t>(stream.handle)) == cuda_success_k
                ? nk_success_k
                : nk_device_code_mismatch_k;
 }
 
 /** Load @p bundle on @p device into @p module , and the function of each of @p names into
  *  @p into . */
-[[nodiscard]] static util::status_t load_bundle_(cuda_api_t const& driver, int device, bytes_view_t bundle,
-                                                 std::span<char const* const> names, util::cuda_module_t& module,
-                                                 std::span<cuda_function_handle_t> into) noexcept {
+[[nodiscard]] static status_t load_bundle_(cuda_api_t const& driver, int device, bytes_view_t bundle,
+                                           std::span<char const* const> names, cuda_module_t& module,
+                                           std::span<cuda_function_handle_t> into) noexcept {
     if (names.size() > into.size())
-        return util::status_t {util::status_code_t::internal_k, "The bundle lists more kernels than fit"};
-    auto [loaded, status] = util::cuda_module_t::load(driver, device, bundle);
-    if (status.failed()) return util::status_t {status};
+        return status_t {status_code_t::internal_k, "The bundle lists more kernels than fit"};
+    auto [loaded, status] = cuda_module_t::load(driver, device, bundle);
+    if (status.failed()) return status_t {status};
     module = std::move(loaded);
     for (std::size_t index = 0; index != names.size(); ++index)
         if (!(into[index] = module.function(names[index])))
-            return util::status_t {util::status_code_t::device_k, "The bundle lacks a kernel"};
-    return util::status_t {};
+            return status_t {status_code_t::device_k, "The bundle lacks a kernel"};
+    return status_t {};
 }
 
 /** The functions of the bundle on @p stream 's device, which its kernel tables load there on first
@@ -111,13 +101,13 @@ template <typename enqueue_type_>
                                                  std::span<cuda_function_handle_t const>& functions) noexcept {
     cuda_api_t const& driver = stream.handle.api();
     int const device = static_cast<int>(stream.ordinal);
-    auto const load = [&](util::cuda_module_t& module, std::span<cuda_function_handle_t> into) noexcept {
+    auto const load = [&](cuda_module_t& module, std::span<cuda_function_handle_t> into) noexcept {
         bytes_view_t const bundle {uform_encoder_nvidia_bundle_start, uform_encoder_nvidia_bundle_end};
         return load_bundle_(driver, device, bundle, std::span {kernel_names_k}.first(bundled_kernels_k), module, into);
     };
     if (!stream.kernels || stream.kernels->on(stream.ordinal, load, functions).failed())
-        return util::cuda_error_no_binary_for_gpu_k;
-    return util::cuda_success_k;
+        return cuda_error_no_binary_for_gpu_k;
+    return cuda_success_k;
 }
 
 /** Launch @p kernel over @p blocks blocks of @p threads on @p stream ; each argument is passed as
@@ -128,9 +118,8 @@ template <a_trivially_copyable... argument_types_>
     void* addresses[] = {static_cast<void*>(&arguments)...}; // vendor-boundary: the launch takes argument addresses
     return in_context_(stream, [&](cuda_api_t const& driver, cuda_stream_handle_t native) {
         std::span<cuda_function_handle_t const> functions;
-        if (cuda_result_t const result = functions_of_(stream, functions); result != util::cuda_success_k)
-            return result;
-        util::cuda_launch_config_t config;
+        if (cuda_result_t const result = functions_of_(stream, functions); result != cuda_success_k) return result;
+        cuda_launch_config_t config;
         config.grid_x = blocks, config.block_x = threads, config.stream = native;
         return driver.launch_kernel(&config, functions[std::size_t(kernel)], addresses, nullptr);
     });
@@ -198,7 +187,7 @@ static constexpr unsigned ampere_threads_k = 128, hopper_threads_k = 256;
 /** Whether a packed B operand of @p packed bytes holds at least NumKong's header, and every one of
  *  @p views starts and strides its rows on 16 bytes, as the products' copies need. */
 template <nk::a_readable_tensor... view_types_>
-[[nodiscard]] static nk_status_t product_operands_(util::b8r1_view_t packed, view_types_ const&... views) noexcept {
+[[nodiscard]] static nk_status_t product_operands_(b8r1_view_t packed, view_types_ const&... views) noexcept {
     if (packed.extent(0) < sizeof(nk_cross_packed_buffer_header_t)) return nk_unexpected_dimensions_k;
     std::uintptr_t const addresses = (std::bit_cast<std::uintptr_t>(packed.data()) | ... |
                                       (std::bit_cast<std::uintptr_t>(views.data()) | views.stride_bytes(0)));
@@ -215,7 +204,7 @@ template <a_trivially_copyable... argument_types_>
     if (!function) return nk_missing_kernel_k;
     void* addresses[] = {static_cast<void*>(&arguments)...}; // vendor-boundary: the launch takes argument addresses
     return in_context_(stream, [&](cuda_api_t const& driver, cuda_stream_handle_t native) {
-        util::cuda_launch_config_t config;
+        cuda_launch_config_t config;
         config.grid_x = blocks, config.block_x = threads, config.shared_bytes = shared_bytes, config.stream = native;
         return driver.launch_kernel(&config, function, addresses, nullptr);
     });
@@ -228,7 +217,7 @@ template <a_trivially_copyable... argument_types_>
 template <a_product_scalar scalar_type_, a_trivially_copyable... argument_types_>
 [[nodiscard]] static nk_status_t launch_product_(vram_nvidia_entries_kit_t::products_t const& products,
                                                  product_t product, std::size_t columns, stream_t& stream,
-                                                 nk::tensor_view<scalar_type_, 2> a, util::b8r1_view_t packed,
+                                                 nk::tensor_view<scalar_type_, 2> a, b8r1_view_t packed,
                                                  argument_types_... arguments) noexcept {
     unsigned const blocks = product_blocks_(a.extent(0), columns);
     cuda_function_handle_t const blackwell = products.functions[std::size(product_names_k) + std::size_t(product)];
@@ -259,7 +248,7 @@ nk_allocator_t ue::vram_nvidia_entries_kit_t::policy(stream_t&) noexcept {
     nk_allocator_t policy {};
     policy.allocate = [](nk_size_t bytes, void*, nk_stream_t) noexcept -> void* {
         cuda_device_address_t address = 0;
-        return driver_().allocate(&address, bytes) == util::cuda_success_k ? std::bit_cast<void*>(address) : nullptr;
+        return driver_().allocate(&address, bytes) == cuda_success_k ? std::bit_cast<void*>(address) : nullptr;
     };
     policy.free = [](void* pointer, nk_size_t, void*, nk_stream_t) noexcept {
         [[maybe_unused]] cuda_result_t const freed = driver_().free(std::bit_cast<cuda_device_address_t>(pointer));
@@ -268,17 +257,15 @@ nk_allocator_t ue::vram_nvidia_entries_kit_t::policy(stream_t&) noexcept {
 }
 
 void ue::vram_nvidia_entries_kit_t::bind(std::size_t vendor_ordinal) noexcept {
-    [[maybe_unused]] cuda_result_t const bound = util::cuda_set_device(driver_(), static_cast<int>(vendor_ordinal));
+    [[maybe_unused]] cuda_result_t const bound = cuda_set_device(driver_(), static_cast<int>(vendor_ordinal));
 }
 
-nk_capability_t ue::vram_nvidia_entries_kit_t::capabilities_compiled(util::gpu_device_t const& device) noexcept {
+nk_capability_t ue::vram_nvidia_entries_kit_t::capabilities_compiled(gpu_device_t const& device) noexcept {
     cuda_api_t& driver = uf::gpu_drivers().cuda;
     int const ordinal = static_cast<int>(device.vendor_ordinal);
-    util::cuda_caller_context_t const caller {driver};
+    cuda_caller_context_t const caller {driver};
     // NumKong selects the current device again after probing, which is device 0 with none bound
-    if (driver.retain_device(ordinal) != util::cuda_success_k ||
-        util::cuda_set_device(driver, ordinal) != util::cuda_success_k)
-        return 0;
+    if (driver.retain_device(ordinal) != cuda_success_k || cuda_set_device(driver, ordinal) != cuda_success_k) return 0;
     nk_capability_t compiled = 0;
     return nk_capabilities_compiled_cuda(device.vendor_ordinal, &compiled) == nk_success_k ? compiled : 0;
 }
@@ -369,9 +356,9 @@ nk_status_t ue::vram_nvidia_entries_kit_t::load_products(products_t& products, s
     cuda_api_t const& driver = stream.handle.api();
     if (!driver) return nk_device_code_mismatch_k;
     bytes_view_t const bundle {uform_products_nvidia_bundle_start, uform_products_nvidia_bundle_end};
-    util::status_t const loaded = load_bundle_(driver, static_cast<int>(stream.ordinal), bundle,
-                                               std::span {product_names_k}.first(bundled_products_k), products.module,
-                                               products.functions);
+    status_t const loaded = load_bundle_(driver, static_cast<int>(stream.ordinal), bundle,
+                                         std::span {product_names_k}.first(bundled_products_k), products.module,
+                                         products.functions);
     products.threads = ampere_threads_k;
     return loaded.failed() ? nk_device_code_mismatch_k : nk_success_k;
 }
@@ -389,8 +376,8 @@ nk_status_t ue::vram_nvidia_entries_kit_t::load_hopper_products(products_t& prod
     static_assert(std::size(names) == static_cast<std::size_t>(product_t::swiglu_e4m3_k),
                   "Each Hopper product takes the place of its Ampere twin, so the entries launch either alike");
     bytes_view_t const bundle {uform_products_nvidia_bundle_start, uform_products_nvidia_bundle_end};
-    util::status_t const loaded = load_bundle_(driver, static_cast<int>(stream.ordinal), bundle, names, products.module,
-                                               products.functions);
+    status_t const loaded = load_bundle_(driver, static_cast<int>(stream.ordinal), bundle, names, products.module,
+                                         products.functions);
     products.threads = hopper_threads_k;
     return loaded.failed() ? nk_device_code_mismatch_k : nk_success_k;
 }
@@ -400,14 +387,14 @@ nk_status_t ue::vram_nvidia_entries_kit_t::load_blackwell_products(products_t& p
     products_t loaded;
     if (nk_status_t const status = load_products(loaded, stream); status != nk_success_k) return status;
     cuda_api_t const& driver = stream.handle.api();
-    util::cuda_caller_context_t const caller {driver};
+    cuda_caller_context_t const caller {driver};
     // A function's attributes are set in its device's context
-    bool configured = util::cuda_set_device(driver, static_cast<int>(stream.ordinal)) == util::cuda_success_k;
+    bool configured = cuda_set_device(driver, static_cast<int>(stream.ordinal)) == cuda_success_k;
     for (std::size_t index = 0; configured && index != bundled_products_k; ++index) {
         cuda_function_handle_t& function = loaded.functions[std::size(product_names_k) + index];
         configured = (function = loaded.module.function(blackwell_product_names_k[index])) &&
-                     driver.function_set_attribute(function, util::cuda_function_max_dynamic_shared_bytes_k,
-                                                   static_cast<int>(blackwell_shared_bytes_k)) == util::cuda_success_k;
+                     driver.function_set_attribute(function, cuda_function_max_dynamic_shared_bytes_k,
+                                                   static_cast<int>(blackwell_shared_bytes_k)) == cuda_success_k;
     }
     if (!configured) return nk_device_code_mismatch_k;
     products = std::move(loaded);

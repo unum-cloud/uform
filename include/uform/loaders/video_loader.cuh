@@ -159,8 +159,8 @@ struct nvdec_session_t {
                                          modality_span_t segment_modality, executor_stream_t& stream) noexcept;
 
   private:
-    explicit nvdec_session_t(util::allocated_pointer<nvdec_state_t, st::default_allocator_t> state) noexcept;
-    util::allocated_pointer<nvdec_state_t, st::default_allocator_t> state_;
+    explicit nvdec_session_t(allocated_pointer<nvdec_state_t, st::default_allocator_t> state) noexcept;
+    allocated_pointer<nvdec_state_t, st::default_allocator_t> state_;
 };
 
 /**

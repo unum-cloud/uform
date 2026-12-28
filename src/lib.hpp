@@ -52,6 +52,8 @@
 #include "uform/utilities/vram_device.hpp" // `gpu_drivers_t`, `gpu_executor_t`, `spawn_gpu_executor`
 #include "uform/encoder/tower.hpp"         // `geometry_t`, `outputs_t` - what a model's towers take
 
+using namespace unum::uform::utilities;
+
 namespace unum::uform {
 
 namespace fu = ashvardanian::forkunion;
@@ -65,8 +67,7 @@ inline constexpr std::size_t default_progress_steps_k = 10;
 /** A byte run of the C interface, a path or a spelling, as a string view valid while the caller
  *  keeps it. */
 [[nodiscard]] inline sz::string_view_t text_of(uform_bytes_view_t bytes) noexcept {
-    return {nk::as_values<char>(std::as_bytes(std::span<util::u8_t const> {bytes.data, bytes.length})).data(),
-            bytes.length};
+    return {nk::as_values<char>(std::as_bytes(std::span<u8_t const> {bytes.data, bytes.length})).data(), bytes.length};
 }
 
 /** Whether the @p count + 1 offsets of a caller's tape or edge list never step back, since an
@@ -81,7 +82,7 @@ template <typename view_type_>
 /** The @p count entries of a C tape as the engine's typed tape, whose elements reach the last
  *  offset; null offsets make an empty tape, and null data no elements. */
 template <typename element_type_>
-[[nodiscard]] util::tape_view<element_type_> tape_of(uform_tape_view_t tape, std::size_t count) noexcept {
+[[nodiscard]] tape_view<element_type_> tape_of(uform_tape_view_t tape, std::size_t count) noexcept {
     if (!tape.offsets) return {};
     return {{static_cast<element_type_*>(tape.data), tape.data ? tape.offsets[count] : 0}, {tape.offsets, count + 1}};
 }
@@ -89,7 +90,7 @@ template <typename element_type_>
 #pragma region Classes
 
 /** The CPU classes of @c uform_cpu_class_t as the engine names them, with the same values. */
-enum class cpu_class_t : util::u32_t {
+enum class cpu_class_t : u32_t {
     unknown_k = uform_cpu_class_unknown_k,
     serial_k = uform_cpu_class_serial_k,
     monoversioned_k = uform_cpu_class_monoversioned_k,
@@ -118,7 +119,7 @@ static_assert(uform_cpu_class_serial_k == 1 && uform_cpu_class_monoversioned_k =
               "Bindings pass CPU classes as plain integers, so the C enum's values never move");
 
 /** The GPU classes of @c uform_gpu_class_t as the engine names them, with the same values. */
-enum class gpu_class_t : util::u32_t {
+enum class gpu_class_t : u32_t {
     unknown_k = uform_gpu_class_unknown_k,
     nvidia_ampere_k = uform_gpu_class_nvidia_ampere_k,
     nvidia_ada_k = uform_gpu_class_nvidia_ada_k,
@@ -172,7 +173,7 @@ inline constexpr uform_scalar_t quantization_of<encoder::e4m3_block_precision_t>
 
 /** The spelling @c uform_scalar_name answers for @p scalar , like @c bf16 . */
 constexpr char const* scalar_name(uform_scalar_t scalar) noexcept {
-    switch (util::stored_enum_value(scalar)) {
+    switch (stored_enum_value(scalar)) {
     case uform_scalar_unknown_k: return "unknown";
     case uform_scalar_f64_k: return "f64";
     case uform_scalar_f32_k: return "f32";
@@ -194,7 +195,7 @@ constexpr char const* scalar_name(uform_scalar_t scalar) noexcept {
 
 /** The spelling @c uform_cpu_class_name answers for @p cpu_class , like @c intel-haswell . */
 constexpr char const* cpu_class_name(uform_cpu_class_t cpu_class) noexcept {
-    switch (util::stored_enum_value(cpu_class)) {
+    switch (stored_enum_value(cpu_class)) {
     case uform_cpu_class_unknown_k: return "unknown";
     case uform_cpu_class_serial_k: return "serial";
     case uform_cpu_class_intel_haswell_k: return "intel-haswell";
@@ -222,7 +223,7 @@ constexpr char const* cpu_class_name(uform_cpu_class_t cpu_class) noexcept {
 
 /** The spelling @c uform_gpu_class_name answers for @p gpu_class , like @c nvidia-ampere . */
 constexpr char const* gpu_class_name(uform_gpu_class_t gpu_class) noexcept {
-    switch (util::stored_enum_value(gpu_class)) {
+    switch (stored_enum_value(gpu_class)) {
     case uform_gpu_class_unknown_k: return "unknown";
     case uform_gpu_class_nvidia_ampere_k: return "nvidia-ampere";
     case uform_gpu_class_nvidia_ada_k: return "nvidia-ada";
@@ -244,7 +245,7 @@ constexpr char const* gpu_class_name(uform_gpu_class_t gpu_class) noexcept {
 template <typename value_type_, std::size_t count_>
 constexpr bool listed_in(value_type_ const (&table)[count_], value_type_ const& value) noexcept {
     for (value_type_ const listed : table)
-        if (std::to_underlying(listed) == util::stored_enum_value(value)) return true;
+        if (std::to_underlying(listed) == stored_enum_value(value)) return true;
     return false;
 }
 
@@ -540,8 +541,7 @@ inline constexpr fu::capabilities_t baseline_hints_k = fu::capability_x86_pause_
 template <cpu_class_t cpu_class_>
 constexpr fu::capabilities_t forkunion_capabilities_of() noexcept {
     constexpr fu::capabilities_t waits_k = waiter_of<cpu_class_>::capability_k;
-    constexpr fu::capabilities_t atomics_k =
-        atomic_ref_for_cpu_class<cpu_class_>::template type<util::u32_t>::capabilities_k;
+    constexpr fu::capabilities_t atomics_k = atomic_ref_for_cpu_class<cpu_class_>::template type<u32_t>::capabilities_k;
     return static_cast<fu::capabilities_t>((waits_k | atomics_k) & ~baseline_hints_k);
 }
 
@@ -739,10 +739,9 @@ constexpr bool cpu_class_compiled(cpu_class_t cpu_class) noexcept {
  *  and drops them where the kernel refuses. A value no class takes is an invalid argument, and a
  *  ceiling no compiled class fits, like one below a monoversioned build's masks, is unsupported,
  *  while one above the machine answers the machine's own masks. */
-inline util::expected<cpu_ceiling_t> pick_cpu_ceiling(uform_cpu_class_t const& ceiling) noexcept {
-    if (util::stored_enum_value(ceiling) != uform_cpu_class_unknown_k && !listed_in(cpu_classes_k, ceiling))
-        return util::expected<cpu_ceiling_t>::fail(util::status_code_t::invalid_argument_k,
-                                                   "No CPU class has that value");
+inline expected<cpu_ceiling_t> pick_cpu_ceiling(uform_cpu_class_t const& ceiling) noexcept {
+    if (stored_enum_value(ceiling) != uform_cpu_class_unknown_k && !listed_in(cpu_classes_k, ceiling))
+        return expected<cpu_ceiling_t>::fail(status_code_t::invalid_argument_k, "No CPU class has that value");
     cpu_ceiling_t picked;
     if (nk_capabilities_detected_cpu(&picked.compute) != nk_success_k) picked.compute = nk_cap_serial_k;
     picked.sync = fu::cpu_capabilities();
@@ -755,8 +754,8 @@ inline util::expected<cpu_ceiling_t> pick_cpu_ceiling(uform_cpu_class_t const& c
     }
     for (uform_cpu_class_t const rung : cpu_classes_k)
         if (cpu_class_compiled(cpu_class_of(rung)) && cpu_rung_fits(cpu_class_of(rung), picked)) return picked;
-    return util::expected<cpu_ceiling_t>::fail(util::status_code_t::unsupported_k,
-                                               "The build compiled no class under that ceiling");
+    return expected<cpu_ceiling_t>::fail(status_code_t::unsupported_k,
+                                         "The build compiled no class under that ceiling");
 }
 
 /** Whether the build compiled the unit of @p gpu_class, as CMake told the dispatch unit through
@@ -875,11 +874,11 @@ constexpr bool gpu_class_under_ceiling(gpu_class_t gpu_class, uform_gpu_class_t 
 }
 
 /** A set of GPU classes, one bit per C enum value. */
-using gpu_class_mask_t = util::u32_t;
+using gpu_class_mask_t = u32_t;
 
 /** The bit of @p gpu_class in a @ref gpu_class_mask_t . */
 constexpr gpu_class_mask_t gpu_class_bit(gpu_class_t gpu_class) noexcept {
-    return gpu_class_mask_t {1} << static_cast<util::u32_t>(gpu_class);
+    return gpu_class_mask_t {1} << static_cast<u32_t>(gpu_class);
 }
 
 /** Every class of @p ladder that loads on a device of @p vendor whose loader runs the @p compiled
@@ -911,7 +910,7 @@ gpu_class_t pick_gpu_class(gpu_ladder<classes_...>, gpu_class_mask_t loaded, ufo
 }
 
 /** Whether an executor runs no call, or one call from its claim to its end. */
-enum class call_claim_t : util::u32_t {
+enum class call_claim_t : u32_t {
     free_k,
     held_k,
 };
@@ -962,7 +961,7 @@ host_verbs_t const& host_verbs() noexcept;
 using failure_t = uform_outcome_t;
 
 /** The C status a failure of the engine's own vocabulary crosses into, whose values it shares. */
-[[nodiscard]] inline uform_status_t status_of(util::status_t status) noexcept {
+[[nodiscard]] inline uform_status_t status_of(status_t status) noexcept {
     return static_cast<uform_status_t>(status.code);
 }
 
@@ -999,13 +998,13 @@ inline bool propagate_error(uform_status_t status, uform_outcome_t* outcome,
 
 /** A failure of the engine's own vocabulary, with its note, else the boundary's static @p note ,
  *  else its status's name. */
-inline failure_t failure_of(util::status_t status, char const* note = nullptr) noexcept {
+inline failure_t failure_of(status_t status, char const* note = nullptr) noexcept {
     uform_status_t const code = status_of(status);
     return {code, status.note ? status.note : note ? note : uform_status_name(code)};
 }
 
 /** The final write of an engine failure, as @ref failure_of names it. */
-inline bool propagate_error(util::status_t status, uform_outcome_t* outcome, char const* note = nullptr) noexcept {
+inline bool propagate_error(status_t status, uform_outcome_t* outcome, char const* note = nullptr) noexcept {
     failure_t const failure = failure_of(status, note);
     return propagate_error(failure.status, outcome, failure.message);
 }
@@ -1015,7 +1014,7 @@ inline bool propagate_error(util::status_t status, uform_outcome_t* outcome, cha
 #pragma region Progress
 
 /** Whether the call a progress handler watches continues or unwinds. */
-enum class continuation_t : util::u8_t {
+enum class continuation_t : u8_t {
     continue_k,
     cancel_k,
 };
@@ -1053,7 +1052,7 @@ class progress_ticks_t {
 
       private:
         [[nodiscard]] std::size_t boundary_(std::size_t index) const noexcept {
-            return util::divide_round_up(index * total_, slices_);
+            return divide_round_up(index * total_, slices_);
         }
 
         std::size_t index_;
@@ -1109,14 +1108,12 @@ class progress_ticks_t {
 
 /** Memory one call at a time rewinds and allocates from, whose owner reserves and frees its
  *  chunks. */
-using util::chunked_arena_t;
 
 #pragma endregion Memory
 
 #pragma region Executors
 
 /** One vendor's bundle as every device of the process loaded it. */
-using util::kernel_tables;
 
 #pragma region Shared VRAM
 
@@ -1126,14 +1123,14 @@ using util::kernel_tables;
  *  and every vendor's kernels, loaded once per device and shared by every executor there. A device
  *  no class runs on is listed too and refuses all work. */
 struct gpu_runtime_t {
-    util::gpu_drivers_t drivers;
-    util::gpu_device_t devices[3 * util::gpu_devices_capacity_k];
+    gpu_drivers_t drivers;
+    gpu_device_t devices[3 * gpu_devices_capacity_k];
 
     /** The classes whose bundles load on each device, zero until probed, and where none does. */
-    gpu_class_mask_t loaded[3 * util::gpu_devices_capacity_k] = {};
-    kernel_tables<util::cuda_module_t> cuda_kernels;
-    kernel_tables<util::hip_module_t> hip_kernels;
-    kernel_tables<util::metal_module_t> metal_kernels;
+    gpu_class_mask_t loaded[3 * gpu_devices_capacity_k] = {};
+    kernel_tables<cuda_module_t> cuda_kernels;
+    kernel_tables<hip_module_t> hip_kernels;
+    kernel_tables<metal_module_t> metal_kernels;
     std::size_t devices_count = 0;
 
     gpu_runtime_t() noexcept;
@@ -1146,10 +1143,10 @@ inline gpu_runtime_t& gpu_runtime() noexcept {
 }
 
 /** Every vendor's driver, loaded at the first VRAM call. */
-inline util::gpu_drivers_t& gpu_drivers() noexcept { return gpu_runtime().drivers; }
+inline gpu_drivers_t& gpu_drivers() noexcept { return gpu_runtime().drivers; }
 
 /** Every GPU the drivers report, as the ABI numbers them. */
-inline std::span<util::gpu_device_t const> gpu_devices() noexcept {
+inline std::span<gpu_device_t const> gpu_devices() noexcept {
     gpu_runtime_t const& runtime = gpu_runtime();
     return {runtime.devices, runtime.devices_count};
 }
@@ -1158,17 +1155,17 @@ inline std::span<util::gpu_device_t const> gpu_devices() noexcept {
 
 /** The position in @ref gpu_devices of device @p vendor_ordinal of @p vendor , or -1 when none
  *  is listed there. */
-[[nodiscard]] inline util::i32_t listed_ordinal(util::gpu_vendor_t vendor, std::size_t vendor_ordinal) noexcept {
-    std::span<util::gpu_device_t const> const listed = gpu_devices();
+[[nodiscard]] inline i32_t listed_ordinal(gpu_vendor_t vendor, std::size_t vendor_ordinal) noexcept {
+    std::span<gpu_device_t const> const listed = gpu_devices();
     for (std::size_t index = 0; index != listed.size(); ++index)
         if (listed[index].vendor == vendor && listed[index].vendor_ordinal == vendor_ordinal)
-            return static_cast<util::i32_t>(index);
+            return static_cast<i32_t>(index);
     return -1;
 }
 
 /** The position in @ref gpu_devices of the device @p stream of an @p executor_type_ queues on. */
-template <util::a_gpu_executor executor_type_>
-[[nodiscard]] util::i32_t listed_ordinal_of(typename executor_type_::stream_t const& stream) noexcept {
+template <a_gpu_executor executor_type_>
+[[nodiscard]] i32_t listed_ordinal_of(typename executor_type_::stream_t const& stream) noexcept {
     return listed_ordinal(executor_type_::vendor_k, stream.ordinal);
 }
 
@@ -1177,7 +1174,7 @@ template <util::a_gpu_executor executor_type_>
 #pragma region Models
 
 /** Where an encoder's tower lives; there is no NVMe residency for models. */
-enum class vendored_residency_t : util::u32_t {
+enum class vendored_residency_t : u32_t {
     ram_k,
     vram_nvidia_k,
     vram_amd_k,
@@ -1205,15 +1202,15 @@ struct vendored_residency_executor<vendored_residency_t::ram_k> {
 };
 template <>
 struct vendored_residency_executor<vendored_residency_t::vram_nvidia_k> {
-    using type = util::cuda_executor_t::stream_t&;
+    using type = cuda_executor_t::stream_t&;
 };
 template <>
 struct vendored_residency_executor<vendored_residency_t::vram_amd_k> {
-    using type = util::hip_executor_t::stream_t&;
+    using type = hip_executor_t::stream_t&;
 };
 template <>
 struct vendored_residency_executor<vendored_residency_t::vram_apple_k> {
-    using type = util::metal_executor_t::stream_t&;
+    using type = metal_executor_t::stream_t&;
 };
 
 /** The verbs one encoder variant compiles in its class unit, defined in @c encoder_punned.hpp . */
@@ -1229,7 +1226,7 @@ using encoder_residency_tables_t = std::variant<
 /** One copy of a model's tower on one GPU, matched to an executor's stream by its position in
  *  @ref gpu_devices , and freed with that device bound. */
 struct vram_replica_t {
-    util::i32_t ordinal = 0;
+    i32_t ordinal = 0;
     void* tower = nullptr;
 };
 
@@ -1338,8 +1335,8 @@ using deferred_arguments_t = std::variant<                                      
 
 /** The stream a body leaves its call's device work on, which then finishes the call, or none
  *  when the body finished it. */
-using lead_stream_t = std::variant<std::monostate, util::cuda_executor_t::stream_t*, util::hip_executor_t::stream_t*,
-                                   util::metal_executor_t::stream_t*>;
+using lead_stream_t =
+    std::variant<std::monostate, cuda_executor_t::stream_t*, hip_executor_t::stream_t*, metal_executor_t::stream_t*>;
 
 /** The outcome of a body path that never reported, which finishes its call rather than hang its
  *  waiters. */
@@ -1381,7 +1378,7 @@ struct holding_call_t {
 
     /** The identity of the thread running the body: the submitting thread, or the pool's first
      *  thread for a call handed to the pool; zero outside the body. */
-    alignas(sizeof(util::u64_t)) util::u64_t body_thread = 0;
+    alignas(sizeof(u64_t)) u64_t body_thread = 0;
 };
 
 /** Lets go of @p arena , which the calling call holds. */
@@ -1490,7 +1487,7 @@ uform_outcome_t rewind_arena(uform_arena_handle_t& arena, std::initializer_list<
  *  - @c out_of_memory_k The host or the device refused a chunk, or the chunk table could not grow.
  *  - @c device_k The executor's first device could not be bound.
  */
-util::status_t reserve_arena(uform_arena_handle_t& arena, std::size_t bytes) noexcept;
+status_t reserve_arena(uform_arena_handle_t& arena, std::size_t bytes) noexcept;
 
 #pragma endregion Deferred Calls
 
@@ -1588,7 +1585,7 @@ void serve_delegated(fu_lambda_context_t context, std::size_t thread, std::size_
     if (thread) return;
     executor_handle_type_& executor = *static_cast<executor_handle_type_*>(context);
     holding_call_t& holding = executor.holding_call;
-    fu::standard_atomic_ref<util::u64_t>(holding.body_thread).store(fu::current_thread_id(), std::memory_order_relaxed);
+    fu::standard_atomic_ref<u64_t>(holding.body_thread).store(fu::current_thread_id(), std::memory_order_relaxed);
     prepared_call_t const prepared = serve_or_clear<serve_>(*std::get_if<call_type_>(&holding.delegated_arguments));
     uform_outcome_t const served = hand_to_stream(prepared, executor);
     if (served.status == uform_status_deferred_k) return;
@@ -1640,10 +1637,9 @@ void route(call_type_* call) noexcept {
     holding.arena = arena;
     publish_deferred(outcome); // before the body or the dispatch, never after
     // A call its stream finishes may be final, and its structure freed, once it is handed over
-    std::underlying_type_t<uform_completion_t> const completion = util::stored_enum_value(call->completion);
+    std::underlying_type_t<uform_completion_t> const completion = stored_enum_value(call->completion);
     if (completion != uform_completion_deferred_k || !delegates(*executor)) {
-        fu::standard_atomic_ref<util::u64_t>(holding.body_thread)
-            .store(fu::current_thread_id(), std::memory_order_relaxed);
+        fu::standard_atomic_ref<u64_t>(holding.body_thread).store(fu::current_thread_id(), std::memory_order_relaxed);
         prepared_call_t const prepared = serve_or_clear<serve_>(*call);
         // A failing stream clears the outputs through this copy, as the caller's structure may die
         if (!std::holds_alternative<std::monostate>(prepared.lead))
@@ -1670,7 +1666,6 @@ void route(call_type_* call) noexcept {
 } // namespace unum::uform
 
 namespace uf = unum::uform;
-namespace util = unum::uform::utilities;
 
 /** The state behind @c uform_executor_t: the one call it holds, its host threads, and the GPUs it
  *  drives, if any; the variant is the kind tag, so no second word can disagree. */
@@ -1684,7 +1679,7 @@ struct uform_executor_handle_t {
 
     /** Nothing for a RAM executor, or the streams a VRAM executor queues on, one per GPU it drives,
      *  each dying after its stream drained and its scratch was freed. */
-    util::gpu_executor_t device;
+    gpu_executor_t device;
 
     /** The class every device of a VRAM executor dispatches as: the best class all of them load
      *  under the executor's ceiling, whose capabilities name the vendor every NumKong call
@@ -1693,14 +1688,14 @@ struct uform_executor_handle_t {
 
     /** The NUMA nodes a RAM executor was made for, where a load naming none places its weights;
      *  empty on a VRAM executor. */
-    uf::st::basic_vector<util::i32_t> memory_domains;
+    uf::st::basic_vector<i32_t> memory_domains;
 
     /** A RAM executor's ceiling on each thread's scratch, zero for none. */
     std::size_t scratch_limit = 0;
 
     /** Host pages for what only a VRAM executor's decoders read: the plans and every thread's
      *  decode window, reserved before each call allocates them. */
-    uf::chunked_arena_t staging;
+    chunked_arena_t staging;
 
     /** A RAM executor's pool, or a VRAM executor's decoders, which the destructor joins before it
      *  frees the staging pages they write. */
@@ -1721,7 +1716,7 @@ struct uform_executor_handle_t {
     void release() noexcept {
         threads = uf::fu::pool_t {};
         device = std::monostate {};
-        util::release_host_pages(staging);
+        release_host_pages(staging);
     }
 
     /** Releases what no close released, as the destructor's body runs before any member dies. */
@@ -1734,7 +1729,7 @@ struct uform_arena_handle_t {
 
     /** Host pages, or for a VRAM @ref executor the memory of its first device or pages page-locked
      *  for it, as @ref residency names. */
-    uf::chunked_arena_t chunks;
+    chunked_arena_t chunks;
 
     /** Where @ref chunks live, RAM or VRAM, fixed at @c uform_arena_init . */
     uform_residency_t residency = uform_residency_ram_k;
@@ -1752,11 +1747,11 @@ struct uform_arena_handle_t {
 
     /** Open exports of the outputs, which refuse every call naming the arena and its free; set
      *  through the standard reference, as a consumer closes one from any thread. */
-    util::u64_t exports = 0;
+    u64_t exports = 0;
 
     /** Rewinds of @ref chunks , each counted before its call writes, through the standard
      *  reference; @c uform_arena_generation reads it. */
-    util::u64_t generation = 0;
+    u64_t generation = 0;
 };
 
 /** What @c uform_model_t owns: the geometry its checkpoint held, the quantization its blocks run
@@ -1770,7 +1765,7 @@ struct uform_model_handle_t {
 
     /** Each question type's calibrated inverse temperature, in host memory where a choice's softmax
      *  runs; empty without the byte decoder. */
-    uf::st::basic_vector<util::f32_t> choice_inverse_temperatures;
+    uf::st::basic_vector<f32_t> choice_inverse_temperatures;
 
     /** The variant picked once at load: its residency's verb table, which alone casts
      *  each tower back. */
@@ -1778,7 +1773,7 @@ struct uform_model_handle_t {
 
     /** The one host tower, serving any RAM executor, or one replica per GPU the load named, every
      *  one of the picked class; @ref tables names the residency. */
-    util::per_gpu_array<uf::vram_replica_t> towers;
+    per_gpu_array<uf::vram_replica_t> towers;
 
     /** Counts the executor calls naming the model, which its close and free wait out; closed by
      *  @c uform_model_close , after which they refuse. */

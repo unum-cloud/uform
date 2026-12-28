@@ -28,23 +28,17 @@ static_assert(LIBAVFORMAT_VERSION_MAJOR == 62 && LIBAVCODEC_VERSION_MAJOR == 62 
               "The struct layouts read here and the sonames opened are FFmpeg 8's");
 
 namespace um = unum::uform::media;
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 using namespace um;
-using util::bytes_view_t;
-using util::i64_t;
-using util::shared_library_t;
-using util::u8_t;
 
 /** FFmpeg 8's libraries, at the majors whose headers the build fetches. */
 struct audio_libraries_t {
-    util::library_names_t format {"libavformat.so.62", "libavformat.62.dylib", "avformat-62.dll",
-                                  "ffmpeg@8"}; // vendor-boundary
-    util::library_names_t codec {"libavcodec.so.62", "libavcodec.62.dylib", "avcodec-62.dll",
-                                 "ffmpeg@8"}; // vendor-boundary
-    util::library_names_t utility {"libavutil.so.60", "libavutil.60.dylib", "avutil-60.dll",
-                                   "ffmpeg@8"}; // vendor-boundary
-    util::library_names_t resample {"libswresample.so.6", "libswresample.6.dylib", "swresample-6.dll",
-                                    "ffmpeg@8"}; // vendor-boundary
+    library_names_t format {"libavformat.so.62", "libavformat.62.dylib", "avformat-62.dll",
+                            "ffmpeg@8"};                                                             // vendor-boundary
+    library_names_t codec {"libavcodec.so.62", "libavcodec.62.dylib", "avcodec-62.dll", "ffmpeg@8"}; // vendor-boundary
+    library_names_t utility {"libavutil.so.60", "libavutil.60.dylib", "avutil-60.dll", "ffmpeg@8"};  // vendor-boundary
+    library_names_t resample {"libswresample.so.6", "libswresample.6.dylib", "swresample-6.dll",
+                              "ffmpeg@8"}; // vendor-boundary
 };
 static constexpr audio_libraries_t audio_libraries_k {};
 

@@ -18,6 +18,7 @@
 #include "encoder_punned.hpp" // `encoder_verbs`, `pick_cpu_variant`, `pick_gpu_variant`
 
 using namespace unum::uform;
+using namespace unum::uform::utilities;
 namespace ue = unum::uform::encoder;
 
 void uform_model_handle_t::release() noexcept {
@@ -26,8 +27,8 @@ void uform_model_handle_t::release() noexcept {
             if constexpr (residency_ == vendored_residency_t::ram_k || !gpu_vendor_compiled(vendor_of(residency_)))
                 for (uf::vram_replica_t& replica : towers) verbs->destroy(replica.tower);
             else {
-                [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), executor_of<residency_> {});
-                std::span<util::gpu_device_t const> const listed = gpu_devices();
+                [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), executor_of<residency_> {});
+                std::span<gpu_device_t const> const listed = gpu_devices();
                 for (uf::vram_replica_t& replica : towers) {
                     // Its weights free on the device they were packed on
                     entries_kit_of<residency_>::bind(listed[static_cast<std::size_t>(replica.ordinal)].vendor_ordinal);
@@ -41,7 +42,7 @@ void uform_model_handle_t::release() noexcept {
 }
 
 /** What a load was doing when the engine failed, which picks the message a malformed file gets. */
-enum class load_stage_t : util::u8_t {
+enum class load_stage_t : u8_t {
     reading_k,
     measuring_k,
     packing_k,
@@ -50,12 +51,12 @@ enum class load_stage_t : util::u8_t {
 /** The failure of a checkpoint read, geometry read or tower pack at @p stage with the engine's
  *  note, else a static message per engine @p status , reporting a bad file as malformed rather
  *  than as an invalid argument. */
-static failure_t load_failure(util::status_t status, load_stage_t stage) noexcept {
+static failure_t load_failure(status_t status, load_stage_t stage) noexcept {
     auto const fail = [&](uform_status_t code, char const* message) noexcept -> failure_t {
         return {code, status.note ? status.note : message};
     };
     switch (status.code) {
-    case util::status_code_t::invalid_argument_k:
+    case status_code_t::invalid_argument_k:
         switch (stage) {
         case load_stage_t::reading_k: return fail(uform_status_malformed_k, "The checkpoint is not a safetensors file");
         case load_stage_t::measuring_k: return fail(uform_status_malformed_k, "The checkpoint has no usable geometry");
@@ -63,10 +64,10 @@ static failure_t load_failure(util::status_t status, load_stage_t stage) noexcep
             return fail(uform_status_malformed_k, "The checkpoint misses or misshapes a tensor");
         }
         break;
-    case util::status_code_t::out_of_memory_k:
+    case status_code_t::out_of_memory_k:
         return fail(uform_status_out_of_memory_k, "Failed to allocate the model's weights");
-    case util::status_code_t::io_k: return fail(uform_status_io_k, "The checkpoint could not be opened or mapped");
-    case util::status_code_t::unsupported_k:
+    case status_code_t::io_k: return fail(uform_status_io_k, "The checkpoint could not be opened or mapped");
+    case status_code_t::unsupported_k:
         return fail(uform_status_unsupported_k, "The picked class has no packing kernel");
     default: break;
     }
@@ -108,18 +109,18 @@ static std::size_t tower_bytes(ue::geometry_t const& geometry, uform_scalar_t qu
 
 /** Parses the checkpoint @p loaded holds into a @p model whose blocks run in @p quantization , its
  *  towers still to be packed. */
-static failure_t start_model(util::expected<util::checkpoint_to_load_t> const& loaded, uform_scalar_t quantization,
-                             util::allocated_pointer<uform_model_handle_t, st::default_allocator_t>& model) noexcept {
+static failure_t start_model(expected<checkpoint_to_load_t> const& loaded, uform_scalar_t quantization,
+                             allocated_pointer<uform_model_handle_t, st::default_allocator_t>& model) noexcept {
     if (!loaded) return load_failure(loaded.status_, load_stage_t::reading_k);
     auto [geometry, status] = ue::geometry_t::from(*loaded);
     if (!status) return load_failure(status.status_, load_stage_t::measuring_k);
-    model = util::allocate_unique<uform_model_handle_t>(st::default_allocator_t {});
+    model = allocate_unique<uform_model_handle_t>(st::default_allocator_t {});
     if (!model) return {uform_status_out_of_memory_k, "Failed to allocate the model"};
     model->geometry = geometry;
     model->quantization = quantization;
     std::size_t const groups = geometry.choice_temperature_groups;
-    nk::tensor_view<util::f32_t, 2> const stored = loaded->float32("choices.inverse_temperatures");
-    util::f32_t const* const calibrated = stored.empty() ? nullptr : stored.data();
+    nk::tensor_view<f32_t, 2> const stored = loaded->float32("choices.inverse_temperatures");
+    f32_t const* const calibrated = stored.empty() ? nullptr : stored.data();
     if (st::failed(model->choice_inverse_temperatures.resize(st::assume_uninitialized, groups)))
         return {uform_status_out_of_memory_k, "Failed to allocate the model"};
     for (std::size_t group = 0; group != groups; ++group)
@@ -133,7 +134,7 @@ static failure_t host_ceiling(uform_executor_t executor, uform_cpu_class_t const
                               cpu_ceiling_t& ceiling) noexcept {
     if (executor && !std::holds_alternative<std::monostate>(executor->device))
         return {uform_status_device_k, "A RAM load needs a RAM executor or none"};
-    if (executor && util::stored_enum_value(ceiling_class) == uform_cpu_class_unknown_k)
+    if (executor && stored_enum_value(ceiling_class) == uform_cpu_class_unknown_k)
         return ceiling = executor->cpu_ceiling, failure_t {};
     auto [class_ceiling, status] = pick_cpu_ceiling(ceiling_class);
     if (!status) return failure_of(status.status_, "No compiled class fits the ceiling");
@@ -149,7 +150,7 @@ static failure_t host_ceiling(uform_executor_t executor, uform_cpu_class_t const
  *  newest class under @p cpu_class_ceiling , and publishes it into @p output once the handler lets
  *  the load finish. */
 static failure_t load_ram(uform_model_t* output, uform_executor_t executor, uform_ram_options_t const& ram,
-                          uform_cpu_class_t const& cpu_class_ceiling, util::expected<util::checkpoint_to_load_t> loaded,
+                          uform_cpu_class_t const& cpu_class_ceiling, expected<checkpoint_to_load_t> loaded,
                           uform_scalar_t quantization, uform_progress_t progress) noexcept {
     cpu_ceiling_t ceiling;
     if (failure_t const refused = host_ceiling(executor, cpu_class_ceiling, ceiling); refused.message) return refused;
@@ -159,13 +160,13 @@ static failure_t load_ram(uform_model_t* output, uform_executor_t executor, ufor
     ue::ram_placement_t placement;
     if (failure_t const refused = place_in_ram(ram, executor, placement); refused.message) return refused;
     std::size_t const copies = fu::max_of<std::size_t>(placement.memory_domains.size(), 1);
-    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model;
+    allocated_pointer<uform_model_handle_t, st::default_allocator_t> model;
     if (failure_t const refused = start_model(loaded, quantization, model); refused.message) return refused;
     model->tables = verbs;
     auto [tower, pack_status] = verbs->create(*loaded, model->geometry, std::move(placement));
     if (!pack_status) return load_failure(pack_status.status_, load_stage_t::packing_k);
     model->memory_usage += tower_bytes(model->geometry, quantization, copies);
-    if (model->towers.push_back(vram_replica_t {-1, tower}) != util::status_code_t::success_k)
+    if (model->towers.push_back(vram_replica_t {-1, tower}) != status_code_t::success_k)
         return verbs->destroy(tower), failure_t {uform_status_out_of_memory_k, "Failed to list the tower"};
     if (progress_ticks_t {progress, 1}(1) == continuation_t::cancel_k)
         return {uform_status_cancelled_k, "The caller's handler stopped the load"};
@@ -177,11 +178,11 @@ static failure_t load_ram(uform_model_t* output, uform_executor_t executor, ufor
  *  of @p ladder_type_ under @p gpu_class_ceiling and @p gpu_class every one of them runs, waiting
  *  on each stream until its weights landed. */
 template <vendored_residency_t residency_, a_gpu_ladder ladder_type_>
-static failure_t load_replicas(uform_model_handle_t& model, util::checkpoint_to_load_t const& checkpoint,
+static failure_t load_replicas(uform_model_handle_t& model, checkpoint_to_load_t const& checkpoint,
                                executor_of<residency_>& gpus, gpu_class_t gpu_class,
                                uform_vram_options_t const& options, uform_gpu_class_t gpu_class_ceiling,
                                progress_ticks_t& ticks) noexcept {
-    [[maybe_unused]] auto const caller = util::caller_of(gpu_drivers(), gpus);
+    [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), gpus);
     auto [verbs, status] = pick_gpu_variant<residency_>(ladder_type_ {}, model.quantization, gpu_class_ceiling,
                                                         numkong_capabilities_of(gpu_class));
     if (!status) return failure_of(status.status_);
@@ -190,7 +191,7 @@ static failure_t load_replicas(uform_model_handle_t& model, util::checkpoint_to_
     std::size_t placed = 0;
     for (std::size_t index = 0; index != gpus.size(); ++index) {
         auto& stream = gpus.stream(index);
-        util::i32_t const ordinal = listed_ordinal_of<executor_of<residency_>>(stream);
+        i32_t const ordinal = listed_ordinal_of<executor_of<residency_>>(stream);
         std::size_t named = !options.devices_count;
         for (std::size_t listed = 0; listed != options.devices_count; ++listed)
             named += ordinal == options.devices[listed];
@@ -199,7 +200,7 @@ static failure_t load_replicas(uform_model_handle_t& model, util::checkpoint_to_
         auto [tower, pack_status] = verbs->create(checkpoint, model.geometry, stream);
         if (!pack_status) return load_failure(pack_status.status_, load_stage_t::packing_k);
         model.memory_usage += tower_bytes(model.geometry, model.quantization);
-        if (model.towers.push_back(vram_replica_t {ordinal, tower}) != util::status_code_t::success_k)
+        if (model.towers.push_back(vram_replica_t {ordinal, tower}) != status_code_t::success_k)
             return verbs->destroy(tower), failure_t {uform_status_out_of_memory_k, "Failed to list the replicas"};
         if (ticks(++placed, gpus.size()) == continuation_t::cancel_k)
             return {uform_status_cancelled_k, "The caller's handler stopped the load"};
@@ -211,12 +212,11 @@ static failure_t load_replicas(uform_model_handle_t& model, util::checkpoint_to_
  *  of them when it names none, under @p gpu_class_ceiling , and publishes it into @p output .
  *  Without @p executor it runs on the null stream of each of those devices. */
 static failure_t load_vram(uform_model_t* output, uform_executor_t executor, uform_vram_options_t const& options,
-                           uform_gpu_class_t const& gpu_class_ceiling,
-                           util::expected<util::checkpoint_to_load_t> loaded, uform_scalar_t quantization,
-                           uform_progress_t progress) noexcept {
+                           uform_gpu_class_t const& gpu_class_ceiling, expected<checkpoint_to_load_t> loaded,
+                           uform_scalar_t quantization, uform_progress_t progress) noexcept {
     if (options.devices_count && !options.devices)
         return {uform_status_invalid_argument_k, "The devices must not be null"};
-    if (util::stored_enum_value(gpu_class_ceiling) != uform_gpu_class_unknown_k &&
+    if (stored_enum_value(gpu_class_ceiling) != uform_gpu_class_unknown_k &&
         !listed_in(gpu_classes_k, gpu_class_ceiling))
         return {uform_status_invalid_argument_k, "No GPU class has that value"};
     uform_executor_handle_t own; // the null streams of a load without an executor
@@ -244,7 +244,7 @@ static failure_t load_vram(uform_model_t* output, uform_executor_t executor, ufo
         },
         executor->device);
     if (!named) return {uform_status_device_k, "A device the load names is not the executor's"};
-    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model;
+    allocated_pointer<uform_model_handle_t, st::default_allocator_t> model;
     if (failure_t const refused = start_model(loaded, quantization, model); refused.message) return refused;
     progress_ticks_t ticks {progress, streams};
     failure_t failed {uform_status_device_k, "The executor drives another vendor"};
@@ -262,13 +262,13 @@ static failure_t load_vram(uform_model_t* output, uform_executor_t executor, ufo
 }
 
 /** Maps the checkpoint file @p path , which the load closes before completing. */
-static util::expected<util::checkpoint_to_load_t> map_checkpoint(uform_bytes_view_t path) noexcept {
-    return util::checkpoint_to_load_t::make(text_of(path));
+static expected<checkpoint_to_load_t> map_checkpoint(uform_bytes_view_t path) noexcept {
+    return checkpoint_to_load_t::make(text_of(path));
 }
 
 /** Views the checkpoint image @p buffer , which must stay allocated until the towers are packed. */
-static util::expected<util::checkpoint_to_load_t> view_checkpoint(uform_bytes_view_t buffer) noexcept {
-    return util::checkpoint_to_load_t::view(std::as_bytes(std::span<util::u8_t const> {buffer.data, buffer.length}));
+static expected<checkpoint_to_load_t> view_checkpoint(uform_bytes_view_t buffer) noexcept {
+    return checkpoint_to_load_t::view(std::as_bytes(std::span<u8_t const> {buffer.data, buffer.length}));
 }
 
 /** A load naming its checkpoint by path, which a C string ends at its first NUL. */
@@ -286,7 +286,7 @@ concept a_load_call = requires(arguments_type_ const& arguments) {
 template <a_load_call arguments_type_>
 static failure_t validate_load(arguments_type_ const& arguments, uform_bytes_view_t source) noexcept {
     if (!arguments.model) return {uform_status_invalid_argument_k, "The model output must not be null"};
-    if (util::past_last_enumerator(arguments.completion, uform_completion_deferred_k))
+    if (past_last_enumerator(arguments.completion, uform_completion_deferred_k))
         return {uform_status_invalid_argument_k, "The completion names no value"};
     if (!source.data || !source.length) return {uform_status_invalid_argument_k, "The checkpoint must not be empty"};
     if constexpr (a_path_naming_load<arguments_type_>) // a NUL inside the path names another file
@@ -324,7 +324,7 @@ static prepared_call_t serve_model_load_vram_buffer(uform_model_load_vram_buffer
 
 static prepared_call_t serve_model_describe(uform_model_describe_t& arguments) noexcept {
     if (!arguments.model) return {{uform_status_uninitialized_k, "The model is null or closed"}};
-    if (util::past_last_enumerator(arguments.completion, uform_completion_deferred_k))
+    if (past_last_enumerator(arguments.completion, uform_completion_deferred_k))
         return {{uform_status_invalid_argument_k, "The completion names no value"}};
     if (!arguments.description) return {{uform_status_invalid_argument_k, "The description must not be null"}};
     uform_model_handle_t const& model = *arguments.model;
@@ -375,7 +375,7 @@ UFORM_EXPORT void uform_model_close(uform_model_t model) {
 UFORM_EXPORT void uform_model_free(uform_model_t model) {
     if (!model) return;
     if (model->lifetime.close<floor_waiter_t, floor_atomic_ref>()) model->release();
-    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> {model}.reset();
+    allocated_pointer<uform_model_handle_t, st::default_allocator_t> {model}.reset();
 }
 
 } // extern "C"

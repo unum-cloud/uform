@@ -24,15 +24,7 @@
 #include "uform/media/planning.hpp"  // `image_extent_t`, `patch_grid_t`, `crop_t`
 
 namespace unum::uform::media {
-
-using util::b8_t;
-using util::bytes_view_t;
-using util::expected;
-using util::expected_t;
-using util::pixel_t;
-using util::status_code_t;
-using util::status_t;
-using util::u8_t;
+using namespace unum::uform::utilities;
 
 /** The channels every decoded pixel has — interleaved RGBA. */
 inline constexpr u32_t image_channels_k = 4u;

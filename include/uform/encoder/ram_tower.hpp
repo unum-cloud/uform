@@ -22,6 +22,7 @@
 #include "uform/utilities/ram_device.hpp" // `status_from_`, `fu::dispatched_status`
 
 namespace unum::uform::encoder {
+using namespace unum::uform::utilities;
 
 /** The Float32 rows the host entries work in, reserved in a call's scratch
  *  before its activations. */
@@ -67,7 +68,7 @@ struct ram_placer_t {
         target = placed_array<value_type_> {nk::allocator<value_type_> {allocator}};
         if (values.empty()) return {};
         if (st::failed(target.resize(st::assume_uninitialized, values.size())))
-            return expected_t::fail(util::status_code_t::out_of_memory_k, "{} allocation failed ({} bytes)", what,
+            return expected_t::fail(status_code_t::out_of_memory_k, "{} allocation failed ({} bytes)", what,
                                     values.size_bytes());
         std::memcpy(target.data(), values.data(), values.size_bytes());
         return {};
@@ -109,8 +110,7 @@ struct ram_steps {
 
     /** The tile that gives every thread one equal share of @p tasks . */
     [[nodiscard]] std::size_t share(std::size_t tasks) noexcept {
-        return fu::max_of<std::size_t>(util::divide_round_up(tasks, fu::max_of<std::size_t>(pool.threads_count(), 1)),
-                                       1);
+        return fu::max_of<std::size_t>(divide_round_up(tasks, fu::max_of<std::size_t>(pool.threads_count(), 1)), 1);
     }
 
     /** Run @p body once per task of @p tasks , each with its thread's row of
@@ -134,7 +134,7 @@ struct ram_steps {
     template <typename body_type_>
     [[nodiscard]] expected_t split(std::size_t tasks, std::size_t tile, sz::string_view_t what,
                                    body_type_ const& body) noexcept {
-        return each(util::divide_round_up(tasks, tile), what, [&](std::size_t index, f32r1_span_t) noexcept {
+        return each(divide_round_up(tasks, tile), what, [&](std::size_t index, f32r1_span_t) noexcept {
             std::size_t const first = index * tile;
             return body(first, fu::min_of(tile, tasks - first));
         });
@@ -150,7 +150,7 @@ struct ram_steps {
         std::size_t const width = rows.tiles.extent(1), workers_width = rows.workers.extent(1);
         nk_status_t failure = nk_success_k;
         fu::status_t const status = fu::dispatched_status(
-            pool.for_n(util::divide_round_up(tasks, tile), [&](std::size_t index, a_placed_thread auto at) noexcept {
+            pool.for_n(divide_round_up(tasks, tile), [&](std::size_t index, a_placed_thread auto at) noexcept {
                 std::size_t const first = index * tile;
                 f32r2_span_t const strip {rows.tiles.row(at.thread * product_tile_rows_k).data(), product_tile_rows_k,
                                           width};
@@ -204,12 +204,12 @@ struct ram_steps {
             });
     }
 
-    [[nodiscard]] expected_t zero(util::bytes_span_t target) noexcept {
+    [[nodiscard]] expected_t zero(bytes_span_t target) noexcept {
         std::memset(target.data(), 0, target.size());
         return {};
     }
 
-    [[nodiscard]] expected_t copy(util::bytes_span_t target, util::bytes_view_t source) noexcept {
+    [[nodiscard]] expected_t copy(bytes_span_t target, bytes_view_t source) noexcept {
         std::memcpy(target.data(), source.data(), source.size());
         return {};
     }
@@ -242,7 +242,7 @@ struct ram_steps {
     /** @p status of a pool dispatch for step @p what , a failure naming the step. */
     [[nodiscard]] static expected_t dispatched(fu::status_t status, sz::string_view_t what) noexcept {
         if (!fu::failed(status)) return {};
-        return expected_t::fail(util::status_from_(status), "{} dispatch was refused by the pool", what);
+        return expected_t::fail(status_from_(status), "{} dispatch was refused by the pool", what);
     }
 
     [[nodiscard]] expected_t stage_patches(segment_layout_t const& layout, modality_t target,
@@ -308,20 +308,20 @@ struct ram_tower {
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k A tensor is missing or misshapen.
      */
-    [[nodiscard]] static expected<ram_tower> make(util::checkpoint_to_load_t const& checkpoint,
-                                                  geometry_t const& geometry, ram_placement_t placement) noexcept {
+    [[nodiscard]] static expected<ram_tower> make(checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
+                                                  ram_placement_t placement) noexcept {
         std::span<fu_memory_domain_id_t const> const domains {placement.memory_domains};
         nk_allocator_t policy {};
         if (nk_status_t const status = nk_allocator_init_heap(&policy, nk_default_alignment_k); status != nk_success_k)
             return expected<ram_tower>::fail(tower_status_of(status), "tower memory setup failed: {}",
                                              nk_status_name(status));
-        if (!domains.empty()) policy = util::memory_domain_policy(domains.front());
+        if (!domains.empty()) policy = memory_domain_policy(domains.front());
         ram_placer_t const placer {nk::allocator<b8_t> {policy, nullptr}, nullptr};
         auto [weights, pack_status] = pack_weights<products_kit_type_, block_products_kit_type_, elementwise_kit_type_>(
             checkpoint, geometry, placer);
         if (!pack_status) return expected<ram_tower>::fail(std::move(pack_status));
         for (std::size_t index = 1; index < domains.size(); ++index)
-            if (expected_t copied = copy_products(weights, util::memory_domain_policy(domains[index])); !copied)
+            if (expected_t copied = copy_products(weights, memory_domain_policy(domains[index])); !copied)
                 return expected<ram_tower>::fail(std::move(copied));
         ram_tower tower;
         tower.weights_ = std::move(weights);
@@ -349,8 +349,8 @@ struct ram_tower {
         steps<pool_type_> pooled {pool, reserve_entries(cursor, weights_.geometry, pool.threads_count()),
                                   std::span<u32_t const> {near_copies_}};
         if (scratch.size() < cursor.used)
-            return expected_t::fail(util::status_code_t::out_of_memory_k,
-                                    "the scratch holds {} bytes, the entries need {}", scratch.size(), cursor.used);
+            return expected_t::fail(status_code_t::out_of_memory_k, "the scratch holds {} bytes, the entries need {}",
+                                    scratch.size(), cursor.used);
         return encode_steps(pooled, weights_, batch, outputs, scratch.subspan(cursor.used));
     }
 
@@ -363,12 +363,11 @@ struct ram_tower {
             for (packed_weight_t& product : block.products) {
                 packed_bytes_t copy {nk::allocator<b8_t> {policy, nullptr}};
                 if (st::failed(copy.resize(st::assume_uninitialized, product.bytes.size())))
-                    return expected_t::fail(util::status_code_t::out_of_memory_k,
-                                            "pack copy allocation failed ({} bytes)", product.bytes.size());
+                    return expected_t::fail(status_code_t::out_of_memory_k, "pack copy allocation failed ({} bytes)",
+                                            product.bytes.size());
                 std::memcpy(copy.data(), product.bytes.data(), copy.size());
                 if (st::failed(product.copies.push_back(std::move(copy))))
-                    return expected_t::fail(util::status_code_t::out_of_memory_k,
-                                            "The pack copies could not be listed");
+                    return expected_t::fail(status_code_t::out_of_memory_k, "The pack copies could not be listed");
             }
         return {};
     }

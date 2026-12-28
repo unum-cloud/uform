@@ -390,7 +390,7 @@ struct encoder_tower_bf16_t {
 
     /** The transients every block shares; heap-held so the blocks' pointers survive the tower's
      *  moves. */
-    util::allocated_pointer<transformer_scratch_t, st::default_allocator_t> scratch_ {};
+    allocated_pointer<transformer_scratch_t, st::default_allocator_t> scratch_ {};
 
     /** The @c depth transformer blocks, owned in order. */
     st::basic_vector<transformer_block_bf16_t> blocks_ {};

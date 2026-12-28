@@ -47,7 +47,7 @@
 
 namespace fu = ashvardanian::forkunion;
 namespace st = ashvardanian::smashtable;
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 using namespace unum::uform::tools;
 
 /** Append @p count trivially copyable @p items onto @p values , or report the refusal. */
@@ -219,9 +219,9 @@ struct choices_t {
     std::size_t const items = held_out.states.count(), offered = held_out.targets.size();
     std::uint32_t groups = 1;
     for (std::uint32_t const group : held_out.groups) groups = fu::max_of(groups, group + 1);
-    auto [source, status] = util::checkpoint_to_load_t::make(checkpoint_path);
+    auto [source, status] = checkpoint_to_load_t::make(checkpoint_path);
     if (!status) return fmt::println(stderr, "uform_eval: {}", std::string_view {status.description_}), false;
-    util::f32r2_view_t const stored = source.float32("choices.inverse_temperatures");
+    f32r2_view_t const stored = source.float32("choices.inverse_temperatures");
     double const scoring_beta = stored.empty() ? 1.0 : double(stored[0, 0]);
 
     st::basic_vector<double> logits, betas;
@@ -291,18 +291,16 @@ struct choices_t {
     if (st::failed(fitted.resize(st::assume_uninitialized, groups)))
         return fmt::println(stderr, "uform_eval: calibration staging failed"), false;
     for (std::uint32_t group = 0; group != groups; ++group) fitted[group] = float(betas[group]);
-    util::checkpoint_to_save_t calibrated; // Float32 entries go first, packed ahead of the BFloat16 weights
-    util::expected_t written = calibrated.insert("choices.inverse_temperatures",
-                                                 util::f32r2_view_t {fitted.data(), 1, groups});
-    for (util::checkpoint_entry_t const& entry : source.entries())
-        if (written && entry.dtype == util::checkpoint_dtype_t::f32_k &&
-            entry.name.view() != "choices.inverse_temperatures")
+    checkpoint_to_save_t calibrated; // Float32 entries go first, packed ahead of the BFloat16 weights
+    expected_t written = calibrated.insert("choices.inverse_temperatures", f32r2_view_t {fitted.data(), 1, groups});
+    for (checkpoint_entry_t const& entry : source.entries())
+        if (written && entry.dtype == checkpoint_dtype_t::f32_k && entry.name.view() != "choices.inverse_temperatures")
             written = calibrated.insert(entry.name.view(), source.float32(entry.name.view()));
-    util::checkpoint_to_load_t const& weights = source;
-    for (util::checkpoint_entry_t const& entry : weights.entries())
-        if (written && entry.dtype == util::checkpoint_dtype_t::bf16_k)
+    checkpoint_to_load_t const& weights = source;
+    for (checkpoint_entry_t const& entry : weights.entries())
+        if (written && entry.dtype == checkpoint_dtype_t::bf16_k)
             written = calibrated.insert(entry.name.view(), weights[entry.name.view()]);
-    for (util::checkpoint_metadata_t const& pair : weights.metadata())
+    for (checkpoint_metadata_t const& pair : weights.metadata())
         if (written) written = calibrated.metadata(pair.key.view(), pair.value.view());
     // A stop arriving while the temperatures fit still writes nothing.
     if (stop_requested) return false;

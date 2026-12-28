@@ -33,18 +33,8 @@
 
 namespace fu = ashvardanian::forkunion;
 namespace ue = unum::uform::encoder;
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 using namespace ue;
-using util::b8_t;
-using util::bytes_span_t;
-using util::bytes_view_t;
-using util::divide_round_up;
-using util::i64_t;
-using util::metal_buffer_t;
-using util::metal_context_t;
-using util::metal_launch_t;
-using util::metal_send;
-using util::metal_size_t;
 
 #pragma region Sources
 
@@ -459,7 +449,7 @@ using stream_t = vram_apple_entries_kit_t::stream_t;
         // The command buffer retains the buffer before the lock lets a free release it
         if (launch && *launch)
             metal_send<void>(*launch->api, launch->encoder, "useResource:usage:", buffer.handle,
-                             util::metal_usage_read_write_k);
+                             metal_usage_read_write_k);
         return true;
     }
     return false;
@@ -532,8 +522,7 @@ struct metal_call_t {
     /** Dispatches @p groups of @p threads into the stream's open buffer, which the stream
      *  commits once per call. */
     [[nodiscard]] nk_status_t submit(metal_size_t groups, metal_size_t threads) noexcept {
-        return launch.submit(groups, threads) == util::status_code_t::success_k ? nk_success_k
-                                                                                : nk_device_code_mismatch_k;
+        return launch.submit(groups, threads) == status_code_t::success_k ? nk_success_k : nk_device_code_mismatch_k;
     }
 };
 
@@ -1953,11 +1942,11 @@ nk_allocator_t ue::vram_apple_entries_kit_t::policy(vram_apple_entries_kit_t::st
     if (!policy.handle) return {};
     // Shared buffers by their contents pointer, which launches resolve to GPU addresses
     policy.allocate = [](nk_size_t bytes, void* handle, nk_stream_t) noexcept -> void* {
-        auto [address, status] = util::metal_allocate_block(*static_cast<metal_context_t*>(handle), bytes);
+        auto [address, status] = metal_allocate_block(*static_cast<metal_context_t*>(handle), bytes);
         return status.succeeded() ? reinterpret_cast<void*>(address) : nullptr;
     };
     policy.free = [](void* pointer, nk_size_t, void* handle, nk_stream_t) noexcept {
-        util::metal_free_block(*static_cast<metal_context_t*>(handle), reinterpret_cast<std::uintptr_t>(pointer));
+        metal_free_block(*static_cast<metal_context_t*>(handle), reinterpret_cast<std::uintptr_t>(pointer));
     };
     return policy;
 }
@@ -1965,7 +1954,7 @@ nk_allocator_t ue::vram_apple_entries_kit_t::policy(vram_apple_entries_kit_t::st
 /** The Metal families of the device's newest family: Metal 3 from family 7, Apple 9 and Apple 10
  *  from their own; Apple's kernels compile on the device at first use, so what it supports is what
  *  this build runs there. */
-nk_capability_t ue::vram_apple_entries_kit_t::capabilities_compiled(util::gpu_device_t const& device) noexcept {
+nk_capability_t ue::vram_apple_entries_kit_t::capabilities_compiled(gpu_device_t const& device) noexcept {
     u32_t const family = device.architecture_major;
     return (family >= 7 ? nk_cap_metal_k : 0) | (family >= 9 ? nk_cap_apple9_k : 0) |
            (family >= 10 ? nk_cap_apple10_k : 0);

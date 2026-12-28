@@ -9,30 +9,30 @@
  *  Driver API (the multi-device symmetric memory of a multimem_domain lives with the multimem
  *  collectives, beside its one consumer):
  *
- *    - @c util::gpu_arena_t — a virtual-memory (VMM) bump arena for fixed-shape workloads.
- *    - @c util::gpu_alloc — a stream-ordered allocator for shape-varying workloads.
- *    - @c util::gpu_arena_alloc — the same @c std::alloc_traits facade over a caller-owned arena.
+ *    - @c gpu_arena_t — a virtual-memory (VMM) bump arena for fixed-shape workloads.
+ *    - @c gpu_alloc — a stream-ordered allocator for shape-varying workloads.
+ *    - @c gpu_arena_alloc — the same @c std::alloc_traits facade over a caller-owned arena.
  *
- *  The bump arena, @c util::gpu_arena_t , serves @b homogeneous workloads, where every call
- *  allocates the same sequence of sizes — model training and inference steps. It owns the weights,
+ *  The bump arena, @c gpu_arena_t , serves @b homogeneous workloads, where every call allocates
+ *  the same sequence of sizes — model training and inference steps. It owns the weights,
  *  activations, and step scratch: reserves a large VA range once, maps physical chunks in on
  *  demand, and hands out aligned allocations as pure pointer arithmetic — no deallocation, only
  *  cursor resets, so an allocation sequence is deterministic across captured-graph replays and
  *  legal inside capture. Growth through @c cuMemMap happens on the host at init, never on the step
  *  path, as it returns only once the pages are mapped.
  *
- *  The stream-ordered allocator, @c util::gpu_alloc , over @c cuMemAllocAsync and
- *  @c cuMemFreeAsync , serves exactly the opposite: @b heterogeneous workloads, where every call
- *  differs — the data loaders' variable-length blobs and decode scratch, living outside captured
- *  graphs. It satisfies @c std::alloc_traits , so it plugs into NumKong's owning
+ *  The stream-ordered allocator, @c gpu_alloc , over @c cuMemAllocAsync and @c cuMemFreeAsync ,
+ *  serves exactly the opposite: @b heterogeneous workloads, where every call differs — the data
+ *  loaders' variable-length blobs and decode scratch, living outside captured graphs.
+ *  It satisfies @c std::alloc_traits , so it plugs into NumKong's owning
  *  @c nk::tensor<value_type,gpu_alloc<value_type>,rank> directly. The arena's facade,
- *  @c util::gpu_arena_alloc , lets model code instantiate owning tensors whose storage is arena
+ *  @c gpu_arena_alloc , lets model code instantiate owning tensors whose storage is arena
  *  allocations: deallocation is a no-op, and reclamation is the arena's cursor rewind.
  *
  *  There is no in-house memory ledger: the driver already keeps the truth — @c cuMemGetInfo for a
  *  device's totals, the default pool's attributes for the stream-ordered tier's usage and
  *  high-water marks — and @ref unum::uform::utilities::gpu_memory_report reads it on demand.
- *  Per-owner attribution is each owner's own accessors ( @c util::gpu_arena_t::used /
+ *  Per-owner attribution is each owner's own accessors ( @c gpu_arena_t::used /
  *  @ref unum::uform::utilities::gpu_arena_t::mapped ).
  *
  *  The arena's physical chunks are created @c gpuDirectRDMACapable wherever the device supports it,
@@ -152,8 +152,8 @@ struct gpu_memory_report_t {
  *
  *  Built for @b homogeneous fixed-shape workloads — model training and inference, where the batch
  *  shape is frozen at step construction and every step allocates the identical sequence of sizes. A
- *  workload whose shapes vary call to call belongs on @c util::gpu_alloc instead; a bump cursor has
- *  no free list, so shape variance here only accretes.
+ *  workload whose shapes vary call to call belongs on @c gpu_alloc instead; a bump cursor has no
+ *  free list, so shape variance here only accretes.
  *
  *  A large VA range is reserved once at @ref make ; physical memory arrives lazily in
  *  granularity-rounded chunks as @ref allocate_bytes outgrows the mapped prefix, so an
@@ -438,7 +438,7 @@ struct gpu_arena_t {
 };
 
 /**
- *  @brief Standard-allocator facade over a caller-owned @c util::gpu_arena_t , so owning
+ *  @brief Standard-allocator facade over a caller-owned @c gpu_arena_t , so owning
  *      containers size arena allocations without the bespoke allocation spelling.
  *
  *  An owning @c nk::tensor over @c gpu_arena_alloc<f32_t>{arena} , made through its
@@ -492,8 +492,8 @@ struct gpu_arena_alloc {
 using gpu_arena_alloc_t = gpu_arena_alloc<b8_t>;
 
 /**
- *  @brief The RDMA-registrable sibling of @c util::gpu_arena_alloc : every allocation lies
- *      within one physical chunk of the arena — the precondition @c nvidia_peermem places on
+ *  @brief The RDMA-registrable sibling of @c gpu_arena_alloc : every allocation lies within
+ *      one physical chunk of the arena — the precondition @c nvidia_peermem places on
  *      @c ibv_reg_mr — via @c gpu_arena_t::allocate_registrable_bytes .
  *
  *  For the symmetric heaps the InfiniBand collectives register with their NICs; everything else
@@ -617,7 +617,7 @@ using pinned_alloc_t = pinned_alloc<b8_t>;
 
 /**
  *  @brief Stream-ordered device allocator for @b heterogeneous shape-varying workloads — the exact
- *      opposite of @c util::gpu_arena_t : every call may bring a different size, so buffers are
+ *      opposite of @c gpu_arena_t : every call may bring a different size, so buffers are
  *      individually allocated and freed.
  *
  *  The data loaders' tier — variable-length blobs and decode scratch that live @b outside captured

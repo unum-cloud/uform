@@ -34,7 +34,7 @@
 #include "uform/utilities/safetensors_format.hpp" // `checkpoint_to_load_t` — the widened weights
 
 namespace nk = ashvardanian::numkong;
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 
 /** What one run of the binary printed to both streams, and how it exited. */
 struct run_t {
@@ -183,8 +183,8 @@ int main(int argc, char** argv) {
     if (binary == "uform_grow" && checkpoint && *checkpoint) {
         char const* const output_path = "uform_test_tools.grown.safetensors";
         run_(run, {checkpoint, output_path, "--widen"});
-        auto [source, source_status] = util::checkpoint_to_load_t::make(checkpoint);
-        auto [grown, grown_status] = util::checkpoint_to_load_t::make(output_path);
+        auto [source, source_status] = checkpoint_to_load_t::make(checkpoint);
+        auto [grown, grown_status] = checkpoint_to_load_t::make(output_path);
         std::remove(output_path);
         expect_(run.exit_code == 0 && source_status && grown_status, "--widen exited {} with {:?}", run.exit_code,
                 run.text());
@@ -194,9 +194,9 @@ int main(int argc, char** argv) {
             bool sums = rows && copies.extent(0) == 2 * rows && copies.extent(1) == 2 * cols, differ = false;
             for (std::size_t row = 0; sums && row != 2 * rows; ++row)
                 for (std::size_t col = 0; col != cols; ++col) {
-                    auto const whole = std::bit_cast<util::u16_t>(weights[row % rows, col]);
-                    auto const first = std::bit_cast<util::u16_t>(copies[row, col]);
-                    auto const second = std::bit_cast<util::u16_t>(copies[row, cols + col]);
+                    auto const whole = std::bit_cast<u16_t>(weights[row % rows, col]);
+                    auto const first = std::bit_cast<u16_t>(copies[row, col]);
+                    auto const second = std::bit_cast<u16_t>(copies[row, cols + col]);
                     sums = sums && ((first == whole && second == 0) || (first == 0 && second == whole));
                     differ = differ || first != second;
                 }

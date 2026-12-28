@@ -26,18 +26,8 @@
 
 namespace fu = ashvardanian::forkunion;
 namespace ue = unum::uform::encoder;
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 using namespace ue;
-using util::b8_t;
-using util::bytes_span_t;
-using util::bytes_view_t;
-using util::divide_round_up;
-using util::hip_api_t;
-using util::hip_function_handle_t;
-using util::hip_module_handle_t;
-using util::hip_result_t;
-using util::hip_stream_handle_t;
-using util::u8_t;
 
 /** The bundle's bytes, linked in by the assembler stub @c uform_gpu_bundle writes. */
 extern "C" b8_t const uform_encoder_amd_bundle_start[], uform_encoder_amd_bundle_end[];
@@ -79,7 +69,7 @@ template <typename enqueue_type_>
 [[nodiscard]] static nk_status_t on_device_(stream_t& stream, enqueue_type_ const& enqueue) noexcept {
     hip_api_t const& runtime = stream.handle.api();
     if (!runtime) return nk_device_code_mismatch_k;
-    return enqueue(runtime, static_cast<hip_stream_handle_t>(stream.handle)) == util::hip_success_k
+    return enqueue(runtime, static_cast<hip_stream_handle_t>(stream.handle)) == hip_success_k
                ? nk_success_k
                : nk_device_code_mismatch_k;
 }
@@ -90,19 +80,19 @@ template <typename enqueue_type_>
                                                 std::span<hip_function_handle_t const>& functions) noexcept {
     hip_api_t const& runtime = stream.handle.api();
     int const device = static_cast<int>(stream.ordinal);
-    auto const load = [&](util::hip_module_t& module, std::span<hip_function_handle_t> into) noexcept {
+    auto const load = [&](hip_module_t& module, std::span<hip_function_handle_t> into) noexcept {
         bytes_view_t const bundle {uform_encoder_amd_bundle_start, uform_encoder_amd_bundle_end};
-        auto [loaded, status] = util::hip_module_t::load(runtime, device, bundle);
-        if (status.failed()) return util::status_t {status};
+        auto [loaded, status] = hip_module_t::load(runtime, device, bundle);
+        if (status.failed()) return status_t {status};
         module = std::move(loaded);
         for (std::size_t index = 0; index != bundled_kernels_k; ++index)
             if (!(into[index] = module.function(kernel_names_k[index])))
-                return util::status_t {util::status_code_t::device_k, "The bundle lacks a kernel"};
-        return util::status_t {};
+                return status_t {status_code_t::device_k, "The bundle lacks a kernel"};
+        return status_t {};
     };
     if (!stream.kernels || stream.kernels->on(stream.ordinal, load, functions).failed())
-        return util::hip_error_no_binary_for_gpu_k;
-    return util::hip_success_k;
+        return hip_error_no_binary_for_gpu_k;
+    return hip_success_k;
 }
 
 /** Launch @p kernel over @p blocks blocks of @p threads on @p stream ; each argument is passed as
@@ -113,7 +103,7 @@ template <a_trivially_copyable... argument_types_>
     void* addresses[] = {static_cast<void*>(&arguments)...}; // vendor-boundary: the launch takes argument addresses
     return on_device_(stream, [&](hip_api_t const& runtime, hip_stream_handle_t native) {
         std::span<hip_function_handle_t const> functions;
-        if (hip_result_t const result = functions_of_(stream, functions); result != util::hip_success_k) return result;
+        if (hip_result_t const result = functions_of_(stream, functions); result != hip_success_k) return result;
         return runtime.module_launch_kernel(functions[std::size_t(kernel)], blocks, 1, 1, threads, 1, 1, 0, native,
                                             addresses, nullptr);
     });
@@ -134,7 +124,7 @@ nk_allocator_t ue::vram_amd_entries_kit_t::policy(stream_t&) noexcept {
     nk_allocator_t policy {};
     policy.allocate = [](nk_size_t bytes, void*, nk_stream_t) noexcept -> void* {
         void* pointer = nullptr;
-        return runtime_().malloc(&pointer, bytes) == util::hip_success_k ? pointer : nullptr;
+        return runtime_().malloc(&pointer, bytes) == hip_success_k ? pointer : nullptr;
     };
     policy.free = [](void* pointer, nk_size_t, void*, nk_stream_t) noexcept {
         [[maybe_unused]] hip_result_t const freed = runtime_().free(pointer);
@@ -143,18 +133,18 @@ nk_allocator_t ue::vram_amd_entries_kit_t::policy(stream_t&) noexcept {
 }
 
 void ue::vram_amd_entries_kit_t::bind(std::size_t vendor_ordinal) noexcept {
-    [[maybe_unused]] hip_result_t const bound = util::hip_set_device(runtime_(), static_cast<int>(vendor_ordinal));
+    [[maybe_unused]] hip_result_t const bound = hip_set_device(runtime_(), static_cast<int>(vendor_ordinal));
 }
 
-nk_capability_t ue::vram_amd_entries_kit_t::capabilities_compiled(util::gpu_device_t const& device) noexcept {
-    util::hip_caller_device_t const caller {runtime_()};
+nk_capability_t ue::vram_amd_entries_kit_t::capabilities_compiled(gpu_device_t const& device) noexcept {
+    hip_caller_device_t const caller {runtime_()};
     nk_capability_t compiled = 0;
     return nk_capabilities_compiled_rocm(device.vendor_ordinal, &compiled) == nk_success_k ? compiled : 0;
 }
 
 nk_status_t ue::vram_amd_entries_kit_t::copy(bytes_span_t target, bytes_view_t source, stream_t& stream) noexcept {
     return on_device_(stream, [&](hip_api_t const& runtime, hip_stream_handle_t native) {
-        return runtime.copy_async(target.data(), source.data(), source.size(), util::hip_copy_default_k, native);
+        return runtime.copy_async(target.data(), source.data(), source.size(), hip_copy_default_k, native);
     });
 }
 
@@ -267,7 +257,7 @@ static constexpr unsigned product_threads_k = 256;
 /** Whether a packed B operand of @p packed bytes holds at least NumKong's header, and every one of
  *  @p views starts and strides its rows on 16 bytes, as the products' copies need. */
 template <nk::a_readable_tensor... view_types_>
-[[nodiscard]] static nk_status_t product_operands_(util::b8r1_view_t packed, view_types_ const&... views) noexcept {
+[[nodiscard]] static nk_status_t product_operands_(b8r1_view_t packed, view_types_ const&... views) noexcept {
     if (packed.extent(0) < sizeof(nk_cross_packed_buffer_header_t)) return nk_unexpected_dimensions_k;
     std::uintptr_t const addresses = (std::bit_cast<std::uintptr_t>(packed.data()) | ... |
                                       (std::bit_cast<std::uintptr_t>(views.data()) | views.stride_bytes(0)));
@@ -293,7 +283,7 @@ nk_status_t ue::vram_amd_entries_kit_t::load_products(products_t& products, stre
     hip_api_t const& runtime = stream.handle.api();
     if (!runtime) return nk_device_code_mismatch_k;
     bytes_view_t const bundle {uform_products_amd_bundle_start, uform_products_amd_bundle_end};
-    auto [loaded, status] = util::hip_module_t::load(runtime, static_cast<int>(stream.ordinal), bundle);
+    auto [loaded, status] = hip_module_t::load(runtime, static_cast<int>(stream.ordinal), bundle);
     if (status.failed()) return nk_device_code_mismatch_k;
     products.module = std::move(loaded);
     for (std::size_t index = 0; index != std::size(product_names_k); ++index)

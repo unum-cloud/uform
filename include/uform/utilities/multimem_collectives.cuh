@@ -6,8 +6,8 @@
  *      through @c multimem PTX over one shared multicast object — the level-1 transport of the
  *      two-level contrastive step and the distributed optimizer.
  *
- *  The domain's replicas live in one @c util::gpu_symmetric_arena_t : a single contiguous VA range
- *  whose slices reside on their member's device. A peer's address is @c base+member · stride .
+ *  The domain's replicas live in one @c gpu_symmetric_arena_t : a single contiguous VA range whose
+ *  slices reside on their member's device. A peer's address is @c base+member · stride .
  *  Every member binds its slice into one multicast object, and one address reaches all replicas.
  *  The loss and optimizer steps use one @b reduce-scatter instruction per element. A member issues
  *  @c multimem.ld_reduce.add.f32 over its shard of the multicast range, and the NVSwitch returns
@@ -381,8 +381,8 @@ struct multimem_window_t {
 
 /**
  *  @brief One multimem_domain's collective surface: every member's same-sized Float32 replica
- *      inside one @c util::gpu_symmetric_arena_t , bound into one multicast object — the
- *      replicas @b are whatever force or gradient surface the consumers reduce over.
+ *      inside one @c gpu_symmetric_arena_t , bound into one multicast object — the replicas
+ *      @b are whatever force or gradient surface the consumers reduce over.
  *
  *  Created @b once in main, sized for every consumer's window (each exposes a
  *  @c payload_scalars_needed helper), and threaded by reference — multicast objects are a scarce

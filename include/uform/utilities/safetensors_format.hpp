@@ -9,7 +9,7 @@
  *  @section checkpoint_containers Two containers, two directions
  *
  *  Both checkpoint containers live on the host. A device-resident model downloads tensors into
- *  @c util::checkpoint_to_save_t and uploads tensors from @c util::checkpoint_to_load_t .
+ *  @c checkpoint_to_save_t and uploads tensors from @c checkpoint_to_load_t .
  *  The save container snapshots each tensor on insertion so training can keep mutating the source.
  *  Its @c save method performs only host I/O. The load container maps the file once and hands out
  *  zero-copy views by name. The caller decides what to copy and how to handle missing names.

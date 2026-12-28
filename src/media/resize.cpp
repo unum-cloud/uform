@@ -14,10 +14,8 @@
 #include "uform/media/image.hpp"
 
 namespace um = unum::uform::media;
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 using namespace um;
-using util::f32_t;
-using util::i64_t;
 
 /** The lobes of the Lanczos window, and the taps one output pixel reads along an axis. */
 inline constexpr i64_t lanczos_lobes_k = 3;

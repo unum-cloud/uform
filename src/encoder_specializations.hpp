@@ -25,6 +25,7 @@
 #include "encoder_punned.hpp" // `encoder_verbs`, `encoder_class_tables`, `entries_kit_of`
 
 namespace unum::uform {
+using namespace unum::uform::utilities;
 
 #pragma region Residencies
 
@@ -198,28 +199,27 @@ consteval bool host_class_advances() noexcept {
 template <typename tower_type_>
     requires encoder::a_tower_steps<typename tower_type_::template steps<fu::pool_t>>
 struct ram_bodies {
-    static util::expected<void*> create(util::checkpoint_to_load_t const& checkpoint,
-                                        encoder::geometry_t const& geometry,
-                                        encoder::ram_placement_t placement) noexcept {
+    static expected<void*> create(checkpoint_to_load_t const& checkpoint, encoder::geometry_t const& geometry,
+                                  encoder::ram_placement_t placement) noexcept {
         auto [tower, status] = tower_type_::make(checkpoint, geometry, std::move(placement));
-        if (!status) return util::expected<void*>::fail(std::move(status));
-        util::allocated_pointer<tower_type_, st::default_allocator_t> handle = util::allocate_unique<tower_type_>(
+        if (!status) return expected<void*>::fail(std::move(status));
+        allocated_pointer<tower_type_, st::default_allocator_t> handle = allocate_unique<tower_type_>(
             st::default_allocator_t {}, std::move(tower));
-        if (!handle) return util::expected<void*>::fail(util::status_code_t::out_of_memory_k, "No room for the tower");
-        return util::expected<void*> {handle.release()};
+        if (!handle) return expected<void*>::fail(status_code_t::out_of_memory_k, "No room for the tower");
+        return expected<void*> {handle.release()};
     }
 
     static void destroy(void* tower) noexcept {
-        util::allocated_pointer<tower_type_, st::default_allocator_t> {static_cast<tower_type_*>(tower)}.reset();
+        allocated_pointer<tower_type_, st::default_allocator_t> {static_cast<tower_type_*>(tower)}.reset();
     }
 
-    static util::expected<std::size_t> scratch_bytes(void const* tower, std::size_t tokens, std::size_t segments,
-                                                     fu::pool_t& pool) noexcept {
+    static expected<std::size_t> scratch_bytes(void const* tower, std::size_t tokens, std::size_t segments,
+                                               fu::pool_t& pool) noexcept {
         return static_cast<tower_type_ const*>(tower)->scratch_bytes(tokens, segments, pool.threads_count());
     }
 
-    static util::expected_t encode(void const* tower, encoder::multimodal_batch_view_t batch,
-                                   encoder::outputs_t outputs, util::bytes_span_t scratch, fu::pool_t& pool) noexcept {
+    static expected_t encode(void const* tower, encoder::multimodal_batch_view_t batch, encoder::outputs_t outputs,
+                             bytes_span_t scratch, fu::pool_t& pool) noexcept {
         return static_cast<tower_type_ const*>(tower)->encode(batch, outputs, scratch, pool);
     }
 };
@@ -232,45 +232,44 @@ struct vram_bodies {
     using entries_kit_t = typename tower_type_::steps_t::entries_kit_t;
     using stream_t = typename entries_kit_t::stream_t;
 
-    static util::expected<void*> create(util::checkpoint_to_load_t const& checkpoint,
-                                        encoder::geometry_t const& geometry, stream_t& stream) noexcept {
+    static expected<void*> create(checkpoint_to_load_t const& checkpoint, encoder::geometry_t const& geometry,
+                                  stream_t& stream) noexcept {
         nk_allocator_t const policy = entries_kit_t::policy(stream);
         if (!policy.allocate)
-            return util::expected<void*>::fail(util::status_code_t::device_k,
-                                               "Tower memory setup failed: no device allocator");
+            return expected<void*>::fail(status_code_t::device_k, "Tower memory setup failed: no device allocator");
         auto [tower, status] = tower_type_::make(checkpoint, geometry, policy, stream);
-        if (!status) return util::expected<void*>::fail(std::move(status));
-        util::allocated_pointer<tower_type_, st::default_allocator_t> handle = util::allocate_unique<tower_type_>(
+        if (!status) return expected<void*>::fail(std::move(status));
+        allocated_pointer<tower_type_, st::default_allocator_t> handle = allocate_unique<tower_type_>(
             st::default_allocator_t {}, std::move(tower));
-        if (!handle) return util::expected<void*>::fail(util::status_code_t::out_of_memory_k, "No room for the tower");
-        return util::expected<void*> {handle.release()};
+        if (!handle) return expected<void*>::fail(status_code_t::out_of_memory_k, "No room for the tower");
+        return expected<void*> {handle.release()};
     }
 
     static void destroy(void* tower) noexcept {
-        util::allocated_pointer<tower_type_, st::default_allocator_t> {static_cast<tower_type_*>(tower)}.reset();
+        allocated_pointer<tower_type_, st::default_allocator_t> {static_cast<tower_type_*>(tower)}.reset();
     }
 
-    static util::expected<std::size_t> scratch_bytes(void const* tower, std::size_t tokens, std::size_t segments,
-                                                     stream_t&) noexcept {
+    static expected<std::size_t> scratch_bytes(void const* tower, std::size_t tokens, std::size_t segments,
+                                               stream_t&) noexcept {
         return static_cast<tower_type_ const*>(tower)->scratch_bytes(tokens, segments);
     }
 
-    static util::expected_t encode(void const* tower, encoder::multimodal_batch_view_t batch,
-                                   encoder::outputs_t outputs, util::bytes_span_t scratch, stream_t& stream) noexcept {
+    static expected_t encode(void const* tower, encoder::multimodal_batch_view_t batch, encoder::outputs_t outputs,
+                             bytes_span_t scratch, stream_t& stream) noexcept {
         return static_cast<tower_type_ const*>(tower)->encode(batch, outputs, scratch, stream);
     }
 };
 
 template <vendored_residency_t residency_, auto class_>
-util::expected<encoder_verbs<residency_> const*> encoder_class_tables<residency_, class_>::find(
+expected<encoder_verbs<residency_> const*> encoder_class_tables<residency_, class_>::find(
     uform_scalar_t quantization) noexcept {
     encoder_verbs<residency_> const* picked = nullptr;
-    util::status_t status {};
+    status_t status {};
     encoder::block_precisions<>::for_each([&]<encoder::a_block_precision precision_>() noexcept {
         if (quantization != quantization_of<precision_>) return;
         if constexpr (!encoder_dtype_compiled(quantization_of<precision_>)) return;
         else if constexpr (!class_runs<residency_, class_, precision_>())
-            status = {util::status_code_t::unsupported_k, refusal_note<class_, precision_>.data()};
+            status = {status_code_t::unsupported_k, refusal_note<class_, precision_>.data()};
         else if constexpr (!variant_advances<residency_, class_, precision_>()) return;
         else if constexpr (residency_ == vendored_residency_t::ram_k) {
             using bodies_t = ram_bodies<ram_tower_of<precision_, class_>>;
@@ -302,7 +301,7 @@ util::expected<encoder_verbs<residency_> const*> encoder_class_tables<residency_
 
 /** Returns @p word as soon as it differs from @p seen , reading it through the atomic reference of
  *  @p cpu_class_ and waiting between reads through its waiter. */
-template <cpu_class_t cpu_class_, util::an_enumeration value_type_>
+template <cpu_class_t cpu_class_, an_enumeration value_type_>
 value_type_ wait_while_holds(value_type_ const& word, value_type_ seen) noexcept {
     typename atomic_ref_for_cpu_class<cpu_class_>::template type<value_type_ const> const watched {word};
     value_type_ read = watched.load(std::memory_order_acquire);
@@ -315,8 +314,8 @@ template <cpu_class_t cpu_class_>
 host_verbs_t const* host_class_tables<cpu_class_>::find() noexcept {
     constexpr cpu_class_t parent_k = parent_class_of(cpu_class_);
     static_assert(host_class_advances<cpu_class_>() || !std::is_same_v<waiter_of<cpu_class_>, waiter_of<parent_k>> ||
-                      !std::is_same_v<typename atomic_ref_for_cpu_class<cpu_class_>::template type<util::u64_t>,
-                                      typename atomic_ref_for_cpu_class<parent_k>::template type<util::u64_t>>,
+                      !std::is_same_v<typename atomic_ref_for_cpu_class<cpu_class_>::template type<u64_t>,
+                                      typename atomic_ref_for_cpu_class<parent_k>::template type<u64_t>>,
                   "A compiled class no longer advances past the one below");
     static constexpr host_verbs_t verbs_k {
         [](uform_outcome_t const* outcome) noexcept {

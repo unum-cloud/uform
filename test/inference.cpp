@@ -64,6 +64,7 @@
 #include "harness.hpp"        // `run_test_case`, `expect_true`
 
 using namespace unum::uform;
+using namespace unum::uform::utilities;
 using namespace unum::uform::encoder;
 using namespace unum::uform::test;
 
@@ -371,35 +372,31 @@ static case_result_t device_variant_parity(encoder_verbs<residency_> const* verb
 /** Host pages that @p device also addresses, through its vendor's driver, which the batch's
  *  segments and the outputs take: the device's kernels read the one in place, and the host reads
  *  the other there too. */
-[[maybe_unused]] static nk_allocator_t pinned_policy(util::gpu_device_t const& device) {
+[[maybe_unused]] static nk_allocator_t pinned_policy(gpu_device_t const& device) {
     nk_allocator_t policy {};
-    if (device.vendor == util::gpu_vendor_t::nvidia_k) {
+    if (device.vendor == gpu_vendor_t::nvidia_k) {
         policy.allocate = [](nk_size_t bytes, void*, nk_stream_t) noexcept -> void* {
             void* pages = nullptr;
-            return gpu_drivers().cuda.allocate_host(&pages, bytes, util::cuda_host_portable_k) == util::cuda_success_k
-                       ? pages
-                       : nullptr;
+            return gpu_drivers().cuda.allocate_host(&pages, bytes, cuda_host_portable_k) == cuda_success_k ? pages
+                                                                                                           : nullptr;
         };
         policy.free = [](void* pages, nk_size_t, void*, nk_stream_t) noexcept { gpu_drivers().cuda.free_host(pages); };
     }
-    else if (device.vendor == util::gpu_vendor_t::amd_k) {
+    else if (device.vendor == gpu_vendor_t::amd_k) {
         policy.allocate = [](nk_size_t bytes, void*, nk_stream_t) noexcept -> void* {
             void* pages = nullptr;
-            return gpu_drivers().hip.host_malloc(&pages, bytes, util::hip_host_portable_k) == util::hip_success_k
-                       ? pages
-                       : nullptr;
+            return gpu_drivers().hip.host_malloc(&pages, bytes, hip_host_portable_k) == hip_success_k ? pages : nullptr;
         };
         policy.free = [](void* pages, nk_size_t, void*, nk_stream_t) noexcept { gpu_drivers().hip.host_free(pages); };
     }
-    else if (device.vendor == util::gpu_vendor_t::apple_k) {
+    else if (device.vendor == gpu_vendor_t::apple_k) {
         policy.handle = gpu_drivers().metal_contexts.context(static_cast<int>(device.vendor_ordinal));
         policy.allocate = [](nk_size_t bytes, void* context, nk_stream_t) noexcept -> void* {
-            auto [address, status] = util::metal_allocate_block(*static_cast<util::metal_context_t*>(context), bytes);
+            auto [address, status] = metal_allocate_block(*static_cast<metal_context_t*>(context), bytes);
             return status.succeeded() ? reinterpret_cast<void*>(address) : nullptr;
         };
         policy.free = [](void* pages, nk_size_t, void* context, nk_stream_t) noexcept {
-            util::metal_free_block(*static_cast<util::metal_context_t*>(context),
-                                   reinterpret_cast<std::uintptr_t>(pages));
+            metal_free_block(*static_cast<metal_context_t*>(context), reinterpret_cast<std::uintptr_t>(pages));
         };
     }
     return policy;
@@ -471,19 +468,17 @@ static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, 
     visit_vram_residency(vendor, [&]<vendored_residency_t residency_, typename ladder_type_>() {
         if constexpr (gpu_vendor_compiled(vendor_of(residency_))) {
             using kit_t = entries_kit_of<residency_>;
-            util::i32_t const listed = listed_ordinal(static_cast<util::gpu_vendor_t>(device.vendor),
-                                                      device.vendor_ordinal);
+            i32_t const listed = listed_ordinal(static_cast<gpu_vendor_t>(device.vendor), device.vendor_ordinal);
             if (!expect_true(listed >= 0, "device: {}", device.vendor_ordinal)) return true;
-            std::span<util::gpu_device_t const> const rows = gpu_devices();
-            util::gpu_device_t const row = rows[static_cast<std::size_t>(listed)];
+            std::span<gpu_device_t const> const rows = gpu_devices();
+            gpu_device_t const row = rows[static_cast<std::size_t>(listed)];
             nk_capability_t const capabilities = kit_t::capabilities_compiled(row);
             if (!capabilities) return result = case_result_t::skipped("needs kernels for the device"), true;
             // One stream on the device, from an executor like any call's
             std::size_t scratch_limit = 0;
-            auto [spawned, spawn_status] = util::spawn_gpu_executor(gpu_drivers(), std::span {&row, 1}, {},
-                                                                    gpu_runtime(), scratch_limit);
-            if (!expect_true(spawn_status.succeeded(), "device stream: {}",
-                             util::to_string(util::status_t {spawn_status})))
+            auto [spawned, spawn_status] = spawn_gpu_executor(gpu_drivers(), std::span {&row, 1}, {}, gpu_runtime(),
+                                                              scratch_limit);
+            if (!expect_true(spawn_status.succeeded(), "device stream: {}", to_string(status_t {spawn_status})))
                 return true;
             auto& stream = std::get<executor_of<residency_>>(spawned).stream(0);
             if (!expect_true(stream.bind().succeeded(), "device: {}", device.vendor_ordinal)) return true;
@@ -494,7 +489,7 @@ static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, 
                 auto run = [&](uform_gpu_class_t ceiling) {
                     auto [picked, status] = pick_gpu_variant<residency_>(ladder_type_ {}, quantization, ceiling,
                                                                          capabilities);
-                    if (!expect_true(status.succeeded(), "device variant: {}", util::to_string(status.status_))) return;
+                    if (!expect_true(status.succeeded(), "device variant: {}", to_string(status.status_))) return;
                     if (!picked || picked == previous) return;
                     previous = picked;
                     result = device_variant_parity(picked, checkpoint, geometry, stream, pinned_policy(row), reference,
@@ -556,10 +551,10 @@ static case_result_t test_tower_names_device_causes() {
 /** An arena hands out only what its owner reserved: an allocation past the reservation answers
  *  null, which every call reports as out of memory, never growing the arena behind its owner. */
 static case_result_t test_arena_refuses_past_reserve() {
-    util::chunked_arena_t arena;
+    chunked_arena_t arena;
     expect_true(!arena.allocate(1), "an arena with nothing reserved allocates nothing");
-    std::size_t const reserved = util::chunked_arena_t::footprint(100);
-    if (!expect_true(util::reserve_host_pages(arena, reserved).succeeded(), "host pages: reserved")) return {};
+    std::size_t const reserved = chunked_arena_t::footprint(100);
+    if (!expect_true(reserve_host_pages(arena, reserved).succeeded(), "host pages: reserved")) return {};
     expect_true(arena.allocate(100) != nullptr, "an allocation within the reservation lands");
     expect_true(!arena.allocate(1), "an allocation past the reservation answers null");
     arena.rewind();
@@ -569,10 +564,10 @@ static case_result_t test_arena_refuses_past_reserve() {
     arena.rewind();
     expect_true(arena.allocate(reserved / 2) != nullptr, "the first reservation's first half lands");
     std::size_t const later = 4 * reserved;
-    if (!expect_true(util::reserve_host_pages(arena, later).succeeded(), "host pages: reserved again")) return {};
+    if (!expect_true(reserve_host_pages(arena, later).succeeded(), "host pages: reserved again")) return {};
     expect_true(arena.allocate(later) != nullptr, "the later reservation's allocation lands");
     expect_true(!arena.allocate(reserved / 2), "the first reservation's late half answers null");
-    util::release_host_pages(arena);
+    release_host_pages(arena);
     return {};
 }
 
@@ -789,8 +784,7 @@ static void test_checkpoint_bounds() {
 static void test_large_file_offsets(std::string const& path) {
 #if !UFORM_OS_WINDOWS_
     static_assert(sizeof(off_t) == 8, "The test seeks past 4 GiB, which a 32-bit off_t cannot address");
-    auto [file, open_status] = util::open_native_file(sz::string_view_t {path},
-                                                      util::file_access_t::truncate_read_write_k);
+    auto [file, open_status] = open_native_file(sz::string_view_t {path}, file_access_t::truncate_read_write_k);
     if (!expect_true(open_status, "open sparse file: {}", open_status.description_)) return;
 
     std::array<b8_t, 8> const written {
@@ -800,30 +794,30 @@ static void test_large_file_offsets(std::string const& path) {
     constexpr u64_t max_offset_k = static_cast<u64_t>((std::numeric_limits<off_t>::max)());
     constexpr u64_t overflow_offset_k = (std::numeric_limits<u64_t>::max)();
 
-    auto [ignored_read, read_overflow_status] = util::read_native_file(file, overflow_offset_k, read_back);
+    auto [ignored_read, read_overflow_status] = read_native_file(file, overflow_offset_k, read_back);
     expect_true(!read_overflow_status && read_overflow_status.status_ == status_code_t::invalid_argument_k,
                 "read past off_t limit rejected");
-    auto [ignored_write, write_overflow_status] = util::write_native_file(file, overflow_offset_k, written);
+    auto [ignored_write, write_overflow_status] = write_native_file(file, overflow_offset_k, written);
     expect_true(!write_overflow_status && write_overflow_status.status_ == status_code_t::invalid_argument_k,
                 "write past off_t limit rejected");
-    auto [ignored_straddle, straddle_status] = util::write_native_file(file, max_offset_k - 3, written);
+    auto [ignored_straddle, straddle_status] = write_native_file(file, max_offset_k - 3, written);
     expect_true(!straddle_status && straddle_status.status_ == status_code_t::invalid_argument_k,
                 "write straddling off_t limit rejected");
 
     constexpr u64_t high_offset_k = (u64_t {1} << 31) + 4096;
-    auto [landed, write_status] = util::write_native_file(file, high_offset_k, written);
+    auto [landed, write_status] = write_native_file(file, high_offset_k, written);
     expect_true(write_status && landed == written.size(), "write past 2 GiB: {}", write_status.description_);
-    auto [arrived, read_status] = util::read_native_file(file, high_offset_k, read_back);
+    auto [arrived, read_status] = read_native_file(file, high_offset_k, read_back);
     expect_true(read_status && arrived == read_back.size() &&
                     std::equal(written.begin(), written.end(), read_back.begin(), read_back.end()),
                 "read back past 2 GiB");
 
     constexpr u64_t over_size_max_k = (u64_t {1} << 32) + 4096;
-    auto [tail_landed, tail_status] = util::write_native_file(file, over_size_max_k, std::span {written}.first(1));
+    auto [tail_landed, tail_status] = write_native_file(file, over_size_max_k, std::span {written}.first(1));
     expect_true(tail_status && tail_landed == 1, "write past 4 GiB: {}", tail_status.description_);
-    expect_true(util::close_native_file(file), "close sparse file");
+    expect_true(close_native_file(file), "close sparse file");
 
-    auto [mapped, map_status] = util::mapped_file_t::map(sz::string_view_t {path});
+    auto [mapped, map_status] = mapped_file_t::map(sz::string_view_t {path});
     if (std::in_range<std::size_t>(over_size_max_k + 1))
         expect_true(map_status && mapped.bytes().size() == over_size_max_k + 1 && mapped.bytes().back() == written[0],
                     "mapping a file past 4 GiB: {}", map_status.description_);
@@ -905,18 +899,18 @@ static case_result_t test_fused_products() {
     scaled_rows_view<scalar_t> const a_ffn {{ffn_inputs.data(), tokens, ffn}, scales_view};
 
     // Each weight packs into its own buffer, aligned for NumKong's packs.
-    std::vector<std::vector<util::b8_t>> packs;
+    std::vector<std::vector<b8_t>> packs;
     auto const packed_of = [&](std::size_t columns, std::size_t depth) {
         std::vector<scalar_t> const weights = narrowed(columns * depth);
         nk_size_t bytes = 0;
         [[maybe_unused]] nk_status_t const sized = products_kit_type_::pack_size(columns, depth, &bytes);
-        std::vector<util::b8_t>& buffer = packs.emplace_back(bytes + 64);
+        std::vector<b8_t>& buffer = packs.emplace_back(bytes + 64);
         void* aligned = buffer.data();
         std::size_t room = buffer.size();
         aligned = std::align(64, bytes, aligned, room);
         [[maybe_unused]] nk_status_t const packed = products_kit_type_::pack(
             weights.data(), columns, depth, depth * sizeof(scalar_t), aligned, 0, columns, nullptr);
-        return scaled_pack_view_t {{static_cast<util::b8_t const*>(aligned), bytes}, descale_view};
+        return scaled_pack_view_t {{static_cast<b8_t const*>(aligned), bytes}, descale_view};
     };
     scaled_pack_view_t const qkv_pack = packed_of(3 * hidden, hidden), gate_up_pack = packed_of(2 * ffn, hidden);
     scaled_pack_view_t const down_pack = packed_of(hidden, ffn);
@@ -1221,7 +1215,7 @@ int main(int argc, char** argv) {
     if (!expect_true(!fu::failed(topology.harvest()), "topology discovery failed")) return finish_test_run();
     std::size_t const threads = fu::min_of(std::size_t {4},
                                            fu::max_of(std::size_t {1}, topology.logical_cores_count()));
-    auto [pool, pool_status] = util::spawn_pool<fu::pool_t>(topology, threads, fu::caller_inclusive_k);
+    auto [pool, pool_status] = spawn_pool<fu::pool_t>(topology, threads, fu::caller_inclusive_k);
     if (!expect_true(pool_status, "the pool should spawn")) return finish_test_run();
 
     encoded_t bf16_reference, e4m3_reference;

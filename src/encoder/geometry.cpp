@@ -16,12 +16,8 @@
 #include "uform/encoder/entries.hpp" // `rope_angles_t`
 #include "uform/encoder/geometry.hpp"
 
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 using namespace unum::uform::encoder;
-using util::checkpoint_to_load_t;
-using util::expected_t;
-using util::f64_t;
-using util::status_code_t;
 
 /** Parse @p text whole into @p value , integral or floating. */
 template <typename value_type_>

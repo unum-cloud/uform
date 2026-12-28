@@ -15,11 +15,12 @@
 
 #include "uform/utilities/mesh.hpp"
 
-namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 
-util::expected<util::mesh_topology_t> util::mesh_topology_t::bootstrap(
-    u32_t host_domain_index, u32_t host_domain_count, mesh_pause_t poll_pause, u32_t gpus_per_multimem_domain,
-    sz::string_view_t directory, sz::string_view_t job_id, f64_t timeout_seconds, u32_t gpu_class) noexcept {
+expected<mesh_topology_t> mesh_topology_t::bootstrap(u32_t host_domain_index, u32_t host_domain_count,
+                                                     mesh_pause_t poll_pause, u32_t gpus_per_multimem_domain,
+                                                     sz::string_view_t directory, sz::string_view_t job_id,
+                                                     f64_t timeout_seconds, u32_t gpu_class) noexcept {
     if (host_domain_count == 0 || host_domain_index >= host_domain_count)
         return expected<mesh_topology_t>::fail( //
             status_code_t::invalid_argument_k,
@@ -104,7 +105,7 @@ util::expected<util::mesh_topology_t> util::mesh_topology_t::bootstrap(
     return expected<mesh_topology_t> {std::move(topology)};
 }
 
-bool util::mesh_topology_t::parse_facts_(sz::string_view_t payload, facts_t& facts) noexcept {
+bool mesh_topology_t::parse_facts_(sz::string_view_t payload, facts_t& facts) noexcept {
     sz::byteset_t const whitespaces = sz::whitespaces_set();
     bool index_parsed = false, count_parsed = false, multimem_parsed = false, devices_parsed = false,
          class_parsed = false;
@@ -126,9 +127,8 @@ bool util::mesh_topology_t::parse_facts_(sz::string_view_t payload, facts_t& fac
            !facts.job.empty() && !facts.hostname.empty() && !facts.device_name.empty() && !facts.uuids.empty();
 }
 
-bool util::mesh_topology_t::parse_manifest_(sz::string_view_t payload, sz::string_view_t job,
-                                            u32_t gpus_per_multimem_domain,
-                                            st::basic_vector<mesh_host_domain_t>& table) noexcept {
+bool mesh_topology_t::parse_manifest_(sz::string_view_t payload, sz::string_view_t job, u32_t gpus_per_multimem_domain,
+                                      st::basic_vector<mesh_host_domain_t>& table) noexcept {
     auto take_token = [](sz::string_view_t& row) noexcept {
         // Pop the leading space-separated token off the row with the partition API.
         auto [token, match, rest] = sz::partition(row, ' ');
@@ -166,8 +166,8 @@ bool util::mesh_topology_t::parse_manifest_(sz::string_view_t payload, sz::strin
     return schema_matched && job_matched && multimem_matched && parsed_rows == table.size();
 }
 
-util::expected_t util::mesh_topology_t::collect_world_as_lead_(sz::string_view_t job, local_probe_t const& probed,
-                                                               u32_t self_gpu_class, f64_t timeout_seconds) noexcept {
+expected_t mesh_topology_t::collect_world_as_lead_(sz::string_view_t job, local_probe_t const& probed,
+                                                   u32_t self_gpu_class, f64_t timeout_seconds) noexcept {
     mesh_host_domain_t const& self = probed.facts;
     st::basic_vector<claimed_gpu_t> claimed;
     // The world's physical GPU identities, this host_domain's first; sorted once at the end to

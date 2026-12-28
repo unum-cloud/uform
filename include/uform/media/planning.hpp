@@ -15,6 +15,7 @@
 #include "uform/utilities/types.hpp"          // the scalar aliases
 
 namespace unum::uform::media {
+using namespace unum::uform::utilities;
 
 namespace ue = unum::uform::encoder;
 namespace fu = ashvardanian::forkunion;
@@ -22,10 +23,6 @@ namespace nk = ashvardanian::numkong;
 namespace st = ashvardanian::smashtable;
 
 using ue::video_batch_shape_t;
-using util::f64_t;
-using util::u16_t;
-using util::u32_t;
-using util::u64_t;
 
 /** A picture's pixel dimensions — a size travels as one value, not two loose scalars. */
 struct image_extent_t {

@@ -35,7 +35,7 @@
  *
  *  Secondary roles, in descending importance: @b phase @b ordering (arenas allocated → MRs
  *  registered → QPs connected → training starts;
- *  @c util::mesh_topology_t::barrier keeps any host_domain from running ahead), @b agreement
+ *  @c mesh_topology_t::barrier keeps any host_domain from running ahead), @b agreement
  *  @b validation (GPU model, count and class, world size, multimem extent, schema and job
  *  identity), and @b boot @b verification (a bounded await turns a wedged host_domain into a
  *  named failure, never a hang). The exchange runs once per job, before step 0; the moment the
@@ -242,10 +242,10 @@ struct mesh_location_t {
  *  @ref unum::uform::utilities::peers_reach_each_other of its own members.
  *
  *  Covers the common one-box world (an HGX box driven by one process); the multi-host_domain world
- *  builds on it through @c util::mesh_topology_t::bootstrap . The probe sees @b only this
- *  process's devices — a wider fabric extent (NVL72 / NVL144) is explicit configuration,
- *  cross-checked during the exchange and proven when the multicast object binds. Requires
- *  @c cuInit to have run; needs no CUDA context.
+ *  builds on it through @c mesh_topology_t::bootstrap . The probe sees @b only this process's
+ *  devices — a wider fabric extent (NVL72 / NVL144) is explicit configuration, cross-checked
+ *  during the exchange and proven when the multicast object binds. Requires @c cuInit to have run;
+ *  needs no CUDA context.
  */
 [[nodiscard]] inline expected<mesh_shape_t> discover_mesh_shape() noexcept {
     int device_count = 0;
@@ -877,8 +877,8 @@ struct mesh_topology_t {
  *  @c $UFORM_HOST_DOMAIN_INDEX , then Slurm's @c $SLURM_NODEID , then Open MPI's
  *  @c $OMPI_COMM_WORLD_RANK ; 0 if none is set. Reading the launcher's environment costs nothing
  *  and links nothing — no MPI library enters the build. Identity only: it selects @b which
- *  host_domain, never a count — the counts are explicit @c util::mesh_topology_t::bootstrap
- *  arguments, so a misconfigured launcher cannot change the math. */
+ *  host_domain, never a count — the counts are explicit @c mesh_topology_t::bootstrap arguments,
+ *  so a misconfigured launcher cannot change the math. */
 [[nodiscard]] inline u32_t host_domain_index_from_environment() noexcept {
     // `std::getenv` speaks C strings; the names never escape this loop.
     char const* const variables[] = {"UFORM_HOST_DOMAIN_INDEX", "SLURM_NODEID", // vendor-boundary
@@ -891,9 +891,9 @@ struct mesh_topology_t {
 
 /** The world's host_domain count, read at the @b launcher boundary — @c $UFORM_HOST_DOMAIN_COUNT ,
  *  then Slurm's @c $SLURM_JOB_NUM_NODES , then Open MPI's @c $OMPI_COMM_WORLD_SIZE ; 1 if none is
- *  set. For the mains alone, which pass the count on as @c util::mesh_topology_t::bootstrap 's
- *  explicit argument — bootstrap itself never reads it, so a misconfigured launcher cannot change
- *  the math behind an already-constructed world. The whole contract is tabled in
+ *  set. For the mains alone, which pass the count on as @c mesh_topology_t::bootstrap 's explicit
+ *  argument — bootstrap itself never reads it, so a misconfigured launcher cannot change the math
+ *  behind an already-constructed world. The whole contract stands in the table of
  *  @c scripts/slurm/README.md . */
 [[nodiscard]] inline u32_t host_domain_count_from_environment() noexcept {
     // `std::getenv` speaks C strings; the names never escape this loop.

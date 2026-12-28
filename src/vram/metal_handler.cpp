@@ -11,14 +11,14 @@
 #include "uform/utilities/vram_apple_device.hpp" // `commit_with_handler`, `metal_send`, `metal_completed_k`
 
 namespace util = unum::uform::utilities;
+using namespace unum::uform::utilities;
 
 /** Calls @p finish with @p context and the verdict on @p finished , a buffer the device ran. */
-static void finish_with_verdict(util::metal_api_t const& runtime, void* finished,
-                                void (*finish)(void*, util::status_t) noexcept, void* context) noexcept {
-    std::size_t const state = util::metal_send<std::size_t>(runtime, finished, "status");
-    finish(context, state == util::metal_completed_k
-                        ? util::status_t {}
-                        : util::status_t {util::status_code_t::device_k, "The device failed the call"});
+static void finish_with_verdict(metal_api_t const& runtime, void* finished, void (*finish)(void*, status_t) noexcept,
+                                void* context) noexcept {
+    std::size_t const state = metal_send<std::size_t>(runtime, finished, "status");
+    finish(context,
+           state == metal_completed_k ? status_t {} : status_t {status_code_t::device_k, "The device failed the call"});
 }
 
 void util::commit_with_handler(metal_api_t const& api, void* commands, void (*finish)(void*, status_t) noexcept,

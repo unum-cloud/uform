@@ -20,6 +20,7 @@
 #include "lib.hpp" // `vendored_residency_t`, `cpu_class_t`, `gpu_class_t`, the ladders
 
 namespace unum::uform {
+using namespace unum::uform::utilities;
 
 /**
  *  @brief The verbs one encoder variant compiles in its class unit, over its tower passed as
@@ -42,20 +43,20 @@ struct encoder_verbs {
     /** The GPU class a device variant's kits compile for; unknown on the host. */
     gpu_class_t gpu_class;
 
-    util::expected<void*> (*create)(util::checkpoint_to_load_t const& checkpoint, encoder::geometry_t const& geometry,
-                                    placement_t placement) noexcept;
+    expected<void*> (*create)(checkpoint_to_load_t const& checkpoint, encoder::geometry_t const& geometry,
+                              placement_t placement) noexcept;
     void (*destroy)(void* tower) noexcept;
-    util::expected<std::size_t> (*scratch_bytes)(void const* tower, std::size_t tokens, std::size_t segments,
-                                                 executor_t executor) noexcept;
-    util::expected_t (*encode)(void const* tower, encoder::multimodal_batch_view_t batch, encoder::outputs_t outputs,
-                               util::bytes_span_t scratch, executor_t executor) noexcept;
+    expected<std::size_t> (*scratch_bytes)(void const* tower, std::size_t tokens, std::size_t segments,
+                                           executor_t executor) noexcept;
+    expected_t (*encode)(void const* tower, encoder::multimodal_batch_view_t batch, encoder::outputs_t outputs,
+                         bytes_span_t scratch, executor_t executor) noexcept;
 };
 
 /** The variants one class unit compiles. A precision left out of the build or shared with the
  *  parent answers null. A class missing a kit refuses the precision with its own note. */
 template <vendored_residency_t residency_, auto class_>
 struct encoder_class_tables {
-    static util::expected<encoder_verbs<residency_> const*> find(uform_scalar_t quantization) noexcept;
+    static expected<encoder_verbs<residency_> const*> find(uform_scalar_t quantization) noexcept;
 };
 
 /** The vendor's capability group a device residency runs on. */
@@ -95,11 +96,11 @@ using executor_of = typename entries_kit_of<residency_>::executor_t;
 /** The newest class under @p ceiling that runs @p quantization . Duplicate kits pass the walk
  *  to the parent. Missing kits end it with a refusal. */
 template <cpu_class_t... classes_>
-util::expected<encoder_verbs<vendored_residency_t::ram_k> const*> pick_cpu_variant(cpu_ladder<classes_...>,
-                                                                                   uform_scalar_t quantization,
-                                                                                   cpu_ceiling_t ceiling) noexcept {
+expected<encoder_verbs<vendored_residency_t::ram_k> const*> pick_cpu_variant(cpu_ladder<classes_...>,
+                                                                             uform_scalar_t quantization,
+                                                                             cpu_ceiling_t ceiling) noexcept {
     encoder_verbs<vendored_residency_t::ram_k> const* picked = nullptr;
-    util::status_t status {};
+    status_t status {};
     auto rung = [&]<cpu_class_t class_>() noexcept {
         if constexpr (cpu_class_compiled(class_))
             if (!picked && status.succeeded() && cpu_rung_fits(class_, ceiling)) {
@@ -115,20 +116,20 @@ util::expected<encoder_verbs<vendored_residency_t::ram_k> const*> pick_cpu_varia
 
 /** No variant in a build without the residency's vendor. */
 template <vendored_residency_t residency_, gpu_class_t... classes_>
-util::expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_scalar_t,
-                                                                  uform_gpu_class_t, nk_capability_t) noexcept {
+expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_scalar_t, uform_gpu_class_t,
+                                                            nk_capability_t) noexcept {
     return nullptr;
 }
 
 /** The newest class under @p ceiling that runs @p quantization on @p device_capabilities . */
 template <vendored_residency_t residency_, gpu_class_t... classes_>
     requires(gpu_vendor_compiled(vendor_of(residency_)))
-util::expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_scalar_t quantization,
-                                                                  uform_gpu_class_t ceiling,
-                                                                  nk_capability_t device_capabilities) noexcept {
+expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_scalar_t quantization,
+                                                            uform_gpu_class_t ceiling,
+                                                            nk_capability_t device_capabilities) noexcept {
     if (!(device_capabilities & vendor_of(residency_))) return nullptr;
     encoder_verbs<residency_> const* picked = nullptr;
-    util::status_t status {};
+    status_t status {};
     nk_capability_t const capped = ceiling == uform_gpu_class_unknown_k
                                        ? device_capabilities
                                        : numkong_capabilities_of(static_cast<gpu_class_t>(ceiling));

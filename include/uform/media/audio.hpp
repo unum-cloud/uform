@@ -17,15 +17,7 @@
 #include "uform/utilities/types.hpp" // `expected_t`, `status_t`, the scalar aliases
 
 namespace unum::uform::media {
-
-using util::b8_t;
-using util::bytes_view_t;
-using util::expected_t;
-using util::f32_t;
-using util::f32r1_span_t;
-using util::status_code_t;
-using util::status_t;
-using util::u32_t;
+using namespace unum::uform::utilities;
 
 /**
  *  @brief Decode one encoded clip and resample it to mono Float32 at @p sample_rate , filling all

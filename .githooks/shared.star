@@ -8986,7 +8986,7 @@ def _static_objects_absent(c):
     code = c.lines(view = "code")
     for number in added_hit_lines(c, ["static"]):
         line = re.sub(r"^\s+", "", code[number - 1], 1)
-        if not re.search(r"^((inline|constinit)\s+)*static\s", line) or re.search(r"(^|[^A-Za-z0-9_])(constexpr|thread_local)([^A-Za-z0-9_]|$)", line):
+        if not re.search(r"^((inline|constinit)\s+)*static\s", line) or re.search(r"(^|[^A-Za-z0-9_])(constexpr|thread_local|__global__)([^A-Za-z0-9_]|$)", line):
             continue
         declared = re.sub(r"[={;].*$", "", line, 1)
         parenthesis = declared.find("(")
@@ -9083,6 +9083,11 @@ static_assert(sizeof(probe_t) <= 64,
 example(accepts = "static_objects_absent", path = "src/probe.cuh", text = source_file("src/probe.cuh", r"""static __device__ __forceinline__ float probe_bound(int, float const&,
                                                     float const& target) noexcept {
     return target;
+}
+"""), settings = {"shared_bindings": True})
+example(accepts = "static_objects_absent", path = "src/probe.cuh", text = source_file("src/probe.cuh", r"""static __global__ void __launch_bounds__(probe_block_size_k, 1)
+    probe_kernel_(float* values, unsigned count) {
+    for (unsigned index = 0; index != count; ++index) values[index] = 0.0f;
 }
 """), settings = {"shared_bindings": True})
 example(rejects = "static_objects_absent", path = "src/probe.hpp", text = source_file("src/probe.hpp", r"""inline int probe_count() noexcept {
