@@ -158,22 +158,6 @@ static constexpr u32_t absent_k = (std::numeric_limits<u32_t>::max)();
     return kept > room ? cursor + room : cursor;
 }
 
-/** One head's @c {λ · Σ, count} summand pair — the currency the ledger's loss rows accumulate. */
-struct summand_pair_t {
-    f64_t sum = 0.0;
-    f64_t count = 0.0;
-};
-
-/** Read one head's @b [2] @c {λ · Σ, count} summands back to host. Best-effort: a slipped readback
- *  reports zeros, never fails the run. Caller holds the stream's context. */
-[[nodiscard]] static summand_pair_t read_summands_(f32r1_tensor_arena_t& summands, executor_stream_t& stream) noexcept {
-    f32r1_tensor_pinned_t staging;
-    if (!allocate_uninitialized(staging, {2}, pinned_alloc<f32_t> {})) return {};
-    if (!copy_device_to_host(summands.view(), staging.span(), stream)) return {};
-    cuStreamSynchronize(native_stream(stream));
-    return summand_pair_t {static_cast<f64_t>(staging[0]), static_cast<f64_t>(staging[1])};
-}
-
 #pragma region Mesh
 
 /** Pauses 50 ms between two polls of the exchange directory: long enough to spare the shared
@@ -283,7 +267,8 @@ struct device_budget_t {
                          ? NVML_ERROR_MEMORY
                          : query(nvml_device, &count, processes.data());
         for (std::size_t index = 0; status == NVML_SUCCESS && index != count; ++index)
-            if (processes[index].pid == process && processes[index].usedGpuMemory != NVML_VALUE_NOT_AVAILABLE)
+            if (processes[index].pid == process &&
+                processes[index].usedGpuMemory != static_cast<unsigned long long>(NVML_VALUE_NOT_AVAILABLE))
                 held += processes[index].usedGpuMemory, ++entries;
     }
     nvmlShutdown();
@@ -338,7 +323,8 @@ struct device_budget_t {
     return {};
 }
 
-[[nodiscard]] static expected_t assemble_(trainer_t& placed, mesh_t& mesh, std::size_t reserve_bytes) noexcept;
+[[nodiscard]] static expected_t assemble_(trainer_t& placed, mesh_t& mesh, std::size_t reserve_bytes,
+                                          batch_source_t training, batch_source_t held_out) noexcept;
 
 /** How many segments a row of @p config holds: its own ratio when it sets both budgets, as the C
  *  interface does, else the density its data source charged. */
@@ -349,60 +335,25 @@ struct device_budget_t {
     return config.segments_per_row;
 }
 
-/** Append @p batches batches of @p shape , allocated from @p arena , to @p filled . */
-[[nodiscard]] static expected_t allocate_batches_(gpu_arena_t& arena, multimodal_batch_shape_t const& shape,
-                                                  std::size_t batches,
-                                                  st::basic_vector<multimodal_batch_on_gpu_t>& filled) noexcept {
-    for (std::size_t batch_index = 0; batch_index != batches; ++batch_index) {
-        auto [batch, status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
-        if (!status) return expected_t::fail(std::move(status));
-        if (st::failed(filled.push_back(std::move(batch))))
-            return expected_t::fail(status_code_t::out_of_memory_k, "No room for the batch table");
-    }
-    return {};
-}
-
-/** Build a trainer over @p config at @p rows rows and segments per GPU, its arenas reserving all
- *  the free memory, take one synthetic step, and read every device's footprint against
- *  @p budgets , what it had free and held before the first probe. */
+/** Build a trainer over @p config at @p rows rows and segments per GPU with both sources attached,
+ *  its arenas reserving all the free memory, take one synthetic step, and read every device's
+ *  footprint against @p budgets , what it had free and held before the first probe. */
 [[nodiscard]] static expected_t probe_footprint_(mesh_t& mesh, cuda_executor_t& executor, trainer_config_t config,
                                                  std::span<i32_t const> devices, ut::gpu_numerics_t const& numerics,
-                                                 u32_t rows, std::span<device_budget_t const> budgets,
+                                                 u32_t rows, batch_source_t training, batch_source_t held_out,
+                                                 std::span<device_budget_t const> budgets,
                                                  std::span<footprint_t> footprints) noexcept {
     config.batch = batch_capacity(config.batch, rows, segments_per_row_(config));
     trainer_t probe;
     device_budget_t probe_budgets[max_gpus_per_host_k] = {};
     expected_t built = prepare_(probe, mesh, executor, config, devices, numerics, {probe_budgets, devices.size()});
-    if (built) built = assemble_(probe, mesh, probe.envelope.free_bytes);
+    if (built) built = assemble_(probe, mesh, probe.envelope.free_bytes, training, held_out);
     if (!built) return built;
     synthetic_source_t source;
     step_report_t report;
     if (expected_t stepped = probe.step(batch_source_of(source), optimizer_step_t {0}, report); !stepped)
         return stepped;
     if (expected_t drained = probe.synchronize(); !drained) return drained;
-    // A data source fills every GPU's batches for the next steps and mixes them from the arenas
-    // after the trainer, so the probe allocates the same, and the fit holds them per row; a
-    // held-out source allocates its own.
-    std::size_t const sources = config.eval_every && !config.eval_mixture.empty() ? 2 : 1;
-    st::basic_vector<multimodal_batch_on_gpu_t> filled;
-    st::basic_vector<multimodal_batch_mixer_t> mixers;
-    for (std::size_t source_index = 0; source_index != sources; ++source_index) {
-        for (std::size_t member = 0; member != devices.size(); ++member) {
-            [[maybe_unused]] status_t const gpu_scope = (probe.streams->stream(member)).bind();
-            if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-            // A held-out source holds its one fill; a fill of several batches mixes into one more.
-            std::size_t const fill = config.batches_per_fill;
-            std::size_t const batches = source_index != 0 ? 1 : fill + (fill > 1 ? 1 : 0);
-            if (expected_t allocated = allocate_batches_(probe.arenas[member], config.batch, batches, filled);
-                !allocated)
-                return allocated;
-        }
-        auto [mixer, status] = multimodal_batch_mixer_t::make(probe.domain, mesh.colocated, probe.arenas, config.batch,
-                                                              config.seed, *probe.streams, mesh.timeout_seconds);
-        if (!status) return expected_t::fail(std::move(status));
-        if (st::failed(mixers.push_back(std::move(mixer))))
-            return expected_t::fail(status_code_t::out_of_memory_k, "No room for the mixer table");
-    }
     for (std::size_t member = 0; member != devices.size(); ++member) {
         [[maybe_unused]] status_t const gpu_scope = (probe.streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
@@ -468,7 +419,8 @@ struct device_budget_t {
  *      of every process holds — and the arena reservation they need.
  *
  *  The arena's high-water mark is exact, so it is fitted as @c fixed+rows · row+rows² · pair
- *  through the three probes, each of which also allocates a data source's loaded batch and mixer.
+ *  through the three probes, each of which also attaches the run's @p training and @p held_out
+ *  sources. What a source holds outside the arena while it fills is asked of it instead.
  *  Each device's footprint takes the arena's curvature and is fitted through the smaller and the
  *  larger probe, and the margin is the footprint outside the arena at the larger probe — the
  *  decoders' workspaces, graphs, the symmetric heap — held free once more. The reservation is the
@@ -480,7 +432,8 @@ struct device_budget_t {
 [[nodiscard]] static expected<envelope_t> measure_envelope_(mesh_t& mesh, cuda_executor_t& executor,
                                                             trainer_config_t const& config,
                                                             std::span<i32_t const> devices,
-                                                            ut::gpu_numerics_t const& numerics,
+                                                            ut::gpu_numerics_t const& numerics, batch_source_t training,
+                                                            batch_source_t held_out,
                                                             std::span<device_budget_t const> budgets) noexcept {
     using result_t = expected<envelope_t>;
     if (config.late_interacts() && config.batch.max_rows_per_gpu == 0)
@@ -495,14 +448,14 @@ struct device_budget_t {
                                         : larger_probe_rows_k;
     u32_t const middle_probe_rows = fu::min_of(middle_probe_rows_k, larger_probe_rows - 1u);
     footprint_t smaller[max_gpus_per_host_k] = {}, middle[max_gpus_per_host_k] = {}, larger[max_gpus_per_host_k] = {};
-    expected_t probed = probe_footprint_(mesh, executor, config, devices, numerics, smaller_probe_rows_k, budgets,
-                                         {smaller, gpus});
+    expected_t probed = probe_footprint_(mesh, executor, config, devices, numerics, smaller_probe_rows_k, training,
+                                         held_out, budgets, {smaller, gpus});
     if (probed)
-        probed = probe_footprint_(mesh, executor, config, devices, numerics, middle_probe_rows, budgets,
-                                  {middle, gpus});
+        probed = probe_footprint_(mesh, executor, config, devices, numerics, middle_probe_rows, training, held_out,
+                                  budgets, {middle, gpus});
     if (probed)
-        probed = probe_footprint_(mesh, executor, config, devices, numerics, larger_probe_rows, budgets,
-                                  {larger, gpus});
+        probed = probe_footprint_(mesh, executor, config, devices, numerics, larger_probe_rows, training, held_out,
+                                  budgets, {larger, gpus});
     if (!probed) return result_t::fail(std::move(probed));
 
     f64_t const low_rows = smaller_probe_rows_k, middle_rows = middle_probe_rows, high_rows = larger_probe_rows;
@@ -541,7 +494,10 @@ struct device_budget_t {
         f64_t const budget = static_cast<f64_t>(measured.free_bytes) - static_cast<f64_t>(measured.margin_bytes);
         auto const footprint_at = [&](u64_t rows) noexcept {
             multimodal_batch_shape_t const batch = batch_capacity(config.batch, rows, segments_per_row_(config));
-            return device.at(static_cast<f64_t>(rows)) + static_cast<f64_t>(config.reservoir_bytes(batch));
+            std::size_t reservoirs = 0;
+            for (batch_source_t const& source : {training, held_out})
+                if (source.reservoir_bytes) reservoirs += source.reservoir_bytes(source.state, batch);
+            return device.at(static_cast<f64_t>(rows)) + static_cast<f64_t>(reservoirs);
         };
         u64_t fitting_rows = device.rows_within(budget);
         while (fitting_rows != 0 && footprint_at(fitting_rows) > budget) --fitting_rows;
@@ -571,9 +527,15 @@ struct device_budget_t {
 
 #pragma region Trainer
 
+attached_sources_t::~attached_sources_t() noexcept {
+    if (held_out.detach) held_out.detach(held_out.state);
+    if (training.detach) training.detach(training.state);
+}
+
 /** Everything @ref trainer_t::make builds after the streams and the envelope, over @p placed 's
- *  sized config, each arena reserving @p reserve_bytes . */
-[[nodiscard]] static expected_t assemble_(trainer_t& placed, mesh_t& mesh, std::size_t reserve_bytes) noexcept {
+ *  sized config, each arena reserving @p reserve_bytes , and both sources attached to it. */
+[[nodiscard]] static expected_t assemble_(trainer_t& placed, mesh_t& mesh, std::size_t reserve_bytes,
+                                          batch_source_t training, batch_source_t held_out) noexcept {
     trainer_config_t const& config = placed.config;
     mesh_topology_t const& topology = mesh.topology;
     std::span<i32_t const> const devices = placed.devices;
@@ -658,6 +620,8 @@ struct device_budget_t {
                                                                contrastive_config, topology.shape)
                                                          : 0u;
     std::size_t const mixer_scalars = multimodal_batch_mixer_t::payload_scalars_needed(config.batch, topology.shape);
+    // Every attached source routes through a mixer of its own.
+    std::size_t const mixers = (training.attach != nullptr) + (held_out.attach != nullptr);
     late_interaction_config_t const& late_interaction = config.late_interaction;
     std::size_t const max_tokens = std::size_t {config.batch.max_rows_per_gpu} * config.batch.max_columns_per_row;
     contrastive_tokens_config_t tokens_config;
@@ -696,7 +660,7 @@ struct device_budget_t {
         mesh.topology, placed.devices,
         multimem_domain_t::window_scalars(gradient_scalars) + multimem_domain_t::window_scalars(force_scalars) +
             multimem_domain_t::window_scalars(token_scalars) + multimem_domain_t::window_scalars(spectrum_scalars) +
-            mixer_scalars,
+            mixers * multimem_domain_t::window_scalars(mixer_scalars),
         *placed.streams, mesh.timeout_seconds);
     if (!make_domain_status) return expected_t::fail(std::move(make_domain_status));
     placed.domain = std::move(domain);
@@ -733,16 +697,6 @@ struct device_budget_t {
             contrastive_config, prefixes, placed.numerics, mesh.timeout_seconds);
         if (!make_contrastive_status) return expected_t::fail(std::move(make_contrastive_status));
         placed.contrastive = std::move(contrastive);
-        for (std::size_t member = 0; member != gpus; ++member) {
-            [[maybe_unused]] status_t const gpu_scope = (placed.streams->stream(member)).bind();
-            if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-            auto [temperatures, make_temperatures_status] = adafactor_temperatures_t::make(
-                placed.arenas[member], contrastive_config.temperature_groups, adafactor_config_t {}, "contrastive",
-                placed.streams->stream(member));
-            if (!make_temperatures_status) return expected_t::fail(std::move(make_temperatures_status));
-            if (placed.temperatures.push_back(std::move(temperatures)) != status_code_t::success_k)
-                return expected_t::fail(status_code_t::out_of_memory_k, "Temperature optimizer table full");
-        }
     }
     if (config.late_interacts()) {
         auto [tokens, make_tokens_status] = distributed_contrastive_tokens_t::make(
@@ -750,16 +704,6 @@ struct device_budget_t {
             mesh.timeout_seconds);
         if (!make_tokens_status) return expected_t::fail(std::move(make_tokens_status));
         placed.late_interaction = std::move(tokens);
-        for (std::size_t member = 0; member != gpus; ++member) {
-            [[maybe_unused]] status_t const gpu_scope = (placed.streams->stream(member)).bind();
-            if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-            auto [temperatures, make_temperatures_status] = adafactor_temperatures_t::make(
-                placed.arenas[member], tokens_config.temperature_groups, adafactor_config_t {}, "late_interaction",
-                placed.streams->stream(member));
-            if (!make_temperatures_status) return expected_t::fail(std::move(make_temperatures_status));
-            if (placed.token_temperatures.push_back(std::move(temperatures)) != status_code_t::success_k)
-                return expected_t::fail(status_code_t::out_of_memory_k, "Token temperature optimizer table full");
-        }
     }
     if (config.regularizes() || config.gates_spikes()) {
         auto [spectrum, make_spectrum_status] = distributed_pooled_spectrum_t::make(
@@ -768,25 +712,34 @@ struct device_budget_t {
         if (!make_spectrum_status) return expected_t::fail(std::move(make_spectrum_status));
         placed.spectrum = std::move(spectrum);
     }
-    if (config.capture == replayed_k) return placed.capture();
+    if (config.capture == replayed_k)
+        if (expected_t captured = placed.capture(); !captured) return captured;
+    // Recorded before it attaches, so a source that fails halfway is detached too.
+    placed.attached.training = training;
+    if (training.attach)
+        if (expected_t attached = training.attach(training.state, placed); !attached) return attached;
+    placed.attached.held_out = held_out;
+    if (held_out.attach)
+        if (expected_t attached = held_out.attach(held_out.state, placed); !attached) return attached;
     return {};
 }
 
 expected_t trainer_t::make(trainer_t& placed, mesh_t& mesh, cuda_executor_t& executor,
                            trainer_config_t const& requested, std::span<i32_t const> devices,
-                           ut::gpu_numerics_t const& numerics) noexcept {
+                           ut::gpu_numerics_t const& numerics, batch_source_t training,
+                           batch_source_t held_out) noexcept {
     device_budget_t budgets[max_gpus_per_host_k] = {};
     if (expected_t prepared = prepare_(placed, mesh, executor, requested, devices, numerics, {budgets, devices.size()});
         !prepared)
         return prepared;
-    auto [envelope, status] = measure_envelope_(mesh, executor, requested, devices, numerics,
+    auto [envelope, status] = measure_envelope_(mesh, executor, requested, devices, numerics, training, held_out,
                                                 {budgets, devices.size()});
     if (!status) return expected_t::fail(std::move(status));
     placed.envelope = envelope;
     if (!requested.batch.max_rows_per_gpu || !requested.batch.max_segments_per_gpu)
         placed.config.batch = batch_capacity(placed.config.batch, placed.envelope.rows, segments_per_row_(requested));
 
-    expected_t assembled = assemble_(placed, mesh, placed.envelope.reserve_bytes);
+    expected_t assembled = assemble_(placed, mesh, placed.envelope.reserve_bytes, training, held_out);
     if (assembled || assembled.status_ != status_code_t::out_of_memory_k) return assembled;
     std::size_t committed_bytes = 0;
     for (gpu_arena_t const& arena : placed.arenas.view()) committed_bytes = fu::max_of(committed_bytes, arena.mapped());
@@ -797,40 +750,6 @@ expected_t trainer_t::make(trainer_t& placed, mesh_t& mesh, cuda_executor_t& exe
                                                             : assembled.description_.view()),
                             placed.config.batch.max_rows_per_gpu, placed.config.batch.max_columns_per_row,
                             committed_bytes, placed.envelope.free_bytes);
-}
-
-/** Upload the groups @p saved_groups names of the Float32 vector @p name into @p destination when
- *  @p checkpoint holds it, on @p stream ; a new group keeps its start. */
-[[nodiscard]] static expected_t restore_vector_(checkpoint_to_load_t const& checkpoint, sz::string_view_t name,
-                                                std::span<u32_t const> saved_groups, f32r1_span_t destination,
-                                                executor_stream_t& stream) noexcept {
-    f32r2_view_t const saved = checkpoint.float32(name);
-    if (saved.empty()) return {};
-    for (std::size_t group = 0; group != saved_groups.size(); ++group) {
-        std::size_t const from = saved_groups[group];
-        if (from == new_temperature_group_k) continue;
-        if (saved.extent(0) != 1u || from >= saved.extent(1))
-            return expected_t::fail(status_code_t::unsupported_k, "{} is [{},{}] and misses group {}", name,
-                                    saved.extent(0), saved.extent(1), from);
-        if (expected_t copied = copy_host_to_device(f32r1_view_t {&saved[0, from], 1},
-                                                    f32r1_span_t {&destination[group], 1}, stream);
-            !copied)
-            return copied;
-    }
-    return {};
-}
-
-/** Download the device vector @p values into @p checkpoint as the @b [1,n] Float32 entry
- *  @p name . */
-[[nodiscard]] static expected_t insert_vector_(checkpoint_to_save_t& checkpoint, sz::string_view_t name,
-                                               f32r1_view_t values, executor_stream_t& stream) noexcept {
-    st::basic_vector<f32_t> staging;
-    if (st::failed(staging.resize(st::assume_uninitialized, values.extent(0))))
-        return expected_t::fail(status_code_t::out_of_memory_k, "{} staging failed", name);
-    if (expected_t copied = copy_device_to_host(values, std::span<f32_t> {staging}, stream); !copied) return copied;
-    if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
-        return cuda_failure(result, "{} download failed", name);
-    return checkpoint.insert(name, f32r2_view_t {staging.data(), 1, staging.size()});
 }
 
 expected_t trainer_t::resume(sz::string_view_t path) noexcept {
@@ -847,20 +766,9 @@ expected_t trainer_t::resume(sz::string_view_t path) noexcept {
             return warmed;
         if (!config.contrasts()) continue;
         base_replica_t& replica = replicas[member];
-        expected_t restored = restore_vector_(checkpoint, "contrastive.inverse_temperatures", saved_groups,
-                                              replica.inverse_temperatures.span(), streams->stream(member));
-        if (restored)
-            restored = restore_vector_(checkpoint, "contrastive.biases", saved_groups, replica.biases.span(),
-                                       streams->stream(member));
-        if (restored) restored = temperatures[member].load(checkpoint, saved_groups, streams->stream(member));
+        expected_t restored = replica.temperatures.load(checkpoint, saved_groups, streams->stream(member));
         if (restored && config.late_interacts())
-            restored = restore_vector_(checkpoint, "late_interaction.inverse_temperatures", saved_groups,
-                                       replica.token_inverse_temperatures.span(), streams->stream(member));
-        if (restored && config.late_interacts())
-            restored = restore_vector_(checkpoint, "late_interaction.biases", saved_groups, replica.token_biases.span(),
-                                       streams->stream(member));
-        if (restored && config.late_interacts())
-            restored = token_temperatures[member].load(checkpoint, saved_groups, streams->stream(member));
+            restored = replica.token_temperatures.load(checkpoint, saved_groups, streams->stream(member));
         if (!restored) return restored;
     }
     // After the weights, since every state the file misses restarts from them.
@@ -899,10 +807,12 @@ expected_t trainer_t::step(batch_source_t source, optimizer_step_t optimizer_ste
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-        expected_t stepped = replicas[member].prepare(config, data_step, streams->stream(member));
+        base_replica_t& replica = replicas[member];
+        expected_t stepped = replica.losses.add_dropped(replica.batch.dropped.view(), streams->stream(member));
+        if (stepped) stepped = replica.prepare(config, data_step, streams->stream(member));
         if (stepped)
             stepped = forward_graphs.size() ? forward_graphs[member].launch(native_stream(streams->stream(member)))
-                                            : replicas[member].forward_region(config, streams->stream(member));
+                                            : replica.forward_region(config, streams->stream(member));
         if (!stepped) return stepped;
     }
     if (config.contrasts())
@@ -944,15 +854,13 @@ expected_t trainer_t::step(batch_source_t source, optimizer_step_t optimizer_ste
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-        expected_t stepped = optimizer.step(member, report.learning_rate, streams->stream(member));
+        base_replica_t& replica = replicas[member];
+        expected_t stepped = optimizer.step(member, optimizer_step, report.learning_rate, streams->stream(member));
         if (stepped && config.contrasts())
-            stepped = temperatures[member].step(replicas[member].inverse_temperatures.span(),
-                                                replicas[member].biases.span(), contrastive.temperature_grads(member),
-                                                report.learning_rate, optimizer_step, streams->stream(member));
+            stepped = replica.temperatures.step(contrastive.temperature_grads(member), report.learning_rate,
+                                                optimizer_step, streams->stream(member));
         if (stepped && config.late_interacts())
-            stepped = token_temperatures[member].step(replicas[member].token_inverse_temperatures.span(),
-                                                      replicas[member].token_biases.span(),
-                                                      late_interaction.temperature_grads(member), report.learning_rate,
+            stepped = replica.token_temperatures.step(late_interaction.temperature_grads(member), report.learning_rate,
                                                       optimizer_step, streams->stream(member));
         if (!stepped) return stepped;
     }
@@ -1020,36 +928,15 @@ expected<retrieval_t> trainer_t::evaluate(batch_source_t source, data_step_t dat
 }
 
 expected_t trainer_t::reseed() noexcept {
-    std::size_t const groups = fu::max_of<std::size_t>(config.contrastive.temperature_groups, 1);
-    st::basic_vector<f32_t> inverse_temperatures, biases, token_inverse_temperatures, token_biases;
-    if (config.contrasts()) {
-        if (st::failed(inverse_temperatures.resize(groups)) || st::failed(biases.resize(groups)) ||
-            st::failed(token_inverse_temperatures.resize(groups)) || st::failed(token_biases.resize(groups)))
-            return expected_t::fail(status_code_t::out_of_memory_k, "Temperature staging failed");
-        for (std::size_t group = 0; group != groups; ++group)
-            inverse_temperatures[group] = config.contrastive.inverse_temperature,
-            biases[group] = config.contrastive.bias,
-            token_inverse_temperatures[group] = config.late_interaction.inverse_temperature,
-            token_biases[group] = config.late_interaction.bias;
-    }
     for (std::size_t member = 0; member != replicas.size(); ++member) {
         [[maybe_unused]] status_t const gpu_scope = (streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
         base_replica_t& replica = replicas[member];
         if (expected_t seeded = seed_weights(replica.weights, streams->stream(member)); !seeded) return seeded;
         if (!config.contrasts()) continue;
-        expected_t staged = copy_host_to_device(f32r1_view_t {inverse_temperatures.data(), groups},
-                                                replica.inverse_temperatures.span(), streams->stream(member));
-        if (staged)
-            staged = copy_host_to_device(f32r1_view_t {biases.data(), groups}, replica.biases.span(),
-                                         streams->stream(member));
-        if (staged) staged = zero_async(replica.temperature_groups.span(), streams->stream(member));
-        if (staged && config.late_interacts())
-            staged = copy_host_to_device(f32r1_view_t {token_inverse_temperatures.data(), groups},
-                                         replica.token_inverse_temperatures.span(), streams->stream(member));
-        if (staged && config.late_interacts())
-            staged = copy_host_to_device(f32r1_view_t {token_biases.data(), groups}, replica.token_biases.span(),
-                                         streams->stream(member));
+        expected_t staged = zero_async(replica.temperature_groups.span(), streams->stream(member));
+        if (staged) staged = replica.temperatures.seed(streams->stream(member));
+        if (staged && config.late_interacts()) staged = replica.token_temperatures.seed(streams->stream(member));
         if (!staged) return staged;
         cuStreamSynchronize(native_stream(streams->stream(member)));
     }
@@ -1067,9 +954,7 @@ telemetry_t trainer_t::telemetry(optimizer_step_t optimizer_step) noexcept {
     // reading is a coin flip, not a statistic. The all-member pairs are also what the
     // ledger's loss rows accumulate.
     summand_pair_t token {}, image {}, video {}, audio {}, choices {};
-    auto accumulate = [](summand_pair_t& into, f32r1_tensor_arena_t& summands, executor_stream_t& stream) noexcept {
-        if (summands.empty()) return;
-        summand_pair_t const read = read_summands_(summands, stream);
+    auto accumulate = [](summand_pair_t& into, summand_pair_t const& read) noexcept {
         into.sum += read.sum;
         into.count += read.count;
     };
@@ -1078,17 +963,13 @@ telemetry_t trainer_t::telemetry(optimizer_step_t optimizer_step) noexcept {
         if (gpu_scope.failed()) continue;
         cuStreamSynchronize(native_stream(streams->stream(member)));
         base_replica_t& replica = replicas[member];
-        u32_t dropped[3] = {}; // pageable, so the copy has landed once the call returns
-        if (copy_device_to_host(replica.batch.dropped.view(), std::span<u32_t> {dropped}, streams->stream(member)) &&
-            zero_async(replica.batch.dropped.span(), streams->stream(member)))
-            telemetry.dropped += dropped[0], telemetry.dropped_pairs += dropped[1],
-                telemetry.dropped_cells += dropped[2];
         telemetry.cells += telemetry.steps * config.batch.max_rows_per_gpu * config.batch.max_columns_per_row;
-        accumulate(token, replica.tokens_summands, streams->stream(member));
-        accumulate(image, replica.image_summands, streams->stream(member));
-        accumulate(video, replica.video_summands, streams->stream(member));
-        accumulate(audio, replica.audio_summands, streams->stream(member));
-        accumulate(choices, replica.choices_summands, streams->stream(member));
+        // A slipped read reports zeros and never fails the run.
+        auto [reading, status] = replica.losses.read_window(streams->stream(member));
+        telemetry.dropped += reading.dropped_segments, telemetry.dropped_pairs += reading.dropped_pairs,
+            telemetry.dropped_cells += reading.dropped_cells;
+        accumulate(token, reading.tokens), accumulate(image, reading.image), accumulate(video, reading.video);
+        accumulate(audio, reading.audio), accumulate(choices, reading.choices);
         (void)ledger.probe_round(probes.rounds[member], domain.member(domain.member_offset() + member),
                                  streams->stream(member));
     }
@@ -1141,19 +1022,8 @@ expected_t trainer_t::save(sz::string_view_t path) noexcept {
     if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
     checkpoint_to_save_t checkpoint; // the Float32 state goes first, so every entry lands aligned
     expected_t saved = optimizer.save(checkpoint, streams->stream(0));
-    if (saved && config.contrasts())
-        saved = insert_vector_(checkpoint, "contrastive.inverse_temperatures", replicas[0].inverse_temperatures.view(),
-                               streams->stream(0));
-    if (saved && config.contrasts())
-        saved = insert_vector_(checkpoint, "contrastive.biases", replicas[0].biases.view(), streams->stream(0));
-    if (saved && config.contrasts()) saved = temperatures[0].save(checkpoint, streams->stream(0));
-    if (saved && config.late_interacts())
-        saved = insert_vector_(checkpoint, "late_interaction.inverse_temperatures",
-                               replicas[0].token_inverse_temperatures.view(), streams->stream(0));
-    if (saved && config.late_interacts())
-        saved = insert_vector_(checkpoint, "late_interaction.biases", replicas[0].token_biases.view(),
-                               streams->stream(0));
-    if (saved && config.late_interacts()) saved = token_temperatures[0].save(checkpoint, streams->stream(0));
+    if (saved && config.contrasts()) saved = replicas[0].temperatures.save(checkpoint, streams->stream(0));
+    if (saved && config.late_interacts()) saved = replicas[0].token_temperatures.save(checkpoint, streams->stream(0));
     if (saved) saved = save_weights(checkpoint, config, replicas[0].weights, completed_steps, streams->stream(0));
     if (saved) saved = checkpoint.save(path);
     return saved;
@@ -1307,7 +1177,7 @@ expected_t synthetic_source_t::fill(trainer_t& trainer, data_step_t data_step, s
     return {};
 }
 
-expected_t items_source_t::make(items_source_t& placed, trainer_t& trainer) noexcept {
+expected_t items_source_t::attach(trainer_t& trainer) noexcept {
     [[maybe_unused]] status_t const lead_scope = (trainer.streams->stream(0)).bind(); // pinned pages need a context
     if (lead_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
     trainer_config_t const& config = trainer.config;
@@ -1331,15 +1201,15 @@ expected_t items_source_t::make(items_source_t& placed, trainer_t& trainer) noex
         if (!make_gpu_batch_status) return expected_t::fail(std::move(make_gpu_batch_status));
         auto [cpu_batch, make_cpu_batch_status] = multimodal_batch_on_cpu_t::make(pinned_alloc_t {}, shape);
         if (!make_cpu_batch_status) return expected_t::fail(std::move(make_cpu_batch_status));
-        if (placed.loaded_.push_back(std::move(gpu_batch)) != status_code_t::success_k ||
-            placed.staged_.push_back(std::move(cpu_batch)) != status_code_t::success_k)
+        if (loaded_.push_back(std::move(gpu_batch)) != status_code_t::success_k ||
+            staged_.push_back(std::move(cpu_batch)) != status_code_t::success_k)
             return expected_t::fail(status_code_t::out_of_memory_k, "Batch table full");
     }
     auto [mixer, make_mixer_status] = multimodal_batch_mixer_t::make(trainer.domain, trainer.mesh->colocated,
                                                                      trainer.arenas, shape, config.seed,
                                                                      *trainer.streams, trainer.mesh->timeout_seconds);
     if (!make_mixer_status) return expected_t::fail(std::move(make_mixer_status));
-    placed.mixer_ = std::move(mixer);
+    mixer_ = std::move(mixer);
 
     // The member loop and the mixer left another member's device current; the pinned pages below
     // allocate with the lead's
@@ -1349,22 +1219,21 @@ expected_t items_source_t::make(items_source_t& placed, trainer_t& trainer) noex
     std::size_t const edges = config.contrastive.max_edges_per_gpu
                                   ? config.contrastive.max_edges_per_gpu
                                   : relation_edges_capacity(static_cast<u32_t>(segments), shape.max_clique_segments);
-    bool allocated = !st::failed(placed.tokens_.resize(total_segments)) &&
-                     !st::failed(placed.destinations_.resize(total_segments)) &&
-                     !st::failed(placed.order_.resize(total_segments));
-    allocated = allocated && allocate_uninitialized(placed.packed_items_, {gpus, segments}, pinned_alloc<u32_t> {});
+    bool allocated = !st::failed(tokens_.resize(total_segments)) && !st::failed(destinations_.resize(total_segments)) &&
+                     !st::failed(order_.resize(total_segments));
+    allocated = allocated && allocate_uninitialized(packed_items_, {gpus, segments}, pinned_alloc<u32_t> {});
     if (shape.contains(modality_t::audio_k))
-        allocated = allocated && !st::failed(placed.window_.resize(
+        allocated = allocated && !st::failed(window_.resize(
                                      std::size_t {media_cells(modality_t::audio_k, shape.max_columns_per_row)} *
                                      shape.audio.chunk_samples));
     if (config.contrasts()) {
         auto [edge_sets, make_edge_sets_status] = contrastive_edges_pinned_t::make(static_cast<u32_t>(segments),
                                                                                    static_cast<u32_t>(edges));
         if (!make_edge_sets_status) return expected_t::fail(std::move(make_edge_sets_status));
-        placed.edges_ = std::move(edge_sets);
-        allocated = allocated && allocate_uninitialized(placed.sources_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
-                    allocate_uninitialized(placed.pooled_, {gpus, segments, config.hidden}, pinned_alloc<bf16_t> {}) &&
-                    !st::failed(placed.lengths_.resize(total_segments)) && !st::failed(placed.groups_.resize(segments));
+        edges_ = std::move(edge_sets);
+        allocated = allocated && allocate_uninitialized(sources_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
+                    allocate_uninitialized(pooled_, {gpus, segments, config.hidden}, pinned_alloc<bf16_t> {}) &&
+                    !st::failed(lengths_.resize(total_segments)) && !st::failed(groups_.resize(segments));
     }
     if (!allocated) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the item routing scratch");
     return {};
@@ -1505,60 +1374,13 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
 
     for (std::size_t device = 0; device != gpus; ++device) {
         multimodal_batch_on_cpu_t& staged = staged_[device];
-        multimodal_batch_on_gpu_t& loaded = loaded_[device];
-        for (std::size_t segment = used_segments[device]; segment != segments; ++segment) {
-            staged.segment_offsets[segment] = cursors[device];
-            staged.segment_lengths[segment] = 0u;
-            staged.segment_modality[segment] = modality_t::text_k;
-            staged.segment_clique[segment] = cliques_per_gpu;
-            staged.segment_role[segment] = segment_role_t::positive_anchor_k;
-            staged.segment_prefix_length[segment] = 0u;
-            staged.segment_identity[segment] = {};
-            staged.segment_side[segment] = late_interaction_side_t::none_k;
-            for (std::size_t choice = 0; choice != choices_width; ++choice) {
-                staged.segment_choices[segment, choice] = byte_pad_k;
-                staged.segment_choice_targets[segment, choice] = 0.0f;
-            }
-        }
+        for (std::size_t segment = used_segments[device]; segment != segments; ++segment)
+            pad_segment(staged, segment, cursors[device], cliques_per_gpu);
         staged.segment_offsets[segments] = cursors[device];
         executor_stream_t& stream = trainer.streams->stream(device);
         [[maybe_unused]] status_t const gpu_scope = (stream).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-        expected_t copied = copy_host_to_device(staged.segment_offsets.view(), loaded.segment_offsets.span(), stream);
-        if (copied) copied = copy_host_to_device(staged.segment_lengths.view(), loaded.segment_lengths.span(), stream);
-        if (copied)
-            copied = copy_host_to_device(staged.segment_modality.view(), loaded.segment_modality.span(), stream);
-        if (copied) copied = copy_host_to_device(staged.segment_clique.view(), loaded.segment_clique.span(), stream);
-        if (copied) copied = copy_host_to_device(staged.segment_role.view(), loaded.segment_role.span(), stream);
-        if (copied)
-            copied = copy_host_to_device(staged.segment_prefix_length.view(), loaded.segment_prefix_length.span(),
-                                         stream);
-        if (copied)
-            copied = copy_host_to_device(staged.segment_identity.view(), loaded.segment_identity.span(), stream);
-        if (copied) copied = copy_host_to_device(staged.segment_side.view(), loaded.segment_side.span(), stream);
-        if (copied && choices_width != 0)
-            copied = copy_host_to_device(staged.segment_choices.view().flatten<1>(),
-                                         loaded.segment_choices.span().flatten<1>(), stream);
-        if (copied && choices_width != 0)
-            copied = copy_host_to_device(staged.segment_choice_targets.view().flatten<1>(),
-                                         loaded.segment_choice_targets.span().flatten<1>(), stream);
-        if (copied)
-            copied = copy_host_to_device(staged.tokens.view().flatten<1>(), loaded.tokens.span().flatten<1>(), stream);
-        if (copied)
-            copied = copy_host_to_device(staged.image_shapes.view().flatten<1>(),
-                                         loaded.image_shapes.span().flatten<1>(), stream);
-        if (copied)
-            copied = copy_host_to_device(staged.video_shapes.view().flatten<1>(),
-                                         loaded.video_shapes.span().flatten<1>(), stream);
-        if (copied)
-            copied = copy_host_to_device(staged.images.view().flatten<1>(), loaded.images.span().flatten<1>(), stream);
-        if (copied)
-            copied = copy_host_to_device(staged.videos.view().flatten<1>(), loaded.videos.span().flatten<1>(), stream);
-        if (copied)
-            copied = copy_host_to_device(staged.audio_samples.view().flatten<1>(),
-                                         loaded.audio_samples.span().flatten<1>(), stream);
-        if (copied) copied = zero_async(loaded.dropped.span(), stream);
-        if (!copied) return copied;
+        if (expected_t uploaded = upload(staged, loaded_[device], stream); !uploaded) return uploaded;
     }
     return {};
 }

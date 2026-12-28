@@ -1027,7 +1027,11 @@ class Mesh:
 
 @final
 class TrainerStepStats:
-    """What `step` reports, overwritten by every call it is passed to, every loss its world mean."""
+    """What the steps since the last read report, overwritten by every call it is passed to.
+
+    The reconstruction and choice losses are their mean over those steps and this process's
+    devices, the contrastive and late-interaction losses the last step's over the world.
+    """
 
     def __new__(cls) -> Self: ...
     @property
@@ -1042,7 +1046,7 @@ class TrainerStepStats:
 
     @property
     def loss(self) -> float:
-        """The total loss the step minimized, its world mean."""
+        """The sum of the losses below, each weighted."""
         ...
 
     @property

@@ -288,39 +288,78 @@ struct gpu_fill_t {
     }
 };
 
-/**
- *  @brief The datasets of a mixture, loaded per GPU and routed across the mesh by the mixer, with
- *      the relations of every pair under a contrastive objective.
- *
- *  Owns one loader per entry, the nvJPEG and NVDEC sessions of every GPU its media need, the loaded
- *  batches, the mixer and the host scratch the relations are built in. The composition root owns
- *  the storage session and the decode pool, and frees them after the source.
- */
-struct dataset_source_t {
+/** One open loader per entry of a mixture, how its fills draw, and what a run sizes its batches
+ *  by. The composition root owns the storage session and the decode pool, and frees them after. */
+struct mixture_loaders_t {
 
     /** A loader of any entry's kind and format. */
     using loader_t =
         std::variant<loaders::tokens_loader_parquet_t, loaders::tokens_loader_jsonl_t, loaders::tokens_loader_csv_t,
                      loaders::paired_loader_parquet_t, loaders::choices_loader_parquet_t>;
 
-    /** Make one loader per entry of @p mixture over @p storage , its media decoding on @p pool ,
-     *  before the trainer, and lend @p config this source, which must stay in place, to weigh the
-     *  fills of @p period it reads outside the arena. A held-out source draws @p entry_draw by the
-     *  GPU, so that no GPU scores a row another one scored: pairs stride one pool of rows, and
-     *  texts and choices draw a pool per GPU. The pairs' texts are measured on @p stream . */
-    [[nodiscard]] static expected_t open(dataset_source_t& placed, trainer_config_t& config,
-                                         loaders::gpu_direct_storage_session_t& storage, mixture_t mixture,
-                                         fu_pool_t pool, fill_period_t period, entry_draw_t entry_draw,
-                                         executor_stream_t& stream) noexcept;
+    /** The entries the loaders and their columns come from. */
+    mixture_t mixture {};
+
+    /** One loader per entry, in entry order. */
+    st::basic_vector<loader_t> loaders {};
+
+    /** The steps every GPU fills at, and how a batch's entry is drawn. */
+    fill_period_t period {};
+    entry_draw_t entry_draw = entry_draw_t::by_weight_k;
+
+    /** The decode pool, null for none. */
+    fu_pool_t pool = nullptr;
+
+    /** Make one loader per entry of @p mixture over @p storage at the batch shape and seed of
+     *  @p config , its media decoding on @p pool and its fills drawn by @p period . A held-out
+     *  mixture draws @p entry_draw by the GPU, so that no GPU scores a row another one scored:
+     *  pairs stride one pool of rows, and texts and choices draw a pool per GPU. The pairs' texts
+     *  are measured on @p stream . */
+    [[nodiscard]] static expected<mixture_loaders_t> make(loaders::gpu_direct_storage_session_t& storage,
+                                                          mixture_t mixture, trainer_config_t const& config,
+                                                          fu_pool_t pool, fill_period_t period, entry_draw_t entry_draw,
+                                                          executor_stream_t& stream) noexcept;
+
+    /** The most segments one clique of any entry spends, zero without pairs. */
+    [[nodiscard]] std::size_t clique_segments() const noexcept;
+
+    /** The segments a batch row of @p columns takes from the densest entry, at least one. */
+    [[nodiscard]] f64_t segments_per_row(u32_t columns) const noexcept;
 
     /** The device bytes the largest fill of batches of @p shape can take outside the arena; a fill
      *  reads one entry at a time. */
     [[nodiscard]] std::size_t reservoir_bytes(multimodal_batch_shape_t const& shape) const noexcept;
+};
 
-    /** Make the loaded batches, the decoder sessions and the mixer of an @ref open source from
-     *  @p trainer 's arenas, filling on @p loads , whose streams run a refill beside the steps
-     *  queued on the trainer's own. */
-    [[nodiscard]] static expected_t make(dataset_source_t& placed, trainer_t& trainer, cuda_executor_t& loads) noexcept;
+/**
+ *  @brief The datasets of a mixture, loaded per GPU and routed across the mesh by the mixer, with
+ *      the relations of every pair under a contrastive objective.
+ *
+ *  Owns the open loaders, and while attached to a trainer the nvJPEG and NVDEC sessions of every
+ *  GPU its media need, the loaded batches, the mixer and the host scratch in which it builds the
+ *  relations of a fill.
+ */
+struct dataset_source_t {
+    using loader_t = mixture_loaders_t::loader_t;
+
+    /** A source of no datasets, which holds no memory and cannot fill. */
+    dataset_source_t() noexcept = default;
+
+    /** Fill from @p opened on @p loads , whose streams run a refill beside the steps queued on the
+     *  trainer's own. */
+    dataset_source_t(mixture_loaders_t opened, cuda_executor_t& loads) noexcept
+        : opened_(std::move(opened)), load_streams_(&loads) {}
+
+    /** @copydoc mixture_loaders_t::reservoir_bytes */
+    [[nodiscard]] std::size_t reservoir_bytes(multimodal_batch_shape_t const& shape) const noexcept {
+        return opened_.reservoir_bytes(shape);
+    }
+
+    /** Make the loaded batches, the decoder sessions and the mixer from @p trainer 's arenas. */
+    [[nodiscard]] expected_t attach(trainer_t& trainer) noexcept;
+
+    /** Free everything @ref attach made and forget the fills; the loaders stay open. */
+    void detach() noexcept { *this = dataset_source_t {std::move(opened_), *load_streams_}; }
 
     /** Mix every GPU's batch of @p step from the fill that serves it, reading each fill not held
      *  yet; the mixer then routes them into the replicas. */
@@ -330,7 +369,7 @@ struct dataset_source_t {
 
     /** The batches one fill of GPU @p member packs; a fill of one lands in the step's batch. */
     [[nodiscard]] std::span<multimodal_batch_on_gpu_t> packed_(std::size_t member) noexcept {
-        if (period_.steps == 1u) return {&step_batches_[member], 1};
+        if (opened_.period.steps == 1u) return {&step_batches_[member], 1};
         return fills_[member].batches;
     }
 
@@ -363,23 +402,14 @@ struct dataset_source_t {
      *  lengths: the segments of a clique attract each other, and text alone keeps self-edges. */
     [[nodiscard]] expected_t relate_(trainer_t& trainer) noexcept;
 
-    /** The entries the loaders and their columns come from. */
-    mixture_t mixture_ {};
+    /** The open loaders, which outlive every attachment. */
+    mixture_loaders_t opened_ {};
 
-    /** One loader per entry, in entry order. */
-    st::basic_vector<loader_t> loaders_ {};
+    /** One stream per GPU for its fills, outliving the source. */
+    cuda_executor_t* load_streams_ = nullptr;
 
     /** The entry draw over the entries live under their @c epochs caps. */
     mixture_sampler_t sampler_ {};
-
-    /** The steps every GPU fills at, and how a batch's entry is drawn. */
-    fill_period_t period_ {};
-    entry_draw_t entry_draw_ = entry_draw_t::by_weight_k;
-
-    /** One stream per GPU for its fills, and the decode pool, null for none; both outlive the
-     *  source. */
-    cuda_executor_t* load_streams_ = nullptr;
-    fu_pool_t pool_ = nullptr;
 
     /** Every GPU's decoder sessions, present when an entry's media need them. */
     per_gpu_array<loaders::nvjpeg_session_t> jpeg_ {};

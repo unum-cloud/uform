@@ -124,8 +124,9 @@ struct adafactor_t {
 
     /** One optimizer step: moments, clip scales, apply — per state, pure enqueue. A non-empty
      *  @p reduced_gradients redirects every gradient read to the Float32 world sum. The scheduled
-     *  @p learning_rate is this step's rate — the caller's warmup / decay policy, host-computed. */
-    [[nodiscard]] expected_t step(f32_t learning_rate, executor_stream_t& stream,
+     *  @p learning_rate is this step's rate — the caller's warmup / decay policy, host-computed.
+     *  The decay schedule and the rounding keys follow @p optimizer_step . */
+    [[nodiscard]] expected_t step(optimizer_step_t optimizer_step, f32_t learning_rate, executor_stream_t& stream,
                                   f32r1_view_t reduced_gradients = {}) noexcept;
 
     /** Insert every state's moments into @p checkpoint as @c optimizer.{name}.row_moments and
@@ -136,7 +137,7 @@ struct adafactor_t {
     /**
      *  @brief Continue from @p checkpoint : the moments and masters it holds are uploaded on
      *      @p stream , the rest restart — moments at zero, masters re-seeded from the live weights,
-     *      which the caller loads first. The step count continues from the checkpoint's step.
+     *      which the caller loads first.
      *
      *  The caller drains @p stream before releasing @p checkpoint .
      *
@@ -163,9 +164,6 @@ struct adafactor_t {
     /** The NumKong kernels of the arena's device class: the master seeding and gradient staging
      *  casts. */
     gpu_numerics_t numerics_ {};
-
-    /** Steps taken, which the decay schedule and the rounding keys read. */
-    u64_t steps_ = 0;
 
     /** One optimizer state per weight matrix, resolved once at @ref make . */
     st::basic_vector<adafactor_state_t> states_ {};
@@ -254,13 +252,15 @@ struct distributed_adafactor_t {
      *  barrier, all-reduces and publishes the world mean in its window, and a second barrier lets
      *  every rank read it. Ordering contract: this consumer's advance/barrier phase must follow the
      *  same cross-consumer order on every rank (see @ref multimem_domain_t ); ranks are enqueued in
-     *  order @c 0..gpus-1 within a step. The scheduled @p learning_rate must be identical on every
-     *  rank of the step — replicas step in lockstep.
+     *  order @c 0..gpus-1 within a step. @p optimizer_step and the scheduled @p learning_rate must
+     *  be identical on every rank of the step — replicas step in lockstep.
      */
-    [[nodiscard]] expected_t step(std::size_t rank, f32_t learning_rate, executor_stream_t& stream) noexcept;
+    [[nodiscard]] expected_t step(std::size_t rank, optimizer_step_t optimizer_step, f32_t learning_rate,
+                                  executor_stream_t& stream) noexcept;
 
     /** The eager convenience: every rank's slice in order over the per-rank streams. */
-    [[nodiscard]] expected_t step(f32_t learning_rate, cuda_executor_t& streams) noexcept;
+    [[nodiscard]] expected_t step(optimizer_step_t optimizer_step, f32_t learning_rate,
+                                  cuda_executor_t& streams) noexcept;
 
     /** Insert the first rank's state into @p checkpoint — the ranks are identical. */
     [[nodiscard]] expected_t save(checkpoint_to_save_t& checkpoint, executor_stream_t& stream) const noexcept {
@@ -275,8 +275,8 @@ struct distributed_adafactor_t {
     /** The D>1 tail of one rank's step: the gateway materialises the domain sum into its world
      *  buffer, all-reduces it across domains and copies the world mean into its window; after a domain
      *  barrier every rank steps against that window. Caller holds the rank's context. */
-    [[nodiscard]] expected_t world_gradient_step_(std::size_t rank, f32_t learning_rate,
-                                                  executor_stream_t& stream) noexcept;
+    [[nodiscard]] expected_t world_gradient_step_(std::size_t rank, optimizer_step_t optimizer_step,
+                                                  f32_t learning_rate, executor_stream_t& stream) noexcept;
 
     /** One Adafactor state (and, in single-domain worlds, one reduced buffer) per local GPU. */
     per_gpu_array<optimizer_rank_t> ranks_ {};
@@ -298,54 +298,63 @@ struct distributed_adafactor_t {
 };
 
 /**
- *  @brief Adafactor over the learnable scalars of the contrastive loss: every temperature group's
- *      inverse temperature β and logit bias, Float32 already, so a full second moment and no
- *      master copy.
+ *  @brief One loss's learnable scalars on one GPU: every temperature group's inverse temperature β
+ *      and logit bias, Float32 already, so a full second moment and no master copy.
  *
  *  The β step runs in log space, @c β ← β·exp(−lr·u) , so β stays positive and the update reads
  *  the log-β gradient the loss reports; the bias steps additively. The RMS clip spans both halves
  *  at once. Every rank steps its own replica's scalars against the same world-summed gradients, so
  *  the replicas stay bitwise identical.
  */
-struct adafactor_temperatures_t {
+struct learnable_temperatures_t {
 
-    /** Allocate and zero the @b [2·groups] second moment off @p arena on @p stream ,
-     *  checkpointed as @c temperature_moments under the loss's @p prefix , such as
+    /** Allocate the scalars and their @b [2·groups] second moment off @p arena and @ref seed them
+     *  on @p stream . The checkpoint names them under the loss's @p prefix , such as
      *  @c contrastive . */
-    [[nodiscard]] static expected<adafactor_temperatures_t> make(gpu_arena_t& arena, u32_t groups,
+    [[nodiscard]] static expected<learnable_temperatures_t> make(gpu_arena_t& arena, u32_t groups,
+                                                                 f32_t inverse_temperature, f32_t bias,
                                                                  adafactor_config_t config, sz::string_view_t prefix,
                                                                  executor_stream_t& stream) noexcept;
 
-    /** One step of the @b [groups] @p inverse_temperatures and @p biases in place, from the
-     *  @b [2·groups] @p gradients : every group's log-β gradient, then its bias gradient. The
-     *  second moment decays as the weights' do, @c min(β₂,1−t^−e) at @p optimizer_step 's @c t . */
-    [[nodiscard]] expected_t step(f32r1_span_t inverse_temperatures, f32r1_span_t biases, f32r1_view_t gradients,
-                                  f32_t learning_rate, optimizer_step_t optimizer_step,
+    /** Set every group to the values @ref make took and clear the moments. */
+    [[nodiscard]] expected_t seed(executor_stream_t& stream) noexcept;
+
+    /** One step of every group in place, from the @b [2·groups] @p gradients : every group's log-β
+     *  gradient, then its bias gradient. The second moment decays as the weights' do,
+     *  @c min(β₂,1−t^−e) at @p optimizer_step 's @c t . */
+    [[nodiscard]] expected_t step(f32r1_view_t gradients, f32_t learning_rate, optimizer_step_t optimizer_step,
                                   executor_stream_t& stream) noexcept;
 
-    /** Insert the second moment into @p checkpoint under its key, draining @p stream . */
+    /** Insert @c {prefix}.inverse_temperatures , @c .biases and @c .temperature_moments into
+     *  @p checkpoint , draining @p stream . */
     [[nodiscard]] expected_t save(checkpoint_to_save_t& checkpoint, executor_stream_t& stream) const noexcept;
 
     /**
-     *  @brief Upload the second moments of @p saved_groups , one per live group as
+     *  @brief Upload the @p saved_groups of the three, one per live group as
      *      @ref match_temperature_groups gives them, from @p checkpoint on @p stream .
      *
-     *  The moments of a new group restart at zero, and so do all when the file has none.
+     *  A new group keeps its values, and so do all when the file has none, while the moments the
+     *  file misses restart at zero.
      *
      *  @par Statuses:
-     *  - @c status_code_t::unsupported_k A saved moment without a named group.
+     *  - @c status_code_t::unsupported_k A saved entry without a named group.
      */
     [[nodiscard]] expected_t load(checkpoint_to_load_t const& checkpoint, std::span<u32_t const> saved_groups,
                                   executor_stream_t& stream) noexcept;
 
+    [[nodiscard]] f32r1_view_t inverse_temperatures() const noexcept { return inverse_temperatures_.view(); }
+    [[nodiscard]] f32r1_view_t biases() const noexcept { return biases_.view(); }
+    [[nodiscard]] bool empty() const noexcept { return inverse_temperatures_.empty(); }
+
   private:
+
+    /** The @b [groups] scalars, and their @b [2·groups] second moments, the log-β ones first. */
+    f32r1_tensor_arena_t inverse_temperatures_ {}, biases_ {}, moments_ {};
+
+    /** The values every group starts from. */
+    f32_t inverse_temperature_ = 0.0f, bias_ = 0.0f;
     adafactor_config_t config_ {};
-
-    /** @b [2·groups] second moments, the log-β ones first. */
-    f32r1_tensor_arena_t moments_ {};
-
-    /** The checkpoint key of @c moments_ , the loss's prefix then @c .temperature_moments . */
-    sz::string_t key_ {};
+    sz::string_t prefix_ {};
 };
 
 } // namespace unum::uform::train

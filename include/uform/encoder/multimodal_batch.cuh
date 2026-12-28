@@ -27,7 +27,7 @@ using namespace unum::uform::utilities;
 /** The device-resident batch the towers read and the mixer routes. */
 using multimodal_batch_on_gpu_t = multimodal_batch<gpu_arena_alloc_t>;
 
-/** The pinned-host batch a host packer writes before one @c copy_from to the device twin. */
+/** The pinned-host batch a host packer writes before one @ref upload to the device twin. */
 using multimodal_batch_on_cpu_t = multimodal_batch<pinned_alloc_t>;
 
 /**
@@ -65,6 +65,15 @@ using multimodal_batch_on_cpu_t = multimodal_batch<pinned_alloc_t>;
 /** Clear the columns of @p batch that a loader may leave unwritten: clique, role, identity, prefix
  *  length, side, choices and the dropped count. The device of @p stream is bound first. */
 [[nodiscard]] expected_t clear_optional_columns(multimodal_batch_on_gpu_t& batch, executor_stream_t& stream) noexcept;
+
+/** Make segment @p segment of @p batch an empty one at @p offset , in @p clique past
+ *  the live ones. */
+void pad_segment(multimodal_batch_on_cpu_t& batch, std::size_t segment, u32_t offset, u32_t clique) noexcept;
+
+/** Copy every column of @p staged into @p loaded and clear its dropped counts. The device of
+ *  @p stream is bound first, and @p staged is kept until the copies land. */
+[[nodiscard]] expected_t upload(multimodal_batch_on_cpu_t const& staged, multimodal_batch_on_gpu_t& loaded,
+                                executor_stream_t& stream) noexcept;
 
 /**
  *  @brief Route cliques of one GPU's @p filled batches into @p mixed , destination @p destination

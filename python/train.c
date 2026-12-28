@@ -851,7 +851,7 @@ static PyGetSetDef TrainerStepStats_getset[] = {
      (void*)offsetof(TrainerStepStats, stats.step)},
     {"learning_rate", TrainerStepStats_get_float, NULL, "The learning rate it applied.",
      (void*)offsetof(TrainerStepStats, stats.learning_rate)},
-    {"loss", TrainerStepStats_get_float, NULL, "The total loss the step minimized, its world mean.",
+    {"loss", TrainerStepStats_get_float, NULL, "The sum of the losses below, each weighted.",
      (void*)offsetof(TrainerStepStats, stats.loss)},
     {"contrastive_loss", TrainerStepStats_get_float, NULL, "The contrastive term; 0 when absent.",
      (void*)offsetof(TrainerStepStats, stats.contrastive_loss)},
@@ -876,11 +876,13 @@ static PyGetSetDef TrainerStepStats_getset[] = {
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-static char const doc_TrainerStepStats[] =                                                   //
-    "TrainerStepStats()\n"                                                                   //
-    "\n"                                                                                     //
-    "What `step` reports, overwritten by every call it is passed to, every loss its world\n" //
-    "mean. Passing none skips the readback of the losses.";
+static char const doc_TrainerStepStats[] =                                                      //
+    "TrainerStepStats()\n"                                                                      //
+    "\n"                                                                                        //
+    "What the steps since the last read report, overwritten by every call it is passed to.\n"   //
+    "The reconstruction and choice losses are their mean over those steps and this process's\n" //
+    "devices, the contrastive and late-interaction losses the last step's over the world.\n"    //
+    "Passing none skips the readback of the losses.";
 
 static PyType_Slot TrainerStepStats_slots[] = {
     {Py_tp_doc, (void*)doc_TrainerStepStats},

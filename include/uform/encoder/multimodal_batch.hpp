@@ -476,9 +476,9 @@ struct multimodal_batch {
     nk::tensor<f32_t, rebound<f32_t>, 2> segment_choice_targets {};
 
     /** @b [3] segments dropped whole because the batch had no room for them, the cliques they made
-     *  up, and the cells those cliques would have taken. Its owner zeroes it before a fill and
-     *  reads it after, and every placement walk adds its dropped segments; the mixer adds a loaded
-     *  batch's counts and its own drops to the mixed batch's. */
+     *  up, and the cells those cliques would have taken. A loaded batch's owner zeroes it before a
+     *  fill, whose placement walks add their dropped segments; the mixer writes the mixed batch's,
+     *  a loaded batch's counts and its own drops. */
     nk::tensor<u32_t, rebound<u32_t>, 1> dropped {};
 
     /** The segment capacity of this batch — @c max_segments_per_gpu , PAD-inclusive, the pooling

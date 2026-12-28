@@ -803,8 +803,8 @@ static case_result_t test_routes_cliques(u32_t rows, u32_t columns_per_row, u32_
     mirrored_mix_t const deal = mirror_mix_(filled_segments, 0u, shape, seed, step, numbering_t::by_clique_k);
     std::vector<clique_segments_t> const deals_of_world(world_member_count, deal.segments);
     for (u32_t member = 0; member != member_count; ++member) {
-        expected_t staged = zero_async(members.mixed[member].dropped.span(), members.streams.stream(member));
-        if (staged && member != 0u)
+        expected_t staged;
+        if (member != 0u)
             staged = stage_cliques_(members.loaded[member], deal.segments, pad_clique, members.streams.stream(member));
         if (!expect_true(staged, "stage the deal on GPU {}: {}", member, staged.description_)) return {};
     }

@@ -229,7 +229,9 @@ export interface TrainerBatch {
   relations?: { attract?: Edges; repel?: Edges; ignore?: Edges };
 }
 
-/** What a step reports, every loss its world mean. Mirrors `uform_trainer_step_stats_t`. */
+/** What the steps since the last read report: the reconstruction and choice losses their mean over
+ *  those steps and this process's devices, the contrastive and late-interaction losses the last
+ *  step's over the world. Mirrors `uform_trainer_step_stats_t`. */
 export type TrainerStepStats = NonNullable<CompiledStepped["stats"]>;
 
 /** Where a step lands its report and the embeddings it scored, when a caller wants them. */

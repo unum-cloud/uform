@@ -20,6 +20,7 @@
  *        math, no GPU.
  *      - @ref test_base_conformance covers the tokens and omni mixtures at full width.
  *      - @ref mixture_sweep covers every media subset on the one-GPU mesh, then at full width.
+ *      - @ref test_loss_window — telemetry averages the steps since its last read.
  *      - @ref test_graph_capture — the capture contract holds and two replays agree, on the
  *        one-GPU mesh.
  *      - @ref test_choices_replay — choices alone replay through the items source: their term
@@ -99,7 +100,6 @@ enum class test_mixture_t : bool { tokens_k, omni_k };
     config.warmup_steps = 2;
     // Sixteen toy-width steps need the rate the descent checks were calibrated at, not a tier's.
     config.learning_rate = 5.0e-3f;
-    config.report_every = 1; // the cases read telemetry after every step, so the summands hold that step alone
     config.telemetry_channels = telemetry_losses_k | telemetry_signals_k | telemetry_rounds_k;
     return config;
 }
@@ -175,10 +175,11 @@ inline constexpr char const* world_unhealthy_k = "needs a healthy world";
     return false;
 }
 
-/** Build @p placed over @p tier for @p config , tallying bring-up failures into @p health . */
+/** Build @p placed over @p tier for @p config , fed by @p training , and tally in @p health what
+ *  failed bringing it up. */
 [[nodiscard]] static expected_t make_trainer_(trainer_t& placed, tier_t tier, trainer_config_t const& config,
-                                              world_health_t& health) noexcept {
-    expected_t built = trainer_t::make(placed, tier.mesh, tier.streams, config, tier.devices, tier.numerics);
+                                              world_health_t& health, batch_source_t training = {}) noexcept {
+    expected_t built = trainer_t::make(placed, tier.mesh, tier.streams, config, tier.devices, tier.numerics, training);
     health.consecutive_setup_failures = built ? 0u : health.consecutive_setup_failures + 1u;
     return built;
 }
@@ -646,6 +647,27 @@ static void test_segment_budget() {
     expect_true(batch_capacity(shape, 7u, 1.0).max_rows_per_gpu == 7u, "the rows stay as given");
 }
 
+/** A trainer detaches its sources before anything else of it goes, the held-out one first: they are
+ *  its last member, since the arenas their batches live in are members too. */
+static void test_sources_detach_first() {
+    std::string detached;
+    struct source_t {
+        std::string& detached;
+        char name;
+        [[nodiscard]] expected_t fill(trainer_t&, data_step_t, step_report_t&) noexcept { return {}; }
+        [[nodiscard]] expected_t attach(trainer_t&) noexcept { return {}; }
+        void detach() noexcept { detached += name; }
+    } training {detached, 't'}, held_out {detached, 'h'};
+    {
+        trainer_t trainer;
+        trainer.attached.training = batch_source_of(training);
+        trainer.attached.held_out = batch_source_of(held_out);
+        expect_true(static_cast<void const*>(&trainer.attached + 1) == static_cast<void const*>(&trainer + 1),
+                    "a member declared after the sources would go before them");
+    }
+    expect_true(detached == "ht", "each source detaches once, the held-out one first, not \"{}\"", detached);
+}
+
 /** The synthetic corpus packs every token row with the segment budget's share of it, so the
  *  envelope probe measures the real batch's density: at three segments per row, each row's
  *  segments cover it exactly once and in order, and the step still trains finitely. */
@@ -694,6 +716,42 @@ static case_result_t test_packed_rows(world_health_t& health, tier_t tier) {
     return {};
 }
 
+/** A read of the telemetry averages the steps since the last one, however far apart the reads are:
+ *  after three steps and then four more, each reads what a twin read at every step adds up to. */
+static case_result_t test_loss_window(world_health_t& health, tier_t tier) {
+    if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
+    trainer_config_t config = test_geometry_(test_mixture_t::tokens_k, test_run.settings.seed);
+    config.capture = eager_k;
+    trainer_t spaced, stepped;
+    if (expected_t built = make_trainer_(spaced, tier, config, health);
+        !expect_true(built, "spaced trainer bring-up: {}", built.description_))
+        return {};
+    if (expected_t built = make_trainer_(stepped, tier, config, health);
+        !expect_true(built, "stepped trainer bring-up: {}", built.description_))
+        return {};
+    [[maybe_unused]] status_t const gpu_scope = (spaced.streams->stream(0)).bind();
+    u32_t begin = 0;
+    for (u32_t const end : {3u, 7u}) {
+        summand_pair_t wanted;
+        for (u32_t ordinal = begin; ordinal != end; ++ordinal) {
+            expected_t ran = run_steps_(stepped, ordinal, ordinal + 1u);
+            auto [reading, status] = stepped.replicas[0].losses.read_window(stepped.streams->stream(0));
+            if (!expect_true(ran && status, "step {}: {}{}", ordinal, ran.description_, status.description_)) return {};
+            wanted.sum += reading.tokens.sum, wanted.count += reading.tokens.count;
+        }
+        expected_t ran = run_steps_(spaced, begin, end);
+        auto [reading, status] = spaced.replicas[0].losses.read_window(spaced.streams->stream(0));
+        if (!expect_true(ran && status, "steps {} to {}: {}{}", begin, end, ran.description_, status.description_))
+            return {};
+        expect_true(reading.tokens.count != 0.0 && reading.tokens.count == wanted.count &&
+                        std::fabs(reading.tokens.sum - wanted.sum) <= 1.0e-4 * std::fabs(wanted.sum),
+                    "steps {} to {} read {} over {} tokens, and one by one {} over {}", begin, end, reading.tokens.sum,
+                    reading.tokens.count, wanted.sum, wanted.count);
+        begin = end;
+    }
+    return {};
+}
+
 /** The capture contract holds, one forward and one backward replay graph per replica build, and
  *  two forward replays over one fixed eager preamble produce the same shared @c d(normalized) up
  *  to reduction order. */
@@ -732,14 +790,15 @@ static case_result_t test_graph_capture(world_health_t& health, tier_t tier) {
 /** Download one replica's @b [groups] Float32 temperatures, β then bias, into @p host . */
 [[nodiscard]] static bool read_temperatures_(base_replica_t& replica, executor_stream_t& stream,
                                              st::basic_vector<f32_t>& host) noexcept {
-    std::size_t const groups = replica.token_inverse_temperatures.numel();
+    std::size_t const groups = replica.token_temperatures.inverse_temperatures().numel();
     if (st::failed(host.resize(st::assume_uninitialized, 2u * groups))) return false;
     f32r1_tensor_pinned_t staging = make_uninitialized<f32r1_tensor_pinned_t>({2u * groups});
     if (!staging) return false;
     f32r1_span_t const halves = staging.span();
-    if (!copy_device_to_host(replica.token_inverse_temperatures.view(), halves[nk::range(0, groups), nk::slice],
+    if (!copy_device_to_host(replica.token_temperatures.inverse_temperatures(), halves[nk::range(0, groups), nk::slice],
                              stream) ||
-        !copy_device_to_host(replica.token_biases.view(), halves[nk::range(groups, 2u * groups), nk::slice], stream))
+        !copy_device_to_host(replica.token_temperatures.biases(), halves[nk::range(groups, 2u * groups), nk::slice],
+                             stream))
         return false;
     cuStreamSynchronize(native_stream(stream));
     std::memcpy(host.data(), staging.data(), 2u * groups * sizeof(f32_t));
@@ -896,13 +955,10 @@ static case_result_t test_choices_replay(world_health_t& health, tier_t tier) {
     config.steps = 8;
     config.text_weight = 0.0f;
     config.choices.weight = 1.0f;
-    trainer_t trainer;
-    if (expected_t built = make_trainer_(trainer, tier, config, health);
-        !expect_true(built, "choices trainer bring-up: {}", built.description_))
-        return {};
     items_source_t source;
-    if (expected_t made = items_source_t::make(source, trainer);
-        !expect_true(made, "choices items source: {}", made.description_))
+    trainer_t trainer;
+    if (expected_t built = make_trainer_(trainer, tier, config, health, batch_source_of(source));
+        !expect_true(built, "choices trainer bring-up: {}", built.description_))
         return {};
 
     char const text[] = "2+2="           //
@@ -1085,12 +1141,13 @@ int main(int argc, char** argv) {
     run_test_case("test_learning_rate_schedule", test_learning_rate_schedule);
     run_test_case("test_temperature_groups_match_by_modality", test_temperature_groups_match_by_modality);
     run_test_case("test_segment_budget", test_segment_budget);
+    run_test_case("test_sources_detach_first", test_sources_detach_first);
 
     int device_count = 0;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count <= 0) {
         for (char const* label :
-             {"test_packed_rows", "test_graph_capture", "test_late_interaction_resume", "test_choices_replay",
-              "test_spectrum_spike", "test_spectrum_world", "test_base_conformance(\"tokens\")",
+             {"test_packed_rows", "test_loss_window", "test_graph_capture", "test_late_interaction_resume",
+              "test_choices_replay", "test_spectrum_spike", "test_spectrum_world", "test_base_conformance(\"tokens\")",
               "test_base_conformance(\"omni\")", "mixture_sweep"})
             run_test_case(label, [] { return case_result_t::skipped(no_gpu_device_k); });
         return finish_test_run();
@@ -1133,6 +1190,7 @@ int main(int argc, char** argv) {
 
     world_health_t health;
     run_test_case("test_packed_rows", test_packed_rows, health, cheap);
+    run_test_case("test_loss_window", test_loss_window, health, cheap);
     run_test_case("test_graph_capture", test_graph_capture, health, cheap);
     run_test_case("test_late_interaction_resume", test_late_interaction_resume, health, cheap);
     run_test_case("test_choices_replay", test_choices_replay, health, cheap);

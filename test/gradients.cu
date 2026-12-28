@@ -159,10 +159,6 @@ inline constexpr f64_t finite_difference_tolerance_k = 0x1.0p-4;
 }
 
 /** One @c {sum,count} summand pair read back, zero when the head is absent. */
-struct summand_pair_t {
-    f64_t sum = 0, count = 0;
-};
-
 [[nodiscard]] static summand_pair_t read_pair_(f32r1_tensor_arena_t const& summands) noexcept {
     if (summands.empty()) return {};
     f32_t host[2] = {0.0f, 0.0f};
@@ -174,12 +170,11 @@ struct summand_pair_t {
  *  backward differentiates: every live head's weighted sum over its own count. */
 [[nodiscard]] static expected<f64_t> forward_loss_(base_replica_t& replica, trainer_config_t const& config,
                                                    executor_stream_t& stream) noexcept {
-    f32r1_tensor_arena_t* const pairs[] = {&replica.tokens_summands, &replica.image_summands, &replica.video_summands,
-                                           &replica.audio_summands};
+    f32r1_tensor_arena_t* const pairs[] = {&replica.losses.tokens, &replica.losses.image, &replica.losses.video,
+                                           &replica.losses.audio};
     for (f32r1_tensor_arena_t* pair : pairs)
-        if (!pair->empty())
-            if (expected_t zeroed = zero_async(pair->span(), stream); !zeroed)
-                return expected<f64_t>::fail(std::move(zeroed));
+        if (expected_t zeroed = zero_async(pair->span(), stream); !zeroed)
+            return expected<f64_t>::fail(std::move(zeroed));
     if (expected_t forwarded = replica.forward_region(config, stream); !forwarded)
         return expected<f64_t>::fail(std::move(forwarded));
     if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
@@ -538,9 +533,9 @@ static void test_masked_media_rows(device_t& device) {
             modality_t modality;
             f32r1_tensor_arena_t const& summands;
         };
-        head_t const heads[] = {{"image", modality_t::image_k, replica.image_summands},
-                                {"video", modality_t::video_k, replica.video_summands},
-                                {"audio", modality_t::audio_k, replica.audio_summands}};
+        head_t const heads[] = {{"image", modality_t::image_k, replica.losses.image},
+                                {"video", modality_t::video_k, replica.losses.video},
+                                {"audio", modality_t::audio_k, replica.losses.audio}};
         for (head_t const& head : heads) {
             f64_t const scored = read_pair_(head.summands).count;
             f64_t const live = cells[static_cast<u32_t>(head.modality)];
@@ -656,7 +651,7 @@ static void test_adafactor_reference(device_t& device, f32_t beta1) {
                              "gradient upload failed"))
                 return;
         }
-        if (expected_t stepped = optimizer.step(learning_rate, device.stream);
+        if (expected_t stepped = optimizer.step(optimizer_step_t {step - 1u}, learning_rate, device.stream);
             !expect_true(stepped, "step {}: {}", step, stepped.description_))
             return;
         cuStreamSynchronize(native_stream(device.stream));
@@ -787,7 +782,7 @@ static void test_adafactor_small_steps(device_t& device) {
                                                                 device.stream);
     if (!expect_true(make_optimizer_status, "optimizer: {}", make_optimizer_status.description_)) return;
     f64_t const learning_rate = 0x1.0p-10;
-    if (expected_t stepped = optimizer.step(static_cast<f32_t>(learning_rate), device.stream);
+    if (expected_t stepped = optimizer.step(optimizer_step_t {0u}, static_cast<f32_t>(learning_rate), device.stream);
         !expect_true(stepped, "step: {}", stepped.description_))
         return;
     cuStreamSynchronize(native_stream(device.stream));

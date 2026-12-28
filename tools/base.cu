@@ -71,11 +71,20 @@ using namespace unum::uform::train;
     return 1;
 }
 
-/** Step @p trainer from its completed steps to @c config.steps over @p source , with
+/** The run the flags describe, and what this tool alone reads. */
+struct base_options_t {
+    trainer_config_t config {};
+
+    /** Steps between telemetry lines; zero prints none. */
+    u32_t report_every = 10;
+};
+
+/** Step @p trainer from its completed steps to the last one of @p options over @p source , with
  *  telemetry, checkpoints and held-out evaluations over @p held_out on cadence, and a
  *  checkpoint at the end, or at the step a signal stopped the run before. */
-[[nodiscard]] static int step_(trainer_t& trainer, trainer_config_t const& config, batch_source_t source,
+[[nodiscard]] static int step_(trainer_t& trainer, base_options_t const& options, batch_source_t source,
                                batch_source_t held_out) noexcept {
+    trainer_config_t const& config = options.config;
     auto checkpoint = [&]() noexcept {
         expected_t saved = trainer.save(config.checkpoint);
         if (saved)
@@ -99,7 +108,7 @@ using namespace unum::uform::train;
         u32_t const completed = ordinal + 1u;
         // The loop polls the flag itself, so the answer the handler gives the library goes unread.
         [[maybe_unused]] uform_continuation_t const reported = tools::verb_progress(completed, config.steps, &phase);
-        if (config.report_every && completed % config.report_every == 0u)
+        if (options.report_every && completed % options.report_every == 0u)
             trainer.telemetry(optimizer_step_t {ordinal}).report();
         if (config.eval_every && completed % config.eval_every == 0u) {
             // One key past the training steps, so every evaluation scores the same rows.
@@ -136,7 +145,8 @@ struct base_gpu_t {
 
 /** Bootstrap the mesh over every visible device, make the trainer and the source @p mixture
  *  names, and step. */
-[[nodiscard]] static int train_(trainer_config_t config, mesh_options_t options, mixture_t mixture) noexcept {
+[[nodiscard]] static int train_(base_options_t run, mesh_options_t options, mixture_t mixture) noexcept {
+    trainer_config_t& config = run.config;
     if (cuInit(0) != CUDA_SUCCESS) return fail_out_("cuInit failed");
     int device_count = 0;
     if (cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count <= 0) return fail_out_("no CUDA devices");
@@ -200,36 +210,51 @@ struct base_gpu_t {
             config.contrastive.temperature_group_of_modality[modality] = present[modality] ? groups++ : 0u;
         config.contrastive.temperature_groups = groups;
     }
+    // The batches make room for the longest clique and the densest rows either source reads.
+    auto const widen = [&](mixture_loaders_t const& opened) noexcept {
+        config.batch.max_clique_segments = fu::max_of(config.batch.max_clique_segments,
+                                                      static_cast<u32_t>(opened.clique_segments()));
+        config.segments_per_row = fu::max_of(config.segments_per_row,
+                                             opened.segments_per_row(config.batch.max_columns_per_row));
+    };
     dataset_source_t datasets, held_out;
+    synthetic_source_t synthetic;
+    batch_source_t training = batch_source_of(synthetic), evaluated = batch_source_of(synthetic);
     u32_t const domain_gpus = static_cast<u32_t>(mesh.topology.shape.gpus_per_colocated_domain);
-    if (!config.mixture.empty())
-        if (expected_t opened = dataset_source_t::open(datasets, config, storage, std::move(mixture), decoders.get(),
-                                                       {static_cast<u32_t>(config.batches_per_fill), domain_gpus},
-                                                       entry_draw_t::by_weight_k, loads.stream(0));
-            !opened)
-            return fail_out_(opened.description_.view());
+    if (!config.mixture.empty()) {
+        auto [opened, status] = mixture_loaders_t::make(storage, std::move(mixture), config, decoders.get(),
+                                                        {static_cast<u32_t>(config.batches_per_fill), domain_gpus},
+                                                        entry_draw_t::by_weight_k, loads.stream(0));
+        if (!status) return fail_out_(status.description_.view());
+        widen(opened);
+        datasets = dataset_source_t {std::move(opened), loads};
+        training = batch_source_of(datasets);
+    }
     if (config.eval_every && !config.eval_mixture.empty()) {
         // An evaluation scores one batch per GPU, so its fill packs no more than that.
-        if (expected_t opened = dataset_source_t::open(held_out, config, storage, std::move(held_out_mixture),
-                                                       decoders.get(), {1u, domain_gpus}, entry_draw_t::by_gpu_k,
-                                                       loads.stream(0));
-            !opened)
-            return fail_out_(opened.description_.view());
+        auto [opened, status] = mixture_loaders_t::make(storage, std::move(held_out_mixture), config, decoders.get(),
+                                                        {1u, domain_gpus}, entry_draw_t::by_gpu_k, loads.stream(0));
+        if (!status) return fail_out_(status.description_.view());
+        widen(opened);
+        held_out = dataset_source_t {std::move(opened), loads};
+        evaluated = batch_source_of(held_out);
     }
 
     trainer_t trainer;
     if (expected_t built = trainer_t::make(trainer, mesh, executor, config, devices,
-                                           gpu_numerics_of(options.capabilities));
+                                           gpu_numerics_of(options.capabilities), training, evaluated);
         !built)
         return fail_out_(built.description_.view());
     envelope_t const& envelope = trainer.envelope;
     f64_t const mebibyte = 1024.0 * 1024.0;
-    fmt::println("uform_base: {} rows of {} columns and {} segments per GPU: {:.1f} MiB free, {:.1f} MiB fixed + " //
-                 "{:.1f} MiB per row, {:.1f} MiB margin, {:.1f} MiB for the reservoirs, the arena reserves {:.1f} MiB",
-                 envelope.rows, config.batch.max_columns_per_row, trainer.config.batch.max_segments_per_gpu,
-                 envelope.free_bytes / mebibyte, envelope.fixed_bytes / mebibyte, envelope.row_bytes / mebibyte,
-                 envelope.margin_bytes / mebibyte, config.reservoir_bytes(trainer.config.batch) / mebibyte,
-                 envelope.reserve_bytes / mebibyte);
+    fmt::println(
+        "uform_base: {} rows of {} columns and {} segments per GPU: {:.1f} MiB free, {:.1f} MiB fixed + " //
+        "{:.1f} MiB per row, {:.1f} MiB margin, {:.1f} MiB for the reservoirs, the arena reserves {:.1f} MiB",
+        envelope.rows, config.batch.max_columns_per_row, trainer.config.batch.max_segments_per_gpu,
+        envelope.free_bytes / mebibyte, envelope.fixed_bytes / mebibyte, envelope.row_bytes / mebibyte,
+        envelope.margin_bytes / mebibyte,
+        (datasets.reservoir_bytes(trainer.config.batch) + held_out.reservoir_bytes(trainer.config.batch)) / mebibyte,
+        envelope.reserve_bytes / mebibyte);
     fmt::println("uform_base: multimem tier {}", trainer.domain.description());
     if (!config.resume.empty()) {
         if (expected_t resumed = trainer.resume(config.resume); !resumed) return fail_out_(resumed.description_.view());
@@ -240,17 +265,7 @@ struct base_gpu_t {
                      config.cycle_start, trainer.completed_steps);
         return 1;
     }
-    int stepped = 0;
-    if (!config.eval_mixture.empty() && config.eval_every)
-        if (expected_t made = dataset_source_t::make(held_out, trainer, loads); !made)
-            return fail_out_(made.description_.view());
-    synthetic_source_t synthetic;
-    batch_source_t const evaluated = config.eval_mixture.empty() ? batch_source_of(synthetic)
-                                                                 : batch_source_of(held_out);
-    if (config.mixture.empty()) stepped = step_(trainer, config, batch_source_of(synthetic), evaluated);
-    else if (expected_t made = dataset_source_t::make(datasets, trainer, loads); !made)
-        return fail_out_(made.description_.view());
-    else stepped = step_(trainer, config, batch_source_of(datasets), evaluated);
+    int const stepped = step_(trainer, run, training, evaluated);
     // No host tears its queue pairs down while a peer still awaits its last acknowledgement; a
     // stopped run is a single host's, so it has no peer to wait for.
     if (stepped == 0)
@@ -293,16 +308,17 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
 
 /** Parse @p argv and its @c UFORM_ variables into a run description, or exit: with status 0 after
  *  the usage on @c --help , with status 1 after one line on a value that does not parse. */
-[[nodiscard]] static trainer_config_t parse_config_(int argc, char const* const* argv) noexcept {
+[[nodiscard]] static base_options_t parse_options_(int argc, char const* const* argv) noexcept {
     using tools::choice_t, tools::count_t, tools::flag_t, tools::switch_t;
-    trainer_config_t config;
+    base_options_t options;
+    trainer_config_t& config = options.config;
     std::size_t constexpr u32_max_k = (std::numeric_limits<u32_t>::max)();
     std::string_view tier_name, mixture, eval_mixture, checkpoint, resume, telemetry;
     count_t steps {config.steps, 0, u32_max_k}, rows {0, 0, u32_max_k},
         warmup_steps {config.warmup_steps, 0, u32_max_k}, cycle_start {config.cycle_start, 0, u32_max_k},
         nvdec_engines {config.nvdec_engines, 0, u32_max_k}, video_frames {0, 0, u32_max_k},
         batches_per_fill {config.batches_per_fill}, checkpoint_every {config.checkpoint_every, 0, u32_max_k},
-        report_every {config.report_every, 0, u32_max_k}, eval_every {config.eval_every, 0, u32_max_k};
+        report_every {options.report_every, 0, u32_max_k}, eval_every {config.eval_every, 0, u32_max_k};
     // A negative rate is no value a flag parses to, so it stands for the tier's own.
     double learning_rate = -1, late_interaction_weight = config.late_interaction.weight,
            choices_weight = config.choices.weight, brier_weight = config.choices.brier_weight,
@@ -417,7 +433,7 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
         exit_unparsed_("--batches-per-fill", batches_per_fill.value, "at most 32 batches, as many as one mix takes");
     config.batches_per_fill = batches_per_fill.value;
     config.checkpoint_every = static_cast<u32_t>(checkpoint_every.value);
-    config.report_every = static_cast<u32_t>(report_every.value);
+    options.report_every = static_cast<u32_t>(report_every.value);
     config.eval_every = static_cast<u32_t>(eval_every.value);
     config.late_interaction.weight = weight_or_exit_("--late-interaction-weight", late_interaction_weight);
     config.choices.weight = weight_or_exit_("--choices-weight", choices_weight);
@@ -427,7 +443,7 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     config.lipschitz_lambda = weight_or_exit_("--lipschitz-lambda", lipschitz_lambda);
     config.grad_spike_threshold = weight_or_exit_("--grad-spike-threshold", grad_spike_threshold);
     if (eager == switch_t::present_k) config.capture = eager_k;
-    return config;
+    return options;
 }
 
 int main(int argc, char** argv) {
@@ -436,7 +452,8 @@ int main(int argc, char** argv) {
     ::setenv("CUDA_MODULE_LOADING", "EAGER", 1);
     // The trainer's telemetry writes the descriptor directly, so every line here flushes at once.
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    trainer_config_t config = parse_config_(argc, argv);
+    base_options_t run = parse_options_(argc, argv);
+    trainer_config_t& config = run.config;
     mixture_t mixture;
     if (!config.mixture.empty()) {
         auto [training_mixture, status] = mixture_t::read(config.mixture);
@@ -480,5 +497,5 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, tools::request_stop);
         std::signal(SIGTERM, tools::request_stop);
     }
-    return train_(config, options, std::move(mixture));
+    return train_(run, options, std::move(mixture));
 }

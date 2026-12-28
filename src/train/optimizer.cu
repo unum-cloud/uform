@@ -6,6 +6,7 @@
  *      @ref optimizer.hpp — the translation unit compiled into the @c uform_train static library
  *      beside @ref multimodal_batch.cu and @ref contrastive_segments.cu .
  */
+#include <bit>   // `std::bit_cast`
 #include <cmath> // `sqrtf`, `rsqrtf`, `expf`, `std::pow` — the decay schedule
 
 #include <cuda.h> // `cuMemsetD8`, `cuEventRecord`, `cuStreamWaitEvent`
@@ -356,16 +357,17 @@ expected_t adafactor_t::load(checkpoint_to_load_t const& checkpoint, executor_st
         }
         if (!restored) return restored;
     }
-    steps_ = checkpoint.step();
     return {};
 }
 
-expected_t adafactor_t::step(f32_t learning_rate, executor_stream_t& stream, f32r1_view_t reduced_gradients) noexcept {
+expected_t adafactor_t::step(optimizer_step_t optimizer_step, f32_t learning_rate, executor_stream_t& stream,
+                             f32r1_view_t reduced_gradients) noexcept {
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
-    ++steps_;
-    f32_t const decay = fu::min_of(config_.beta2, 1.0f - std::pow(static_cast<f32_t>(steps_), -config_.decay_exponent));
+    u64_t const applied_steps = u64_t {optimizer_step.ordinal} + 1u;
+    f32_t const decay = fu::min_of(config_.beta2,
+                                   1.0f - std::pow(static_cast<f32_t>(applied_steps), -config_.decay_exponent));
     // Adam's bias correction, so the first steps move as far as steps without momentum.
-    f32_t const first_moment_correction = 1.0f - std::pow(config_.beta1, static_cast<f32_t>(steps_));
+    f32_t const first_moment_correction = 1.0f - std::pow(config_.beta1, static_cast<f32_t>(applied_steps));
     for (std::size_t index = 0; index != states_.size(); ++index) {
         adafactor_state_t const& state = states_[index];
         u32_t const rows = static_cast<u32_t>(state.weights.extent(0));
@@ -380,7 +382,7 @@ expected_t adafactor_t::step(f32_t learning_rate, executor_stream_t& stream, f32
             staged = launch_kernel(&adafactor_apply_kernel_, dim3 {grid_size_for(rows * cols), 1u, 1u}, block_shape,
                                    stream, state, moments_.view(), reduced_gradients, row_energies_.view(),
                                    masters_.span(), learning_rate, config_.clip_threshold,
-                                   splitmix64_hash_t {}(steps_, index), first_moments_.span(), config_.beta1,
+                                   splitmix64_hash_t {}(applied_steps, index), first_moments_.span(), config_.beta1,
                                    first_moment_correction);
         if (!staged) return staged;
     }
@@ -455,7 +457,8 @@ expected<distributed_adafactor_t> distributed_adafactor_t::make(
     return result_t {std::move(optimizer)};
 }
 
-expected_t distributed_adafactor_t::step(std::size_t rank, f32_t learning_rate, executor_stream_t& stream) noexcept {
+expected_t distributed_adafactor_t::step(std::size_t rank, optimizer_step_t optimizer_step, f32_t learning_rate,
+                                         executor_stream_t& stream) noexcept {
     std::size_t const gpus = ranks_.size();
     if (rank >= gpus) return expected_t::fail(status_code_t::invalid_argument_k, "rank {} of {}", rank, gpus);
     [[maybe_unused]] status_t const gpu_scope = (stream).bind();
@@ -498,18 +501,20 @@ expected_t distributed_adafactor_t::step(std::size_t rank, f32_t learning_rate, 
         if (staged) staged = domain_->barrier(member, stream);
         if (staged)
             staged = ledger_->probe_signal(ranks_[rank].world_payload, ranks_[rank].reduced.view(), fault, stream);
-        if (staged) staged = ranks_[rank].state.step(learning_rate, stream, ranks_[rank].reduced.view());
+        if (staged)
+            staged = ranks_[rank].state.step(optimizer_step, learning_rate, stream, ranks_[rank].reduced.view());
         return staged;
     }
-    return world_gradient_step_(rank, learning_rate, stream);
+    return world_gradient_step_(rank, optimizer_step, learning_rate, stream);
 }
 
-expected_t distributed_adafactor_t::step(f32_t learning_rate, cuda_executor_t& streams) noexcept {
+expected_t distributed_adafactor_t::step(optimizer_step_t optimizer_step, f32_t learning_rate,
+                                         cuda_executor_t& streams) noexcept {
     std::size_t const gpus = ranks_.size();
     if (streams.size() != gpus)
         return expected_t::fail(status_code_t::invalid_argument_k, "every rank needs its stream ({} ranks)", gpus);
     for (std::size_t rank = 0; rank != gpus; ++rank)
-        if (expected_t staged = step(rank, learning_rate, streams.stream(rank)); !staged) return staged;
+        if (expected_t staged = step(rank, optimizer_step, learning_rate, streams.stream(rank)); !staged) return staged;
     return {};
 }
 
@@ -525,8 +530,8 @@ expected_t distributed_adafactor_t::load(checkpoint_to_load_t const& checkpoint,
     return {};
 }
 
-expected_t distributed_adafactor_t::world_gradient_step_(std::size_t rank, f32_t learning_rate,
-                                                         executor_stream_t& stream) noexcept {
+expected_t distributed_adafactor_t::world_gradient_step_(std::size_t rank, optimizer_step_t optimizer_step,
+                                                         f32_t learning_rate, executor_stream_t& stream) noexcept {
     std::size_t const scalars = ranks_[rank].state.gradient_scalars();
     std::size_t const member = domain_->member_offset() + rank;
     gpu_fault_t* const fault = domain_->member(member).fault;
@@ -549,7 +554,7 @@ expected_t distributed_adafactor_t::world_gradient_step_(std::size_t rank, f32_t
     if (staged) staged = domain_->barrier(member, stream);
     if (staged && member != 0) // reads the mean out of the gateway's window, peer-mapped wherever its process sits
         staged = ledger_->probe_signal(ranks_[rank].world_readback, f32r1_view_t {world_mean}, fault, stream);
-    if (staged) staged = ranks_[rank].state.step(learning_rate, stream, f32r1_view_t {world_mean});
+    if (staged) staged = ranks_[rank].state.step(optimizer_step, learning_rate, stream, f32r1_view_t {world_mean});
     return staged;
 }
 
@@ -582,69 +587,113 @@ static __global__ void adafactor_temperatures_kernel_(f32r1_span_t inverse_tempe
     }
 }
 
-expected<adafactor_temperatures_t> adafactor_temperatures_t::make(gpu_arena_t& arena, u32_t groups,
-                                                                  adafactor_config_t config, sz::string_view_t prefix,
-                                                                  executor_stream_t& stream) noexcept {
-    using result_t = expected<adafactor_temperatures_t>;
-    adafactor_temperatures_t optimizer;
-    optimizer.config_ = config;
-    if (!format_into(optimizer.key_, "{}.temperature_moments", prefix))
-        return result_t::fail(status_code_t::out_of_memory_k, "Temperature moments key formatting failed");
-    bool const allocated = allocate_uninitialized(optimizer.moments_, {2u * std::size_t {groups}},
-                                                  gpu_arena_alloc<f32_t> {arena});
-    if (groups == 0 || !allocated)
-        return result_t::fail(status_code_t::out_of_memory_k, "temperature moments allocation failed ({} groups)",
-                              groups);
-    if (expected_t zeroed = zero_async(optimizer.moments_.span(), stream); !zeroed)
-        return result_t::fail(std::move(zeroed));
-    return result_t {std::move(optimizer)};
+/** Upload the @p saved_groups of the @c {prefix}.{suffix} entry @p checkpoint holds into the
+ *  @p destination of @b [columns·groups] scalars, if it holds one; a new group is left alone. */
+[[nodiscard]] static expected_t restore_groups_(checkpoint_to_load_t const& checkpoint, sz::string_view_t prefix,
+                                                sz::string_view_t suffix, std::span<u32_t const> saved_groups,
+                                                f32r1_span_t destination, executor_stream_t& stream) noexcept {
+    sz::string_t name;
+    if (!format_into(name, "{}.{}", prefix, suffix))
+        return expected_t::fail(status_code_t::out_of_memory_k, "Temperature name formatting failed");
+    f32r2_view_t const saved = checkpoint.float32(name.view());
+    if (saved.empty()) return {};
+    std::size_t const groups = saved_groups.size(), columns = destination.extent(0) / groups;
+    std::size_t const held = saved.extent(1) / columns;
+    f32r2_view_t const from_rows {saved.data(), columns, held};
+    f32r2_span_t const to_rows {destination.data(), columns, groups};
+    for (std::size_t group = 0; group != groups; ++group) {
+        std::size_t const from = saved_groups[group];
+        if (from == new_temperature_group_k) continue;
+        if (saved.extent(0) != 1u || from >= held)
+            return expected_t::fail(status_code_t::unsupported_k, "{} is [{},{}] and misses group {}", name.view(),
+                                    saved.extent(0), saved.extent(1), from);
+        for (std::size_t column = 0; column != columns; ++column)
+            if (expected_t copied = copy_host_to_device(f32r1_view_t {&from_rows[column, from], 1},
+                                                        f32r1_span_t {&to_rows[column, group], 1}, stream);
+                !copied)
+                return copied;
+    }
+    return {};
 }
 
-expected_t adafactor_temperatures_t::step(f32r1_span_t inverse_temperatures, f32r1_span_t biases,
-                                          f32r1_view_t gradients, f32_t learning_rate, optimizer_step_t optimizer_step,
+/** Download the device vector @p values into @p checkpoint as the @b [1,n] Float32 entry
+ *  @c {prefix}.{suffix} . */
+[[nodiscard]] static expected_t insert_groups_(checkpoint_to_save_t& checkpoint, sz::string_view_t prefix,
+                                               sz::string_view_t suffix, f32r1_view_t values,
+                                               executor_stream_t& stream) noexcept {
+    sz::string_t name;
+    st::basic_vector<f32_t> staging;
+    if (!format_into(name, "{}.{}", prefix, suffix) ||
+        st::failed(staging.resize(st::assume_uninitialized, values.extent(0))))
+        return expected_t::fail(status_code_t::out_of_memory_k, "{}.{} staging failed", prefix, suffix);
+    if (expected_t copied = copy_device_to_host(values, std::span<f32_t> {staging}, stream); !copied) return copied;
+    if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
+        return cuda_failure(result, "{} download failed", name.view());
+    return checkpoint.insert(name.view(), f32r2_view_t {staging.data(), 1, staging.size()});
+}
+
+expected<learnable_temperatures_t> learnable_temperatures_t::make(gpu_arena_t& arena, u32_t groups,
+                                                                  f32_t inverse_temperature, f32_t bias,
+                                                                  adafactor_config_t config, sz::string_view_t prefix,
+                                                                  executor_stream_t& stream) noexcept {
+    using result_t = expected<learnable_temperatures_t>;
+    learnable_temperatures_t temperatures;
+    temperatures.inverse_temperature_ = inverse_temperature, temperatures.bias_ = bias;
+    temperatures.config_ = config;
+    gpu_arena_alloc<f32_t> f32_alloc {arena};
+    if (groups == 0 || !format_into(temperatures.prefix_, "{}", prefix) ||
+        !allocate_uninitialized(temperatures.inverse_temperatures_, {groups}, f32_alloc) ||
+        !allocate_uninitialized(temperatures.biases_, {groups}, f32_alloc) ||
+        !allocate_uninitialized(temperatures.moments_, {2u * std::size_t {groups}}, f32_alloc))
+        return result_t::fail(status_code_t::out_of_memory_k, "No room for the {} temperatures of {} groups", prefix,
+                              groups);
+    if (expected_t seeded = temperatures.seed(stream); !seeded) return result_t::fail(std::move(seeded));
+    return result_t {std::move(temperatures)};
+}
+
+expected_t learnable_temperatures_t::seed(executor_stream_t& stream) noexcept {
+    auto fill = [&](f32r1_span_t values, f32_t value) noexcept -> expected_t {
+        if (CUresult result = cuMemsetD32Async(device_address(values.data()), std::bit_cast<u32_t>(value),
+                                               values.extent(0), native_stream(stream));
+            result != CUDA_SUCCESS)
+            return cuda_failure(result, "{} temperatures seeding failed", prefix_.view());
+        return {};
+    };
+    expected_t seeded = fill(inverse_temperatures_.span(), inverse_temperature_);
+    if (seeded) seeded = fill(biases_.span(), bias_);
+    if (seeded) seeded = zero_async(moments_.span(), stream);
+    return seeded;
+}
+
+expected_t learnable_temperatures_t::step(f32r1_view_t gradients, f32_t learning_rate, optimizer_step_t optimizer_step,
                                           executor_stream_t& stream) noexcept {
-    std::size_t const scalars = moments_.numel();
-    if (inverse_temperatures.extent(0) * 2u != scalars || biases.extent(0) * 2u != scalars ||
-        gradients.extent(0) != scalars)
-        return expected_t::fail(status_code_t::unsupported_k,
-                                "temperatures [{}], biases [{}] and gradients [{}] disagree with {} moments",
-                                inverse_temperatures.extent(0), biases.extent(0), gradients.extent(0), scalars);
+    if (gradients.extent(0) != moments_.numel())
+        return expected_t::fail(status_code_t::unsupported_k, "gradients [{}] disagree with {} moments",
+                                gradients.extent(0), moments_.numel());
     return launch_kernel(&adafactor_temperatures_kernel_, dim3 {1u, 1u, 1u}, dim3 {kernel_block_size_default_k, 1u, 1u},
-                         stream, inverse_temperatures, biases, gradients, moments_.span(), config_,
+                         stream, inverse_temperatures_.span(), biases_.span(), gradients, moments_.span(), config_,
                          fu::min_of(config_.beta2, 1.0f - std::pow(static_cast<f32_t>(optimizer_step.ordinal + 1u),
                                                                    -config_.decay_exponent)),
                          learning_rate);
 }
 
-expected_t adafactor_temperatures_t::save(checkpoint_to_save_t& checkpoint, executor_stream_t& stream) const noexcept {
-    st::basic_vector<f32_t> moments;
-    if (st::failed(moments.resize(st::assume_uninitialized, moments_.numel())))
-        return expected_t::fail(status_code_t::out_of_memory_k, "Temperature moments staging failed");
-    if (expected_t copied = copy_device_to_host(moments_.view(), std::span<f32_t> {moments}, stream); !copied)
-        return copied;
-    if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
-        return cuda_failure(result, "temperature moments download failed");
-    return checkpoint.insert(key_.view(), f32r2_view_t {moments.data(), 1, moments.size()});
+expected_t learnable_temperatures_t::save(checkpoint_to_save_t& checkpoint, executor_stream_t& stream) const noexcept {
+    expected_t saved = insert_groups_(checkpoint, prefix_.view(), "inverse_temperatures", inverse_temperatures_.view(),
+                                      stream);
+    if (saved) saved = insert_groups_(checkpoint, prefix_.view(), "biases", biases_.view(), stream);
+    if (saved) saved = insert_groups_(checkpoint, prefix_.view(), "temperature_moments", moments_.view(), stream);
+    return saved;
 }
 
-expected_t adafactor_temperatures_t::load(checkpoint_to_load_t const& checkpoint, std::span<u32_t const> saved_groups,
+expected_t learnable_temperatures_t::load(checkpoint_to_load_t const& checkpoint, std::span<u32_t const> saved_groups,
                                           executor_stream_t& stream) noexcept {
-    f32r2_view_t const saved = checkpoint.float32(key_.view());
     expected_t loaded = zero_async(moments_.span(), stream);
-    if (saved.empty()) return loaded;
-    std::size_t const groups = moments_.numel() / 2u, held = saved.extent(1) / 2u;
-    // A row of log-β moments, then one of bias moments.
-    f32r2_view_t const saved_rows {saved.data(), 2, held};
-    f32r2_span_t const rows {moments_.data(), 2, groups};
-    for (std::size_t group = 0; group != groups; ++group) {
-        std::size_t const from = saved_groups[group];
-        if (from == new_temperature_group_k) continue;
-        if (saved.extent(0) != 1u || from >= held)
-            return expected_t::fail(status_code_t::unsupported_k, "{} is [{},{}] and misses group {}", key_.view(),
-                                    saved.extent(0), saved.extent(1), from);
-        for (std::size_t row = 0; loaded && row != 2; ++row)
-            loaded = copy_host_to_device(f32r1_view_t {&saved_rows[row, from], 1}, f32r1_span_t {&rows[row, group], 1},
-                                         stream);
-    }
+    if (loaded)
+        loaded = restore_groups_(checkpoint, prefix_.view(), "inverse_temperatures", saved_groups,
+                                 inverse_temperatures_.span(), stream);
+    if (loaded) loaded = restore_groups_(checkpoint, prefix_.view(), "biases", saved_groups, biases_.span(), stream);
+    if (loaded)
+        loaded = restore_groups_(checkpoint, prefix_.view(), "temperature_moments", saved_groups, moments_.span(),
+                                 stream);
     return loaded;
 }

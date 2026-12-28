@@ -40,9 +40,9 @@ struct uform_mesh_handle_t {
     ut::mesh_t engine;
 };
 
-/** What an open trainer holds, released at once by its close: its run, the items source feeding
- *  it, and the host columns a step converts into; it runs over a mesh, the caller's or a
- *  one-process mesh of its own, whose executor the trainer runs on. */
+/** What an open trainer holds, released at once by its close: the items source, the run it feeds,
+ *  and the host columns a step converts into; it runs over a mesh, the caller's or a one-process
+ *  mesh of its own, whose executor the trainer runs on. */
 struct trainer_contents_t {
 
     /** A one-process mesh of the trainer's own when the caller named none, declared first so it
@@ -50,8 +50,10 @@ struct trainer_contents_t {
     allocated_pointer<uform_mesh_handle_t, st::default_allocator_t> owned_mesh;
 
     uform_mesh_t mesh = nullptr;
-    ut::trainer_t run;
+
+    /** Declared before the run, which detaches it as it goes. */
     ut::items_source_t items;
+    ut::trainer_t run;
 
     /** One step's modalities and sides in the engine's spelling, and its embeddings before they
      *  land in the arena. */
@@ -143,15 +145,6 @@ static constexpr failure_messages_t resume_failures_k {
     "The checkpoint holds tensors of another geometry",
     "A device failed placing the checkpoint",
     "The checkpoint could not be read",
-};
-
-static constexpr failure_messages_t source_failures_k {
-    "The items source could not be built",
-    "Memory ran out building the items source",
-    "The items source does not fit the trainer's batch",
-    "The items source does not support the run's modalities",
-    "A device failed building the items source",
-    "The items source could not read what it stages",
 };
 
 static constexpr failure_messages_t step_failures_k {
@@ -455,9 +448,9 @@ static prepared_call_t trainer_init_vram_(uform_trainer_init_vram_t* arguments) 
     held->mesh = arguments->mesh ? arguments->mesh : held->owned_mesh.get();
     st::basic_vector<i32_t> devices;
     if (!devices_of(executor, devices)) return {{uform_status_out_of_memory_k, "Failed to allocate the trainer"}};
-    if (expected_t const built = ut::trainer_t::make(held->run, held->mesh->engine,
-                                                     std::get<cuda_executor_t>(executor->device), config, devices,
-                                                     ut::gpu_numerics_of(capabilities_of(executor)));
+    if (expected_t const built = ut::trainer_t::make(
+            held->run, held->mesh->engine, std::get<cuda_executor_t>(executor->device), config, devices,
+            ut::gpu_numerics_of(capabilities_of(executor)), ut::batch_source_of(held->items));
         !built)
         return {train_failure(built, arguments->mesh, build_failures_k)};
     if (arguments->resume.length) {
@@ -468,8 +461,6 @@ static prepared_call_t trainer_init_vram_(uform_trainer_init_vram_t* arguments) 
         if (ticks(tensors) == continuation_t::cancel_k)
             return {{uform_status_cancelled_k, "The handler cancelled the resume"}};
     }
-    if (expected_t const sourced = ut::items_source_t::make(held->items, held->run); !sourced)
-        return {train_failure(sourced, arguments->mesh, source_failures_k)};
     std::size_t const segments = devices.size() * config.batch.max_segments_per_gpu;
     if (st::failed(held->modalities.resize(segments)) || st::failed(held->sides.resize(segments)) ||
         st::failed(held->embeddings.resize(segments * config.hidden * sizeof(f32_t))))

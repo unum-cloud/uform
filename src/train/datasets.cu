@@ -407,14 +407,14 @@ void mixture_sampler_t::reweigh_(data_step_t step, void (*report)(sz::string_vie
 
 /** A loader that a mixture's source holds. */
 template <typename loader_type_>
-concept a_mixture_loader = std::constructible_from<dataset_source_t::loader_t, loader_type_&&>;
+concept a_mixture_loader = std::constructible_from<mixture_loaders_t::loader_t, loader_type_&&>;
 
 /** @p made as any entry's loader. */
 template <a_mixture_loader loader_type_>
-[[nodiscard]] static expected<dataset_source_t::loader_t> adopt_(expected<loader_type_> made) noexcept {
-    using result_t = expected<dataset_source_t::loader_t>;
+[[nodiscard]] static expected<mixture_loaders_t::loader_t> adopt_(expected<loader_type_> made) noexcept {
+    using result_t = expected<mixture_loaders_t::loader_t>;
     if (!made) return result_t::fail(std::move(made));
-    return result_t {dataset_source_t::loader_t {std::move(*made)}};
+    return result_t {mixture_loaders_t::loader_t {std::move(*made)}};
 }
 
 /** What opening any entry needs of the run. */
@@ -426,9 +426,9 @@ struct open_resources_t_ {
 };
 
 /** Open the loader of a text entry, by the format of its shards. */
-[[nodiscard]] static expected<dataset_source_t::loader_t> open_(text_columns_t const& columns,
-                                                                mixture_entry_t const& entry,
-                                                                open_resources_t_ const& with) noexcept {
+[[nodiscard]] static expected<mixture_loaders_t::loader_t> open_(text_columns_t const& columns,
+                                                                 mixture_entry_t const& entry,
+                                                                 open_resources_t_ const& with) noexcept {
     sz::string_view_t const glob = entry.glob.view();
     u64_t const seed = loader_seed_(with.config.seed, entry);
     switch (columns.format) {
@@ -438,29 +438,29 @@ struct open_resources_t_ {
     case shard_format_t::lines_k: return adopt_(tokens_loader_csv_t::make(with.session, glob, seed));
     case shard_format_t::unknown_k: break;
     }
-    return expected<dataset_source_t::loader_t>::fail(status_code_t::invalid_argument_k,
-                                                      "{} holds no Parquet, JSONL, CSV or text shards", glob);
+    return expected<mixture_loaders_t::loader_t>::fail(status_code_t::invalid_argument_k,
+                                                       "{} holds no Parquet, JSONL, CSV or text shards", glob);
 }
 
 /** Open the loader of a choices entry. */
-[[nodiscard]] static expected<dataset_source_t::loader_t> open_(choices_columns_t const& columns,
-                                                                mixture_entry_t const& entry,
-                                                                open_resources_t_ const& with) noexcept {
+[[nodiscard]] static expected<mixture_loaders_t::loader_t> open_(choices_columns_t const& columns,
+                                                                 mixture_entry_t const& entry,
+                                                                 open_resources_t_ const& with) noexcept {
     sz::string_view_t const glob = entry.glob.view();
     if (shard_format_of(glob) != shard_format_t::parquet_k)
-        return expected<dataset_source_t::loader_t>::fail(status_code_t::invalid_argument_k,
-                                                          "{} holds no Parquet shards of choices", glob);
+        return expected<mixture_loaders_t::loader_t>::fail(status_code_t::invalid_argument_k,
+                                                           "{} holds no Parquet shards of choices", glob);
     return adopt_(
         choices_loader_parquet_t::make(with.session, glob, loader_seed_(with.config.seed, entry),
                                        {columns.state.view(), columns.choices.view(), columns.targets.view()}));
 }
 
 /** Open the loader of a paired entry. */
-[[nodiscard]] static expected<dataset_source_t::loader_t> open_(paired_columns_t const& columns,
-                                                                mixture_entry_t const& entry,
-                                                                open_resources_t_ const& with) noexcept {
+[[nodiscard]] static expected<mixture_loaders_t::loader_t> open_(paired_columns_t const& columns,
+                                                                 mixture_entry_t const& entry,
+                                                                 open_resources_t_ const& with) noexcept {
     if (entry.modality == modality_t::video_k && with.config.nvdec_engines == 0)
-        return expected<dataset_source_t::loader_t>::fail(
+        return expected<mixture_loaders_t::loader_t>::fail(
             status_code_t::invalid_argument_k, "{} holds video: --nvdec-engines names the GPU's NVDEC engine count",
             entry.name.view());
     return adopt_(paired_loader_parquet_t::make(
@@ -470,59 +470,65 @@ struct open_resources_t_ {
         entry.modality, with.config.batch, with.stream));
 }
 
-expected_t dataset_source_t::open(dataset_source_t& placed, trainer_config_t& config,
-                                  gpu_direct_storage_session_t& session, mixture_t mixture, fu_pool_t pool,
-                                  fill_period_t period, entry_draw_t entry_draw, executor_stream_t& stream) noexcept {
-    multimodal_batch_shape_t const& shape = config.batch;
-    placed.mixture_ = std::move(mixture);
-    placed.period_ = period, placed.entry_draw_ = entry_draw;
-    placed.pool_ = pool;
+expected<mixture_loaders_t> mixture_loaders_t::make(gpu_direct_storage_session_t& storage, mixture_t mixture,
+                                                    trainer_config_t const& config, fu_pool_t pool,
+                                                    fill_period_t period, entry_draw_t entry_draw,
+                                                    executor_stream_t& stream) noexcept {
+    using result_t = expected<mixture_loaders_t>;
+    mixture_loaders_t opened;
+    opened.mixture = std::move(mixture);
+    opened.period = period, opened.entry_draw = entry_draw;
+    opened.pool = pool;
 
-    open_resources_t_ const with {session, config, pool, stream};
-    for (mixture_entry_t const& entry : placed.mixture_.datasets) {
+    open_resources_t_ const with {storage, config, pool, stream};
+    for (mixture_entry_t const& entry : opened.mixture.datasets) {
         auto [loader, status] = std::visit([&](auto const& columns) noexcept { return open_(columns, entry, with); },
                                            entry.columns);
         if (!status)
-            return expected_t::fail(status.status_, "{}: {}", entry.name.view(),
-                                    (status.description_.empty() ? sz::string_view_t {to_string(status.status_)}
-                                                                 : status.description_.view()));
-        if (st::failed(placed.loaders_.push_back(std::move(loader))))
-            return expected_t::fail(status_code_t::out_of_memory_k, "No room for the loader table");
+            return result_t::fail(status.status_, "{}: {}", entry.name.view(),
+                                  (status.description_.empty() ? sz::string_view_t {to_string(status.status_)}
+                                                               : status.description_.view()));
+        if (st::failed(opened.loaders.push_back(std::move(loader))))
+            return result_t::fail(status_code_t::out_of_memory_k, "No room for the loader table");
     }
-    for (loader_t const& loader : placed.loaders_) {
-        // An entry's widest row group bounds its items' bytes, a byte of text is a cell, and the
-        // densest entry sizes the segment budget: a text entry packs a row with documents, a text
-        // pair with its roles' texts, and a media pair as many to a row as `media_cells` places.
+    return result_t {std::move(opened)};
+}
+
+std::size_t mixture_loaders_t::clique_segments() const noexcept {
+    std::size_t most = 0;
+    for (loader_t const& loader : loaders)
+        if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader))
+            most = fu::max_of<std::size_t>(most, paired->clique_segments());
+    return most;
+}
+
+f64_t mixture_loaders_t::segments_per_row(u32_t columns) const noexcept {
+    // An entry's widest row group bounds its items' bytes, a byte of text is a cell, and the
+    // densest entry sizes the segment budget: a text entry packs a row with documents, a text
+    // pair with its roles' texts, and a media pair as many to a row as `media_cells` places.
+    f64_t densest = 1.0;
+    for (loader_t const& loader : loaders) {
         std::size_t const item_cells = std::visit(
             [](auto const& typed) noexcept { return typed.reservoir().row_bytes(); }, loader);
-        f64_t const columns = static_cast<f64_t>(shape.max_columns_per_row);
-        f64_t density = 1.0;
-        if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader)) {
-            density = static_cast<f64_t>(paired->clique_segments()) * paired->pairs_per_row(shape.max_columns_per_row);
-            config.batch.max_clique_segments = fu::max_of(config.batch.max_clique_segments,
-                                                          static_cast<u32_t>(paired->clique_segments()));
-        }
+        if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader))
+            densest = fu::max_of(densest,
+                                 static_cast<f64_t>(paired->clique_segments()) * paired->pairs_per_row(columns));
         else if ((std::holds_alternative<tokens_loader_parquet_t>(loader) ||
                   std::holds_alternative<choices_loader_parquet_t>(loader)) &&
                  item_cells != 0)
-            density = columns / static_cast<f64_t>(item_cells);
-        config.segments_per_row = fu::max_of(config.segments_per_row, density);
+            densest = fu::max_of(densest, static_cast<f64_t>(columns) / static_cast<f64_t>(item_cells));
     }
-    config.reservoirs[config.reservoirs[0].source ? 1 : 0] = {
-        &placed, [](void const* source, multimodal_batch_shape_t const& batch) noexcept {
-            return static_cast<dataset_source_t const*>(source)->reservoir_bytes(batch);
-        }};
-    return {};
+    return densest;
 }
 
-std::size_t dataset_source_t::reservoir_bytes(multimodal_batch_shape_t const& shape) const noexcept {
+std::size_t mixture_loaders_t::reservoir_bytes(multimodal_batch_shape_t const& shape) const noexcept {
     std::size_t const segments = shape.max_segments_per_gpu;
-    std::size_t largest = 0, batches = period_.steps;
-    switch (entry_draw_) {
+    std::size_t largest = 0, batches = period.steps;
+    switch (entry_draw) {
     case entry_draw_t::by_weight_k: break;
-    case entry_draw_t::by_gpu_k: batches *= period_.domain_gpus; break; // one read holds every GPU's stripe
+    case entry_draw_t::by_gpu_k: batches *= period.domain_gpus; break; // one read holds every GPU's stripe
     }
-    for (loader_t const& loader : loaders_) {
+    for (loader_t const& loader : loaders) {
         auto const* paired = std::get_if<paired_loader_parquet_t>(&loader);
         std::size_t const items = paired
                                       ? paired->batch_pairs(shape.max_rows_per_gpu, segments, shape.max_columns_per_row)
@@ -558,36 +564,35 @@ std::size_t dataset_source_t::reservoir_bytes(multimodal_batch_shape_t const& sh
     return result_t {std::move(fill)};
 }
 
-expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& trainer, cuda_executor_t& loads) noexcept {
+expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
     trainer_config_t const& config = trainer.config;
-    placed.load_streams_ = &loads;
     multimodal_batch_shape_t shape = config.batch;
     std::size_t const gpus = trainer.replicas.size(), segments = shape.max_segments_per_gpu;
     // A pair spends two segments and a triplet three, each in one clique, so pairs
     // bound the cliques.
-    if (placed.mixture_.pairs()) shape.max_cliques_per_gpu = static_cast<u32_t>(shape.max_segments_per_gpu / 2u);
+    if (opened_.mixture.pairs()) shape.max_cliques_per_gpu = static_cast<u32_t>(shape.max_segments_per_gpu / 2u);
 
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-        auto [fill, make_fill_status] = make_fill_(trainer.arenas[member], shape, placed.period_.steps);
+        auto [fill, make_fill_status] = make_fill_(trainer.arenas[member], shape, opened_.period.steps);
         if (!make_fill_status) return expected_t::fail(std::move(make_fill_status));
         auto [step_batch, make_batch_status] = multimodal_batch_on_gpu_t::make(
             gpu_arena_alloc_t {trainer.arenas[member]}, shape);
         if (!make_batch_status) return expected_t::fail(std::move(make_batch_status));
-        if (placed.fills_.push_back(std::move(fill)) != status_code_t::success_k ||
-            placed.step_batches_.push_back(std::move(step_batch)) != status_code_t::success_k)
+        if (fills_.push_back(std::move(fill)) != status_code_t::success_k ||
+            step_batches_.push_back(std::move(step_batch)) != status_code_t::success_k)
             return expected_t::fail(status_code_t::out_of_memory_k, "Batch table full");
-        if (placed.mixture_.names(modality_t::image_k)) {
+        if (opened_.mixture.names(modality_t::image_k)) {
             auto [jpeg, status] = nvjpeg_session_t::make();
             if (!status) return expected_t::fail(std::move(status));
-            if (placed.jpeg_.push_back(std::move(jpeg)) != status_code_t::success_k)
+            if (jpeg_.push_back(std::move(jpeg)) != status_code_t::success_k)
                 return expected_t::fail(status_code_t::out_of_memory_k, "nvJPEG session table full");
         }
-        if (placed.mixture_.names(modality_t::video_k)) {
+        if (opened_.mixture.names(modality_t::video_k)) {
             auto [nvdec, status] = nvdec_session_t::make(nvdec_config_t {config.nvdec_engines});
             if (!status) return expected_t::fail(std::move(status));
-            if (placed.nvdec_.push_back(std::move(nvdec)) != status_code_t::success_k)
+            if (nvdec_.push_back(std::move(nvdec)) != status_code_t::success_k)
                 return expected_t::fail(status_code_t::out_of_memory_k, "NVDEC session table full");
         }
     }
@@ -595,10 +600,10 @@ expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& trainer, 
                                                                      trainer.arenas, shape, config.seed,
                                                                      *trainer.streams, trainer.mesh->timeout_seconds);
     if (!make_mixer_status) return expected_t::fail(std::move(make_mixer_status));
-    placed.mixer_ = std::move(mixer);
-    placed.shape_ = shape;
+    mixer_ = std::move(mixer);
+    shape_ = shape;
     st::basic_vector<entry_rows_t> rows;
-    for (loader_t const& loader : placed.loaders_) {
+    for (loader_t const& loader : opened_.loaders) {
         // Fills count the pairs or documents a batch's segments and rows hold, admitted or not.
         entry_rows_t counted {.batch_pairs = segments};
         if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader))
@@ -610,25 +615,24 @@ expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& trainer, 
         if (st::failed(rows.push_back(std::move(counted))))
             return expected_t::fail(status_code_t::out_of_memory_k, "No room for the row count table");
     }
-    auto [sampler, make_sampler_status] = mixture_sampler_t::make(placed.mixture_.datasets, rows, placed.period_);
+    auto [sampler, make_sampler_status] = mixture_sampler_t::make(opened_.mixture.datasets, rows, opened_.period);
     if (!make_sampler_status) return expected_t::fail(std::move(make_sampler_status));
-    placed.sampler_ = std::move(sampler);
+    sampler_ = std::move(sampler);
 
     if (!config.contrasts()) return {};
     u32_t const edges = config.contrastive.max_edges_per_gpu
                             ? config.contrastive.max_edges_per_gpu
                             : relation_edges_capacity(static_cast<u32_t>(segments), shape.max_clique_segments);
-    bool const allocated = allocate_uninitialized(placed.cliques_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
-                           allocate_uninitialized(placed.lengths_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
-                           allocate_uninitialized(placed.roles_, {gpus, segments}, pinned_alloc<segment_role_t> {}) &&
-                           allocate_uninitialized(placed.modalities_, {gpus, segments}, pinned_alloc<modality_t> {}) &&
-                           allocate_uninitialized(placed.groups_, {gpus, segments},
-                                                  pinned_alloc<temperature_group_t> {}) &&
-                           !st::failed(placed.clique_groups_.resize(segments));
+    bool const allocated = allocate_uninitialized(cliques_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
+                           allocate_uninitialized(lengths_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
+                           allocate_uninitialized(roles_, {gpus, segments}, pinned_alloc<segment_role_t> {}) &&
+                           allocate_uninitialized(modalities_, {gpus, segments}, pinned_alloc<modality_t> {}) &&
+                           allocate_uninitialized(groups_, {gpus, segments}, pinned_alloc<temperature_group_t> {}) &&
+                           !st::failed(clique_groups_.resize(segments));
     if (!allocated) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the relation scratch");
     auto [edge_sets, make_edge_sets_status] = contrastive_edges_pinned_t::make(static_cast<u32_t>(segments), edges);
     if (!make_edge_sets_status) return expected_t::fail(std::move(make_edge_sets_status));
-    placed.edges_ = std::move(edge_sets);
+    edges_ = std::move(edge_sets);
     return {};
 }
 
@@ -644,11 +648,11 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
     std::size_t const gpus = trainer.replicas.size();
     u32_t const first_gpu = trainer.mesh->topology.first_gpu_index();
     // The sampler replays forward only, so a resumed run redraws its oldest fill first.
-    for (u32_t batch = period_.steps; batch-- != 0u;)
+    for (u32_t batch = opened_.period.steps; batch-- != 0u;)
         for (std::size_t member = 0; member != gpus; ++member) {
             u32_t const gpu_index = first_gpu + static_cast<u32_t>(member);
-            data_step_t const drawn_at = period_.drawn_at(gpu_index, step);
-            if (period_.batch(gpu_index, step) != batch || fills_[member].holds(drawn_at)) continue;
+            data_step_t const drawn_at = opened_.period.drawn_at(gpu_index, step);
+            if (opened_.period.batch(gpu_index, step) != batch || fills_[member].holds(drawn_at)) continue;
             expected_t filled = fill_member_(trainer, member, drawn_at);
             // The same key draws the same rows, so a read the storage refused is asked again.
             for (std::size_t attempt = 1; attempt != read_attempts_k && failed_to_read_(filled); ++attempt)
@@ -657,7 +661,7 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
             if (trainer.streams->stream(member).follow(load_streams_->stream(member)).failed())
                 return expected_t::fail(status_code_t::device_k, "The step cannot follow its fill");
         }
-    if (pool_) fu_pool_sleep(pool_, 0); // idle until the next refill, whose first dispatch wakes it
+    if (opened_.pool) fu_pool_sleep(opened_.pool, 0); // idle until the next refill, whose first dispatch wakes it
     // The report waits for a fill to land, so every GPU's is queued first.
     bool const reports = trainer.config.contrasts() && trainer.mesh->topology.is_lead();
     for (std::size_t member = 0; member != gpus; ++member)
@@ -665,9 +669,9 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
             if (expected_t reported = report_cliques_(trainer, member); !reported) return reported;
     // Every step takes a share of each batch its fill packed; a fill of one batch lands in place.
     expected_t mixed;
-    for (std::size_t member = 0; member != gpus && mixed && period_.steps != 1u; ++member) {
+    for (std::size_t member = 0; member != gpus && mixed && opened_.period.steps != 1u; ++member) {
         gpu_fill_t& fill = fills_[member];
-        u32_t const batch = period_.batch(first_gpu + static_cast<u32_t>(member), step);
+        u32_t const batch = opened_.period.batch(first_gpu + static_cast<u32_t>(member), step);
         mixed = mix_batches(fill.batches, batch, shape_, fill.drawn_at, trainer.config.seed, fill.routes.span(),
                             fill.clique_cells.span(), fill.clique_first.span(), fill.text_rows.span(),
                             step_batches_[member], trainer.streams->stream(member));
@@ -701,7 +705,7 @@ expected_t dataset_source_t::fill_member_(trainer_t& trainer, std::size_t member
     if (st::failed(fill.entries.resize(st::assume_uninitialized, batches.size())))
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the batch entries");
     for (std::size_t batch = 0; batch != batches.size(); ++batch) {
-        switch (entry_draw_) {
+        switch (opened_.entry_draw) {
         case entry_draw_t::by_weight_k: {
             auto [entry, status] = sampler_.draw(trainer.config.seed, drawn_at, gpu_index, static_cast<u32_t>(batch),
                                                  trainer.mesh->topology.is_lead() ? &report_line : nullptr);
@@ -709,7 +713,7 @@ expected_t dataset_source_t::fill_member_(trainer_t& trainer, std::size_t member
             fill.entries[batch] = entry;
             break;
         }
-        case entry_draw_t::by_gpu_k: fill.entries[batch] = gpu_index % mixture_.datasets.size(); break;
+        case entry_draw_t::by_gpu_k: fill.entries[batch] = gpu_index % opened_.mixture.datasets.size(); break;
         }
     }
     std::sort(fill.entries.begin(), fill.entries.end());
@@ -726,7 +730,7 @@ expected_t dataset_source_t::fill_member_(trainer_t& trainer, std::size_t member
 
 expected_t dataset_source_t::fill_entry_(trainer_t& trainer, std::size_t member, std::size_t entry,
                                          data_step_t drawn_at, std::span<multimodal_batch_on_gpu_t> batches) noexcept {
-    mixture_entry_t const& dataset = mixture_.datasets[entry];
+    mixture_entry_t const& dataset = opened_.mixture.datasets[entry];
     expected_t filled = std::visit(
         [&](auto const& columns) noexcept { return fill_columns_(columns, trainer, member, entry, drawn_at, batches); },
         dataset.columns);
@@ -743,7 +747,7 @@ expected_t dataset_source_t::fill_columns_(text_columns_t const& columns, traine
     u32_t const gpu_index = trainer.mesh->topology.first_gpu_index() + static_cast<u32_t>(member);
     executor_stream_t& stream = load_streams_->stream(member);
     sz::string_view_t const text = columns.text.view();
-    loader_t& loader = loaders_[entry];
+    loader_t& loader = opened_.loaders[entry];
     switch (columns.format) {
     case shard_format_t::parquet_k:
         return std::get<tokens_loader_parquet_t>(loader).fill(stream, {text}, gpu_index, drawn_at.ordinal, batches);
@@ -764,7 +768,7 @@ expected_t dataset_source_t::fill_columns_(choices_columns_t const&, trainer_t& 
                                            std::size_t entry, data_step_t drawn_at,
                                            std::span<multimodal_batch_on_gpu_t> batches) noexcept {
     u32_t const gpu_index = trainer.mesh->topology.first_gpu_index() + static_cast<u32_t>(member);
-    return std::get<choices_loader_parquet_t>(loaders_[entry])
+    return std::get<choices_loader_parquet_t>(opened_.loaders[entry])
         .fill(load_streams_->stream(member), gpu_index, drawn_at.ordinal, batches);
 }
 
@@ -772,13 +776,13 @@ expected_t dataset_source_t::fill_columns_(paired_columns_t const&, trainer_t& t
                                            std::size_t entry, data_step_t drawn_at,
                                            std::span<multimodal_batch_on_gpu_t> batches) noexcept {
     u32_t const gpu_index = trainer.mesh->topology.first_gpu_index() + static_cast<u32_t>(member);
-    fill_key_t key {.seed = loader_seed_(trainer.config.seed, mixture_.datasets[entry]), .step = drawn_at};
-    switch (entry_draw_) {
+    fill_key_t key {.seed = loader_seed_(trainer.config.seed, opened_.mixture.datasets[entry]), .step = drawn_at};
+    switch (opened_.entry_draw) {
     case entry_draw_t::by_weight_k: key.pool = gpu_index; break;
-    case entry_draw_t::by_gpu_k: key.stripe = gpu_index, key.stripes = period_.domain_gpus; break;
+    case entry_draw_t::by_gpu_k: key.stripe = gpu_index, key.stripes = opened_.period.domain_gpus; break;
     }
     executor_stream_t& stream = load_streams_->stream(member);
-    paired_loader_parquet_t& paired = std::get<paired_loader_parquet_t>(loaders_[entry]);
+    paired_loader_parquet_t& paired = std::get<paired_loader_parquet_t>(opened_.loaders[entry]);
     subset_epochs_t const& epochs = sampler_.subset_epochs(entry);
     switch (paired.modality()) {
     case modality_t::text_k:
@@ -816,7 +820,7 @@ expected_t dataset_source_t::report_cliques_(trainer_t& trainer, std::size_t mem
     for (std::size_t begin = 0, end = 0; begin != batches.size(); begin = end) {
         std::size_t const entry = entries[begin];
         while (end != batches.size() && entries[end] == entry) ++end;
-        if (!std::holds_alternative<paired_columns_t>(mixture_.datasets[entry].columns)) continue;
+        if (!std::holds_alternative<paired_columns_t>(opened_.mixture.datasets[entry].columns)) continue;
         std::size_t landed[std::size_t(segment_role_t::negative_target_k) + 1] = {}, cells = 0;
         for (std::size_t segment = begin * segments; segment != end * segments; ++segment) {
             if (lengths[segment] == 0u) continue;
@@ -828,7 +832,7 @@ expected_t dataset_source_t::report_cliques_(trainer_t& trainer, std::size_t mem
         if (format_into(line,
                         "uform: {} filled {} batches of GPU {} at step {} with {} cliques: {} positive " //
                         "and {} negative anchors, {} negative targets, {} of {} cells, {} cliques left out",
-                        mixture_.datasets[entry].name.view(), end - begin,
+                        opened_.mixture.datasets[entry].name.view(), end - begin,
                         trainer.mesh->topology.first_gpu_index() + member, fills_[member].drawn_at.ordinal, cliques,
                         count(segment_role_t::positive_anchor_k), count(segment_role_t::negative_anchor_k),
                         count(segment_role_t::negative_target_k), cells, (end - begin) * batches[0].tokens.size(),
@@ -844,7 +848,7 @@ expected_t dataset_source_t::relate_(trainer_t& trainer) noexcept {
     u32_t const segments = config.batch.max_segments_per_gpu;
     std::size_t const world_segments = std::size_t {segments} * trainer.mesh->topology.shape.gpus_per_colocated_domain;
     u32_t const first = trainer.mesh->topology.first_gpu_index();
-    if (!mixture_.pairs()) {
+    if (!opened_.mixture.pairs()) {
         for (std::size_t member = 0; member != gpus; ++member) {
             [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(member)).bind();
             if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");

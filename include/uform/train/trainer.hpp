@@ -103,8 +103,8 @@ struct envelope_t {
     /** The headroom kept free: the footprint outside the arena the larger probe measured, again. */
     std::size_t margin_bytes = 0;
 
-    /** Every arena's reservation: its measured high-water line one row past @ref rows , the row of
-     *  headroom the batch sources allocate their loaded batches from. */
+    /** Every arena's reservation: its measured high-water line one row past @ref rows , with the
+     *  batch sources attached. */
     std::size_t reserve_bytes = 0;
 };
 
@@ -201,7 +201,8 @@ struct retrieval_t {
 struct trainer_t;
 
 /** The one place data enters a step: a fill and the state it is called with, which fills every
- *  replica's batch, and the relations when the objective contrasts, for one data step. */
+ *  replica's batch, and the relations when the objective contrasts, for one data step. The
+ *  functions a source has no use for are null. */
 struct batch_source_t {
 
     /** Fill every replica's batch of @p trainer for @p data_step , counting cut items into
@@ -209,18 +210,63 @@ struct batch_source_t {
     expected_t (*fill)(void* state, trainer_t& trainer, data_step_t data_step,
                        step_report_t& report) noexcept = nullptr;
 
-    /** The source @ref fill casts back to its type. */
+    /** The source every function casts back to its type. */
     void* state = nullptr;
+
+    /** Allocate the source's batches, decoders and mixer from the arenas of @p trainer , which
+     *  every process attaches in one order. */
+    expected_t (*attach)(void* state, trainer_t& trainer) noexcept = nullptr;
+
+    /** Free what @ref attach allocated, before those arenas go; the source can attach again. */
+    void (*detach)(void* state) noexcept = nullptr;
+
+    /** The device bytes a fill of batches of @p shape can take outside the arena. */
+    std::size_t (*reservoir_bytes)(void const* state, multimodal_batch_shape_t const& shape) noexcept = nullptr;
 };
 
-/** The batch source of any type with a matching @c fill member; the source must outlive the
- *  result. */
+/** The sources that hold memory of a trainer's arenas, detached when this goes. */
+struct attached_sources_t {
+    batch_source_t training {}, held_out {};
+
+    attached_sources_t() noexcept = default;
+    attached_sources_t(attached_sources_t const&) = delete;
+    attached_sources_t& operator=(attached_sources_t const&) = delete;
+    ~attached_sources_t() noexcept;
+};
+
+/** A source that allocates from a trainer's arenas and frees it before they go. */
+template <typename source_type_>
+concept an_attachable_source = requires(source_type_& source, trainer_t& trainer) {
+    { source.attach(trainer) } noexcept -> std::same_as<expected_t>;
+    { source.detach() } noexcept;
+};
+
+/** A source whose fills take device memory outside the arena. */
+template <typename source_type_>
+concept a_reserving_source = requires(source_type_ const& source, multimodal_batch_shape_t const& shape) {
+    { source.reservoir_bytes(shape) } noexcept -> std::same_as<std::size_t>;
+};
+
+/** The batch source of any type with a matching @c fill member, and with those of the other
+ *  members that it has; the source must outlive the result and every trainer made with it. */
 template <typename source_type_>
 [[nodiscard]] batch_source_t batch_source_of(source_type_& source) noexcept {
-    return {[](void* state, trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept {
-                return static_cast<source_type_*>(state)->fill(trainer, data_step, report);
-            },
-            &source};
+    batch_source_t erased;
+    erased.state = &source;
+    erased.fill = [](void* state, trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept {
+        return static_cast<source_type_*>(state)->fill(trainer, data_step, report);
+    };
+    if constexpr (an_attachable_source<source_type_>) {
+        erased.attach = [](void* state, trainer_t& trainer) noexcept {
+            return static_cast<source_type_*>(state)->attach(trainer);
+        };
+        erased.detach = [](void* state) noexcept { static_cast<source_type_*>(state)->detach(); };
+    }
+    if constexpr (a_reserving_source<source_type_>)
+        erased.reservoir_bytes = [](void const* state, multimodal_batch_shape_t const& shape) noexcept {
+            return static_cast<source_type_ const*>(state)->reservoir_bytes(shape);
+        };
+    return erased;
 }
 
 /** The keyed synthetic draw: every world GPU draws distinct data from the run seed,
@@ -273,7 +319,7 @@ struct training_items_t {
  *
  *  Owns everything the routing needs beside the trainer: the loaded batches the mixer reads, their
  *  pinned host twins, the mixer itself, and the host scratch the relations are rebuilt in — all
- *  allocated at @ref make .
+ *  allocated at @ref attach .
  */
 struct items_source_t {
 
@@ -281,7 +327,10 @@ struct items_source_t {
     training_items_t items {};
 
     /** Allocate the routing state from @p trainer 's arenas and wire the mixer through its mesh. */
-    [[nodiscard]] static expected_t make(items_source_t& placed, trainer_t& trainer) noexcept;
+    [[nodiscard]] expected_t attach(trainer_t& trainer) noexcept;
+
+    /** Free everything @ref attach allocated and forget the items. */
+    void detach() noexcept { *this = {}; }
 
     [[nodiscard]] expected_t fill(trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept;
 
@@ -377,17 +426,9 @@ struct trainer_t {
     /** The mesh-wide contrastive loss — wired only when the objective contrasts. */
     distributed_contrastive_segments_t contrastive {};
 
-    /** One temperature step per replica over its learnable β and bias groups, present when the
-     *  objective contrasts. */
-    per_gpu_array<adafactor_temperatures_t> temperatures {};
-
     /** The domain-wide late-interaction loss over the token head — wired only when
      *  the run late-interacts. */
     distributed_contrastive_tokens_t late_interaction {};
-
-    /** One temperature step per replica over the late-interaction β and bias groups, present
-     *  when it is. */
-    per_gpu_array<adafactor_temperatures_t> token_temperatures {};
 
     /** The pooled-code regularizers and the gradient spike gate, wired only when the run weights a
      *  regularizer or sets a spike threshold. */
@@ -400,19 +441,25 @@ struct trainer_t {
     /** Optimizer steps taken, counted across resumes — the step a checkpoint records. */
     u32_t completed_steps = 0;
 
-    /** The completed steps at the last telemetry read, where the dropped counters restart. */
+    /** The completed steps at the last telemetry read, where the losses and the dropped counters
+     *  restart. */
     u32_t read_steps = 0;
+
+    /** Declared last so it goes first: the sources free their batches before the arenas go. */
+    attached_sources_t attached {};
 
     /**
      *  @brief Build @p placed over @p mesh in wire order.
      *
      *  Per GPU a stream, an arena and a session, then the ledger, the replicas seeded identically,
      *  the domain, the world all-reduce, the optimizer and the contrastive loss, then the replay
-     *  graphs unless the config runs eagerly.
+     *  graphs unless the config runs eagerly, and last the @p training and the @p held_out source,
+     *  which stay attached until @p placed goes and must outlive it. A source that needs no
+     *  attaching may be left out.
      *
-     *  The envelope is measured first: trainers at three row counts take one step each, at the
-     *  segments @ref batch_capacity gives those rows, and every device's footprint and arena
-     *  high-water mark are fitted quadratically in rows.
+     *  The envelope is measured first: trainers at three row counts attach the sources and take one
+     *  synthetic step each, at the segments @ref batch_capacity gives those rows, and the footprint
+     *  and arena high-water mark of every device are fitted quadratically in rows.
      *  Zero rows in @p requested take the most rows that leave the margin free on every device of
      *  every process; configured rows are honoured or refused, never shrunk. The arenas reserve the
      *  fitted high-water mark, see @ref envelope_t .
@@ -423,7 +470,8 @@ struct trainer_t {
      */
     [[nodiscard]] static expected_t make(trainer_t& placed, mesh_t& mesh, cuda_executor_t& executor,
                                          trainer_config_t const& requested, std::span<i32_t const> devices,
-                                         gpu_numerics_t const& numerics) noexcept;
+                                         gpu_numerics_t const& numerics, batch_source_t training = {},
+                                         batch_source_t held_out = {}) noexcept;
 
     /**
      *  @brief Load every replica from the checkpoint at @p path and continue from its saved step,
@@ -455,8 +503,8 @@ struct trainer_t {
     /** Re-seed every replica's weights and temperatures to the identical deterministic init. */
     [[nodiscard]] expected_t reseed() noexcept;
 
-    /** Drain every replica and read one @ref telemetry_t , feeding the ledger's loss rows and one
-     *  round probe per member. */
+    /** Drain every replica and read and clear its loss window into one @ref telemetry_t , feeding
+     *  the ledger's loss rows and one round probe per member. */
     [[nodiscard]] telemetry_t telemetry(optimizer_step_t optimizer_step) noexcept;
 
     /** Write the lead replica to @p path with @ref completed_steps : the @c model. weights, the

@@ -815,6 +815,62 @@ static char const* test_zero_brier_weight_drops_its_term(void) {
     return NULL;
 }
 
+/** A trainer is charged for the one batch the caller's items are packed into, not for a mixture's
+ *  sixteen: 8 GiB hold a batch of 1 GiB twice, once packed and once mixed, and never 18 times. */
+static char const* test_trainer_is_charged_for_one_packed_batch(void) {
+    if (!uform_training_compiled()) return "built without UFORM_BUILD_TRAIN";
+    size_t const kept_bytes = (size_t)8 << 30;
+    size_t free_bytes = 0, total_bytes = 0;
+    CUdeviceptr occupied = 0;
+    if (!expect_(cuMemGetInfo(&free_bytes, &total_bytes) == CUDA_SUCCESS)) return NULL;
+    if (free_bytes < kept_bytes) return "needs 8 GiB of free device memory";
+    if (free_bytes != kept_bytes && !expect_(cuMemAlloc(&occupied, free_bytes - kept_bytes) == CUDA_SUCCESS))
+        return NULL;
+    int32_t const device = 0;
+    uform_outcome_t outcome = {0};
+    uform_executor_t executor = NULL;
+    uform_trainer_t trainer = NULL;
+    uform_executor_for_vram(
+        &(uform_executor_for_vram_t) {.executor = &executor, .outcome = &outcome, .vram = {&device, 1}});
+    expect_success_at(&outcome, __FILE__, __LINE__);
+    // 256 rows of 256 positions, each of 4096 samples in Float32
+    uform_trainer_init_vram_t init = {.trainer = &trainer,
+                                      .executor = executor,
+                                      .outcome = &outcome,
+                                      .depth = 1,
+                                      .hidden = 128,
+                                      .batch = {.max_rows_per_device = 256,
+                                                .max_segments_per_device = 256,
+                                                .max_columns_per_row = 256,
+                                                .audio = {.chunk_samples = 4096}},
+                                      .objective = uform_objective_contrastive_k};
+    uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
+    uform_schedule_defaults(&init.schedule);
+    init.schedule.steps = 1;
+    uform_trainer_init_vram(&init);
+    if (expect_success_at(&outcome, __FILE__, __LINE__)) {
+        char const texts[] = "The quick brown fox jumps over the lazy dogPack my box with five dozen liquor jugs";
+        size_t const offsets[] = {0, 43, sizeof(texts) - 1}, attract_offsets[] = {0, 1, 2};
+        uint32_t const attract_ids[] = {1, 0};
+        uform_modality_t const modalities[] = {uform_modality_text_k, uform_modality_text_k};
+        uform_trainer_step_stats_t stats = {0};
+        uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer,
+                                                    .executor = executor,
+                                                    .outcome = &outcome,
+                                                    .count = 2,
+                                                    .modalities = modalities,
+                                                    .contents = {texts, offsets, uform_scalar_u8_k},
+                                                    .relations = {.attract = {attract_offsets, attract_ids, NULL}},
+                                                    .stats = &stats});
+        expect_success_at(&outcome, __FILE__, __LINE__);
+        expect_(stats.step == 1 && isfinite(stats.loss) && stats.loss > 0.0f);
+    }
+    uform_trainer_free(trainer);
+    uform_executor_free(executor);
+    if (occupied) expect_(cuMemFree(occupied) == CUDA_SUCCESS);
+    return NULL;
+}
+
 /** A load names its device by its position in the listing, which the name CUDA gives it reads. */
 static void test_model_loads_on_every_listed_position(uform_bytes_view_t path) {
     uform_outcome_t outcome = {0};
@@ -1287,6 +1343,8 @@ int main(int argc, char* argv[]) {
         finish_test_case(test_deferred_step_returns_before_its_gpu());
     start_test_case("test_zero_brier_weight_drops_its_term"), finish_test_case(test_zero_brier_weight_drops_its_term());
     start_test_case("test_repels_hold_without_an_attract"), finish_test_case(test_repels_hold_without_an_attract());
+    start_test_case("test_trainer_is_charged_for_one_packed_batch"),
+        finish_test_case(test_trainer_is_charged_for_one_packed_batch());
 
     // A build without BFloat16 blocks refuses the BFloat16 model, and the cases needing it skip
     int const is_bf16_compiled = (int)((uform_encoder_dtypes_compiled() >> uform_scalar_bf16_k) & 1u);

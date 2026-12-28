@@ -111,6 +111,50 @@ expected_t ue::clear_optional_columns(multimodal_batch_on_gpu_t& batch, executor
     return cleared;
 }
 
+void ue::pad_segment(multimodal_batch_on_cpu_t& batch, std::size_t segment, u32_t offset, u32_t clique) noexcept {
+    batch.segment_offsets[segment] = offset;
+    batch.segment_lengths[segment] = 0u;
+    batch.segment_modality[segment] = modality_t::text_k;
+    batch.segment_clique[segment] = clique;
+    batch.segment_role[segment] = segment_role_t::positive_anchor_k;
+    batch.segment_prefix_length[segment] = 0u;
+    batch.segment_identity[segment] = {};
+    batch.segment_side[segment] = late_interaction_side_t::none_k;
+    for (std::size_t choice = 0; choice != batch.segment_choices.extent(1); ++choice) {
+        batch.segment_choices[segment, choice] = byte_pad_k;
+        batch.segment_choice_targets[segment, choice] = 0.0f;
+    }
+}
+
+expected_t ue::upload(multimodal_batch_on_cpu_t const& staged, multimodal_batch_on_gpu_t& loaded,
+                      executor_stream_t& stream) noexcept {
+    expected_t copied;
+    auto copy = [&](auto const& from, auto& into) noexcept {
+        if (copied)
+            copied = copy_host_to_device(from.view().template flatten<1>(), into.span().template flatten<1>(), stream);
+    };
+    copy(staged.segment_offsets, loaded.segment_offsets);
+    copy(staged.segment_lengths, loaded.segment_lengths);
+    copy(staged.segment_modality, loaded.segment_modality);
+    copy(staged.segment_clique, loaded.segment_clique);
+    copy(staged.segment_role, loaded.segment_role);
+    copy(staged.segment_prefix_length, loaded.segment_prefix_length);
+    copy(staged.segment_identity, loaded.segment_identity);
+    copy(staged.segment_side, loaded.segment_side);
+    if (staged.segment_choices.extent(1) != 0) {
+        copy(staged.segment_choices, loaded.segment_choices);
+        copy(staged.segment_choice_targets, loaded.segment_choice_targets);
+    }
+    copy(staged.tokens, loaded.tokens);
+    copy(staged.image_shapes, loaded.image_shapes);
+    copy(staged.video_shapes, loaded.video_shapes);
+    copy(staged.images, loaded.images);
+    copy(staged.videos, loaded.videos);
+    copy(staged.audio_samples, loaded.audio_samples);
+    if (copied) copied = zero_async(loaded.dropped.span(), stream);
+    return copied;
+}
+
 /** One member's batch, the gather kernels' read view of a peer. Holds every per-segment descriptor
  *  and every modality's content as @b [cells,scalars] rows, so a routed segment's media survives
  *  the cross-GPU shuffle, not just its tokens. Positions index the flat @c tokens run. A modality
@@ -447,7 +491,7 @@ static __device__ __forceinline__ routing_drops_t_ route_destination_( //
 
 /**
  *  @brief Write the mixed batch's geometry through @ref route_destination_ for world GPU
- *      @p member_index , adding the member's loaded drops and the routing's own to
+ *      @p member_index , and the member's loaded drops plus the routing's own into
  *      @p mixed_dropped .
  *
  *  __grid_size__ @c [1,1,1] of one warp; no dynamic shared memory.
@@ -466,9 +510,9 @@ static __global__ void batch_geometry_kernel_(__grid_constant__ sources_type_ co
         sources, clique_cells, clique_first, mixed_offsets, mixed_lengths, mixed_sources, mixed_cliques, text_rows,
         order, member_index, data_step, seed, segments_per_gpu, rows_per_gpu, columns_per_row, max_cliques_per_gpu);
     if (threadIdx.x != 0u) return;
-    mixed_dropped[0] += loaded_dropped[0] + dropped.segments;
-    mixed_dropped[1] += loaded_dropped[1] + dropped.cliques;
-    mixed_dropped[2] += loaded_dropped[2] + dropped.cells;
+    mixed_dropped[0] = loaded_dropped[0] + dropped.segments;
+    mixed_dropped[1] = loaded_dropped[1] + dropped.cliques;
+    mixed_dropped[2] = loaded_dropped[2] + dropped.cells;
 }
 
 /**
@@ -851,8 +895,8 @@ static expected_t pack_batch_into_block_(multimodal_batch_on_gpu_t const& loaded
 
 /** Enqueue one member's mix over @p sources : the clique table into @p clique_cells and
  *  @p clique_first , the geometry pass, the gather into @p mixed , and the world pass into
- *  @p world_lengths and @p world_sources , whose own slice the gather reads. The geometry pass adds
- *  @p loaded_dropped , the member's own loaded drops, to the mixed batch's. */
+ *  @p world_lengths and @p world_sources , whose own slice the gather reads. The geometry pass
+ *  writes the mixed batch's drops, @p loaded_dropped , the member's own loaded ones, among them. */
 template <a_batch_source_table sources_type_>
 static expected_t mix_(sources_type_ const& sources, u32r2_span_t clique_cells, u32r2_span_t clique_first,
                        nk::tensor_span<u32_t, 3> text_rows, u32r1_view_t loaded_dropped,
@@ -917,11 +961,9 @@ expected_t ue::mix_batches(std::span<multimodal_batch_on_gpu_t const> filled, st
     for (u32_t batch = 0; batch != sources.count; ++batch) sources.entries[batch] = source_from_loaded_(filled[batch]);
     u32r1_span_t const offsets = mixed.segment_offsets.span(), lengths = mixed.segment_lengths.span();
     dim3 const one_warp {warp_size_k, 1u, 1u}, block_shape {kernel_block_size_default_k, 1u, 1u};
-    expected_t staged = zero_async(mixed.dropped.span(), stream);
-    if (staged)
-        staged = launch_kernel(&batch_clique_cells_kernel_<batch_sources_t_>, dim3 {sources.count, 1u, 1u}, block_shape,
-                               stream, sources, clique_cells, clique_first, shape.max_segments_per_gpu,
-                               shape.max_columns_per_row);
+    expected_t staged = launch_kernel(&batch_clique_cells_kernel_<batch_sources_t_>, dim3 {sources.count, 1u, 1u},
+                                      block_shape, stream, sources, clique_cells, clique_first,
+                                      shape.max_segments_per_gpu, shape.max_columns_per_row);
     if (staged)
         staged = launch_kernel(&batch_geometry_kernel_<batch_sources_t_>, dim3 {1u, 1u, 1u}, one_warp, stream, sources,
                                u32r2_view_t {clique_cells}, u32r2_view_t {clique_first}, offsets, lengths, routes,

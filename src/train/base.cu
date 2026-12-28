@@ -498,6 +498,48 @@ expected_t ut::save_weights(checkpoint_to_save_t& checkpoint, trainer_config_t c
     return {};
 }
 
+/** Add every count of @p added onto @p totals . __grid_size__ @b 1 , one thread per count. */
+static __global__ void add_counts_kernel_(u32r1_view_t added, u32r1_span_t totals) {
+    if (threadIdx.x < totals.extent(0)) totals[threadIdx.x] += added[threadIdx.x];
+}
+
+expected<loss_window_t> loss_window_t::make(gpu_arena_t& arena, executor_stream_t& stream) noexcept {
+    using result_t = expected<loss_window_t>;
+    loss_window_t window;
+    for (f32r1_tensor_arena_t* pair : {&window.tokens, &window.image, &window.video, &window.audio, &window.choices}) {
+        if (!allocate_uninitialized(*pair, {2}, gpu_arena_alloc<f32_t> {arena}))
+            return result_t::fail(status_code_t::out_of_memory_k, "No room for the loss window");
+        if (expected_t cleared = zero_async(pair->span(), stream); !cleared) return result_t::fail(std::move(cleared));
+    }
+    if (!allocate_uninitialized(window.dropped, {3}, gpu_arena_alloc<u32_t> {arena}))
+        return result_t::fail(status_code_t::out_of_memory_k, "No room for the loss window");
+    if (expected_t cleared = zero_async(window.dropped.span(), stream); !cleared)
+        return result_t::fail(std::move(cleared));
+    return result_t {std::move(window)};
+}
+
+expected_t loss_window_t::add_dropped(u32r1_view_t batch_dropped, executor_stream_t& stream) noexcept {
+    return launch_kernel(&add_counts_kernel_, dim3 {1u, 1u, 1u}, dim3 {warp_size_k, 1u, 1u}, stream, batch_dropped,
+                         dropped.span());
+}
+
+expected<loss_reading_t> loss_window_t::read_window(executor_stream_t& stream) noexcept {
+    using result_t = expected<loss_reading_t>;
+    f32r1_tensor_arena_t* const pairs[] = {&tokens, &image, &video, &audio, &choices};
+    f32_t sums[std::size(pairs)][2] = {}; // pageable, so each copy has landed once its call returns
+    u32_t counts[3] = {};
+    expected_t read = copy_device_to_host(dropped.view(), std::span<u32_t> {counts}, stream);
+    for (std::size_t pair = 0; read && pair != std::size(pairs); ++pair)
+        read = copy_device_to_host(pairs[pair]->view(), std::span<f32_t> {sums[pair]}, stream);
+    for (f32r1_tensor_arena_t* pair : pairs)
+        if (read) read = zero_async(pair->span(), stream);
+    if (read) read = zero_async(dropped.span(), stream);
+    if (!read) return result_t::fail(std::move(read));
+    auto summands = [&](std::size_t pair) noexcept { return summand_pair_t {sums[pair][0], sums[pair][1]}; };
+    return result_t {loss_reading_t {summands(0), summands(1), summands(2), summands(3), summands(4), counts[0],
+                                     counts[1], counts[2]}};
+}
+
 expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config_t const& config,
                                               std::size_t vertices_per_mesh, ut::gpu_numerics_t const& numerics,
                                               executor_stream_t& stream) noexcept {
@@ -543,16 +585,14 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
     }
     if (reconstructs) {
         bool const allocated = allocate_uninitialized(replica.clean_tokens, {max_tokens}, token_alloc) &&
-                               allocate_uninitialized(replica.token_loss_weights, {max_tokens}, u32_alloc) &&
-                               allocate_uninitialized(replica.tokens_summands, {2}, f32_alloc);
+                               allocate_uninitialized(replica.token_loss_weights, {max_tokens}, u32_alloc);
         if (!allocated) return result_t::fail(status_code_t::out_of_memory_k, "No room for the masked scratch");
     }
-    if (chooses) {
-        if (!allocate_uninitialized(replica.choices_summands, {2}, f32_alloc))
-            return result_t::fail(status_code_t::out_of_memory_k, "No room for the choices scratch");
-    }
+    auto [losses, make_losses_status] = loss_window_t::make(arena, stream);
+    if (!make_losses_status) return result_t::fail(std::move(make_losses_status));
+    replica.losses = std::move(losses);
 
-    // Each live media head with its clean target and summands — the same order on every replica.
+    // Each live media head with its clean target — the same order on every replica.
     if (image_live) {
         masked_patches_config_t head_config;
         head_config.hidden = config.hidden;
@@ -564,10 +604,8 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         auto [head, make_head_status] = masked_patches_t::make(arena, head_config, numerics);
         if (!make_head_status) return result_t::fail(std::move(make_head_status));
         replica.image = std::move(head);
-        bool const allocated = allocate_uninitialized(replica.clean_image_patches,
-                                                      {max_tokens, head_config.patch_pixels}, bf16_alloc) &&
-                               allocate_uninitialized(replica.image_summands, {2}, f32_alloc);
-        if (!allocated) return result_t::fail(status_code_t::out_of_memory_k, "No room for the image scratch");
+        if (!allocate_uninitialized(replica.clean_image_patches, {max_tokens, head_config.patch_pixels}, bf16_alloc))
+            return result_t::fail(status_code_t::out_of_memory_k, "No room for the image scratch");
     }
     if (video_live) {
         masked_patches_config_t head_config;
@@ -581,10 +619,8 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         auto [head, make_head_status] = masked_patches_t::make(arena, head_config, numerics);
         if (!make_head_status) return result_t::fail(std::move(make_head_status));
         replica.video = std::move(head);
-        bool const allocated = allocate_uninitialized(replica.clean_video_patches,
-                                                      {max_tokens, head_config.patch_pixels}, bf16_alloc) &&
-                               allocate_uninitialized(replica.video_summands, {2}, f32_alloc);
-        if (!allocated) return result_t::fail(status_code_t::out_of_memory_k, "No room for the video scratch");
+        if (!allocate_uninitialized(replica.clean_video_patches, {max_tokens, head_config.patch_pixels}, bf16_alloc))
+            return result_t::fail(status_code_t::out_of_memory_k, "No room for the video scratch");
     }
     if (audio_live) {
         masked_frames_config_t head_config;
@@ -596,10 +632,8 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         auto [head, make_head_status] = masked_frames_t::make(arena, head_config, numerics);
         if (!make_head_status) return result_t::fail(std::move(make_head_status));
         replica.audio = std::move(head);
-        bool const allocated = allocate_uninitialized(replica.clean_audio, {max_tokens, shape.audio.chunk_samples},
-                                                      f32_alloc) &&
-                               allocate_uninitialized(replica.audio_summands, {2}, f32_alloc);
-        if (!allocated) return result_t::fail(status_code_t::out_of_memory_k, "No room for the audio scratch");
+        if (!allocate_uninitialized(replica.clean_audio, {max_tokens, shape.audio.chunk_samples}, f32_alloc))
+            return result_t::fail(status_code_t::out_of_memory_k, "No room for the audio scratch");
     }
 
     if (config.contrasts()) {
@@ -610,8 +644,6 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
                                 : relation_edges_capacity(segments, shape.max_clique_segments);
         bool const allocated = allocate_uninitialized(replica.vertices, {segments, config.hidden}, bf16_alloc) &&
                                allocate_uninitialized(replica.vertices_grad, {segments, config.hidden}, bf16_alloc) &&
-                               allocate_uninitialized(replica.inverse_temperatures, {groups}, f32_alloc) &&
-                               allocate_uninitialized(replica.biases, {groups}, f32_alloc) &&
                                allocate_uninitialized(replica.temperature_groups, {segments},
                                                       gpu_arena_alloc<temperature_group_t> {arena}) &&
                                allocate_uninitialized(replica.to_vertex_lengths, {vertices_per_mesh}, u32_alloc);
@@ -619,18 +651,24 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         auto [relations, make_relations_status] = contrastive_relations_t::make(arena, segments, edges);
         if (!make_relations_status) return result_t::fail(std::move(make_relations_status));
         replica.relations = std::move(relations);
+        auto [temperatures, make_temperatures_status] = learnable_temperatures_t::make(
+            arena, groups, config.contrastive.inverse_temperature, config.contrastive.bias, adafactor_config_t {},
+            "contrastive", stream);
+        if (!make_temperatures_status) return result_t::fail(std::move(make_temperatures_status));
+        replica.temperatures = std::move(temperatures);
     }
     if (config.late_interacts()) {
         if (!config.contrasts())
             return result_t::fail(status_code_t::invalid_argument_k,
                                   "Late interaction reads the contrastive relations");
-        u32_t const groups = fu::max_of(config.contrastive.temperature_groups, 1u);
-        bool const allocated = allocate_uninitialized(replica.token_vectors_grad,
-                                                      {max_tokens, config.late_interaction.width}, bf16_alloc) &&
-                               allocate_uninitialized(replica.token_inverse_temperatures, {groups}, f32_alloc) &&
-                               allocate_uninitialized(replica.token_biases, {groups}, f32_alloc);
-        if (!allocated)
+        if (!allocate_uninitialized(replica.token_vectors_grad, {max_tokens, config.late_interaction.width},
+                                    bf16_alloc))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the late-interaction scratch");
+        auto [temperatures, make_temperatures_status] = learnable_temperatures_t::make(
+            arena, fu::max_of(config.contrastive.temperature_groups, 1u), config.late_interaction.inverse_temperature,
+            config.late_interaction.bias, adafactor_config_t {}, "late_interaction", stream);
+        if (!make_temperatures_status) return result_t::fail(std::move(make_temperatures_status));
+        replica.token_temperatures = std::move(temperatures);
     }
 
     // The registration list — tower first, then each live head, identical order on every replica.
@@ -649,18 +687,6 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
     if (audio_live)
         if (expected_t listed = replica.audio.fill("masked_audio", replica.weights); !listed)
             return result_t::fail(std::move(listed));
-    for (f32r1_tensor_arena_t const* pair : replica.summand_pairs_())
-        if (!pair->empty())
-            if (CUresult result = cuMemsetD8(device_address(pair->data()), 0, pair->numel() * sizeof(f32_t));
-                result != CUDA_SUCCESS)
-                return cuda_failure<base_replica_t>(result, "loss summands reset failed");
-    if (CUresult result = cuMemsetD8(device_address(replica.batch.dropped.data()), 0,
-                                     replica.batch.dropped.numel() * sizeof(u32_t));
-        result != CUDA_SUCCESS)
-        return cuda_failure<base_replica_t>(result, "drop count reset failed");
-    // The resets ran on the legacy stream, which the replica's non-blocking streams never wait on.
-    if (CUresult result = cuStreamSynchronize(CU_STREAM_LEGACY); result != CUDA_SUCCESS)
-        return cuda_failure<base_replica_t>(result, "loss summands reset drain failed");
     return result_t {std::move(replica)};
 }
 
@@ -693,6 +719,8 @@ expected_t base_replica_t::draw(trainer_config_t const& config, u32_t gpu_index_
         result != CUDA_SUCCESS)
         return cuda_failure(result, "synthetic side fill failed");
     if (expected_t cleared = zero_async(batch.segment_prefix_length.span(), stream); !cleared) return cleared;
+    // No synthetic segment is dropped.
+    if (expected_t cleared = zero_async(batch.dropped.span(), stream); !cleared) return cleared;
     // No synthetic segment makes a choice.
     if (expected_t padded = pad_choices(batch, stream); !padded) return padded;
 
@@ -730,16 +758,11 @@ expected_t base_replica_t::draw(trainer_config_t const& config, u32_t gpu_index_
 
 expected_t base_replica_t::prepare(trainer_config_t const& config, data_step_t data_step,
                                    executor_stream_t& stream) noexcept {
-    if (config.report_every != 0 && data_step.ordinal % config.report_every == 0) // the step after a report
-        for (f32r1_tensor_arena_t* pair : summand_pairs_()) {
-            if (pair->empty()) continue;
-            if (expected_t zeroed = zero_async(pair->span(), stream); !zeroed) return zeroed;
-        }
-    if (tokens_summands.empty()) return {}; // masked heads exist only where make allocated the token head's summands
+    if (clean_tokens.empty()) return {}; // only a run that reconstructs keeps the clean tokens
     multimodal_batch_shape_t const& shape = config.batch;
-    bool const image_live = image_summands.data() != nullptr;
-    bool const video_live = video_summands.data() != nullptr;
-    bool const audio_live = audio_summands.data() != nullptr;
+    bool const image_live = clean_image_patches.data() != nullptr;
+    bool const video_live = clean_video_patches.data() != nullptr;
+    bool const audio_live = clean_audio.data() != nullptr;
     masking_recipe_t const recipe = masking_recipe_(config);
     tokens_span_t const tokens_flat = batch.tokens.span().flatten<1>();
     std::size_t const max_tokens = tokens_flat.extent(0);
@@ -804,12 +827,11 @@ expected_t base_replica_t::prepare(trainer_config_t const& config, data_step_t d
 }
 
 expected_t base_replica_t::forward_region(trainer_config_t const& config, executor_stream_t& stream) noexcept {
-    // A head is live iff its summand pair was allocated at make.
-    bool const reconstructs = tokens_summands.data() != nullptr;
-    bool const chooses = choices_summands.data() != nullptr;
-    bool const image_live = image_summands.data() != nullptr;
-    bool const video_live = video_summands.data() != nullptr;
-    bool const audio_live = audio_summands.data() != nullptr;
+    // A head is live iff its clean target was allocated at make.
+    bool const reconstructs = clean_tokens.data() != nullptr, chooses = config.chooses();
+    bool const image_live = clean_image_patches.data() != nullptr;
+    bool const video_live = clean_video_patches.data() != nullptr;
+    bool const audio_live = clean_audio.data() != nullptr;
 
     if (expected_t packed = tower.pack_weights(stream); !packed) return packed;
     if (reconstructs || chooses)
@@ -831,26 +853,26 @@ expected_t base_replica_t::forward_region(trainer_config_t const& config, execut
         if (expected_t reset = zero_async(tokens.decoder_gradients(), stream); !reset) return reset;
     if (reconstructs)
         if (expected_t scored = tokens(tower.normalized(), clean_tokens.view(), token_loss_weights.view(),
-                                       tokens_summands.span(), normalized_grad.span(), stream);
+                                       losses.tokens.span(), normalized_grad.span(), stream);
             !scored)
             return scored;
     if (chooses)
-        if (expected_t scored = tokens.choose(tower.normalized(), batch.view(), config.choices, choices_summands.span(),
+        if (expected_t scored = tokens.choose(tower.normalized(), batch.view(), config.choices, losses.choices.span(),
                                               normalized_grad.span(), stream);
             !scored)
             return scored;
     if (image_live)
-        if (expected_t scored = image(tower.normalized(), clean_image_patches.view(), image_summands.span(),
+        if (expected_t scored = image(tower.normalized(), clean_image_patches.view(), losses.image.span(),
                                       normalized_grad.span(), stream);
             !scored)
             return scored;
     if (video_live)
-        if (expected_t scored = video(tower.normalized(), clean_video_patches.view(), video_summands.span(),
+        if (expected_t scored = video(tower.normalized(), clean_video_patches.view(), losses.video.span(),
                                       normalized_grad.span(), stream);
             !scored)
             return scored;
     if (audio_live)
-        if (expected_t scored = audio(tower.normalized(), clean_audio.view(), audio_summands.span(),
+        if (expected_t scored = audio(tower.normalized(), clean_audio.view(), losses.audio.span(),
                                       normalized_grad.span(), stream);
             !scored)
             return scored;
@@ -866,8 +888,8 @@ contrastive_recipe_t base_replica_t::recipe(trainer_config_t const& config) cons
     recipe.inverse_temperature = config.contrastive.inverse_temperature;
     recipe.bias = config.contrastive.bias;
     recipe.ambient_repulsion_weight = config.contrastive.ambient_repulsion_weight;
-    recipe.inverse_temperature_device = inverse_temperatures.view();
-    recipe.bias_device = biases.view();
+    recipe.inverse_temperature_device = temperatures.inverse_temperatures();
+    recipe.bias_device = temperatures.biases();
     recipe.from_vertex_temperature_group = temperature_groups.view();
     return recipe;
 }
@@ -877,8 +899,8 @@ contrastive_recipe_t base_replica_t::token_recipe(trainer_config_t const& config
     recipe.inverse_temperature = config.late_interaction.inverse_temperature;
     recipe.bias = config.late_interaction.bias;
     recipe.ambient_repulsion_weight = config.contrastive.ambient_repulsion_weight;
-    recipe.inverse_temperature_device = token_inverse_temperatures.view();
-    recipe.bias_device = token_biases.view();
+    recipe.inverse_temperature_device = token_temperatures.inverse_temperatures();
+    recipe.bias_device = token_temperatures.biases();
     recipe.from_vertex_temperature_group = temperature_groups.view();
     return recipe;
 }

@@ -33,7 +33,6 @@
  */
 #pragma once
 
-#include <array>  // `std::array` — the summand pairs
 #include <limits> // `std::numeric_limits`
 
 #include "uform/utilities/array.hpp"              // `per_gpu_array`
@@ -46,6 +45,7 @@
 #include "uform/train/multimodal_masking.hpp" // `masking_recipe_t`, the masked heads
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, replay graphs
 #include "uform/train/numerics.cuh"                 // `gpu_numerics_t`, the NumKong products
+#include "uform/train/optimizer.hpp"                // `learnable_temperatures_t`
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;
@@ -152,13 +152,6 @@ inline constexpr trainer_tier_t trainer_tiers_k[] = {
     {"xl", 2048u, 48u, 4096u, 1.0e-4f},
 };
 
-/** A data source's claim on the device outside the arena: @c bytes answers for @c source what a
- *  fill of batches of one shape can take. */
-struct reservoir_source_t {
-    void const* source = nullptr;
-    std::size_t (*bytes)(void const* source, multimodal_batch_shape_t const& shape) noexcept = nullptr;
-};
-
 /** One run's whole description, parsed once and threaded by const reference. The modality mixture
  *  is the @ref batch envelope itself: a media modality trains iff its nested slice is live, and the
  *  byte decoder is present whenever the objective reconstructs or the run chooses. */
@@ -251,9 +244,6 @@ struct trainer_config_t {
     /** Steps between checkpoints, beside the one at the run's end; zero writes only that one. */
     u32_t checkpoint_every = 0;
 
-    /** Steps between telemetry lines. */
-    u32_t report_every = 10;
-
     /** Steps between held-out retrieval evaluations; zero runs none. */
     u32_t eval_every = 0;
 
@@ -281,18 +271,6 @@ struct trainer_config_t {
     /** How many steps' batches one data fill packs per GPU, so its reads are paid once per that
      *  many steps, which each train on a share of every batch. At most @c max_gpus_per_host_k . */
     std::size_t batches_per_fill = 16;
-
-    /** The training and the held-out data source, whose reservoirs the envelope leaves room for;
-     *  a null one takes none. */
-    reservoir_source_t reservoirs[2] {};
-
-    /** The device bytes both sources' fills of batches of @p shape can take outside the arena. */
-    [[nodiscard]] std::size_t reservoir_bytes(multimodal_batch_shape_t const& shape) const noexcept {
-        std::size_t bytes = 0;
-        for (reservoir_source_t const& reservoir : reservoirs)
-            if (reservoir.source) bytes += reservoir.bytes(reservoir.source, shape);
-        return bytes;
-    }
 
     /** How many segments a row of the mixture's densest entry holds, charged by the source from
      *  its footers like the reservoir; @ref batch_capacity multiplies the rows by it. */
@@ -324,9 +302,40 @@ struct trainer_config_t {
     [[nodiscard]] bool gates_spikes() const noexcept { return grad_spike_threshold > 0.0f; }
 };
 
+/** A weighted loss @c λ · Σ and the count it is divided by. */
+struct summand_pair_t {
+    f64_t sum = 0.0, count = 0.0;
+};
+
+/** One GPU's losses and dropped segments, read back from its window. */
+struct loss_reading_t {
+    summand_pair_t tokens {}, image {}, video {}, audio {}, choices {};
+    u32_t dropped_segments = 0, dropped_pairs = 0, dropped_cells = 0;
+};
+
+/** One GPU's losses and dropped segments summed over the steps since they were last read. */
+struct loss_window_t {
+
+    /** The @b [2] @c {λ · Σ, count} pair each head and the choices add onto. */
+    f32r1_tensor_arena_t tokens {}, image {}, video {}, audio {}, choices {};
+
+    /** The @b [3] segments, pairs and cells the batches had no room for. */
+    u32r1_tensor_arena_t dropped {};
+
+    /** Allocate all six off @p arena and clear them on @p stream ; a head that never runs keeps a
+     *  zero count. */
+    [[nodiscard]] static expected<loss_window_t> make(gpu_arena_t& arena, executor_stream_t& stream) noexcept;
+
+    /** Add the @b [3] counts one trained batch dropped. */
+    [[nodiscard]] expected_t add_dropped(u32r1_view_t batch_dropped, executor_stream_t& stream) noexcept;
+
+    /** Read the window and clear it, after every step queued on @p stream . */
+    [[nodiscard]] expected<loss_reading_t> read_window(executor_stream_t& stream) noexcept;
+};
+
 /**
  *  @brief One GPU's model replica — the tower, its input batch, every live masked head with its
- *      clean reconstruction target and running summands, and the pooled vertices the
+ *      clean reconstruction target, the losses since the last read, and the pooled vertices the
  *      contrastive loss scores.
  *
  *  "Replica" is literal: every GPU holds bitwise-identical weights, indexed by the same
@@ -367,14 +376,8 @@ struct base_replica_t {
     /** Per-position weights the token corruptor emits and the token cross-entropy reads. */
     u32r1_tensor_arena_t token_loss_weights {};
 
-    /** @c {λ · Σ, count} Float32 pairs per head — the running loss readouts telemetry divides,
-     *  summed over the steps since the last report: @ref prepare zeroes them on every step after a
-     *  multiple of @c report_every . */
-    f32r1_tensor_arena_t tokens_summands {}, image_summands {}, video_summands {}, audio_summands {};
-
-    /** The choices term's @c {λ · Σ, count} pair, present when the run chooses, reset
-     *  with the heads'. */
-    f32r1_tensor_arena_t choices_summands {};
+    /** The heads' and the choices' losses and the dropped segments since the last read. */
+    loss_window_t losses {};
 
     /** The one shared @c d(normalized) @b [max_tokens, hidden] every live head accumulates
      *  into (the token head overwrites first, media heads and the choices add) and the
@@ -388,8 +391,9 @@ struct base_replica_t {
     /** The relation graph over this replica's vertex rows, restaged every step. */
     contrastive_relations_t relations {};
 
-    /** The @b [temperature_groups] inverse temperatures and biases the vertices' groups select. */
-    f32r1_tensor_arena_t inverse_temperatures {}, biases {};
+    /** The inverse temperatures and biases the vertices' groups select, of the contrastive and the
+     *  late-interaction loss, each present when the run trains it. */
+    learnable_temperatures_t temperatures {}, token_temperatures {};
 
     /** The @b [max_segments] temperature group of every vertex row. */
     nk::tensor<temperature_group_t, gpu_arena_alloc<temperature_group_t>, 1> temperature_groups {};
@@ -400,10 +404,6 @@ struct base_replica_t {
     /** The @b [max_tokens,width] gradient of the tower's token vectors the
      *  late-interaction loss writes. */
     bf16r2_tensor_arena_t token_vectors_grad {};
-
-    /** The @b [temperature_groups] late-interaction inverse temperatures and biases, selected by
-     *  the same vertex groups as the pooled ones. */
-    f32r1_tensor_arena_t token_inverse_temperatures {}, token_biases {};
 
     /**
      *  @brief This replica's parameter registrations: one named @ref differentiable_weights_t
@@ -451,14 +451,6 @@ struct base_replica_t {
     /** The late-interaction recipe over this replica's token temperatures and the
      *  same vertex groups. */
     [[nodiscard]] contrastive_recipe_t token_recipe(trainer_config_t const& config) const noexcept;
-
-  private:
-
-    /** The four summand pairs in @ref unum::uform::train::modality_t order, then the choices',
-     *  absent ones empty. */
-    [[nodiscard]] std::array<f32r1_tensor_arena_t*, 5> summand_pairs_() noexcept {
-        return {&tokens_summands, &image_summands, &video_summands, &audio_summands, &choices_summands};
-    }
 };
 
 /** @p shape at @p rows rows, with @p segments_per_row rounded up to whole segments per row, at

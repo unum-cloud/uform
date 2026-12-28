@@ -2446,14 +2446,11 @@ static case_result_t test_items_sides() {
     config.late_interaction.width = 32;
     auto [streams, spawn_status] = spawn_test_executor(devices);
     if (!expect_true(spawn_status, "streams: {}", spawn_status.description_)) return {};
+    ut::items_source_t source;
     ut::trainer_t trainer;
     if (expected_t built = ut::trainer_t::make(trainer, mesh, streams, config, devices,
-                                               ut::gpu_numerics_of(options.capabilities));
+                                               ut::gpu_numerics_of(options.capabilities), ut::batch_source_of(source));
         !expect_true(built, "trainer: {}", built.description_))
-        return {};
-    ut::items_source_t source;
-    if (expected_t made = ut::items_source_t::make(source, trainer);
-        !expect_true(made, "items source: {}", made.description_))
         return {};
 
     char const text[] = "which cat sleeps on the mat?"               //

@@ -479,7 +479,9 @@ type Relations struct {
 	Ignore  Edges
 }
 
-// TrainerStepStats is what a step reports, every loss its world mean.
+// TrainerStepStats is what the steps since the last read report: the reconstruction and choice
+// losses their mean over those steps and this process's devices, the contrastive and
+// late-interaction losses the last step's over the world.
 //
 // Mirrors uform_trainer_step_stats_t field for field, so the library writes it in place.
 type TrainerStepStats struct {

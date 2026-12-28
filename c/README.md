@@ -170,7 +170,7 @@ Beside the masked and pooled contrastive losses, a trainer relaxes two optional 
 - `choices` trains the byte decoder on the legal bytes each step's `choices` tape gives, the tape `uform_text_choose` reads, and their target probabilities in the `choice_targets` tape, shaped as the probabilities it lands, within the batch's `max_choices_per_item`.
 
 `uform_pair_loss_form_t` picks how a contrastive term turns a row of scores into forces: `balanced`, `ranked` or SigLIP's `sigmoid`, where `derived` keeps sigmoid for pooled embeddings and ranked for token vectors.
-The step's stats report every loss as its world mean, with `late_interaction_loss` and `choices_loss` beside the contrastive and masked terms, the items `truncated` at a row's width, and the segments `dropped` whole for want of room.
+The step's stats report the steps since they were last read: the masked losses and `choices_loss` as their mean over those steps and this process's devices, `contrastive_loss` and `late_interaction_loss` as the last step's over the world, with the items `truncated` at a row's width, and the segments `dropped` whole for want of room.
 A training call that fails after a GPU recorded a fault, such as a peer missing a multimem barrier or an InfiniBand round past its deadline, reports that fault as its outcome message.
 `uform_trainer_save` writes the safetensors checkpoint the model verbs load.
 Every path, the mesh's `directory`, a `resume` checkpoint and a save's `path`, arrives as the operating system's own bytes, not necessarily UTF-8, and one holding a NUL byte is refused with `uform_status_invalid_argument_k`; the mesh's `job` is a UTF-8 name.

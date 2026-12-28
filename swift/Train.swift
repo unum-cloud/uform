@@ -628,8 +628,10 @@ public struct Relations: Sendable {
     }
 }
 
-/// What a step reports, every loss its world mean, overwritten by each step given it once that
-/// step's caller waits for it. Mirrors `uform_trainer_step_stats_t`.
+/// What the steps since the last read report: the reconstruction and choice losses their mean over
+/// those steps and this process's devices, the contrastive and late-interaction losses the last
+/// step's over the world. Overwritten by each step given it once that step's caller waits for it.
+/// Mirrors `uform_trainer_step_stats_t`.
 public final class TrainerStepStats {
     /// The optimizer step the call applied, counted from one across resumes.
     public private(set) var step = 0

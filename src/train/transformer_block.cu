@@ -572,7 +572,6 @@ expected<transformer_block_bf16_t> transformer_block_bf16_t::make(gpu_arena_t& a
     std::size_t const hidden = config.hidden;
     std::size_t const ffn = static_cast<std::size_t>(config.ffn_expansion) * hidden;
     std::size_t const tokens = config.max_tokens;
-    std::size_t const heads = hidden / transformer_head_dim_k;
     gpu_arena_alloc<bf16_t> bf16_alloc {arena};
     gpu_arena_alloc<f32_t> f32_alloc {arena};
     // Plain `uninitialized` allocations, checked in named groups so a failure names

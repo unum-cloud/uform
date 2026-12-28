@@ -919,7 +919,10 @@ pub struct Relations<'config> {
     pub ignore: Edges<'config>,
 }
 
-/// What a step reports, every loss its world mean, overwritten by the call.
+/// What the steps since the last read report, overwritten by the call.
+///
+/// The reconstruction and choice losses are their mean over those steps and this process's devices,
+/// the contrastive and late-interaction losses the last step's over the world.
 ///
 /// Mirrors `uform_trainer_step_stats_t`.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
