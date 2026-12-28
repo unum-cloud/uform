@@ -987,7 +987,7 @@ expected_t dataset_source_t::relate_(trainer_t& trainer) noexcept {
         expected_t staged = replica.relations.upload(
             edges_.attract(), edges_.repel(), edges_.ignore(),
             {replica.batch.segment_lengths.view(), replica.batch.segment_identity.view(),
-             replica.batch.segment_modality.view()},
+             replica.batch.segment_modality.view(), live_end_of(lengths_[member, nk::slice])},
             {mixer_.world_lengths(member).flatten<1>(), mixer_.world_identities(member).flatten<1>(),
              mixer_.world_modalities(member).flatten<1>()},
             world_segments, vertex_base, config.contrastive.ambient_repulsion_weight, stream);

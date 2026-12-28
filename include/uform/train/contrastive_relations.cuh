@@ -55,6 +55,7 @@
 #include <cstdint> // `std::uint32_t`
 
 #include <algorithm> // `std::fill_n`
+#include <limits>    // `std::numeric_limits`, the live end nobody named
 #include <memory>    // `std::allocator_traits`, the edge owner's per-type rebinding
 #include <utility>   // `std::to_underlying`, a role's row of the table
 
@@ -126,6 +127,14 @@ struct contrastive_recipe_t {
     [[nodiscard]] constexpr u32_t temperature_group_count() const noexcept {
         return inverse_temperature_device.empty() ? 1u : static_cast<u32_t>(inverse_temperature_device.extent(0));
     }
+
+    /** The recipe of the from-vertices @c [begin,end) alone. */
+    [[nodiscard]] contrastive_recipe_t slice_rows(u32_t begin, u32_t end) const noexcept {
+        contrastive_recipe_t part = *this;
+        if (!from_vertex_temperature_group.empty())
+            part.from_vertex_temperature_group = from_vertex_temperature_group[nk::range(begin, end), nk::slice];
+        return part;
+    }
 };
 
 /** The three edge sets of a relation graph, in their storage order, and how a pair of
@@ -169,7 +178,21 @@ struct contrastive_vertices_view_t {
 
     /** The modality the retrieval ranks a row's best positive among; empty ranks every vertex. */
     modality_view_t modality {};
+
+    /** One past the last vertex that is not PAD, as the host that numbered them knows; the largest
+     *  value promises nothing. */
+    u32_t live_end = (std::numeric_limits<u32_t>::max)();
+
+    /** The vertices worth scoring of the first @p count . */
+    [[nodiscard]] constexpr u32_t scored(u32_t count) const noexcept { return fu::min_of(count, live_end); }
 };
+
+/** The @c live_end of host @p lengths : one past the last vertex that is not PAD. */
+[[nodiscard]] inline u32_t live_end_of(u32r1_view_t lengths) noexcept {
+    u32_t end = static_cast<u32_t>(lengths.extent(0));
+    while (end != 0u && lengths[end - 1u] == 0u) --end;
+    return end;
+}
 
 /** Where a row's positives come from. */
 enum class contrastive_positives_t : u32_t {
@@ -211,6 +234,21 @@ struct contrastive_relations_view_t {
      *  views' own accessors, @c constexpr and therefore device-callable. */
     [[nodiscard]] constexpr u32_t from_vertices_per_gpu() const noexcept {
         return attract.offsets.empty() ? 0u : static_cast<u32_t>(attract.offsets.extent(0) - 1u);
+    }
+
+    /** The graph over the rows @c [begin,end) alone, against the same candidates. */
+    [[nodiscard]] contrastive_relations_view_t slice_rows(u32_t begin, u32_t end) const noexcept {
+        contrastive_relations_view_t part = *this;
+        for (contrastive_edges_view_t* const set : {&part.attract, &part.repel, &part.ignore})
+            if (!set->offsets.empty()) set->offsets = set->offsets[nk::range(begin, end + 1u), nk::slice];
+        auto const rows = nk::range(begin, end);
+        contrastive_vertices_view_t& kept = part.from_vertices;
+        if (!kept.effective_length.empty()) kept.effective_length = kept.effective_length[rows, nk::slice];
+        if (!kept.identity.empty()) kept.identity = kept.identity[rows, nk::slice];
+        if (!kept.modality.empty()) kept.modality = kept.modality[rows, nk::slice];
+        kept.live_end = from_vertices.scored(end) - from_vertices.scored(begin);
+        part.self_edge_base += begin;
+        return part;
     }
 };
 

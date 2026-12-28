@@ -219,18 +219,16 @@ static __global__ void contrastive_suffix_accumulate_kernel_(f32r3_span_t raw_do
 }
 
 /**
- *  @brief The owned-vertex cosine self-fold of one subgraph: @c from_vertices_grad_f32(q,ch) -=
- *      Σ_p 1{ch<D_p} · coefficients[p,q]/‖q‖² · q(q,ch) — the term the cross-product matmuls
- *      cannot express on their own.
+ *  @brief Add one tile's force from one subgraph onto its rows: @c from_vertices_grad_f32(q,ch) +=
+ *      products(q,ch) - Σ_p 1{ch<D_p} · coefficients[p,q]/‖q‖² · q(q,ch) — the last term, the
+ *      cosine self-fold, is what the cross-product matmuls cannot express on their own.
  *
  *  __grid_size__ @c [num_vertices,1,1] ; threads stripe the hidden channels, prefixes loop inside;
  *  no dynamic shared memory.
  */
-static __global__ void contrastive_from_vertex_self_fold_kernel_(bf16r2_view_t owned_vertices,
-                                                                 f32r2_view_t from_vertex_norms,
-                                                                 f32r2_view_t from_vertex_self_coefficients,
-                                                                 f32r2_span_t from_vertices_grad_f32,
-                                                                 matryoshka_prefixes_t prefixes) {
+static __global__ void contrastive_from_vertex_self_fold_kernel_(
+    bf16r2_view_t owned_vertices, f32r2_view_t from_vertex_norms, f32r2_view_t from_vertex_self_coefficients,
+    f32r2_view_t from_vertices_grad_products, f32r2_span_t from_vertices_grad_f32, matryoshka_prefixes_t prefixes) {
     std::size_t const num_vertices = owned_vertices.extent(0);
     std::size_t const hidden = owned_vertices.extent(1);
     std::size_t const vertex_index = blockIdx.x;
@@ -244,21 +242,22 @@ static __global__ void contrastive_from_vertex_self_fold_kernel_(bf16r2_view_t o
             // A zero vertex has a zero coefficient, which must not divide by its norm.
             if (coefficient != 0.0f) fold += coefficient / (vertex_norm * vertex_norm);
         }
-        from_vertices_grad_f32[vertex_index, channel_index] -= fold * __bfloat162float(
-                                                                          owned_vertices[vertex_index, channel_index]);
+        f32_t& force = from_vertices_grad_f32[vertex_index, channel_index];
+        force = force + from_vertices_grad_products[vertex_index, channel_index] -
+                fold * __bfloat162float(owned_vertices[vertex_index, channel_index]);
     }
 }
 
 /**
- *  @brief The neighbor-side cosine self-fold — the column sibling of
- *      @ref contrastive_from_vertex_self_fold_kernel_ , folded into the subgraph's
- *      @c to_vertices_grad .
+ *  @brief Add one tile's force onto a subgraph's vertices, less their cosine self-fold — the
+ *      column sibling of @ref contrastive_from_vertex_self_fold_kernel_ .
  *
  *  __grid_size__ @c [count,1,1] ; threads stripe the hidden channels, prefixes loop inside; no
  *  dynamic shared memory.
  */
 static __global__ void contrastive_to_vertex_self_fold_kernel_(bf16r2_view_t neighbors, f32r2_view_t to_vertex_norms,
                                                                f32r2_view_t to_vertex_self_coefficients,
+                                                               f32r2_view_t to_vertices_grad_products,
                                                                f32r2_span_t to_vertices_grad,
                                                                matryoshka_prefixes_t prefixes) {
     std::size_t const count = neighbors.extent(0);
@@ -274,8 +273,9 @@ static __global__ void contrastive_to_vertex_self_fold_kernel_(bf16r2_view_t nei
             // A zero vertex has a zero coefficient, which must not divide by its norm.
             if (coefficient != 0.0f) fold += coefficient / (neighbor_norm * neighbor_norm);
         }
-        to_vertices_grad[neighbor_local, channel_index] -= fold *
-                                                           __bfloat162float(neighbors[neighbor_local, channel_index]);
+        f32_t& force = to_vertices_grad[neighbor_local, channel_index];
+        force = force + to_vertices_grad_products[neighbor_local, channel_index] -
+                fold * __bfloat162float(neighbors[neighbor_local, channel_index]);
     }
 }
 
@@ -739,9 +739,22 @@ static __global__ void contrastive_retrieval_kernel_(f32r4_view_t logits, f32r2_
     column(retrieval_column_t::centred_products_k) = totals[8];
 }
 
+/** Whether a call's outputs hold the loss and an entry per temperature group of @p recipe . */
+[[nodiscard]] static expected_t check_outputs_(contrastive_recipe_t const& recipe, f32r1_view_t loss_out,
+                                               f32r1_view_t log_inverse_temperature_grad,
+                                               f32r1_view_t bias_grad) noexcept {
+    if (loss_out.empty()) return expected_t::fail(status_code_t::invalid_argument_k, "The loss must be non-empty");
+    u32_t const groups = recipe.temperature_group_count();
+    if ((!bias_grad.empty() && bias_grad.extent(0) < groups) ||
+        (!log_inverse_temperature_grad.empty() && log_inverse_temperature_grad.extent(0) < groups))
+        return expected_t::fail(status_code_t::unsupported_k, "temperature gradients must span the {} groups", groups);
+    return {};
+}
+
 expected<contrastive_pair_loss_t> contrastive_pair_loss_t::make(gpu_arena_t& arena, u32_t rows,
                                                                 u32_t candidates_per_row,
-                                                                contrastive_pair_loss_form_t form) noexcept {
+                                                                contrastive_pair_loss_form_t form,
+                                                                u32_t rows_per_tile) noexcept {
     using result_t = expected<contrastive_pair_loss_t>;
     if (rows == 0 || candidates_per_row == 0)
         return result_t::fail(status_code_t::unsupported_k, "a pair loss needs rows and candidates ({}x{})", rows,
@@ -751,7 +764,9 @@ expected<contrastive_pair_loss_t> contrastive_pair_loss_t::make(gpu_arena_t& are
     gpu_arena_alloc<f32_t> f32_alloc {arena};
     bool allocated = allocate_uninitialized(loss.from_vertex_accumulator_, {3u, rows}, f32_alloc);
     if (form == contrastive_pair_loss_form_t::ranked_k)
-        allocated = allocated && allocate_uninitialized(loss.ranked_grad_, {rows, candidates_per_row}, f32_alloc);
+        allocated = allocated &&
+                    allocate_uninitialized(loss.ranked_grad_,
+                                           {rows_per_tile ? rows_per_tile : rows, candidates_per_row}, f32_alloc);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k,
                               "pair loss scratch allocation failed ({}x{}, arena_used={})", rows, candidates_per_row,
@@ -764,46 +779,64 @@ expected_t contrastive_pair_loss_t::operator()(f32r4_span_t logits, contrastive_
                                                f32r1_span_t loss_out, executor_stream_t& stream,
                                                f32r1_span_t log_inverse_temperature_grad,
                                                f32r1_span_t bias_grad) noexcept {
-    std::size_t const rows = from_vertex_accumulator_.extent(1);
-    std::size_t const candidates = logits.extent(1) * logits.extent(3);
-    if (logits.extent(2) != rows || relations.from_vertices_per_gpu() != rows)
-        return expected_t::fail(status_code_t::unsupported_k, "{} logit rows and {} relation rows, {} baked",
-                                logits.extent(2), relations.from_vertices_per_gpu(), rows);
-    if (form_ == contrastive_pair_loss_form_t::ranked_k && candidates != ranked_grad_.extent(1))
-        return expected_t::fail(status_code_t::unsupported_k, "{} candidates per row, {} baked", candidates,
-                                ranked_grad_.extent(1));
-    if (loss_out.empty() || live_anchors.empty())
-        return expected_t::fail(status_code_t::invalid_argument_k, "Loss and live count must be non-empty");
-    u32_t const groups = recipe.temperature_group_count();
-    if ((!bias_grad.empty() && bias_grad.extent(0) < groups) ||
-        (!log_inverse_temperature_grad.empty() && log_inverse_temperature_grad.extent(0) < groups))
-        return expected_t::fail(status_code_t::unsupported_k, "temperature gradients must span the {} groups", groups);
+    if (logits.extent(2) != from_vertex_accumulator_.extent(1))
+        return expected_t::fail(status_code_t::unsupported_k, "{} logit rows, {} baked", logits.extent(2),
+                                from_vertex_accumulator_.extent(1));
+    expected_t launched = check_outputs_(recipe, loss_out, log_inverse_temperature_grad, bias_grad);
+    if (launched) launched = differentiate(logits, 0u, relations, recipe, live_anchors, stream);
+    if (launched) launched = finalize(recipe, loss_out, stream, log_inverse_temperature_grad, bias_grad);
+    return launched;
+}
+
+expected_t contrastive_pair_loss_t::differentiate(f32r4_span_t logits, u32_t row_begin,
+                                                  contrastive_relations_view_t relations, contrastive_recipe_t recipe,
+                                                  f32r1_view_t live_anchors, executor_stream_t& stream) noexcept {
+    std::size_t const rows = logits.extent(2), candidates = logits.extent(1) * logits.extent(3);
+    if (relations.from_vertices_per_gpu() != rows || row_begin + rows > from_vertex_accumulator_.extent(1))
+        return expected_t::fail(status_code_t::unsupported_k,
+                                "{} logit rows from row {} and {} relation rows, {} baked", rows, row_begin,
+                                relations.from_vertices_per_gpu(), from_vertex_accumulator_.extent(1));
+    if (form_ == contrastive_pair_loss_form_t::ranked_k &&
+        (rows > ranked_grad_.extent(0) || candidates != ranked_grad_.extent(1)))
+        return expected_t::fail(status_code_t::unsupported_k, "{} rows of {} candidates, {}x{} a tile baked", rows,
+                                candidates, ranked_grad_.extent(0), ranked_grad_.extent(1));
+    if (live_anchors.empty())
+        return expected_t::fail(status_code_t::invalid_argument_k, "The live count must be non-empty");
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
     dim3 const row_grid {static_cast<u32_t>(rows), 1u, 1u};
+    f32r2_span_t const accumulator =
+        from_vertex_accumulator_[nk::all, nk::range(std::size_t {row_begin}, row_begin + rows), nk::slice];
     expected_t launched {};
     switch (form_) {
     case contrastive_pair_loss_form_t::balanced_k:
     case contrastive_pair_loss_form_t::sigmoid_k:
-        launched = launch_kernel(&contrastive_sigmoid_bce_kernel_, row_grid, block_shape, stream, logits,
-                                 from_vertex_accumulator_.span(), relations, recipe, live_anchors, form_);
+        launched = launch_kernel(&contrastive_sigmoid_bce_kernel_, row_grid, block_shape, stream, logits, accumulator,
+                                 relations, recipe, live_anchors, form_);
         break;
-    case contrastive_pair_loss_form_t::ranked_k:
+    case contrastive_pair_loss_form_t::ranked_k: {
+        f32r2_span_t const ranked = ranked_grad_[nk::range(std::size_t {0}, rows), nk::slice];
         for (u32_t prefix = 0; launched && prefix != logits.extent(0); ++prefix) {
             launched = launch_kernel(&contrastive_ranked_bce_kernel_, row_grid, block_shape, stream,
-                                     f32r4_view_t {logits}, ranked_grad_.span(), from_vertex_accumulator_.span(),
-                                     relations, live_anchors, prefix);
+                                     f32r4_view_t {logits}, ranked, accumulator, relations, live_anchors, prefix);
             f32r3_span_t const plane = logits[prefix, nk::slice];
             if (launched)
                 launched = launch_kernel(&contrastive_ranked_copy_kernel_, dim3 {grid_size_for(plane.numel()), 1u, 1u},
-                                         block_shape, stream, ranked_grad_.view(), plane);
+                                         block_shape, stream, f32r2_view_t {ranked}, plane);
         }
         break;
     }
-    if (launched)
-        launched = launch_kernel(&contrastive_pair_loss_finalize_kernel_, dim3 {1u, 1u, 1u}, block_shape, stream,
-                                 from_vertex_accumulator_.view(), recipe, loss_out, bias_grad,
-                                 log_inverse_temperature_grad);
+    }
     return launched;
+}
+
+expected_t contrastive_pair_loss_t::finalize(contrastive_recipe_t recipe, f32r1_span_t loss_out,
+                                             executor_stream_t& stream, f32r1_span_t log_inverse_temperature_grad,
+                                             f32r1_span_t bias_grad) noexcept {
+    if (expected_t checked = check_outputs_(recipe, loss_out, log_inverse_temperature_grad, bias_grad); !checked)
+        return checked;
+    return launch_kernel(&contrastive_pair_loss_finalize_kernel_, dim3 {1u, 1u, 1u},
+                         dim3 {kernel_block_size_default_k, 1u, 1u}, stream, from_vertex_accumulator_.view(), recipe,
+                         loss_out, bias_grad, log_inverse_temperature_grad);
 }
 
 expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena, contrastive_segments_config_t config,
@@ -836,30 +869,32 @@ expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena
     std::size_t const rows = config.from_vertices_per_gpu, hidden = config.hidden;
     u32_t const to_vertices_per_gpu = config.to_vertices_per_gpu;
     std::size_t const prefix_count = loss.prefixes_.size(), subgraphs = config.gpu_subgraphs_per_step;
-    std::size_t const block_cells = prefix_count * rows * to_vertices_per_gpu;
-    std::size_t const stash_cells = block_cells * subgraphs;
-    std::size_t const padded_rows = round_up_to_multiple(rows, std::size_t {8});
     std::size_t const padded_neighbors = round_up_to_multiple(to_vertices_per_gpu, std::size_t {8});
+    // Summing the columns' forces once a tile then reads no more than one plane of the scores. Not
+    // capped at the rows, so memory grows along the line that the trainer's row fit extrapolates.
+    std::size_t const tile_rows = hidden;
+    std::size_t const padded_rows = round_up_to_multiple(tile_rows, std::size_t {8});
     gpu_arena_alloc<f32_t> f32_alloc {arena};
     gpu_arena_alloc<bf16_t> bf16_alloc {arena};
     gpu_arena_alloc<b8_t> byte_alloc {arena};
     bool const scratch_allocated =
         allocate_uninitialized(loss.from_vertex_norms_, {prefix_count, rows}, f32_alloc) &&
         allocate_uninitialized(loss.to_vertex_norms_, {subgraphs, prefix_count, to_vertices_per_gpu}, f32_alloc) &&
-        allocate_uninitialized(loss.raw_dot_, {prefix_count, subgraphs, rows, to_vertices_per_gpu}, f32_alloc) &&
-        allocate_uninitialized(loss.logits_, {prefix_count, subgraphs, rows, to_vertices_per_gpu}, f32_alloc) &&
-        allocate_uninitialized(loss.raw_dot_grad_, {prefix_count, rows, to_vertices_per_gpu}, f32_alloc) &&
-        allocate_uninitialized(loss.raw_dot_grad_bf16_, {prefix_count, rows, padded_neighbors}, bf16_alloc) &&
+        allocate_uninitialized(loss.raw_dot_, {prefix_count, subgraphs, tile_rows, to_vertices_per_gpu}, f32_alloc) &&
+        allocate_uninitialized(loss.logits_, {prefix_count, subgraphs, tile_rows, to_vertices_per_gpu}, f32_alloc) &&
+        allocate_uninitialized(loss.raw_dot_grad_, {prefix_count, tile_rows, to_vertices_per_gpu}, f32_alloc) &&
+        allocate_uninitialized(loss.raw_dot_grad_bf16_, {prefix_count, tile_rows, padded_neighbors}, bf16_alloc) &&
         allocate_uninitialized(loss.live_vertices_, {1}, f32_alloc) &&
-        allocate_uninitialized(loss.from_vertex_self_coefficients_, {prefix_count, rows}, f32_alloc) &&
+        allocate_uninitialized(loss.from_vertex_self_coefficients_, {prefix_count, tile_rows}, f32_alloc) &&
         allocate_uninitialized(loss.to_vertex_self_coefficients_, {prefix_count, to_vertices_per_gpu}, f32_alloc) &&
         allocate_uninitialized(loss.from_vertices_grad_f32_, {rows, hidden}, f32_alloc) &&
-        allocate_uninitialized(loss.from_vertices_grad_products_, {rows, hidden}, f32_alloc) &&
+        allocate_uninitialized(loss.from_vertices_grad_products_, {tile_rows, hidden}, f32_alloc) &&
+        allocate_uninitialized(loss.to_vertices_grad_products_, {to_vertices_per_gpu, hidden}, f32_alloc) &&
         allocate_uninitialized(loss.gradient_transposed_, {to_vertices_per_gpu * padded_rows}, bf16_alloc);
     if (!scratch_allocated)
-        return expected<contrastive_segments_t>::fail(status_code_t::out_of_memory_k,
-                                                      "loss scratch allocation failed ({} cells, arena_used={})",
-                                                      stash_cells, arena.used());
+        return expected<contrastive_segments_t>::fail(
+            status_code_t::out_of_memory_k, "loss scratch allocation failed ({}x{} pairs a tile, arena_used={})",
+            tile_rows, subgraphs * to_vertices_per_gpu, arena.used());
     bool const retrieval_allocated =
         allocate_uninitialized(loss.retrieval_, {rows, std::size_t(retrieval_column_t::count_k)}, f32_alloc) &&
         allocate_uninitialized(loss.world_centre_, {hidden}, f32_alloc) &&
@@ -869,7 +904,8 @@ expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena
         return expected<contrastive_segments_t>::fail(status_code_t::out_of_memory_k,
                                                       "No room for the retrieval table");
     auto [pair_loss, make_pair_loss_status] = contrastive_pair_loss_t::make(
-        arena, config.from_vertices_per_gpu, static_cast<u32_t>(subgraphs * to_vertices_per_gpu), config.pair_loss);
+        arena, config.from_vertices_per_gpu, static_cast<u32_t>(subgraphs * to_vertices_per_gpu), config.pair_loss,
+        static_cast<u32_t>(tile_rows));
     if (!make_pair_loss_status) return expected<contrastive_segments_t>::fail(std::move(make_pair_loss_status));
     loss.pair_loss_ = std::move(pair_loss);
 
@@ -878,7 +914,7 @@ expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena
         std::size_t const width = loss.prefixes_.segment_width(segment);
         std::size_t const pack_shapes[][2] = {{to_vertices_per_gpu, width},
                                               {width, to_vertices_per_gpu},
-                                              {width, rows}};
+                                              {width, tile_rows}};
         for (auto const& [columns, depth] : pack_shapes) {
             auto [shape_bytes, measure_status] = ut::pack_bytes_bf16(columns, depth, loss.numerics_);
             if (!measure_status) return expected<contrastive_segments_t>::fail(std::move(measure_status));
@@ -891,9 +927,9 @@ expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena
     return expected<contrastive_segments_t> {std::move(loss)};
 }
 
-expected_t contrastive_segments_t::score_(bf16r2_view_t vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
-                                          contrastive_relations_view_t relations, contrastive_recipe_t recipe,
-                                          executor_stream_t& stream) noexcept {
+expected_t contrastive_segments_t::prepare_(bf16r2_view_t vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
+                                            contrastive_relations_view_t relations,
+                                            executor_stream_t& stream) noexcept {
     if (vertices.extent(0) != config_.from_vertices_per_gpu || vertices.extent(1) != config_.hidden)
         return expected_t::fail(status_code_t::unsupported_k, "vertex tower [{}x{}] disagrees with the baked [{}x{}]",
                                 vertices.extent(0), vertices.extent(1), config_.from_vertices_per_gpu, config_.hidden);
@@ -928,46 +964,40 @@ expected_t contrastive_segments_t::score_(bf16r2_view_t vertices, nk::tensor_vie
             "(neighbors={} base={} vertices={})",
             to_vertices_per_mesh, relations.self_edge_base, config_.from_vertices_per_gpu);
 
-    u32_t const prefix_count = prefixes_.size();
-    std::size_t const cells_per_prefix = static_cast<std::size_t>(config_.from_vertices_per_gpu) *
-                                         config_.to_vertices_per_gpu;
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
-    dim3 const vertex_grid {config_.from_vertices_per_gpu, 1u, 1u};
-    dim3 const neighbor_grid {config_.to_vertices_per_gpu, 1u, 1u};
-    f32r2_view_t const from_vertex_norms_view = from_vertex_norms_.view();
-    auto multiply = [&](bf16r2_view_t a, bf16r2_view_t b, f32r2_span_t c) noexcept {
-        expected_t multiplied = ut::pack_bf16(b, packed_.span(), numerics_, stream);
-        if (multiplied) multiplied = ut::multiply_bf16(a, packed_.view(), c, b8r1_span_t {}, numerics_, stream);
-        return multiplied;
-    };
-
-    // Per-prefix owned-vertex norms, once; each subgraph computes its own vertex norms.
-
     expected_t launched = launch_kernel(&contrastive_live_vertices_kernel_, dim3 {1u, 1u, 1u}, block_shape, stream,
                                         relations, to_vertices_per_mesh, live_vertices_.span());
-    if (launched)
-        launched = launch_kernel(&contrastive_prefix_norms_kernel_, vertex_grid, block_shape, stream, vertices,
-                                 from_vertex_norms_.span(), prefixes_);
-    if (!launched) return launched;
+    u32_t const live_rows = relations.from_vertices.scored(config_.from_vertices_per_gpu);
+    if (launched && live_rows != 0u)
+        launched = launch_kernel(&contrastive_prefix_norms_kernel_, dim3 {live_rows, 1u, 1u}, block_shape, stream,
+                                 vertices, from_vertex_norms_.span(), prefixes_);
+    for (std::size_t subgraph_index = 0; launched && subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index)
+        launched = launch_kernel(&contrastive_prefix_norms_kernel_, dim3 {config_.to_vertices_per_gpu, 1u, 1u},
+                                 block_shape, stream, gpu_subgraphs[subgraph_index].to_vertices,
+                                 f32r2_span_t {to_vertex_norms_[subgraph_index, nk::slice]}, prefixes_);
+    return launched;
+}
 
-    // Score: every subgraph's raw dots per segment over the column slices of the full `[·,hidden]`
-    // tiles in that segment's prefix band; each plane adds the previous one, so plane p IS prefix
-    // p's raw dot.
-    for (std::size_t subgraph_index = 0; subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index) {
-        gpu_subgraph_t const subgraph = gpu_subgraphs[subgraph_index];
-        launched = launch_kernel(&contrastive_prefix_norms_kernel_, neighbor_grid, block_shape, stream,
-                                 subgraph.to_vertices, f32r2_span_t {to_vertex_norms_[subgraph_index, nk::slice]},
-                                 prefixes_);
-        if (!launched) return launched;
-        for (u32_t segment = 0; segment != prefix_count; ++segment) {
+expected_t contrastive_segments_t::score_(bf16r2_view_t vertices, u32_t begin, u32_t end,
+                                          nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs, contrastive_recipe_t recipe,
+                                          executor_stream_t& stream) noexcept {
+    auto const tile = nk::range(0u, end - begin);
+    std::size_t const cells_per_prefix = std::size_t {end - begin} * config_.to_vertices_per_gpu;
+    bf16r2_view_t const rows = vertices[nk::range(begin, end), nk::slice];
+    // Every subgraph's raw dots per segment, over that segment's band of the full-width towers.
+    // Each plane adds the previous one, so plane p is prefix p's raw dot.
+    for (std::size_t subgraph_index = 0; subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index)
+        for (u32_t segment = 0; segment != prefixes_.size(); ++segment) {
             u32_t const segment_begin = prefixes_.segment_begin(segment);
-            u32_t const segment_width = prefixes_.segment_width(segment);
-            auto const band = nk::range(segment_begin, segment_begin + segment_width);
-            f32r2_span_t const raw_dot_plane = raw_dot_[segment, subgraph_index, nk::slice];
-            expected_t product = multiply(vertices[nk::all, band, nk::slice],
-                                          subgraph.to_vertices[nk::all, band, nk::slice], raw_dot_plane);
+            auto const band = nk::range(segment_begin, segment_begin + prefixes_.segment_width(segment));
+            bf16r2_view_t const neighbors = gpu_subgraphs[subgraph_index].to_vertices[nk::all, band, nk::slice];
+            f32r2_span_t const raw_dot_plane = raw_dot_[segment, subgraph_index, tile, nk::slice];
+            expected_t product = ut::pack_bf16(neighbors, packed_.span(), numerics_, stream);
+            if (product)
+                product = ut::multiply_bf16(rows[nk::all, band, nk::slice], packed_.view(), raw_dot_plane,
+                                            b8r1_span_t {}, numerics_, stream);
             if (product && segment != 0) {
-                f32r2_view_t const previous_plane = raw_dot_[segment - 1u, subgraph_index, nk::slice];
+                f32r2_view_t const previous_plane = raw_dot_[segment - 1u, subgraph_index, tile, nk::slice];
                 product = numkong_result(
                     numerics_.sum_f32(raw_dot_plane.data(), previous_plane.data(), cells_per_prefix,
                                       raw_dot_plane.data(), numkong_stream(stream)),
@@ -975,19 +1005,20 @@ expected_t contrastive_segments_t::score_(bf16r2_view_t vertices, nk::tensor_vie
             }
             if (!product) return product;
         }
-    }
-
     // The scaled cosines of every subgraph in one pass, which the pair loss or
     // the evaluation reads.
-    return launch_kernel(&contrastive_scaled_cosine_kernel_, dim3 {grid_size_for(logits_.numel()), 1u, 1u}, block_shape,
-                         stream, raw_dot_.view(), from_vertex_norms_view, to_vertex_norms_.view(), recipe,
-                         logits_.span());
+    f32r4_span_t const logits = logits_[nk::all, nk::all, tile, nk::slice];
+    return launch_kernel(&contrastive_scaled_cosine_kernel_, dim3 {grid_size_for(logits.numel()), 1u, 1u},
+                         dim3 {kernel_block_size_default_k, 1u, 1u}, stream,
+                         f32r4_view_t {raw_dot_[nk::all, nk::all, tile, nk::slice]},
+                         f32r2_view_t {from_vertex_norms_[nk::all, nk::range(begin, end), nk::slice]},
+                         to_vertex_norms_.view(), recipe, logits);
 }
 
 expected_t contrastive_segments_t::evaluate(bf16r2_view_t vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
                                             contrastive_relations_view_t relations, contrastive_recipe_t recipe,
                                             executor_stream_t& stream) noexcept {
-    if (expected_t scored = score_(vertices, gpu_subgraphs, relations, recipe, stream); !scored) return scored;
+    if (expected_t prepared = prepare_(vertices, gpu_subgraphs, relations, stream); !prepared) return prepared;
     // The world's centre over the full-width prefix, summed subgraph by subgraph in order, and
     // every unit vertex's alignment with it.
     u32_t const prefix = prefixes_.size() - 1u;
@@ -1013,14 +1044,95 @@ expected_t contrastive_segments_t::evaluate(bf16r2_view_t vertices, nk::tensor_v
                                  block_shape, stream, gpu_subgraphs[subgraph_index].to_vertices,
                                  f32r1_view_t {to_vertex_norms_[subgraph_index, prefix, nk::slice]},
                                  f32r1_view_t {centre}, to_vertex_alignment_[subgraph_index, nk::slice]);
+    u32_t const live_rows = relations.from_vertices.scored(config_.from_vertices_per_gpu);
+    if (launched && live_rows != 0u)
+        launched = launch_kernel(&contrastive_centre_alignment_kernel_, dim3 {live_rows, 1u, 1u}, block_shape, stream,
+                                 vertices, f32r1_view_t {from_vertex_norms_[prefix, nk::slice]}, f32r1_view_t {centre},
+                                 from_vertex_alignment_.span());
+    if (launched) launched = zero_async(retrieval_.span(), stream);
+    for (u32_t begin = 0; launched && begin < live_rows; begin += rows_per_tile_()) {
+        u32_t const end = fu::min_of(begin + rows_per_tile_(), live_rows);
+        contrastive_recipe_t const tile_recipe = recipe.slice_rows(begin, end);
+        launched = score_(vertices, begin, end, gpu_subgraphs, tile_recipe, stream);
+        if (launched)
+            launched = launch_kernel(&contrastive_retrieval_kernel_, dim3 {end - begin, 1u, 1u}, block_shape, stream,
+                                     f32r4_view_t {logits_[nk::all, nk::all, nk::range(0u, end - begin), nk::slice]},
+                                     f32r2_span_t {retrieval_[nk::range(begin, end), nk::slice]},
+                                     relations.slice_rows(begin, end), tile_recipe, f32r1_view_t {centre},
+                                     f32r1_view_t {from_vertex_alignment_[nk::range(begin, end), nk::slice]},
+                                     to_vertex_alignment_.view(), live_vertices_.view());
+    }
+    return launched;
+}
+
+expected_t contrastive_segments_t::add_forces_(bf16r2_view_t vertices, u32_t begin, u32_t end, gpu_subgraph_t subgraph,
+                                               std::size_t subgraph_index, contrastive_relations_view_t relations,
+                                               contrastive_recipe_t recipe, executor_stream_t& stream) noexcept {
+    u32_t const prefix_count = prefixes_.size(), rows = end - begin;
+    std::size_t const num_neighbors = config_.to_vertices_per_gpu, hidden = config_.hidden;
+    std::size_t const cells_per_prefix = rows * num_neighbors;
+    dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
+    dim3 const vertex_grid {rows, 1u, 1u}, neighbor_grid {config_.to_vertices_per_gpu, 1u, 1u};
+    dim3 const block_grid {grid_size_for(prefix_count * cells_per_prefix), 1u, 1u};
+    auto const tile = nk::range(0u, rows), row_range = nk::range(begin, end);
+    bf16r2_view_t const owned = vertices[row_range, nk::slice];
+    f32r2_view_t const from_vertex_norms = from_vertex_norms_[nk::all, row_range, nk::slice];
+    f32r2_view_t const to_vertex_norms = to_vertex_norms_[subgraph_index, nk::slice];
+    f32r2_span_t const from_vertex_self = from_vertex_self_coefficients_[nk::all, tile, nk::slice];
+    f32r3_view_t const raw_dot = raw_dot_[nk::all, subgraph_index, tile, nk::slice];
+    f32r3_view_t const logit_grad = logits_[nk::all, subgraph_index, tile, nk::slice];
+    f32r3_span_t const raw_dot_grad = raw_dot_grad_[nk::all, tile, nk::slice];
+    f32r2_span_t const from_vertices_grad = from_vertices_grad_f32_[row_range, nk::slice];
+
+    expected_t launched = launch_kernel(&contrastive_raw_dot_grad_kernel_, block_grid, block_shape, stream, logit_grad,
+                                        from_vertex_norms, to_vertex_norms, recipe, relations, subgraph.global_offset,
+                                        raw_dot_grad);
     if (launched)
-        launched = launch_kernel(&contrastive_centre_alignment_kernel_, dim3 {config_.from_vertices_per_gpu, 1u, 1u},
-                                 block_shape, stream, vertices, f32r1_view_t {from_vertex_norms_[prefix, nk::slice]},
-                                 f32r1_view_t {centre}, from_vertex_alignment_.span());
-    if (!launched) return launched;
-    return launch_kernel(&contrastive_retrieval_kernel_, dim3 {config_.from_vertices_per_gpu, 1u, 1u}, block_shape,
-                         stream, logits_.view(), retrieval_.span(), relations, recipe, f32r1_view_t {centre},
-                         from_vertex_alignment_.view(), to_vertex_alignment_.view(), live_vertices_.view());
+        launched = launch_kernel(&contrastive_from_vertex_self_coefficients_kernel_, dim3 {rows, prefix_count, 1u},
+                                 block_shape, stream, f32r3_view_t {raw_dot_grad}, raw_dot, from_vertex_self);
+    if (launched)
+        launched = launch_kernel(&contrastive_to_vertex_self_coefficients_kernel_,
+                                 dim3 {config_.to_vertices_per_gpu, prefix_count, 1u}, block_shape, stream,
+                                 f32r3_view_t {raw_dot_grad}, raw_dot, to_vertex_self_coefficients_.span());
+    if (launched && prefix_count > 1u)
+        launched = launch_kernel(&contrastive_suffix_accumulate_kernel_, dim3 {grid_size_for(cells_per_prefix), 1u, 1u},
+                                 block_shape, stream, raw_dot_grad);
+    // Gradients per segment: G_seg lives at the suffix-accumulated plane s, and each force fills
+    // its band of a full-width tile of products, which the self-folds add onto the accumulators.
+    f32r2_span_t const from_products = from_vertices_grad_products_[tile, nk::slice];
+    f32r2_span_t const to_products = to_vertices_grad_products_.span();
+    std::size_t const padded_rows = round_up_to_multiple(std::size_t {rows_per_tile_()}, std::size_t {8});
+    bf16r2_span_t const gradient_padded {gradient_transposed_.data(), num_neighbors, padded_rows};
+    bf16r2_span_t const gradient_transposed = gradient_padded[nk::all, tile, nk::slice];
+    auto multiply_transposed = [&](bf16r2_view_t a, bf16r2_view_t b_transposed, f32r2_span_t c) noexcept {
+        expected_t multiplied = ut::pack_transposed_bf16(b_transposed, packed_.span(), numerics_, stream);
+        if (multiplied) multiplied = ut::multiply_bf16(a, packed_.view(), c, b8r1_span_t {}, numerics_, stream);
+        return multiplied;
+    };
+    for (u32_t segment = 0; launched && segment != prefix_count; ++segment) {
+        u32_t const segment_begin = prefixes_.segment_begin(segment);
+        auto const band = nk::range(segment_begin, segment_begin + prefixes_.segment_width(segment));
+        bf16r2_span_t const gradient =
+            raw_dot_grad_bf16_[segment, tile, nk::range(std::size_t {0}, num_neighbors), nk::slice];
+        launched = launch_kernel(&contrastive_cast_f32_to_bf16_kernel_, dim3 {grid_size_for(cells_per_prefix), 1u, 1u},
+                                 block_shape, stream, f32r2_view_t {raw_dot_grad[segment, nk::slice]}, gradient);
+        if (launched) launched = transpose_bf16(gradient, gradient_transposed, stream);
+        if (launched)
+            launched = multiply_transposed(gradient, subgraph.to_vertices[nk::all, band, nk::slice],
+                                           from_products[nk::all, band, nk::slice]);
+        if (launched)
+            launched = multiply_transposed(gradient_transposed, owned[nk::all, band, nk::slice],
+                                           to_products[nk::all, band, nk::slice]);
+    }
+    if (launched)
+        launched = launch_kernel(&contrastive_from_vertex_self_fold_kernel_, vertex_grid, block_shape, stream, owned,
+                                 from_vertex_norms, f32r2_view_t {from_vertex_self}, f32r2_view_t {from_products},
+                                 from_vertices_grad, prefixes_);
+    if (launched)
+        launched = launch_kernel(&contrastive_to_vertex_self_fold_kernel_, neighbor_grid, block_shape, stream,
+                                 subgraph.to_vertices, to_vertex_norms, to_vertex_self_coefficients_.view(),
+                                 to_vertices_grad_products_.view(), subgraph.to_vertices_grad, prefixes_);
+    return launched;
 }
 
 expected_t contrastive_segments_t::operator()(bf16r2_view_t vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
@@ -1029,139 +1141,49 @@ expected_t contrastive_segments_t::operator()(bf16r2_view_t vertices, nk::tensor
                                               executor_stream_t& stream, f32r1_span_t log_inverse_temperature_grad,
                                               f32r1_span_t bias_grad) noexcept {
 
-    if (loss_out.empty())
-        return expected_t::fail(status_code_t::invalid_argument_k, "A one-element loss_out span is required");
+    if (expected_t checked = check_outputs_(recipe, loss_out, log_inverse_temperature_grad, bias_grad); !checked)
+        return checked;
     if (from_vertices_grad.extent(0) != config_.from_vertices_per_gpu || from_vertices_grad.extent(1) != config_.hidden)
         return expected_t::fail(status_code_t::unsupported_k,
                                 "from_vertices_grad shape disagrees with the baked [{}x{}]",
                                 config_.from_vertices_per_gpu, config_.hidden);
-    if (!bias_grad.empty() && bias_grad.extent(0) < recipe.temperature_group_count())
-        return expected_t::fail(status_code_t::unsupported_k, "bias_grad must span the {} pair types",
-                                recipe.temperature_group_count());
-    if (!log_inverse_temperature_grad.empty() &&
-        log_inverse_temperature_grad.extent(0) < recipe.temperature_group_count())
-        return expected_t::fail(status_code_t::unsupported_k,
-                                "log_inverse_temperature_grad must span the {} pair types",
-                                recipe.temperature_group_count());
-    if (expected_t scored = score_(vertices, gpu_subgraphs, relations, recipe, stream); !scored) return scored;
-    // Zero the Float32 owned-vertex force; the pair loss writes every row of its own accumulator.
-    for (f32r2_tensor_arena_t* const zeroed : {&from_vertices_grad_f32_, &from_vertices_grad_products_})
-        if (expected_t reset = zero_async(zeroed->span(), stream); !reset) return reset;
-
-    u32_t const prefix_count = prefixes_.size();
-    std::size_t const cells_per_prefix = static_cast<std::size_t>(config_.from_vertices_per_gpu) *
-                                         config_.to_vertices_per_gpu;
-    std::size_t const block_cells = static_cast<std::size_t>(prefix_count) * cells_per_prefix;
-    dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
-    dim3 const vertex_grid {config_.from_vertices_per_gpu, 1u, 1u};
-    dim3 const neighbor_grid {config_.to_vertices_per_gpu, 1u, 1u};
-    dim3 const block_grid {grid_size_for(block_cells), 1u, 1u};
-
-    // The scratch views the read-only kernel parameters bind to; the launcher copies raw bytes, so
-    // spans convert to views here, explicitly.
-
-    f32r2_view_t const from_vertex_norms_view = from_vertex_norms_.view();
-    f32r2_view_t const from_vertex_self_view = from_vertex_self_coefficients_.view();
-    f32r2_view_t const to_vertex_self_view = to_vertex_self_coefficients_.view();
-    f32r3_view_t const raw_dot_grad_view = raw_dot_grad_.view();
-    std::size_t const num_neighbors = config_.to_vertices_per_gpu;
-    std::size_t const rows = config_.from_vertices_per_gpu, hidden = config_.hidden;
-    std::size_t const padded_rows = round_up_to_multiple(rows, std::size_t {8});
-    std::size_t const padded_neighbors = round_up_to_multiple(num_neighbors, std::size_t {8});
-    bf16r2_span_t const gradient_padded {gradient_transposed_.data(), num_neighbors, padded_rows};
-    bf16r2_span_t const raw_dot_grad_padded = raw_dot_grad_bf16_.reshape<2>({prefix_count * rows, padded_neighbors});
-    bf16r2_span_t const gradient_transposed = gradient_padded[nk::all, nk::range(0, rows), nk::slice];
-    bf16r2_span_t const raw_dot_grad_bf16 = raw_dot_grad_padded[nk::all, nk::range(0, num_neighbors), nk::slice];
-    bf16r3_span_t const raw_dot_grad_planes =
-        raw_dot_grad_bf16_[nk::all, nk::all, nk::range(0, num_neighbors), nk::slice];
-    auto multiply_transposed = [&](bf16r2_view_t a, bf16r2_view_t b_transposed, f32r2_span_t c) noexcept {
-        expected_t multiplied = ut::pack_transposed_bf16(b_transposed, packed_.span(), numerics_, stream);
-        if (multiplied) multiplied = ut::multiply_bf16(a, packed_.view(), c, b8r1_span_t {}, numerics_, stream);
-        return multiplied;
-    };
-
-    // Loss: the pair loss over whole rows rewrites the scaled cosines into logit gradients and
-    // writes the loss and the temperature summands.
-    expected_t launched = pair_loss_(logits_.span(), relations, recipe, live_vertices_.view(), loss_out, stream,
-                                     log_inverse_temperature_grad, bias_grad);
+    expected_t launched = prepare_(vertices, gpu_subgraphs, relations, stream);
+    if (launched) launched = pair_loss_.reset(stream);
+    // Every tile adds onto the forces, and no prefix writes the channels past the last one, nor any
+    // tile the PAD rows, so all of them start at zero.
+    for (f32r2_tensor_arena_t* const zeroed :
+         {&from_vertices_grad_f32_, &from_vertices_grad_products_, &to_vertices_grad_products_})
+        if (launched) launched = zero_async(zeroed->span(), stream);
+    for (std::size_t subgraph_index = 0; launched && subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index)
+        launched = zero_async(gpu_subgraphs[subgraph_index].to_vertices_grad, stream);
     if (!launched) return launched;
 
-    // Force: every subgraph's logit gradients into the owned and the subgraph vertices.
-    for (std::size_t subgraph_index = 0; subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index) {
-        gpu_subgraph_t const subgraph = gpu_subgraphs[subgraph_index];
-        f32r3_view_t const raw_dot_view = raw_dot_[nk::all, subgraph_index, nk::slice];
-        f32r3_view_t const logit_grad_view = logits_[nk::all, subgraph_index, nk::slice];
-        f32r2_view_t const to_vertex_norms_view = to_vertex_norms_[subgraph_index, nk::slice];
-
-        launched = launch_kernel(&contrastive_raw_dot_grad_kernel_, block_grid, block_shape, stream, logit_grad_view,
-                                 from_vertex_norms_view, to_vertex_norms_view, recipe, relations,
-                                 subgraph.global_offset, raw_dot_grad_.span());
+    dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
+    u32_t const live_rows = relations.from_vertices.scored(config_.from_vertices_per_gpu);
+    for (u32_t begin = 0; begin < live_rows; begin += rows_per_tile_()) {
+        u32_t const end = fu::min_of(begin + rows_per_tile_(), live_rows);
+        contrastive_relations_view_t const tile_relations = relations.slice_rows(begin, end);
+        contrastive_recipe_t const tile_recipe = recipe.slice_rows(begin, end);
+        launched = score_(vertices, begin, end, gpu_subgraphs, tile_recipe, stream);
         if (launched)
-            launched = launch_kernel(&contrastive_from_vertex_self_coefficients_kernel_,
-                                     dim3 {config_.from_vertices_per_gpu, prefix_count, 1u}, block_shape, stream,
-                                     raw_dot_grad_view, raw_dot_view, from_vertex_self_coefficients_.span());
-        if (launched)
-            launched = launch_kernel(&contrastive_to_vertex_self_coefficients_kernel_,
-                                     dim3 {config_.to_vertices_per_gpu, prefix_count, 1u}, block_shape, stream,
-                                     raw_dot_grad_view, raw_dot_view, to_vertex_self_coefficients_.span());
-        if (launched && prefix_count > 1u)
-            launched = launch_kernel(&contrastive_suffix_accumulate_kernel_,
-                                     dim3 {grid_size_for(cells_per_prefix), 1u, 1u}, block_shape, stream,
-                                     raw_dot_grad_.span());
-        if (launched)
-            launched = launch_kernel(&contrastive_cast_f32_to_bf16_kernel_, block_grid, block_shape, stream,
-                                     raw_dot_grad_.view().reshape<2>({prefix_count * rows, num_neighbors}),
-                                     raw_dot_grad_bf16);
-        if (!launched) return launched;
-
-        // Zero the subgraph's whole force so the segment products fill disjoint bands and the
-        // channels beyond the last prefix stay exactly zero.
-        std::size_t const force_scalars = static_cast<std::size_t>(config_.to_vertices_per_gpu) * config_.hidden;
-        if (expected_t reset = zero_async(f32r1_span_t {subgraph.to_vertices_grad.data(), force_scalars}, stream);
-            !reset)
-            return reset;
-
-        // Gradients per segment: G_seg lives at the suffix-accumulated plane s, and each force
-        // fills its band of a `[·,hidden]` tile — the owned one in the products scratch, added onto
-        // the accumulator below.
-        f32r2_span_t const from_vertices_grad_products = from_vertices_grad_products_.span();
-        for (u32_t segment = 0; segment != prefix_count; ++segment) {
-            u32_t const segment_begin = prefixes_.segment_begin(segment);
-            u32_t const segment_width = prefixes_.segment_width(segment);
-            auto const band = nk::range(segment_begin, segment_begin + segment_width);
-            bf16r2_view_t const gradient = raw_dot_grad_planes[segment, nk::slice];
-            expected_t product = transpose_bf16(gradient, gradient_transposed, stream);
-            if (product)
-                product = multiply_transposed(gradient, subgraph.to_vertices[nk::all, band, nk::slice],
-                                              from_vertices_grad_products[nk::all, band, nk::slice]);
-            if (product)
-                product = multiply_transposed(gradient_transposed, vertices[nk::all, band, nk::slice],
-                                              subgraph.to_vertices_grad[nk::all, band, nk::slice]);
-            if (!product) return product;
-        }
-        launched = numkong_result(
-            numerics_.sum_f32(from_vertices_grad_f32_.data(), from_vertices_grad_products_.data(), rows * hidden,
-                              from_vertices_grad_f32_.data(), numkong_stream(stream)),
-            "vertex force addition");
-        if (!launched) return launched;
-
-        launched = launch_kernel(&contrastive_from_vertex_self_fold_kernel_, vertex_grid, block_shape, stream, vertices,
-                                 from_vertex_norms_view, from_vertex_self_view, from_vertices_grad_f32_.span(),
-                                 prefixes_);
-        if (launched)
-            launched = launch_kernel(&contrastive_to_vertex_self_fold_kernel_, neighbor_grid, block_shape, stream,
-                                     subgraph.to_vertices, to_vertex_norms_view, to_vertex_self_view,
-                                     subgraph.to_vertices_grad, prefixes_);
+            launched = pair_loss_.differentiate(logits_[nk::all, nk::all, nk::range(0u, end - begin), nk::slice], begin,
+                                                tile_relations, tile_recipe, live_vertices_.view(), stream);
+        for (std::size_t subgraph_index = 0; launched && subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index)
+            launched = add_forces_(vertices, begin, end, gpu_subgraphs[subgraph_index], subgraph_index, tile_relations,
+                                   tile_recipe, stream);
         if (!launched) return launched;
     }
+    launched = pair_loss_.finalize(recipe, loss_out, stream, log_inverse_temperature_grad, bias_grad);
+    if (!launched) return launched;
 
     // Cast the owned-vertex force to BFloat16 — every vertex is owned by exactly one rank.
     if (from_vertices_grad.is_contiguous())
         return numkong_result(numerics_.cast(from_vertices_grad_f32_.data(), nk_f32_k, from_vertices_grad.data(),
-                                             nk_bf16_k, rows * hidden, numkong_stream(stream)),
+                                             nk_bf16_k, from_vertices_grad_f32_.numel(), numkong_stream(stream)),
                               "vertex force narrowing");
-    return launch_kernel(&contrastive_cast_f32_to_bf16_kernel_, dim3 {grid_size_for(rows * hidden), 1u, 1u},
-                         block_shape, stream, from_vertices_grad_f32_.view(), from_vertices_grad);
+    return launch_kernel(&contrastive_cast_f32_to_bf16_kernel_,
+                         dim3 {grid_size_for(from_vertices_grad_f32_.numel()), 1u, 1u}, block_shape, stream,
+                         from_vertices_grad_f32_.view(), from_vertices_grad);
 }
 
 /**

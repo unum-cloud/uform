@@ -271,11 +271,13 @@ struct matryoshka_prefixes_t {
  */
 struct contrastive_pair_loss_t {
 
-    /** Allocate the @b [3,rows] accumulator, and under @c ranked_k the @b [rows,candidates_per_row]
-     *  gradient stash the positives' scores must outlive. */
+    /** Allocate the @b [3,rows] accumulator, and under @c ranked_k the
+     *  @b [rows_per_tile,candidates_per_row] gradient stash the positives' scores must outlive.
+     *  Zero @p rows_per_tile makes one tile of all the rows. */
     [[nodiscard]] static expected<contrastive_pair_loss_t> make(gpu_arena_t& arena, u32_t rows,
                                                                 u32_t candidates_per_row,
-                                                                contrastive_pair_loss_form_t form) noexcept;
+                                                                contrastive_pair_loss_form_t form,
+                                                                u32_t rows_per_tile = 0) noexcept;
 
     /**
      *  @brief Rewrite @p logits from scaled scores into @c d(loss)/d(logit) and write the loss and
@@ -298,14 +300,29 @@ struct contrastive_pair_loss_t {
                                         executor_stream_t& stream, f32r1_span_t log_inverse_temperature_grad = {},
                                         f32r1_span_t bias_grad = {}) noexcept;
 
+    /** Clear every row's summands, which rows no tile covers keep. */
+    [[nodiscard]] expected_t reset(executor_stream_t& stream) noexcept {
+        return zero_async(from_vertex_accumulator_.span(), stream);
+    }
+
+    /** Rewrite the @p logits of a tile whose first row is @p row_begin and keep its rows' summands;
+     *  @p relations and @p recipe describe the tile's rows alone. */
+    [[nodiscard]] expected_t differentiate(f32r4_span_t logits, u32_t row_begin, contrastive_relations_view_t relations,
+                                           contrastive_recipe_t recipe, f32r1_view_t live_anchors,
+                                           executor_stream_t& stream) noexcept;
+
+    /** Fold every row's summands into the outputs of a call. */
+    [[nodiscard]] expected_t finalize(contrastive_recipe_t recipe, f32r1_span_t loss_out, executor_stream_t& stream,
+                                      f32r1_span_t log_inverse_temperature_grad, f32r1_span_t bias_grad) noexcept;
+
   private:
 
     /** @b [3,rows] per-row loss, bias and log-β gradient summands, in
      *  @ref pair_loss_row_t order. */
     f32r2_tensor_arena_t from_vertex_accumulator_ {};
 
-    /** @b [rows,candidates_per_row] one prefix's ranked gradients, written while its scores are
-     *  still read; empty unless @c ranked_k . */
+    /** @b [rows_per_tile,candidates_per_row] one prefix's ranked gradients, written while its
+     *  scores are still read; empty unless @c ranked_k . */
     f32r2_tensor_arena_t ranked_grad_ {};
 
     /** The pair loss baked at @ref make . */
@@ -365,7 +382,7 @@ struct contrastive_segments_t {
      *  @param[in] gpu_subgraphs @b [gpu_subgraphs_per_step] descriptors, each
      *      @b [to_vertices_per_gpu,hidden] , tiling the global vertex axis in order.
      *  @param[in] relations The staged relation graph view; @c from_vertices_per_gpu() must equal
-     *      the baked rows.
+     *      the baked rows, and a captured call replays the live rows it was recorded with.
      *  @param[in] recipe β / bias / ambient-repulsion weight, host scalars or
      *      per-temperature-group device entries.
      *  @param[out] loss_out @b [1] Float32 rank-local summand of the mean over the live vertices of
@@ -395,11 +412,24 @@ struct contrastive_segments_t {
 
   private:
 
-    /** Validate a call's views and write the scaled cosines of every subgraph into
-     *  @ref logits_ . */
-    [[nodiscard]] expected_t score_(bf16r2_view_t from_vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
-                                    contrastive_relations_view_t relations, contrastive_recipe_t recipe,
+    /** Validate a call's views, then write the live count and every vertex's prefix norms. */
+    [[nodiscard]] expected_t prepare_(bf16r2_view_t from_vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
+                                      contrastive_relations_view_t relations, executor_stream_t& stream) noexcept;
+
+    /** Write the scaled cosines of the rows @c [begin,end) with every subgraph into the first rows
+     *  of @ref logits_ ; @p recipe describes those rows alone. */
+    [[nodiscard]] expected_t score_(bf16r2_view_t from_vertices, u32_t begin, u32_t end,
+                                    nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs, contrastive_recipe_t recipe,
                                     executor_stream_t& stream) noexcept;
+
+    /** Add the forces of the rows @c [begin,end) with one subgraph onto the rows and the subgraph's
+     *  vertices, from the logit gradients in @ref logits_ . */
+    [[nodiscard]] expected_t add_forces_(bf16r2_view_t from_vertices, u32_t begin, u32_t end, gpu_subgraph_t subgraph,
+                                         std::size_t subgraph_index, contrastive_relations_view_t relations,
+                                         contrastive_recipe_t recipe, executor_stream_t& stream) noexcept;
+
+    /** Rows scored at once, the @c rows_per_tile of the tensors below. */
+    [[nodiscard]] u32_t rows_per_tile_() const noexcept { return static_cast<u32_t>(logits_.extent(2)); }
 
     /** The baked geometry and the validated prefix ladder — every capacity a call
      *  is checked against. */
@@ -419,16 +449,16 @@ struct contrastive_segments_t {
     f32r2_tensor_arena_t from_vertex_norms_ {};
     f32r3_tensor_arena_t to_vertex_norms_ {};
 
-    /** @b [prefixes,subgraphs,rows,neighbors] per-prefix raw dot products of every subgraph, and
-     *  the logits over the same cells: the scaled cosines (β · cos, no bias) the pair loss rewrites
-     *  into logit gradients. */
+    /** @b [prefixes,subgraphs,rows_per_tile,neighbors] per-prefix raw dot products of every
+     *  subgraph, and the logits over the same cells: the scaled cosines (β · cos, no bias) the pair
+     *  loss rewrites into logit gradients. A tile is as many rows as the vertices are wide. */
     f32r4_tensor_arena_t raw_dot_ {}, logits_ {};
 
-    /** @b [prefixes,rows,neighbors] raw-dot gradient of one subgraph block. */
+    /** @b [prefixes,rows_per_tile,neighbors] raw-dot gradient of one subgraph block. */
     f32r3_tensor_arena_t raw_dot_grad_ {};
 
-    /** @b [prefixes,rows,neighbors] BFloat16 cast of @ref raw_dot_grad_ — the gradient products'
-     *  operand, its rows padded to 8 for NumKong's 16-byte stride rule. */
+    /** @b [prefixes,rows_per_tile,neighbors] BFloat16 cast of @ref raw_dot_grad_ — the gradient
+     *  products' operand, its rows padded to 8 for NumKong's 16-byte stride rule. */
     bf16r3_tensor_arena_t raw_dot_grad_bf16_ {};
 
     /** The pair loss over whole rows, baked from the config's form. */
@@ -437,16 +467,20 @@ struct contrastive_segments_t {
     /** @b [1] live vertices of the global axis, counted every call — the mean divisor. */
     f32r1_tensor_arena_t live_vertices_ {};
 
-    /** @b [prefixes,rows] / @b [prefixes,neighbors] deterministic cosine self-coefficients. */
+    /** @b [prefixes,rows_per_tile] / @b [prefixes,neighbors] one tile's deterministic cosine
+     *  self-coefficients. */
     f32r2_tensor_arena_t from_vertex_self_coefficients_ {}, to_vertex_self_coefficients_ {};
 
-    /** @b [rows,hidden] Float32 owned-vertex force accumulator, cast to BFloat16 at the end, and
-     *  one subgraph's segment products before they add onto it — zeroed every call, since no prefix
-     *  writes the channels past the last one. */
-    f32r2_tensor_arena_t from_vertices_grad_f32_ {}, from_vertices_grad_products_ {};
+    /** @b [rows,hidden] Float32 owned-vertex force accumulator, cast to BFloat16 at the end. */
+    f32r2_tensor_arena_t from_vertices_grad_f32_ {};
 
-    /** @b [neighbors,rows] BFloat16 transpose of one segment's gradient, its rows padded to 8: the
-     *  to-vertex force's A operand. */
+    /** @b [rows_per_tile,hidden] and @b [neighbors,hidden] one tile's segment products before they
+     *  add onto either side's force — zeroed every call, since no prefix writes the channels past
+     *  the last one. */
+    f32r2_tensor_arena_t from_vertices_grad_products_ {}, to_vertices_grad_products_ {};
+
+    /** @b [neighbors,rows_per_tile] BFloat16 transpose of one segment's gradient, its rows padded
+     *  to 8: the to-vertex force's A operand. */
     bf16r1_tensor_arena_t gradient_transposed_ {};
 
     /** The one NumKong pack every product's B operand passes through, sized for the largest. */
