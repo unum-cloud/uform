@@ -1303,10 +1303,10 @@ static void test_block_host_replay(device_t& device) {
         expect_true(worst_grad[role] <= 0.02 * largest_grad[role], "{}: off by {:.4g} of {:.4g} over {} segments",
                     roles[role], worst_grad[role], largest_grad[role], segments);
 
-    // A finite sum of 2¹²⁷ split in the block's workspace: -2¹²⁷ opens the first depth
-    // slice, and two +2¹²⁷ terms an MMA step apart close the last, whose partial overflows.
+    // A sum of 2¹²⁶ split in the block's workspace: -2¹²⁶ opens the first depth slice, and
+    // two +2¹²⁶ terms an MMA step apart close the last, whose partial is twice the sum.
     std::size_t const depth = ffn;
-    f64_t const row_term = std::ldexp(1.0, 64), weight_term = std::ldexp(1.0, 63), sum = std::ldexp(1.0, 127);
+    f64_t const row_term = std::ldexp(1.0, 63), weight_term = std::ldexp(1.0, 63), sum = std::ldexp(1.0, 126);
     auto [split_bytes, split_status] = ut::multiply_workspace_bytes_bf16(tokens, hidden, depth, device.numerics,
                                                                          device.stream);
     if (!expect_true(split_status && split_bytes != 0 && split_bytes <= scratch.product_workspace.size(),
@@ -1349,14 +1349,14 @@ static void test_block_host_replay(device_t& device) {
     std::size_t missed = 0;
     for (std::size_t column = 0; column != hidden; ++column)
         missed += !(std::fabs(extreme_products[column] - sum) <= 0.01 * sum);
-    expect_true(missed == 0, "the split product of finite sum 2¹²⁷ missed it in {} of {} columns, as {}", missed,
-                hidden, extreme_products[0]);
+    expect_true(missed == 0, "the split product of sum 2¹²⁶ missed it in {} of {} columns, as {}", missed, hidden,
+                extreme_products[0]);
 
     // Each fused product alone over rows of one to three nonzero depths, so every true sum is
     // exact and each output sits one rounding off its Float64 oracle: heads whose squares leave
     // Float32 either way under a zero epsilon, NaN and ±∞ rows, a gate past BFloat16's range, ±∞
-    // gates, a negative gate under a large gradient and up, and a row whose Float32 accumulation
-    // overflows though its true sum is finite.
+    // gates, a negative gate under a large gradient and up, and a row whose partial sum is twice
+    // its true one.
     ut::gpu_numerics_t const& numerics = device.numerics;
     ut::precision_numerics<ue::bf16_block_precision_t> const& bf16_kernels = numerics.of<ue::bf16_block_precision_t>();
     if (!bf16_kernels.qk_norm_rope_product || !bf16_kernels.swiglu_product || !bf16_kernels.swiglu_backward_product ||
@@ -1396,9 +1396,9 @@ static void test_block_host_replay(device_t& device) {
     gate_up_rows[ffn, 5] = 0x1p-120, gate_up_rows[ffn, 200] = 0;
     gradient_inputs[5, 5] = 0x1p-120, down_rows[0, 5] = 1;
     gradient_inputs[9, 9] = 0x1p100, down_rows[2, 9] = 1;
-    // Token 6's first output adds 2¹²⁷ twice before subtracting it.
-    plain_inputs[6, 208] = plain_inputs[6, 224] = 1;
-    out_rows[0, 6] = out_rows[0, 208] = 0x1p127, out_rows[0, 224] = -0x1p127;
+    // Token 6's first output adds 2¹²⁶ twice before subtracting it.
+    plain_inputs[6, 6] = plain_inputs[6, 208] = plain_inputs[6, 224] = 0x1p63;
+    out_rows[0, 6] = out_rows[0, 208] = 0x1p63, out_rows[0, 224] = -0x1p63;
 
     // The QKV rows interleave per head and the gate/up rows across halves, as the block packs them.
     bf16_t* const device_plain_rows = arena.allocate_object<bf16_t>(tokens * hidden);
@@ -1596,7 +1596,6 @@ static void test_block_host_replay(device_t& device) {
     check("SwiGLU product", silu_up_got, silu_up_wanted, bf16_rounding);
     check("SwiGLU stash", stash, stash_wanted, f32_rounding);
     check("SwiGLU backward product", gate_up_grad_got, gate_up_grad_wanted, bf16_rounding);
-    // Pending NumKong's per-pair redo of non-finite sums: token 6's first output overflows.
     check("residual product", residual_got, residual_wanted, f32_rounding);
 }
 

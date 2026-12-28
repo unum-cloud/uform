@@ -885,7 +885,7 @@ expected_t contrastive_pair_loss_t::differentiate(f32r4_span_t logits, u32_t row
         return expected_t::fail(status_code_t::unsupported_k,
                                 "{} logit rows from row {} and {} relation rows, {} baked", rows, row_begin,
                                 relations.from_vertices_per_gpu(), from_vertex_accumulator_.extent(1));
-    if (candidates > candidates_per_row_)
+    if (logits.extent(1) == 0 || candidates > candidates_per_row_)
         return expected_t::fail(status_code_t::unsupported_k, "{} candidates per row, {} baked", candidates,
                                 candidates_per_row_);
     if (form_ == contrastive_pair_loss_form_t::ranked_k && rows * candidates > ranked_grad_.numel())

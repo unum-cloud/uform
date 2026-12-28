@@ -220,7 +220,7 @@ struct choices_t {
     std::uint32_t groups = 1;
     for (std::uint32_t const group : held_out.groups) groups = fu::max_of(groups, group + 1);
     auto [source, status] = checkpoint_to_load_t::make(checkpoint_path);
-    if (!status) return fmt::println(stderr, "uform_eval: {}", std::string_view {status.description_}), false;
+    if (!status) return fmt::println(stderr, "uform_eval: {}", std::string_view {to_string(status)}), false;
     f32r2_view_t const stored = source.float32("choices.inverse_temperatures");
     double const scoring_beta = stored.empty() ? 1.0 : double(stored[0, 0]);
 
@@ -305,7 +305,7 @@ struct choices_t {
     // A stop arriving while the temperatures fit still writes nothing.
     if (stop_requested) return false;
     if (written) written = calibrated.save(output_path);
-    if (!written) return fmt::println(stderr, "uform_eval: {}", std::string_view {written.description_}), false;
+    if (!written) return fmt::println(stderr, "uform_eval: {}", std::string_view {to_string(written)}), false;
     fmt::println("calibrate: wrote {}", output_path);
     return true;
 }

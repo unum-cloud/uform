@@ -489,7 +489,7 @@ int main(int argc, char** argv) {
         // A stop between blocks leaves the output unwritten.
         if (stop_requested) return verb_stopped(phase), exit_stopped_k;
         if (written) written = grown.save(grown_path);
-        if (!written) return fmt::println(stderr, "uform_grow: {}", std::string_view {written.description_}), 1;
+        if (!written) return fmt::println(stderr, "uform_grow: {}", std::string_view {to_string(written)}), 1;
         hidden = geometry.hidden, depth = geometry.depth;
     } // the source unmaps and the grown payload frees before the check loads both again
 

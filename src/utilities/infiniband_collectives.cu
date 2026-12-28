@@ -481,7 +481,7 @@ expected<infiniband_queue_mapping_t> infiniband_queue_mapping_t::make(ibv_qp* qu
             status_code_t::io_k,
             "the BlueFlame MMIO page would not map into GPU address space (CU_MEMHOSTREGISTER_IOMEMORY) — " //
             "device-initiated GDAKI is blocked on this platform: {}",
-            (mapped.description_.empty() ? sz::string_view_t {to_string(mapped.status_)} : mapped.description_.view()));
+            to_string(mapped));
     mapping.blueflame_range_ = blueflame_host;
     mapping.handles_.blueflame_register = device_pointer<void>(blueflame_device);
 

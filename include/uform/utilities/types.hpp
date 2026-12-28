@@ -709,6 +709,16 @@ struct expected {
         : status_(status.succeeded() ? status_t {status_code_t::internal_k, "An expected value is missing"} : status) {}
 };
 
+/** The description of @p result , else its status's note or code name. */
+template <typename value_type_>
+[[nodiscard]] sz::string_view_t to_string(expected<value_type_> const& result) noexcept {
+    return result.description_.empty() ? sz::string_view_t {to_string(result.status_)} : result.description_.view();
+}
+
+/** A temporary's description would not outlive the call. */
+template <typename value_type_>
+sz::string_view_t to_string(expected<value_type_>&& result) = delete;
+
 /** The tuple protocol behind <tt>auto [value, status] = ...</tt>: the value by value, built empty on
  *  failure so no name binds storage that was never constructed, then the status record, which reads
  *  as @c true on success. A free function, as nvcc's front end crashes on a member @c get returning

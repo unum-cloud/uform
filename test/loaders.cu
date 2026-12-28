@@ -533,6 +533,23 @@ static void test_plan_resumes_from_a_checkpoint() {
     expect_true(
         other.subsets[2].rate == 0.0 && std::abs(other.subsets[2].shown - 1.5 * 4000 * resumed_at / steps) < 1e-6,
         "the set that left keeps {} showings", other.subsets[2].shown);
+
+    checkpoint_to_save_t early;
+    if (!expect_true(
+            early.insert("tensor", {tensor, 1, 1}) && other.save(early, resumed_at - 1) && early.save(path.c_str()),
+            "the showings should save before the plan's first step"))
+        return;
+    auto [reloaded, reload_status] = checkpoint_to_load_t::make(path.c_str());
+    if (!expect_true(reload_status, "the checkpoint should load: {}", to_string(reload_status))) return;
+    auto [kept, kept_status] = ut::draw_plan_t::load(reloaded);
+    expect_true(kept_status && kept.subsets.size() == 3 && kept.subsets[1].shown == 0.0,
+                "a plan that has drawn nothing adds no showings");
+
+    ut::mixture_entry_t const tabbed[1] = {entry_of("ra\tre", 1.0, 1.5, modality_t::image_k)};
+    auto [unnameable, unnameable_status] = ut::mixture_sampler_t::make(tabbed, all_rows.first(1), {});
+    ut::draw_plan_t unplanned;
+    expect_true(unnameable_status && !unnameable.plan(unplanned, 0, steps, 1, 3.0),
+                "a name that a checkpoint cannot read back is refused");
 }
 
 /** Sets whose caps hold fewer batches than the steps draw end the run early, all at their caps. */

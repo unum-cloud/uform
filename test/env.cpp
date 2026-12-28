@@ -63,15 +63,21 @@ static void probe_gpu_registration_(int device) noexcept {
     if (heap == nullptr) return;
 
     auto [nic, make_nic_status] = infiniband_nic_t::make(static_cast<u32_t>(device));
-    if (!expect_true(make_nic_status, "no NIC serves GPU {}: {}", device, make_nic_status.description_)) return;
+    if (!expect_true(make_nic_status, "no NIC serves GPU {}: {}", device, to_string(make_nic_status))) return;
     auto [endpoint, make_endpoint_status] = infiniband_endpoint_t::make(nic, b8r1_span_t {heap, probe_heap_bytes_k});
     expect_true(make_endpoint_status, "GPUDirect registration failed on GPU {}: {}", device,
-                make_endpoint_status.description_);
+                to_string(make_endpoint_status));
 }
 
 /** Registers every one of the @p device_count local GPUs with its same-index NIC. */
 static case_result_t test_gpudirect_registration(int device_count) noexcept {
     if (device_count == 0) return case_result_t::skipped(no_gpu_device_k);
+    int adapters = 0;
+    ibv_device** const listed = ibv_get_device_list(&adapters);
+    bool const has_no_adapter = listed != nullptr && adapters == 0;
+    if (listed != nullptr) ibv_free_device_list(listed);
+    if (has_no_adapter && host_domain_count_from_environment() == 1u)
+        return case_result_t::skipped("needs an RDMA adapter");
     for (int device = 0; device < device_count; ++device) probe_gpu_registration_(device);
     return {};
 }

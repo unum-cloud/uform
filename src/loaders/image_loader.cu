@@ -323,9 +323,7 @@ static void warn_dropped_image_(u64_t row, sz::string_view_t stage, sz::string_v
             auto [image_probe, status] = um::probe_image(window, window_offset);
             if (!status) {
                 if (status.status_ != status_code_t::invalid_argument_k) return result_t::fail(std::move(status));
-                warn_dropped_image_(
-                    drawn_rows[index], "triage",
-                    status.description_.empty() ? sz::string_view_t {to_string(status)} : status.description_.view());
+                warn_dropped_image_(drawn_rows[index], "triage", to_string(status));
                 probes[index] = um::image_probe_t {};
                 continue;
             }

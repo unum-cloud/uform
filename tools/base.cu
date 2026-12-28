@@ -104,8 +104,8 @@ struct base_options_t {
         bool const unread = failed.status_ == status_code_t::io_k ||
                             failed.status_ == status_code_t::invalid_argument_k; // a missing shard, say
         if (unread)
-            if (expected_t saved = checkpoint(); !saved) fmt::println(stderr, "uform_base: {}", saved.description_);
-        return fail_out_(failed.description_.view());
+            if (expected_t saved = checkpoint(); !saved) fmt::println(stderr, "uform_base: {}", to_string(saved));
+        return fail_out_(to_string(failed));
     };
     step_report_t report;
     tools::verb_phase_t phase {.name = "train", .unit = "steps"};
@@ -124,7 +124,7 @@ struct base_options_t {
         if (options.report_every && completed % options.report_every == 0u)
             trainer.telemetry(optimizer_step_t {ordinal}).report();
         if (completed == last_step || (config.checkpoint_every && completed % config.checkpoint_every == 0u))
-            if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
+            if (expected_t saved = checkpoint(); !saved) return fail_out_(to_string(saved));
         if (config.eval_every && completed % config.eval_every == 0u) {
             // One key for every evaluation, so all of them score the same rows.
             auto [evaluation, status] = trainer.evaluate(held_out, data_step_t {config.steps});
@@ -133,12 +133,12 @@ struct base_options_t {
         }
     }
     if (tools::stop_requested) tools::verb_stopped(phase);
-    if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
-    if (expected_t drained = trainer.synchronize(); !drained) return fail_out_(drained.description_.view());
+    if (expected_t saved = checkpoint(); !saved) return fail_out_(to_string(saved));
+    if (expected_t drained = trainer.synchronize(); !drained) return fail_out_(to_string(drained));
     executor_stream_t& lead = trainer.streams->stream(0);
     if (lead.bind().failed()) return fail_out_("Context entry failed for the telemetry report");
     if (expected_t reported = trainer.ledger.report(lead); !reported)
-        fmt::println(stderr, "uform_base: {}", reported.description_);
+        fmt::println(stderr, "uform_base: {}", to_string(reported));
     if (tools::stop_requested) return tools::exit_stopped_k;
     fmt::println("uform_base: done");
     return 0;
@@ -171,13 +171,13 @@ struct base_gpu_t {
     // The executor outlives the mesh and the trainer, which queue on its streams
     base_gpu_t gpu;
     auto [executor, spawn_status] = cuda_executor_t::spawn(gpu.cuda, devices, {}, gpu, gpu.scratch_limit);
-    if (!spawn_status) return fail_out_(spawn_status.description_.view());
+    if (!spawn_status) return fail_out_(to_string(spawn_status));
     // Refills queue on streams of their own, beside the steps.
     base_gpu_t load_gpu;
     auto [loads, loads_status] = cuda_executor_t::spawn(load_gpu.cuda, devices, {}, load_gpu, load_gpu.scratch_limit);
-    if (!loads_status) return fail_out_(loads_status.description_.view());
+    if (!loads_status) return fail_out_(to_string(loads_status));
     mesh_t mesh;
-    if (expected_t joined = mesh_t::make(mesh, options, devices); !joined) return fail_out_(joined.description_.view());
+    if (expected_t joined = mesh_t::make(mesh, options, devices); !joined) return fail_out_(to_string(joined));
     fmt::println("uform_base: tokens{}{}{} mixture, {} GPU(s), host_domain {} of {}",
                  config.batch.contains(modality_t::image_k) ? "+image" : "",
                  config.batch.contains(modality_t::video_k) ? "+video" : "",
@@ -189,7 +189,7 @@ struct base_gpu_t {
     mixture_t held_out_mixture;
     if (config.eval_every && !config.eval_mixture.empty()) {
         auto [eval_mixture, read_status] = mixture_t::read(config.eval_mixture);
-        if (!read_status) return fail_out_(read_status.description_.view());
+        if (!read_status) return fail_out_(to_string(read_status));
         held_out_mixture = std::move(eval_mixture);
     }
 
@@ -214,10 +214,10 @@ struct base_gpu_t {
     std::size_t const spawned_threads = decoders.threads_count();
 
     // The loaders open before the trainer, so the envelope leaves room for their reservoirs.
-    if (expected_t installed = ul::install_device_pools(); !installed) return fail_out_(installed.description_.view());
+    if (expected_t installed = ul::install_device_pools(); !installed) return fail_out_(to_string(installed));
     auto [storage, make_status] = ul::gpu_direct_storage_session_t::make(
         allowed_cores > spawned_threads ? allowed_cores - spawned_threads : 1);
-    if (!make_status) return fail_out_(make_status.description_.view());
+    if (!make_status) return fail_out_(to_string(make_status));
     // Each positive modality of the training mixture gets its own bias, which held-out rows share.
     if (mixture.pairs()) {
         constexpr std::size_t modalities_k =
@@ -244,7 +244,7 @@ struct base_gpu_t {
         auto [opened, status] = mixture_loaders_t::make(storage, std::move(mixture), config, decoders.get(),
                                                         {static_cast<u32_t>(config.batches_per_fill), domain_gpus},
                                                         entry_draw_t::by_weight_k, loads.stream(0));
-        if (!status) return fail_out_(status.description_.view());
+        if (!status) return fail_out_(to_string(status));
         opened.readers = readers.get();
         widen(opened);
         datasets = dataset_source_t {std::move(opened), loads};
@@ -254,7 +254,7 @@ struct base_gpu_t {
         // An evaluation scores one batch per GPU, so its fill packs no more than that.
         auto [opened, status] = mixture_loaders_t::make(storage, std::move(held_out_mixture), config, decoders.get(),
                                                         {1u, domain_gpus}, entry_draw_t::by_gpu_k, loads.stream(0));
-        if (!status) return fail_out_(status.description_.view());
+        if (!status) return fail_out_(to_string(status));
         widen(opened);
         held_out = dataset_source_t {std::move(opened), loads};
         evaluated = batch_source_of(held_out);
@@ -264,7 +264,7 @@ struct base_gpu_t {
     if (expected_t built = trainer_t::make(trainer, mesh, executor, config, devices,
                                            gpu_numerics_of(options.capabilities), training, evaluated);
         !built)
-        return fail_out_(built.description_.view());
+        return fail_out_(to_string(built));
     envelope_t const& envelope = trainer.envelope;
     f64_t const mebibyte = 1024.0 * 1024.0;
     fmt::println(
@@ -277,7 +277,7 @@ struct base_gpu_t {
         envelope.reserve_bytes / mebibyte);
     fmt::println("uform_base: multimem tier {}", trainer.domain.description());
     if (!config.resume.empty()) {
-        if (expected_t resumed = trainer.resume(config.resume); !resumed) return fail_out_(resumed.description_.view());
+        if (expected_t resumed = trainer.resume(config.resume); !resumed) return fail_out_(to_string(resumed));
         fmt::println("uform_base: resumed from {} at step {}", config.resume, trainer.completed_steps);
     }
     if (trainer.completed_steps < config.cycle_start) {
@@ -287,13 +287,13 @@ struct base_gpu_t {
     }
     if (!config.mixture.empty() && trainer.completed_steps < config.steps)
         if (expected_t planned = datasets.plan(trainer, run.planned_steps); !planned)
-            return fail_out_(planned.description_.view());
+            return fail_out_(to_string(planned));
     int const stepped = step_(trainer, run, training, evaluated);
     // No host tears its queue pairs down while a peer still awaits its last acknowledgement; a
     // stopped run is a single host's, so it has no peer to wait for.
     if (stepped == 0)
         if (expected_t finished = mesh.topology.barrier("finish", mesh.timeout_seconds); !finished)
-            return fail_out_(finished.description_.view());
+            return fail_out_(to_string(finished));
     return stepped;
 }
 
@@ -509,7 +509,7 @@ int main(int argc, char** argv) {
     mixture_t mixture;
     if (!config.mixture.empty()) {
         auto [training_mixture, status] = mixture_t::read(config.mixture);
-        if (!status) return fail_out_(status.description_.view());
+        if (!status) return fail_out_(to_string(status));
         mixture = std::move(training_mixture);
         bool queried = false;
         for (mixture_entry_t const& entry : mixture.datasets)

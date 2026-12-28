@@ -789,6 +789,12 @@ static case_result_t test_negatives() {
         cuStreamSynchronize(native_stream(stream));
         expect_true(uploaded && relations.view().crosses_gpus == (id == 4u), "vertex {} of two GPUs of four", id);
     }
+    auto [pair_loss, make_pair_loss_status] = contrastive_pair_loss_t::make(arena, 4, 8,
+                                                                            contrastive_pair_loss_form_t::balanced_k);
+    f32r1_span_t const loss_out {arena.allocate_object<f32_t>(1), 1};
+    f32r4_span_t const no_gpus {loss_out.data(), {1, 0, 4, 4}};
+    expect_true(make_pair_loss_status && !pair_loss(no_gpus, relations.view(), {}, loss_out, loss_out, stream),
+                "scores against no GPU are refused");
     infiniband_coordinates_t coordinates;
     expect_true(!infiniband_coordinates_t::from_text("lid banana\n", coordinates), "corrupt coordinates are rejected");
     return {};

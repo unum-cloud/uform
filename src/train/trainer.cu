@@ -776,10 +776,8 @@ expected_t trainer_t::make(trainer_t& placed, mesh_t& mesh, cuda_executor_t& exe
     return expected_t::fail(status_code_t::out_of_memory_k,
                             "{}: {} rows of {} columns per GPU outgrew the device, its arena committed {} of the {} " //
                             "bytes free",
-                            (assembled.description_.empty() ? sz::string_view_t {to_string(assembled.status_)}
-                                                            : assembled.description_.view()),
-                            placed.config.batch.max_rows_per_gpu, placed.config.batch.max_columns_per_row,
-                            committed_bytes, placed.envelope.free_bytes);
+                            to_string(assembled), placed.config.batch.max_rows_per_gpu,
+                            placed.config.batch.max_columns_per_row, committed_bytes, placed.envelope.free_bytes);
 }
 
 /** The metadata key of the showings: a line per subset, its three fields apart by tabs. */
@@ -787,7 +785,7 @@ static constexpr char const* showings_key_k = "dataset_showings";
 
 expected_t draw_plan_t::save(checkpoint_to_save_t& checkpoint, u32_t completed_steps) const noexcept {
     if (subsets.empty()) return {};
-    f64_t const steps = static_cast<f64_t>(completed_steps - first_step);
+    f64_t const steps = completed_steps > first_step ? static_cast<f64_t>(completed_steps - first_step) : 0.0;
     sz::string_t text;
     for (subset_draws_t const& draws : subsets)
         if (!format_into(text, "{}\t{}\t{}\n", draws.dataset.view(), draws.subset.view(),

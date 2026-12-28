@@ -209,9 +209,7 @@ expected<multimem_tier_choice_t> multimem_tier_choice_t::make(u32_t member_count
             if (!format_into(choice.reason,
                              "peer-read: device {} has switch multicast, but the switch kernels do not " //
                              "load on it: {}",
-                             device,
-                             (status.description_.empty() ? sz::string_view_t {to_string(status.status_)}
-                                                          : status.description_.view())))
+                             device, to_string(status)))
                 return result_t::fail(status_code_t::out_of_memory_k, "Tier reason formatting failed");
             return result_t {std::move(choice)};
         }

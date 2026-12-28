@@ -235,10 +235,7 @@ expected<mixture_t> mixture_t::read(sz::string_view_t path) noexcept {
         return {};
     }();
     yyjson_doc_free(document);
-    if (!parsed)
-        return result_t::fail(
-            status_code_t::invalid_argument_k, "{}: {}", path,
-            (parsed.description_.empty() ? sz::string_view_t {to_string(parsed.status_)} : parsed.description_.view()));
+    if (!parsed) return result_t::fail(status_code_t::invalid_argument_k, "{}: {}", path, to_string(parsed));
     return result_t {std::move(mixture)};
 }
 
@@ -453,6 +450,12 @@ expected_t mixture_sampler_t::plan(draw_plan_t& draws, u32_t first_step, u32_t p
             if (sz::failed(drawn.dataset.assign(entries_[entry].name.view())) ||
                 sz::failed(drawn.subset.assign(subsets.name(*rows.table, subset))))
                 return no_room();
+            // A checkpoint writes the showings in lines whose fields tabs keep apart.
+            if (std::string_view {drawn.dataset.view()}.find_first_of("\t\n") != std::string_view::npos ||
+                std::string_view {drawn.subset.view()}.find_first_of("\t\n") != std::string_view::npos)
+                return expected_t::fail(status_code_t::invalid_argument_k,
+                                        "A tab or a newline is in the name of dataset \"{}\" or its subset \"{}\"",
+                                        drawn.dataset.view(), drawn.subset.view());
             auto const saved = std::lower_bound(draws.subsets.begin(), draws.subsets.end(), drawn, precedes_);
             if (saved != draws.subsets.end() && !precedes_(drawn, *saved)) drawn.shown = saved->shown;
             f64_t const subset_rows = static_cast<f64_t>(subsets.rows(subset));
@@ -600,10 +603,7 @@ expected<mixture_loaders_t> mixture_loaders_t::make(gpu_direct_storage_session_t
     for (mixture_entry_t const& entry : opened.mixture.datasets) {
         auto [loader, status] = std::visit([&](auto const& columns) noexcept { return open_(columns, entry, with); },
                                            entry.columns);
-        if (!status)
-            return result_t::fail(status.status_, "{}: {}", entry.name.view(),
-                                  (status.description_.empty() ? sz::string_view_t {to_string(status.status_)}
-                                                               : status.description_.view()));
+        if (!status) return result_t::fail(status.status_, "{}: {}", entry.name.view(), to_string(status));
         if (st::failed(opened.loaders.push_back(std::move(loader))))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the loader table");
     }
@@ -788,8 +788,7 @@ static constexpr std::time_t read_waits_k[] = {10, 20};
 /** Report the read that @p failed and sleep @p seconds before it is asked again. */
 static void wait_to_read_again_(expected_t const& failed, std::time_t seconds) noexcept {
     sz::string_t line;
-    if (format_into(line, "uform: {}, asked again in {} s", failed.description_.view(), seconds))
-        report_line(line.view());
+    if (format_into(line, "uform: {}, asked again in {} s", to_string(failed), seconds)) report_line(line.view());
     timespec const wait {.tv_sec = seconds, .tv_nsec = 0};
     nanosleep(&wait, nullptr);
 }
@@ -797,7 +796,7 @@ static void wait_to_read_again_(expected_t const& failed, std::time_t seconds) n
 /** Report that @p failed stopped the reads ahead of @p step . */
 static void report_read_ahead_(expected_t const& failed, data_step_t step) noexcept {
     sz::string_t line;
-    if (format_into(line, "uform: nothing read ahead at step {}: {}", step.ordinal, failed.description_.view()))
+    if (format_into(line, "uform: nothing read ahead at step {}: {}", step.ordinal, to_string(failed)))
         report_line(line.view());
 }
 
@@ -947,9 +946,8 @@ expected_t dataset_source_t::fill_entry_(trainer_t& trainer, std::size_t member,
         [&](auto const& columns) noexcept { return fill_columns_(columns, trainer, member, entry, drawn_at, batches); },
         dataset.columns);
     if (!filled)
-        return expected_t::fail(
-            filled.status_, "{} on GPU {}: {}", dataset.name.view(), trainer.mesh->topology.first_gpu_index() + member,
-            (filled.description_.empty() ? sz::string_view_t {to_string(filled.status_)} : filled.description_.view()));
+        return expected_t::fail(filled.status_, "{} on GPU {}: {}", dataset.name.view(),
+                                trainer.mesh->topology.first_gpu_index() + member, to_string(filled));
     return {};
 }
 
