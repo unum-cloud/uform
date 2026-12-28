@@ -124,6 +124,10 @@ The pre-commit hook refuses a namespace no directory backs and a nameless one.
 - Identifiers are whole words, like `index`, `count`, `threads` and `segments`.
 - One word names one concept: memory is allocated or reserved, a contiguous region is a buffer, a chunk or a plane, and the hook refuses `carve`, `slab`, `seam` and `slot`.
 - A `bool` parameter of the C ABI or the library becomes a two-value `enum class`, as `call_claim_t` names `free_k` and `held_k`.
+- A `bool` answers a yes-or-no question and never selects behaviour; name the states in an `enum class`, backed by `bool` when width matters.
+- A closed set of configurations gets one enumerator per configuration, never a struct of knobs that can express combinations that do not exist.
+- Each fact is stored once, in the object that owns it, and values indexed alike live in one array of a named struct, never in parallel arrays.
+- When only some fields are live, an `enum class` or a `std::variant` names the alternatives, never a zero, a sign, an empty view, a count or a `bool`.
 - A file one residency owns opens with `ram_` or `vram_`, and a vendor's own file names the vendor next, as `vram_nvidia_device.hpp` and `vram_entries_amd.cpp` do.
 - A file every GPU vendor compiles names no vendor, and its symbols say `vram_`, never `cuda_`, `hip_` or `metal_`.
 - Host headers are `.hpp`, CUDA headers `.cuh`, device units `.cu` and `.hip`, and only C sources use `.h`.
@@ -411,7 +415,6 @@ A comment that explains the line pins it just as well, and a bare `//` on a memb
 - A fix lands on every residency and vendor that has the bug, or its message names the ones left and why.
 - A commit message names only what its diff shows.
 - A wave never re-wraps or rewords comments it does not otherwise touch.
-- A commit touching `.cu`, `.cuh`, `.hip` or `.metal` names the box that built and ran it, or says none did.
 
 ### Pointers and Types
 

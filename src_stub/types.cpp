@@ -96,6 +96,33 @@ void uf::wait_for_calls_using(void const* handle) {
     }
 }
 
+char const* uf::cpu_class_name(uform_cpu_class_t const& cpu_class) {
+    switch (stored_enum_value(cpu_class)) {
+    case uform_cpu_class_unknown_k: return "unknown";
+    case uform_cpu_class_serial_k: return "serial";
+    case uform_cpu_class_intel_haswell_k: return "intel-haswell";
+    case uform_cpu_class_intel_sierra_k: return "intel-sierra";
+    case uform_cpu_class_intel_skylake_k: return "intel-skylake";
+    case uform_cpu_class_intel_icelake_k: return "intel-icelake";
+    case uform_cpu_class_amd_genoa_k: return "amd-genoa";
+    case uform_cpu_class_intel_sapphire_k: return "intel-sapphire";
+    case uform_cpu_class_intel_granite_k: return "intel-granite";
+    case uform_cpu_class_intel_diamond_k: return "intel-diamond";
+    case uform_cpu_class_aws_g2_k: return "aws-g2";
+    case uform_cpu_class_apple_m2_k: return "apple-m2";
+    case uform_cpu_class_apple_m4_k: return "apple-m4";
+    case uform_cpu_class_aws_g5_k: return "aws-g5";
+    case uform_cpu_class_nvidia_vera_k: return "nvidia-vera";
+    case uform_cpu_class_alibaba_c930_k: return "alibaba-c930";
+    case uform_cpu_class_ibm_power10_k: return "ibm-power10";
+    case uform_cpu_class_wasm32_v128_k: return "wasm32-v128";
+    case uform_cpu_class_wasm64_extended_k: return "wasm64-extended";
+    case uform_cpu_class_loongson_3a6000_k: return "loongson-3a6000";
+    case uform_cpu_class_monoversioned_k: return "monoversioned";
+    }
+    return "unrecognized";
+}
+
 extern "C" {
 
 void uform_version(int* major, int* minor, int* patch) {
@@ -132,7 +159,7 @@ void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
         return;
     *arguments->executor = nullptr;
     uform_executor_handle_t* const executor = new (std::nothrow) uform_executor_handle_t {};
-    if (reject_if(!executor, uform_status_out_of_memory_k, "The executor could not be allocated", outcome)) return;
+    if (reject_if(!executor, uform_status_out_of_memory_k, "Failed to allocate the executor", outcome)) return;
     executor->scratch_limit = arguments->scratch_limit;
     *arguments->executor = executor;
 }
@@ -160,8 +187,9 @@ void uform_executor_for_vram(uform_executor_for_vram_t* arguments) {
 
 void uform_executor_drain(uform_executor_drain_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
-    if (reject_if(arguments->mood != uform_mood_parked_k && arguments->mood != uform_mood_spinning_k,
-                  uform_status_invalid_argument_k, "The mood names no value", outcome))
+    auto const mood = stored_enum_value(arguments->mood);
+    if (reject_if(mood != uform_mood_parked_k && mood != uform_mood_spinning_k, uform_status_invalid_argument_k,
+                  "The mood names no value", outcome))
         return;
     if (reject_if(arguments->executor && arguments->executor->lifetime.closed<serial_atomic_ref>(),
                   uform_status_uninitialized_k, "The executor was closed", outcome))
@@ -222,7 +250,7 @@ void uform_arena_init(uform_arena_init_t* arguments) {
     if (reject_if(!arguments->arena, uform_status_invalid_argument_k, "The arena output must not be null", outcome))
         return;
     *arguments->arena = nullptr;
-    auto const residency = std::bit_cast<std::underlying_type_t<uform_residency_t>>(arguments->residency);
+    auto const residency = stored_enum_value(arguments->residency);
     if (reject_if(residency != uform_residency_unknown_k && residency != uform_residency_ram_k &&
                       residency != uform_residency_vram_k,
                   uform_status_invalid_argument_k, "The residency names no value", outcome))
@@ -237,7 +265,7 @@ void uform_arena_init(uform_arena_init_t* arguments) {
                   outcome))
         return;
     uform_arena_handle_t* const arena = new (std::nothrow) uform_arena_handle_t {};
-    if (reject_if(!arena, uform_status_out_of_memory_k, "The arena could not be allocated", outcome)) return;
+    if (reject_if(!arena, uform_status_out_of_memory_k, "Failed to allocate the arena", outcome)) return;
     *arguments->arena = arena;
 }
 
@@ -288,7 +316,7 @@ void uform_arena_export_device(uform_arena_t, int32_t* device_type, int64_t* dev
 }
 
 char const* uform_status_name(uform_status_t status) {
-    switch (status) {
+    switch (stored_enum_value(status)) {
     case uform_status_success_k: return "success";
     case uform_status_deferred_k: return "deferred";
     case uform_status_out_of_memory_k: return "out-of-memory";
@@ -306,8 +334,8 @@ char const* uform_status_name(uform_status_t status) {
     case uform_status_cancelled_k: return "cancelled";
     case uform_status_unsupported_k: return "unsupported";
     case uform_status_invalid_argument_k: return "invalid-argument";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_status_from_name(uform_bytes_view_t name, uform_status_t* status) {
@@ -322,7 +350,7 @@ uform_status_t uform_status_from_name(uform_bytes_view_t name, uform_status_t* s
 }
 
 char const* uform_scalar_name(uform_scalar_t scalar) {
-    switch (scalar) {
+    switch (stored_enum_value(scalar)) {
     case uform_scalar_unknown_k: return "unknown";
     case uform_scalar_f64_k: return "f64";
     case uform_scalar_f32_k: return "f32";
@@ -338,8 +366,8 @@ char const* uform_scalar_name(uform_scalar_t scalar) {
     case uform_scalar_u8_k: return "u8";
     case uform_scalar_u4x2_k: return "u4x2";
     case uform_scalar_u1x8_k: return "u1x8";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_scalar_from_name(uform_bytes_view_t name, uform_scalar_t* scalar) {
@@ -352,43 +380,18 @@ uform_status_t uform_scalar_from_name(uform_bytes_view_t name, uform_scalar_t* s
 }
 
 char const* uform_mood_name(uform_mood_t mood) {
-    switch (mood) {
+    switch (stored_enum_value(mood)) {
     case uform_mood_parked_k: return "parked";
     case uform_mood_spinning_k: return "spinning";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_mood_from_name(uform_bytes_view_t name, uform_mood_t* mood) {
     return read_name<uform_mood_t>(name, {uform_mood_parked_k, uform_mood_spinning_k}, uform_mood_name, mood);
 }
 
-char const* uform_cpu_class_name(uform_cpu_class_t cpu_class) {
-    switch (cpu_class) {
-    case uform_cpu_class_unknown_k: return "unknown";
-    case uform_cpu_class_serial_k: return "serial";
-    case uform_cpu_class_intel_haswell_k: return "intel-haswell";
-    case uform_cpu_class_intel_sierra_k: return "intel-sierra";
-    case uform_cpu_class_intel_skylake_k: return "intel-skylake";
-    case uform_cpu_class_intel_icelake_k: return "intel-icelake";
-    case uform_cpu_class_amd_genoa_k: return "amd-genoa";
-    case uform_cpu_class_intel_sapphire_k: return "intel-sapphire";
-    case uform_cpu_class_intel_granite_k: return "intel-granite";
-    case uform_cpu_class_intel_diamond_k: return "intel-diamond";
-    case uform_cpu_class_aws_g2_k: return "aws-g2";
-    case uform_cpu_class_apple_m2_k: return "apple-m2";
-    case uform_cpu_class_apple_m4_k: return "apple-m4";
-    case uform_cpu_class_aws_g5_k: return "aws-g5";
-    case uform_cpu_class_nvidia_vera_k: return "nvidia-vera";
-    case uform_cpu_class_alibaba_c930_k: return "alibaba-c930";
-    case uform_cpu_class_ibm_power10_k: return "ibm-power10";
-    case uform_cpu_class_wasm32_v128_k: return "wasm32-v128";
-    case uform_cpu_class_wasm64_extended_k: return "wasm64-extended";
-    case uform_cpu_class_loongson_3a6000_k: return "loongson-3a6000";
-    case uform_cpu_class_monoversioned_k: return "monoversioned";
-    default: return "unrecognized";
-    }
-}
+char const* uform_cpu_class_name(uform_cpu_class_t cpu_class) { return cpu_class_name(cpu_class); }
 
 uform_status_t uform_cpu_class_from_name(uform_bytes_view_t name, uform_cpu_class_t* cpu_class) {
     return read_name<uform_cpu_class_t>(
@@ -403,7 +406,7 @@ uform_status_t uform_cpu_class_from_name(uform_bytes_view_t name, uform_cpu_clas
 }
 
 char const* uform_gpu_class_name(uform_gpu_class_t gpu_class) {
-    switch (gpu_class) {
+    switch (stored_enum_value(gpu_class)) {
     case uform_gpu_class_unknown_k: return "unknown";
     case uform_gpu_class_nvidia_ampere_k: return "nvidia-ampere";
     case uform_gpu_class_nvidia_ada_k: return "nvidia-ada";
@@ -417,8 +420,8 @@ char const* uform_gpu_class_name(uform_gpu_class_t gpu_class) {
     case uform_gpu_class_apple_metal7_k: return "apple-metal7";
     case uform_gpu_class_apple_metal9_k: return "apple-metal9";
     case uform_gpu_class_apple_metal10_k: return "apple-metal10";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_gpu_class_from_name(uform_bytes_view_t name, uform_gpu_class_t* gpu_class) {
@@ -433,17 +436,17 @@ uform_status_t uform_gpu_class_from_name(uform_bytes_view_t name, uform_gpu_clas
 }
 
 char const* uform_gpu_vendor_name(uform_gpu_vendor_t vendor) {
-    switch (vendor) {
+    switch (stored_enum_value(vendor)) {
     case uform_gpu_vendor_unknown_k: return "unknown";
     case uform_gpu_vendor_nvidia_k: return "nvidia";
     case uform_gpu_vendor_amd_k: return "amd";
     case uform_gpu_vendor_apple_k: return "apple";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 char const* uform_residency_name(uform_residency_t residency) {
-    switch (residency) {
+    switch (stored_enum_value(residency)) {
     case uform_residency_unknown_k: return "unknown";
     case uform_residency_ram_k: return "ram";
     case uform_residency_vram_k: return "vram";

@@ -582,8 +582,7 @@ UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
                void();
     *arguments->executor = nullptr;
     auto [ceiling, pick_status] = pick_cpu_ceiling(arguments->cpu_class_ceiling);
-    if (!pick_status)
-        return propagate_error(pick_status.status_, outcome, "No compiled class fits the ceiling"), void();
+    if (!pick_status) return propagate_error(pick_status.status_, outcome), void();
     fu::topology_t topology;
     if (fu::status_t const harvested = topology.harvest(); fu::failed(harvested))
         return propagate_error(status_from_(harvested), outcome, "Topology discovery failed"), void();
@@ -623,8 +622,7 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
         return propagate_error(uform_status_invalid_argument_k, outcome, "Each adopted stream needs its own device"),
                void();
     auto [ceiling, pick_status] = pick_cpu_ceiling(arguments->cpu_class_ceiling);
-    if (!pick_status)
-        return propagate_error(pick_status.status_, outcome, "No compiled class fits the ceiling"), void();
+    if (!pick_status) return propagate_error(pick_status.status_, outcome), void();
     if (!gpu_runtime().devices_count)
         return propagate_error(uform_status_device_k, outcome, "No GPU this build drives answers"), void();
     uform_gpu_class_t const& gpu_class_ceiling = arguments->gpu_class_ceiling;

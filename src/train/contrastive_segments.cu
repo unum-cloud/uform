@@ -781,17 +781,23 @@ expected_t contrastive_pair_loss_t::operator()(f32r4_span_t logits, contrastive_
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
     dim3 const row_grid {static_cast<u32_t>(rows), 1u, 1u};
     expected_t launched {};
-    if (form_ != contrastive_pair_loss_form_t::ranked_k)
+    switch (form_) {
+    case contrastive_pair_loss_form_t::balanced_k:
+    case contrastive_pair_loss_form_t::sigmoid_k:
         launched = launch_kernel(&contrastive_sigmoid_bce_kernel_, row_grid, block_shape, stream, logits,
                                  from_vertex_accumulator_.span(), relations, recipe, live_anchors, form_);
-    for (u32_t prefix = 0; form_ == contrastive_pair_loss_form_t::ranked_k && launched && prefix != logits.extent(0);
-         ++prefix) {
-        launched = launch_kernel(&contrastive_ranked_bce_kernel_, row_grid, block_shape, stream, f32r4_view_t {logits},
-                                 ranked_grad_.span(), from_vertex_accumulator_.span(), relations, live_anchors, prefix);
-        f32r3_span_t const plane = logits[prefix, nk::slice];
-        if (launched)
-            launched = launch_kernel(&contrastive_ranked_copy_kernel_, dim3 {grid_size_for(plane.numel()), 1u, 1u},
-                                     block_shape, stream, ranked_grad_.view(), plane);
+        break;
+    case contrastive_pair_loss_form_t::ranked_k:
+        for (u32_t prefix = 0; launched && prefix != logits.extent(0); ++prefix) {
+            launched = launch_kernel(&contrastive_ranked_bce_kernel_, row_grid, block_shape, stream,
+                                     f32r4_view_t {logits}, ranked_grad_.span(), from_vertex_accumulator_.span(),
+                                     relations, live_anchors, prefix);
+            f32r3_span_t const plane = logits[prefix, nk::slice];
+            if (launched)
+                launched = launch_kernel(&contrastive_ranked_copy_kernel_, dim3 {grid_size_for(plane.numel()), 1u, 1u},
+                                         block_shape, stream, ranked_grad_.view(), plane);
+        }
+        break;
     }
     if (launched)
         launched = launch_kernel(&contrastive_pair_loss_finalize_kernel_, dim3 {1u, 1u, 1u}, block_shape, stream,

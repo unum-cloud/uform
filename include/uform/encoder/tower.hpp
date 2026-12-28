@@ -286,7 +286,7 @@ struct activations_t {
     e4m3r1_span_t shadow {};
     b8r1_span_t keys_values {};
     f32r2_span_t wide_pooled {}, wide_head {};
-    bf16r2_span_t pooled {}, head {};
+    bf16r2_span_t pooled {}, head {}, token_vectors {};
 };
 
 /** Patch scalars of the widest present media modality, zero for a text-only tower. */
@@ -310,7 +310,7 @@ struct activations_t {
     a.coords = cursor.take<i16_t>(tokens, 3);
     a.wide_residual = cursor.take<f32_t>(tokens, hidden);
     a.wide_joined = cursor.take<f32_t>(tokens, hidden);
-    a.products = cursor.take<f32_t>(tokens * widest);
+    a.products = cursor.take<f32_t>(tokens * fu::max_of<std::size_t>(widest, geometry.token_width));
     a.wide_activated = cursor.take<f32_t>(tokens, ffn);
     a.token_scales = cursor.take<f32_t>(tokens);
     a.narrow_residual = cursor.take<nk_bf16_t>(tokens, hidden);
@@ -327,6 +327,9 @@ struct activations_t {
     a.wide_head = cursor.take<f32_t>(segments, hidden);
     a.pooled = cursor.take<nk_bf16_t>(segments, hidden);
     a.head = cursor.take<nk_bf16_t>(segments, hidden);
+    // The blocks are done with Q|K|V by then, so a token head no wider reuses its room
+    a.token_vectors = geometry.token_width > 3 * hidden ? cursor.take<nk_bf16_t>(tokens, geometry.token_width)
+                                                        : bf16r2_span_t {a.qkv.data(), tokens, geometry.token_width};
     return a;
 }
 
@@ -947,15 +950,13 @@ template <a_tower_steps steps_type_>
     else staged = rmsnorm(a.narrow_residual, pool.final_norm, a.states, 1, hidden);
     if (staged && !outputs.states.empty()) staged = cast({a.states, nk_bf16_k}, outputs.states);
 
-    if (staged && !outputs.token_vectors.empty()) { // the block activations are dead, so the heads reuse their room
+    if (staged && !outputs.token_vectors.empty()) {
         token_head_weights_t const& head = weights.token_head;
-        std::size_t const width = head.projection.outputs;
-        f32r2_span_t const projected = products_of(tokens, width);
-        bf16r2_span_t const unit {a.qkv.data(), tokens, width};
+        f32r2_span_t const projected = products_of(tokens, geometry.token_width);
         staged = rmsnorm(a.states, head.norm, a.normalized, 1, hidden);
         if (staged) staged = project(head.projection, {a.normalized, nk_bf16_k}, projected);
-        if (staged) staged = rmscast(projected, head.unit_gain, unit, 1, width);
-        if (staged) staged = cast({unit, nk_bf16_k}, outputs.token_vectors);
+        if (staged) staged = rmscast(projected, head.unit_gain, a.token_vectors, 1, geometry.token_width);
+        if (staged) staged = cast({a.token_vectors, nk_bf16_k}, outputs.token_vectors);
     }
     if (staged && !outputs.masked_logits.empty()) {
         std::size_t row = 0;

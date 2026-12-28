@@ -43,7 +43,8 @@
 
 #include <forkunion/forkunion.hpp> // `fu::pool_t`, `fu::topology_t` - the decode threads
 
-#include "uform/train/datasets.hpp"        // `mixture_t`, `dataset_source_t`, and the trainer
+#include "uform/train.h"            // `uform_objective_t`, `uform_pair_loss_form_t`, `uform_contrastive_defaults`
+#include "uform/train/datasets.hpp" // `mixture_t`, `dataset_source_t`, and the trainer
 #include "uform/utilities/vram_device.hpp" // `kernel_tables` - the executor's kernels
 
 #include "train/numerics.hpp" // `gpu_numerics_of`
@@ -296,28 +297,48 @@ template <typename value_type_>
     std::exit(1);
 }
 
-/** The finite non-negative real @p value , or the exit naming @p flag ; a @p positive one
- *  also refuses zero. */
-static f32_t weight_or_exit_(std::string_view flag, double value, bool positive = false) noexcept {
-    if (!std::isfinite(value) || (positive && value == 0))
-        exit_unparsed_(flag, value, positive ? "a positive real" : "a non-negative real");
+/** The finite non-negative real @p value , or the exit naming @p flag . */
+static f32_t weight_or_exit_(std::string_view flag, double value) noexcept {
+    if (!std::isfinite(value)) exit_unparsed_(flag, value, "a non-negative real");
     return static_cast<f32_t>(value);
 }
 
-/** The names @c --objective accepts, in the order of @c objectives_k. */
-static constexpr std::array<std::string_view, 3> objective_names_k {"masked", "contrastive", "joint"};
+/** The finite positive real @p value , or the exit naming @p flag . */
+static f32_t positive_or_exit_(std::string_view flag, double value) noexcept {
+    if (!std::isfinite(value) || value == 0) exit_unparsed_(flag, value, "a positive real");
+    return static_cast<f32_t>(value);
+}
 
-/** The objective each name of @c objective_names_k selects. */
-static constexpr std::array<uform_objective_t, 3> objectives_k {uform_objective_masked_k, uform_objective_contrastive_k,
-                                                                uform_objective_joint_k};
+/** A name a flag accepts, and what it selects. */
+template <an_enumeration value_type_>
+struct named_value {
+    std::string_view name;
+    value_type_ value;
+};
 
-/** The names @c --pair-loss accepts, in the order of @c pair_loss_forms_k. */
-static constexpr std::array<std::string_view, 4> pair_loss_names_k {"derived", "balanced", "ranked", "sigmoid"};
+/** The objectives @c --objective names. */
+static constexpr std::array<named_value<uform_objective_t>, 3> objectives_k {{
+    {"masked", uform_objective_masked_k},
+    {"contrastive", uform_objective_contrastive_k},
+    {"joint", uform_objective_joint_k},
+}};
 
-/** The pair loss each name of @c pair_loss_names_k selects. */
-static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
-    uform_pair_loss_form_derived_k, uform_pair_loss_form_balanced_k, uform_pair_loss_form_ranked_k,
-    uform_pair_loss_form_sigmoid_k};
+/** The pair losses @c --pair-loss names. */
+static constexpr std::array<named_value<uform_pair_loss_form_t>, 4> pair_losses_k {{
+    {"derived", uform_pair_loss_form_derived_k},
+    {"balanced", uform_pair_loss_form_balanced_k},
+    {"ranked", uform_pair_loss_form_ranked_k},
+    {"sigmoid", uform_pair_loss_form_sigmoid_k},
+}};
+
+/** The names of @p named , in its order, as @c choice_t reads them. */
+template <an_enumeration value_type_, std::size_t count_>
+static constexpr std::array<std::string_view, count_> names_of_(
+    std::array<named_value<value_type_>, count_> const& named) noexcept {
+    std::array<std::string_view, count_> names;
+    for (std::size_t index = 0; index != count_; ++index) names[index] = named[index].name;
+    return names;
+}
 
 /** Parse @p argv and its @c UFORM_ variables into a run description, or exit: with status 0 after
  *  the usage on @c --help , with status 1 after one line on a value that does not parse. */
@@ -338,8 +359,10 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
            tcr_lambda = config.tcr_lambda, tcr_epsilon_squared = config.tcr_epsilon_squared,
            lipschitz_lambda = config.lipschitz_lambda, grad_spike_threshold = config.grad_spike_threshold;
     std::uint32_t seed = static_cast<std::uint32_t>(config.seed);
-    choice_t objective_choice {objective_names_k};
-    choice_t pair_loss_choice {pair_loss_names_k};
+    std::array const objective_names = names_of_(objectives_k);
+    std::array const pair_loss_names = names_of_(pair_losses_k);
+    choice_t objective_choice {objective_names};
+    choice_t pair_loss_choice {pair_loss_names};
     switch_t eager = switch_t::absent_k;
     std::array<flag_t, 28> const flags {{
         {"--tier", "name", "tiny, small, medium, large or xl: the width, depth, rows and learning rate", &tier_name},
@@ -386,7 +409,7 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     config.tier = *tier;
     config.hidden = tier->hidden, config.depth = tier->depth;
     config.learning_rate = learning_rate < 0 ? tier->learning_rate
-                                             : weight_or_exit_("--learning-rate", learning_rate, true);
+                                             : positive_or_exit_("--learning-rate", learning_rate);
     // Every tier trains the nested prefixes 64…1024 that fit its width, then the full width.
     for (u32_t width = 64u; width <= (tier->hidden < 1024u ? tier->hidden : 1024u) && width != tier->hidden;
          width *= 2u)
@@ -416,24 +439,25 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
         names = comma == std::string_view::npos ? std::string_view {} : names.substr(comma + 1);
     }
 
-    uform_objective_t const objective = objectives_k[objective_choice.selected];
-    uform_pair_loss_form_t const pair_loss = pair_loss_forms_k[pair_loss_choice.selected];
-    switch (objective) {
+    switch (objectives_k[objective_choice.selected].value) {
     case uform_objective_masked_k: config.objective = objective_t::masked_k; break;
     case uform_objective_contrastive_k: config.objective = objective_t::contrastive_k; break;
     case uform_objective_joint_k: config.objective = objective_t::joint_k; break;
     }
-    if (pair_loss != uform_pair_loss_form_derived_k) {
-        config.contrastive.pair_loss = pair_loss == uform_pair_loss_form_balanced_k
-                                           ? contrastive_pair_loss_form_t::balanced_k
-                                       : pair_loss == uform_pair_loss_form_ranked_k
-                                           ? contrastive_pair_loss_form_t::ranked_k
-                                           : contrastive_pair_loss_form_t::sigmoid_k;
-        // Each form starts at its own logit scale: the sigmoid sum at SigLIP's β=10, b=−10.
-        bool const sigmoid = pair_loss == uform_pair_loss_form_sigmoid_k;
-        config.contrastive.inverse_temperature = sigmoid ? 10.0f : 1.0f;
-        config.contrastive.bias = sigmoid ? -10.0f : 0.0f;
+    uform_pair_loss_form_t const pair_loss = pair_losses_k[pair_loss_choice.selected].value;
+    switch (pair_loss) {
+    case uform_pair_loss_form_derived_k: break; // the configuration's own
+    case uform_pair_loss_form_balanced_k:
+        config.contrastive.pair_loss = contrastive_pair_loss_form_t::balanced_k;
+        break;
+    case uform_pair_loss_form_ranked_k: config.contrastive.pair_loss = contrastive_pair_loss_form_t::ranked_k; break;
+    case uform_pair_loss_form_sigmoid_k: config.contrastive.pair_loss = contrastive_pair_loss_form_t::sigmoid_k; break;
     }
+    // Each form starts at its own logit scale.
+    uform_contrastive_t contrastive_defaults;
+    uform_contrastive_defaults(pair_loss, &contrastive_defaults);
+    config.contrastive.inverse_temperature = contrastive_defaults.inverse_temperature;
+    config.contrastive.bias = contrastive_defaults.bias;
     config.steps = static_cast<u32_t>(steps.value);
     config.batch.max_rows_per_gpu = static_cast<u32_t>(rows.value);
     config.warmup_steps = static_cast<u32_t>(warmup_steps.value);
@@ -452,7 +476,7 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     config.choices.weight = weight_or_exit_("--choices-weight", choices_weight);
     config.choices.brier_weight = weight_or_exit_("--brier-weight", brier_weight);
     config.tcr_lambda = weight_or_exit_("--tcr-lambda", tcr_lambda);
-    config.tcr_epsilon_squared = weight_or_exit_("--tcr-epsilon-squared", tcr_epsilon_squared, true);
+    config.tcr_epsilon_squared = positive_or_exit_("--tcr-epsilon-squared", tcr_epsilon_squared);
     config.lipschitz_lambda = weight_or_exit_("--lipschitz-lambda", lipschitz_lambda);
     config.grad_spike_threshold = weight_or_exit_("--grad-spike-threshold", grad_spike_threshold);
     if (eager == switch_t::present_k) config.capture = eager_k;

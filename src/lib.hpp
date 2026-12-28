@@ -172,7 +172,7 @@ template <>
 inline constexpr uform_scalar_t quantization_of<encoder::e4m3_block_precision_t> = uform_scalar_e4m3_k;
 
 /** The spelling @c uform_scalar_name answers for @p scalar , like @c bf16 . */
-constexpr char const* scalar_name(uform_scalar_t scalar) noexcept {
+constexpr char const* scalar_name(uform_scalar_t const& scalar) noexcept {
     switch (stored_enum_value(scalar)) {
     case uform_scalar_unknown_k: return "unknown";
     case uform_scalar_f64_k: return "f64";
@@ -194,7 +194,7 @@ constexpr char const* scalar_name(uform_scalar_t scalar) noexcept {
 }
 
 /** The spelling @c uform_cpu_class_name answers for @p cpu_class , like @c intel-haswell . */
-constexpr char const* cpu_class_name(uform_cpu_class_t cpu_class) noexcept {
+constexpr char const* cpu_class_name(uform_cpu_class_t const& cpu_class) noexcept {
     switch (stored_enum_value(cpu_class)) {
     case uform_cpu_class_unknown_k: return "unknown";
     case uform_cpu_class_serial_k: return "serial";
@@ -222,7 +222,7 @@ constexpr char const* cpu_class_name(uform_cpu_class_t cpu_class) noexcept {
 }
 
 /** The spelling @c uform_gpu_class_name answers for @p gpu_class , like @c nvidia-ampere . */
-constexpr char const* gpu_class_name(uform_gpu_class_t gpu_class) noexcept {
+constexpr char const* gpu_class_name(uform_gpu_class_t const& gpu_class) noexcept {
     switch (stored_enum_value(gpu_class)) {
     case uform_gpu_class_unknown_k: return "unknown";
     case uform_gpu_class_nvidia_ampere_k: return "nvidia-ampere";

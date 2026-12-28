@@ -1144,15 +1144,17 @@ expected_t synthetic_source_t::fill(trainer_t& trainer, data_step_t data_step, s
     video_batch_shape_t const& video = shape.video;
     std::size_t const cells = staged.tokens.numel();
     auto const run = nk::range(offset, offset + kept);
-    if (modality == modality_t::text_k) {
+    switch (modality) {
+    case modality_t::text_k: {
         tokens_span_t const cell_tokens = staged.tokens.flatten<1>();
         tokens_span_t const tokens = cell_tokens[run, nk::slice];
         std::size_t const state = kept - (offered != 0), first = offered != 0 ? bytes.size() - state : 0u;
         for (std::size_t token = 0; token != state; ++token)
             tokens[token] = static_cast<token_id_t>(bytes[first + token]);
         if (offered != 0) tokens[state] = byte_mask_k;
+        break;
     }
-    else if (modality == modality_t::image_k) {
+    case modality_t::image_k: {
         auto [plan, status] = um::plan_image(bytes, shape.image.patch_side, columns);
         if (!status) return expected_t::fail(std::move(status));
         std::size_t const side = shape.image.patch_side;
@@ -1162,8 +1164,9 @@ expected_t synthetic_source_t::fill(trainer_t& trainer, data_step_t data_step, s
         um::pixel_patches_span_t const patches = image_cells[run, nk::slice].reshape<5>(
             {plan.grid.rows, plan.grid.columns, side, side, std::size_t {um::image_channels_k}});
         if (expected_t decoded = um::decode_image(bytes, plan, patches); !decoded) return decoded;
+        break;
     }
-    else if (modality == modality_t::video_k) {
+    case modality_t::video_k: {
         auto [clip, status] = um::demux_video(bytes);
         if (!status) return expected_t::fail(std::move(status));
         um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video,
@@ -1177,11 +1180,14 @@ expected_t synthetic_source_t::fill(trainer_t& trainer, data_step_t data_step, s
             {grid.temporal_groups, std::size_t {grid.patch_rows} * grid.patch_columns, video.tube_frames, side, side,
              std::size_t {um::video_channels_k}});
         if (expected_t decoded = um::decode_video_frames(clip, grid, video, tubes); !decoded) return decoded;
+        break;
     }
-    else {
+    case modality_t::audio_k: {
         f32r2_span_t const audio_cells = as_rows(staged.audio_samples, cells);
         f32r1_span_t const frames = audio_cells[run, nk::slice].flatten<1>();
         if (expected_t decoded = um::decode_audio(bytes, shape.audio.sample_rate, frames); !decoded) return decoded;
+        break;
+    }
     }
     return {};
 }
@@ -1288,16 +1294,19 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
                                     choices_width);
         std::size_t kept = 0, spanned = 0;
         // A choice appends the mask byte, and a long state loses its head, never its end.
-        if (modality == modality_t::text_k)
+        switch (modality) {
+        case modality_t::text_k:
             spanned = bytes.size() + (offered != 0), kept = fu::min_of<std::size_t>(spanned, columns);
-        else if (modality == modality_t::image_k) {
+            break;
+        case modality_t::image_k: {
             auto [plan, status] = um::plan_image(bytes, shape.image.patch_side, columns);
             if (!status) return expected_t::fail(std::move(status));
             kept = std::size_t {plan.grid.rows} * plan.grid.columns;
             spanned = divide_round_up(std::size_t {plan.native.width}, shape.image.patch_side) *
                       divide_round_up(std::size_t {plan.native.height}, shape.image.patch_side);
+            break;
         }
-        else if (modality == modality_t::video_k) {
+        case modality_t::video_k: {
             auto [clip, status] = um::demux_video(bytes);
             if (!status) return expected_t::fail(std::move(status));
             um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video,
@@ -1308,8 +1317,9 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
             spanned = divide_round_up(sampled, video.tube_frames) *
                       divide_round_up(clip.extent.width, video.patch_side) *
                       divide_round_up(clip.extent.height, video.patch_side);
+            break;
         }
-        else {
+        case modality_t::audio_k: {
             f32r1_span_t const window = std::span<f32_t> {window_};
             if (expected_t decoded = um::decode_audio(bytes, shape.audio.sample_rate, window); !decoded) return decoded;
             std::size_t heard = window_.size(); // the decoder pads a short clip with exact silence
@@ -1317,6 +1327,8 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
             std::size_t const frames = divide_round_up(heard, shape.audio.chunk_samples);
             kept = frames ? frames : 1u;
             spanned = frames == media_cells(modality_t::audio_k, columns) ? frames + 1u : kept;
+            break;
+        }
         }
         tokens_[item] = static_cast<u32_t>(kept);
         report.truncated += spanned > kept;

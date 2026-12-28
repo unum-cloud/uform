@@ -703,6 +703,10 @@ else ()
     elseif (CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android|FreeBSD)$")
         file(WRITE "${PROJECT_BINARY_DIR}/uform_shared.map" "{\n  global: uform_*;\n  local: *;\n};\n")
         target_link_options(uform_shared PRIVATE "LINKER:--version-script=${PROJECT_BINARY_DIR}/uform_shared.map")
+        # Clang links no sanitizer runtime into a shared library, whose functions then stay undefined.
+        if (UFORM_BUILD_SANITIZERS STREQUAL "off")
+            target_link_options(uform_shared PRIVATE "LINKER:-z,defs")
+        endif ()
     endif ()
     # `SOVERSION` carries the major alone, the only break the C ABI admits.
     set_target_properties(uform_shared PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})

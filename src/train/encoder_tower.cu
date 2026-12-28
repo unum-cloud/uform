@@ -1345,12 +1345,16 @@ expected_t encoder_tower_bf16_t::pack_weights(executor_stream_t& stream) noexcep
     if (packed)
         packed = ut::pack_weight_bf16(head_fc2_.view(), packed_head_fc2_.span(), packed_head_fc2_transposed_.span(),
                                       numerics_, stream);
-    bf16r2_tensor_arena_t const* const projections[] = {&image_projection_, &video_projection_, &audio_projection_};
-    b8r1_tensor_arena_t* const packs[] = {&packed_image_projection_, &packed_video_projection_,
-                                          &packed_audio_projection_};
-    for (std::size_t modality = 0; packed && modality != 3; ++modality)
-        if (projections[modality]->data() != nullptr)
-            packed = ut::pack_bf16(projections[modality]->view(), packs[modality]->span(), numerics_, stream);
+    struct projection_t {
+        bf16r2_tensor_arena_t const& weights;
+        b8r1_tensor_arena_t& pack;
+    };
+    projection_t const projections[] {{image_projection_, packed_image_projection_},
+                                      {video_projection_, packed_video_projection_},
+                                      {audio_projection_, packed_audio_projection_}};
+    for (projection_t const& projection : projections)
+        if (packed && projection.weights.data() != nullptr)
+            packed = ut::pack_bf16(projection.weights.view(), projection.pack.span(), numerics_, stream);
     if (packed && config_.token_width != 0) packed = token_head_.pack_weights(stream);
     return packed;
 }

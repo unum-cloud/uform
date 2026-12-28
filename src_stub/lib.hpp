@@ -185,9 +185,22 @@ inline bool reject_if(bool is_wrong, uform_status_t status, char const* message,
     return true;
 }
 
-/** Refuses a @p completion the enum never names, read as its C caller stored it. */
+/** Any enumeration, scoped or not. */
+template <typename enum_type_>
+concept an_enumeration = std::is_enum_v<enum_type_>;
+
+/** @p value as its C caller stored it, which may lie outside the C++ enum's range. */
+template <an_enumeration enum_type_>
+constexpr std::underlying_type_t<enum_type_> stored_enum_value(enum_type_ const& value) noexcept {
+    return std::bit_cast<std::underlying_type_t<enum_type_>>(value);
+}
+
+/** The spelling @c uform_cpu_class_name answers for @p cpu_class . */
+char const* cpu_class_name(uform_cpu_class_t const& cpu_class);
+
+/** Refuses a @p completion the enum never names. */
 inline bool reject_completion(uform_completion_t const& completion, uform_outcome_t* outcome) {
-    auto const stored = std::bit_cast<std::underlying_type_t<uform_completion_t>>(completion);
+    auto const stored = stored_enum_value(completion);
     return reject_if(stored != uform_completion_blocking_k && stored != uform_completion_deferred_k,
                      uform_status_invalid_argument_k, "The completion names no value", outcome);
 }
@@ -372,8 +385,9 @@ bool through_executor(arguments_* arguments) {
  *  holds, and any of @p inputs inside the memory the call rewinds, then advances its generation. */
 inline uform_arena_handle_t* claim_arena(uform_arena_t arena, uform_outcome_t const* call,
                                          std::initializer_list<void const*> inputs, uform_outcome_t* outcome) {
-    if (reject_if(!arena || arena->lifetime.closed<serial_atomic_ref>(), uform_status_uninitialized_k,
-                  "The arena is null or closed", outcome))
+    if (reject_if(!arena, uform_status_uninitialized_k, "The arena must not be null", outcome)) return nullptr;
+    if (reject_if(arena->lifetime.closed<serial_atomic_ref>(), uform_status_uninitialized_k, "The arena was closed",
+                  outcome))
         return nullptr;
     if (reject_if(!hold_arena(arena, call), uform_status_contended_k, "The arena serves another call or an open export",
                   outcome))
@@ -382,7 +396,7 @@ inline uform_arena_handle_t* claim_arena(uform_arena_t arena, uform_outcome_t co
     for (void const* input : inputs) {
         std::byte const* const at = static_cast<std::byte const*>(input);
         if (reject_if(at && begin && at >= begin && at < begin + arena->capacity, uform_status_invalid_argument_k,
-                      "An input lies inside the arena the call rewinds", outcome))
+                      "An input lies inside the arena it rewinds", outcome))
             return nullptr;
     }
     serial_atomic_ref<std::uint64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
@@ -394,7 +408,7 @@ inline uform_arena_handle_t* claim_arena(uform_arena_t arena, uform_outcome_t co
 inline void* rewind(uform_arena_handle_t& arena, std::size_t bytes, uform_outcome_t* outcome) {
     if (bytes <= arena.capacity && arena.memory) return arena.memory.get();
     std::unique_ptr<std::byte[]> grown(new (std::nothrow) std::byte[bytes ? bytes : 1]);
-    if (reject_if(!grown, uform_status_out_of_memory_k, "Failed to grow the arena", outcome)) return nullptr;
+    if (reject_if(!grown, uform_status_out_of_memory_k, "Failed to allocate the outputs", outcome)) return nullptr;
     arena.memory = std::move(grown);
     arena.capacity = bytes;
     return arena.memory.get();
@@ -407,13 +421,13 @@ inline std::size_t divide_round_up(std::size_t value, std::size_t divisor) noexc
 
 /** Whether @p scalar is one the C enum names; a value outside it is an invalid argument, while a
  *  named one a verb cannot take is unsupported. */
-inline bool names_scalar(uform_scalar_t scalar) {
+inline bool names_scalar(uform_scalar_t const& scalar) {
     constexpr uform_scalar_t scalars_k[] {
         uform_scalar_unknown_k, uform_scalar_f64_k,  uform_scalar_f32_k,  uform_scalar_bf16_k, uform_scalar_f16_k,
         uform_scalar_e5m2_k,    uform_scalar_e4m3_k, uform_scalar_e3m2_k, uform_scalar_e2m3_k, uform_scalar_i8_k,
         uform_scalar_i4x2_k,    uform_scalar_i32_k,  uform_scalar_u8_k,   uform_scalar_u4x2_k, uform_scalar_u1x8_k};
     for (uform_scalar_t const named : scalars_k)
-        if (named == scalar) return true;
+        if (stored_enum_value(named) == stored_enum_value(scalar)) return true;
     return false;
 }
 

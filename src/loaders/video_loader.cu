@@ -77,6 +77,13 @@ inline constexpr unsigned int nvdec_queued_pictures_k = 4;
 /** Flat interleaved-RGB frames of the shared decode scratch. */
 using pixel_frames_span_t = nk::tensor_span<pixel_t, 1>;
 
+/** Which of a clip's pictures its current pass schedules. */
+enum class decode_pass_ : u8_t {
+    every_k,      // all of them
+    needed_k,     // the sampled ones and those they reference, while the display order holds
+    misordered_k, // all that are left, as the display order broke, and then the clip again in full
+};
+
 /** Per-clip mutable state the three NVDEC parser callbacks reach through the engine's
  *  @c current pointer — the destination frames, the frame budget and sampling, and the
  *  grid-scaled geometry. */
@@ -109,12 +116,8 @@ struct video_decode_context_t {
     /** Frames the parser has handed to the decode callback so far, in decode order. */
     u32_t pictures = 0;
 
-    /** Whether pictures no sampled frame needs go undecoded — while the display order holds. */
-    bool skips = false;
-
-    /** Whether a displayed frame landed off its predicted position, so the clip decodes
-     *  again in full. */
-    bool misordered = false;
+    /** Which of the clip's pictures the decode callback schedules. */
+    decode_pass_ pass = decode_pass_::every_k;
 
     /** Each decode surface's predicted display position, checked as it is displayed. */
     u32_t surface_display[nvdec_max_decode_surfaces_k] {};
@@ -476,7 +479,7 @@ extern "C" int CUDAAPI on_picture_decode(void* user_data, CUVIDPICPARAMS* params
     if (entry.decoder == nullptr || context->status.failed()) return 0;
     // A field pair is one frame, and one packet, in decode order.
     u32_t const frame = params->second_field && context->pictures != 0 ? context->pictures - 1u : context->pictures++;
-    if (context->skips && frame < context->display_order.size() && params->CurrPicIdx >= 0 &&
+    if (context->pass == decode_pass_::needed_k && frame < context->display_order.size() && params->CurrPicIdx >= 0 &&
         params->CurrPicIdx < nvdec_max_decode_surfaces_k) {
         u32_t const shown = context->display_order[frame];
         context->surface_display[params->CurrPicIdx] = shown;
@@ -502,10 +505,10 @@ extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* 
     if (entry.decoder == nullptr || context->status.failed()) return 0;
     if (context->frames_decoded >= context->frames_requested) return 1;
     u32_t const displayed = context->frames_displayed++;
-    if (context->skips && display_info->picture_index >= 0 &&
+    if (context->pass == decode_pass_::needed_k && display_info->picture_index >= 0 &&
         display_info->picture_index < nvdec_max_decode_surfaces_k &&
         context->surface_display[display_info->picture_index] != displayed)
-        context->misordered = true;
+        context->pass = decode_pass_::misordered_k;
     if (displayed != um::video_sampled_frame(static_cast<u32_t>(context->frames_decoded),
                                              static_cast<u32_t>(context->frames_requested), context->source_frames,
                                              context->frame_stride))
@@ -999,20 +1002,21 @@ struct decode_jobs_t {
     executor_stream_t* stream = nullptr;
 };
 
-/** The outcome of opening one group on an engine: a packet-fed clip is @c opened (its Annex-B tail
- *  follows), an AV1 clip is @c av1_done (its OBU temporal units were fed inline, so the engine
- *  advances), and a spent stripe is @c drained . Replaces the old empty-span return that conflated
- *  @c av1_done with @c drained . */
-enum class feed_state_ : u8_t { opened, av1_done, drained };
+/** The outcome of opening one group on an engine. */
+enum class feed_state_ : u8_t {
+    opened_k,   // the clip's Annex-B tail is left to feed by packet
+    av1_done_k, // an AV1 clip's temporal units were fed inline, so the engine advances
+    drained_k,  // the engine's stripe of groups is spent
+};
 
-/** @ref open_clip_ 's return — the feed outcome plus, when @c opened , the Annex-B
+/** @ref open_clip_ 's return — the feed outcome plus, when @c opened_k , the Annex-B
  *  tail to feed by packet. */
 struct clip_feed_t {
 
     /** Which of the three feed outcomes @ref open_clip_ reached. */
-    feed_state_ state = feed_state_::drained;
+    feed_state_ state = feed_state_::drained_k;
 
-    /** The opened group's Annex-B tail to feed by packet; nonempty only when @c state==opened . */
+    /** The opened group's Annex-B tail to feed by packet; empty unless @c state==opened_k . */
     bytes_view_t pending {};
 };
 
@@ -1030,10 +1034,10 @@ struct engine_cursor_t {
 
 /** Advance engine @p e to its next feedable group at/after @p group (skipping demux-failed, empty,
  *  and parser-build-failed groups), publish that group's decode context on the engine, and report
- *  the feed outcome. A non-AV1 clip returns @c opened with its Annex-B tail for the caller to feed
- *  by packet; an AV1 clip is fed inline here (its OBU temporal units must not be split) and returns
- *  @c av1_done ; a spent stripe returns @c drained . @p group is left pointing at the group that
- *  was opened or fed inline. */
+ *  the feed outcome. A non-AV1 clip returns @c opened_k with its Annex-B tail for the caller to
+ *  feed by packet; an AV1 clip is fed inline here (its OBU temporal units must not be split) and
+ *  returns @c av1_done_k ; a spent stripe returns @c drained_k . @p group is left pointing at the
+ *  group that was opened or fed inline. */
 [[nodiscard]] static clip_feed_t open_clip_(decode_jobs_t& drive, std::size_t e, std::size_t& group) noexcept {
     nvdec_state_t* const state = drive.state;
     std::size_t const engine_count = state->engines.size();
@@ -1054,15 +1058,16 @@ struct engine_cursor_t {
         context.frame_stride = unit.frame_stride;
         context.frames_decoded = 0, context.frames_displayed = 0, context.pictures = 0;
         context.display_order = decoded.display_order;
-        context.skips = !context.misordered && !decoded.display_order.empty() &&
-                        (decoded.codec == video_codec_t::h264_k || decoded.codec == video_codec_t::h265_k);
+        bool const whole = context.pass == decode_pass_::misordered_k ||
+                           um::picture_decode_of(decoded) == um::picture_decode_t::every_k;
+        context.pass = whole ? decode_pass_::every_k : decode_pass_::needed_k;
         context.height = static_cast<std::size_t>(unit.patch_rows) * drive.patch_size;
         context.width = static_cast<std::size_t>(unit.patch_cols) * drive.patch_size;
         context.codec = decoded.codec;
         context.stream = drive.stream;
         engine.current = &context;
         bytes_view_t const bytes = decoded.annex_b;
-        if (decoded.codec != video_codec_t::av1_k) return clip_feed_t {feed_state_::opened, bytes}; // packet-fed
+        if (decoded.codec != video_codec_t::av1_k) return clip_feed_t {feed_state_::opened_k, bytes}; // packet-fed
         CUvideoparser const parser = engine.entries[static_cast<std::size_t>(decoded.codec)].parser;
         CUresult const fed = feed_av1_temporal_units(engine.cuvid, parser, bytes);
         engine.current = nullptr; // retire the AV1 group — the caller advances and re-opens this engine
@@ -1073,9 +1078,9 @@ struct engine_cursor_t {
             end.flags = CUVID_PKT_ENDOFSTREAM;
             engine.cuvid->cuvidParseVideoData(parser, &end);
         }
-        return clip_feed_t {feed_state_::av1_done, {}};
+        return clip_feed_t {feed_state_::av1_done_k, {}};
     }
-    return clip_feed_t {feed_state_::drained, {}};
+    return clip_feed_t {feed_state_::drained_k, {}};
 }
 
 /** Drive engine @p e forward until it opens a packet-fed group or drains, retrying past every AV1
@@ -1084,9 +1089,11 @@ struct engine_cursor_t {
 [[nodiscard]] static bytes_view_t advance_engine_(decode_jobs_t& drive, std::size_t e, std::size_t& group) noexcept {
     for (;;) {
         clip_feed_t const feed = open_clip_(drive, e, group);
-        if (feed.state == feed_state_::opened) return feed.pending;
-        if (feed.state == feed_state_::drained) return {};
-        group += drive.state->engines.size(); // av1_done: this AV1 group is decoded — advance and retry the engine
+        switch (feed.state) {
+        case feed_state_::opened_k: return feed.pending;
+        case feed_state_::av1_done_k: group += drive.state->engines.size(); break;
+        case feed_state_::drained_k: return {};
+        }
     }
 }
 
@@ -1094,7 +1101,7 @@ struct engine_cursor_t {
  *  A clip whose display order broke decodes again, every picture, before the engine moves on. */
 [[nodiscard]] static bool retire_group_(decode_jobs_t& drive, std::size_t e, engine_cursor_t& cursor) noexcept {
     nvdec_engine_t& engine = drive.state->engines[e];
-    if (!engine.current->misordered || !engine.current->skips) cursor.group_index += drive.state->engines.size();
+    if (engine.current->pass != decode_pass_::misordered_k) cursor.group_index += drive.state->engines.size();
     engine.current = nullptr;
     cursor.pending = advance_engine_(drive, e, cursor.group_index);
     return cursor.pending.empty();

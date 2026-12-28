@@ -18,13 +18,13 @@ extern "C" {
 int uform_training_compiled(void) { return 0; }
 
 char const* uform_modality_name(uform_modality_t modality) {
-    switch (modality) {
+    switch (stored_enum_value(modality)) {
     case uform_modality_text_k: return "text";
     case uform_modality_image_k: return "image";
     case uform_modality_video_k: return "video";
     case uform_modality_audio_k: return "audio";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_modality_from_name(uform_bytes_view_t name, uform_modality_t* modality) {
@@ -34,12 +34,12 @@ uform_status_t uform_modality_from_name(uform_bytes_view_t name, uform_modality_
 }
 
 char const* uform_objective_name(uform_objective_t objective) {
-    switch (objective) {
+    switch (stored_enum_value(objective)) {
     case uform_objective_masked_k: return "masked";
     case uform_objective_contrastive_k: return "contrastive";
     case uform_objective_joint_k: return "joint";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_objective_from_name(uform_bytes_view_t name, uform_objective_t* objective) {
@@ -49,11 +49,11 @@ uform_status_t uform_objective_from_name(uform_bytes_view_t name, uform_objectiv
 }
 
 char const* uform_negatives_name(uform_negatives_t negatives) {
-    switch (negatives) {
+    switch (stored_enum_value(negatives)) {
     case uform_negatives_ambient_k: return "ambient";
     case uform_negatives_named_k: return "named";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_negatives_from_name(uform_bytes_view_t name, uform_negatives_t* negatives) {
@@ -62,11 +62,11 @@ uform_status_t uform_negatives_from_name(uform_bytes_view_t name, uform_negative
 }
 
 char const* uform_multimem_tier_name(uform_multimem_tier_t tier) {
-    switch (tier) {
+    switch (stored_enum_value(tier)) {
     case uform_multimem_tier_switch_reduced_k: return "switch-reduced";
     case uform_multimem_tier_peer_read_k: return "peer-read";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_multimem_tier_from_name(uform_bytes_view_t name, uform_multimem_tier_t* tier) {
@@ -75,13 +75,13 @@ uform_status_t uform_multimem_tier_from_name(uform_bytes_view_t name, uform_mult
 }
 
 char const* uform_pair_loss_form_name(uform_pair_loss_form_t form) {
-    switch (form) {
+    switch (stored_enum_value(form)) {
     case uform_pair_loss_form_derived_k: return "derived";
     case uform_pair_loss_form_balanced_k: return "balanced";
     case uform_pair_loss_form_ranked_k: return "ranked";
     case uform_pair_loss_form_sigmoid_k: return "sigmoid";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_pair_loss_form_from_name(uform_bytes_view_t name, uform_pair_loss_form_t* form) {
@@ -92,13 +92,13 @@ uform_status_t uform_pair_loss_form_from_name(uform_bytes_view_t name, uform_pai
 }
 
 char const* uform_late_interaction_side_name(uform_late_interaction_side_t side) {
-    switch (side) {
+    switch (stored_enum_value(side)) {
     case uform_late_interaction_side_none_k: return "none";
     case uform_late_interaction_side_query_k: return "query";
     case uform_late_interaction_side_document_k: return "document";
     case uform_late_interaction_side_query_and_document_k: return "query-and-document";
-    default: return "unrecognized";
     }
+    return "unrecognized";
 }
 
 uform_status_t uform_late_interaction_side_from_name(uform_bytes_view_t name, uform_late_interaction_side_t* side) {
@@ -136,14 +136,14 @@ void uform_trainer_init_vram(uform_trainer_init_vram_t* arguments) {
 void uform_trainer_step(uform_trainer_step_t* arguments) {
     if (through_executor<uform_trainer_step>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
-    if (reject_if(!arguments->trainer, uform_status_uninitialized_k, "The trainer must not be null", outcome)) return;
+    if (reject_if(!arguments->trainer, uform_status_uninitialized_k, "The trainer is null or closed", outcome)) return;
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 void uform_trainer_save(uform_trainer_save_t* arguments) {
     if (through_executor<uform_trainer_save>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
-    if (reject_if(!arguments->trainer, uform_status_uninitialized_k, "The trainer must not be null", outcome)) return;
+    if (reject_if(!arguments->trainer, uform_status_uninitialized_k, "The trainer is null or closed", outcome)) return;
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 

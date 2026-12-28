@@ -225,11 +225,22 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
 [[nodiscard]] static ut::contrastive_pair_loss_form_t pair_loss_of(uform_pair_loss_form_t form,
                                                                    ut::contrastive_pair_loss_form_t derived) noexcept {
     switch (form) {
+    case uform_pair_loss_form_derived_k: return derived;
     case uform_pair_loss_form_balanced_k: return ut::contrastive_pair_loss_form_t::balanced_k;
     case uform_pair_loss_form_ranked_k: return ut::contrastive_pair_loss_form_t::ranked_k;
     case uform_pair_loss_form_sigmoid_k: return ut::contrastive_pair_loss_form_t::sigmoid_k;
-    default: return derived;
     }
+    return derived;
+}
+
+/** The engine's objective @p objective names. */
+[[nodiscard]] static ut::objective_t objective_of(uform_objective_t objective) noexcept {
+    switch (objective) {
+    case uform_objective_masked_k: return ut::objective_t::masked_k;
+    case uform_objective_contrastive_k: return ut::objective_t::contrastive_k;
+    case uform_objective_joint_k: return ut::objective_t::joint_k;
+    }
+    return ut::objective_t::masked_k;
 }
 
 /** Names the rate, span, ratio or temperature the run reads that is not positive, or null. */
@@ -299,7 +310,7 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
     if (batch.audio.chunk_samples)
         config.batch.audio = {static_cast<u32_t>(batch.audio.chunk_samples),
                               batch.audio.sample_rate ? static_cast<u32_t>(batch.audio.sample_rate) : 16000u};
-    config.objective = static_cast<ut::objective_t>(arguments.objective);
+    config.objective = objective_of(arguments.objective);
 
     uform_masking_t const& masking = arguments.masking;
     config.masking.token_mask_probability = masking.token_mask_probability;

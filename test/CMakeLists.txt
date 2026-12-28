@@ -10,6 +10,7 @@ set_tests_properties(uform_tiny_checkpoint PROPERTIES FIXTURES_SETUP uform_tiny_
 add_executable(uform_test_inference inference.cpp)
 target_link_libraries(uform_test_inference PRIVATE uform_host ${uform_encoder_variants_} numkong::cpp fmt::fmt)
 target_include_directories(uform_test_inference PRIVATE ${PROJECT_SOURCE_DIR}/tools) # `checkup.hpp`
+target_compile_definitions(uform_test_inference PRIVATE UFORM_WITH_CODECS=$<BOOL:${UFORM_WITH_CODECS}>)
 add_test(NAME uform_test_inference COMMAND uform_test_inference --checkpoint "${PROJECT_BINARY_DIR}/tiny.safetensors")
 set_tests_properties(uform_test_inference PROPERTIES FIXTURES_REQUIRED uform_tiny_checkpoint LABELS host)
 add_dependencies(uform_test_inference uform_tiny_checkpoint)

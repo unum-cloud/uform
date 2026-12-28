@@ -20,7 +20,7 @@ using namespace unum::uform;
 
 /** Refuses a quantization the enum never names, one the engine does not run its blocks in, or one
  *  this build left out. */
-static bool reject_quantization(uform_scalar_t quantization, uform_outcome_t* outcome) {
+static bool reject_quantization(uform_scalar_t const& quantization, uform_outcome_t* outcome) {
     return reject_if(!names_scalar(quantization), uform_status_invalid_argument_k, "The quantization names no value",
                      outcome) ||
            reject_if(quantization != uform_scalar_bf16_k && quantization != uform_scalar_e4m3_k,
@@ -34,7 +34,7 @@ static bool reject_quantization(uform_scalar_t quantization, uform_outcome_t* ou
 static std::size_t read_whole_file(uform_bytes_view_t path, uform_outcome_t* outcome) {
     std::string const terminated(as_text(path));
     std::FILE* const file = terminated.empty() ? nullptr : std::fopen(terminated.c_str(), "rb");
-    if (reject_if(!file, uform_status_io_k, "The checkpoint could not be opened for reading", outcome)) return 0;
+    if (reject_if(!file, uform_status_io_k, "The checkpoint could not be opened or mapped", outcome)) return 0;
     std::byte chunk[4096];
     std::size_t length = 0;
     for (std::size_t read = sizeof(chunk); read == sizeof(chunk); length += read)
@@ -54,13 +54,13 @@ static void publish_model(uform_model_t* output, uform_scalar_t quantization, st
                   "The caller's handler stopped the load", outcome))
         return;
     uform_model_handle_t* const model = new (std::nothrow) uform_model_handle_t {quantization, memory_usage};
-    if (reject_if(!model, uform_status_out_of_memory_k, "The model could not be allocated", outcome)) return;
+    if (reject_if(!model, uform_status_out_of_memory_k, "Failed to allocate the model", outcome)) return;
     *output = model;
 }
 
 /** Refuses a ceiling no class takes; every other caps the stand-in at serial, its only class. */
-static bool reject_ceiling(uform_cpu_class_t ceiling, uform_outcome_t* outcome) {
-    return reject_if(std::string_view(uform_cpu_class_name(ceiling)) == "unrecognized", uform_status_invalid_argument_k,
+static bool reject_ceiling(uform_cpu_class_t const& ceiling, uform_outcome_t* outcome) {
+    return reject_if(std::string_view(cpu_class_name(ceiling)) == "unrecognized", uform_status_invalid_argument_k,
                      "No CPU class has that value", outcome);
 }
 
@@ -72,13 +72,13 @@ void uform_model_load_ram(uform_model_load_ram_t* arguments) {
     if (reject_if(!arguments->model, uform_status_invalid_argument_k, "The model output must not be null", outcome))
         return;
     if (reject_completion(arguments->completion, outcome)) return;
-    if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
-        return;
     if (reject_if(!arguments->path.data || !arguments->path.length, uform_status_invalid_argument_k,
-                  "The path must not be empty", outcome))
+                  "The checkpoint must not be empty", outcome))
         return;
     if (reject_if(as_text(arguments->path).contains('\0'), uform_status_invalid_argument_k,
-                  "The path holds no NUL byte", outcome))
+                  "The checkpoint path holds a NUL byte", outcome))
+        return;
+    if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
         return;
     std::size_t const length = read_whole_file(arguments->path, outcome);
     if (!length) return;
@@ -91,10 +91,10 @@ void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
     if (reject_if(!arguments->model, uform_status_invalid_argument_k, "The model output must not be null", outcome))
         return;
     if (reject_completion(arguments->completion, outcome)) return;
-    if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
-        return;
     if (reject_if(!arguments->buffer.data || !arguments->buffer.length, uform_status_invalid_argument_k,
                   "The checkpoint must not be empty", outcome))
+        return;
+    if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
         return;
     publish_model(arguments->model, arguments->quantization, arguments->buffer.length, arguments->progress, outcome);
 }

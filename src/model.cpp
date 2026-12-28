@@ -137,7 +137,7 @@ static failure_t host_ceiling(uform_executor_t executor, uform_cpu_class_t const
     if (executor && stored_enum_value(ceiling_class) == uform_cpu_class_unknown_k)
         return ceiling = executor->cpu_ceiling, failure_t {};
     auto [class_ceiling, status] = pick_cpu_ceiling(ceiling_class);
-    if (!status) return failure_of(status.status_, "No compiled class fits the ceiling");
+    if (!status) return failure_of(status.status_);
     ceiling = class_ceiling;
     if (executor) {
         ceiling.compute &= executor->cpu_ceiling.compute;

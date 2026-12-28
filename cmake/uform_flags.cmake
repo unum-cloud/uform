@@ -1,7 +1,7 @@
 # The warning flags and sanitizers UForm's own targets take through `uform_warnings` and `uform_sanitizers`.
 
 # Warnings apply to UForm's own targets only, so fetched dependencies build with their own flags.
-# Only C and C++ units take them, since nvcc rejects the host spellings.
+# Only C and C++ units take them all, since nvcc rejects the host spellings and forwards one to its host compiler.
 # The C interface takes named arguments as partially designated structs, leaving the rest zeroed.
 add_library(uform_warnings INTERFACE)
 if (MSVC)
@@ -27,6 +27,8 @@ else ()
     if (UFORM_WERROR)
         target_compile_options(uform_warnings INTERFACE "$<$<COMPILE_LANGUAGE:C,CXX>:-Werror>")
     endif ()
+    # A missed enumerator fails every build of a CUDA unit's host code; kernels are not checked.
+    target_compile_options(uform_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror=switch>")
 endif ()
 
 # Sanitizers instrument UForm's own targets and the sibling headers they compile.

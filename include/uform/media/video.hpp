@@ -67,6 +67,16 @@ struct demuxed_t {
     u32_t frames = 0;
 };
 
+/** Which pictures of a clip are decoded. */
+enum class picture_decode_t : u8_t {
+    every_k,  // all of them
+    needed_k, // the sampled ones and those they reference
+};
+
+/** The pictures a decoder starts @p clip with: the needed ones where the display order names every
+ *  packet and the codec marks the pictures no other one references, else every one. */
+[[nodiscard]] picture_decode_t picture_decode_of(demuxed_t const& clip) noexcept;
+
 /**
  *  @brief Demux one container's bytes in memory, through a custom AVIO context, into its video
  *      stream's packets, passing H.264 and H.265 through the @c *_mp4toannexb bitstream filters.
@@ -96,7 +106,8 @@ struct demuxed_t {
  *
  *  @par Statuses:
  *  - @c status_code_t::unsupported_k @p out disagrees with @p grid and @p shape .
- *  - @c status_code_t::invalid_argument_k The stream does not decode, or decodes no frame.
+ *  - @c status_code_t::invalid_argument_k The stream does not decode, decodes no frame, or a
+ *    packet's boundaries leave it.
  */
 [[nodiscard]] expected_t decode_video_frames(demuxed_t const& clip, video_grid_t grid, video_batch_shape_t const& shape,
                                              pixel_tubes_span_t out) noexcept;

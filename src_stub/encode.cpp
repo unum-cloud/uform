@@ -61,7 +61,7 @@ static bool reject_call(arguments_ const& arguments, uform_tape_view_t tape, ufo
                   "Outputs land as f32, f16 or bf16 only", outcome))
         return true;
     if (reject_if(!tape.offsets || (!tape.data && arguments.count), uform_status_invalid_argument_k,
-                  "The tape must name storage", outcome))
+                  "The tape must name its storage and offsets", outcome))
         return true;
     for (std::size_t item = 0; item != arguments.count; ++item)
         if (reject_if(tape.offsets[item + 1] < tape.offsets[item], uform_status_invalid_argument_k,

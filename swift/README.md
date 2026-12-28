@@ -250,7 +250,7 @@ The [C guide](../c/README.md#errors) lists what each status means.
 do {
     _ = try Model.loadRam(path: "missing.safetensors")
 } catch {
-    print(error.status, error.message) // io The checkpoint could not be opened for reading
+    print(error.status, error.message) // io The checkpoint could not be opened or mapped
 }
 ```
 

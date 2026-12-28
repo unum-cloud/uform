@@ -56,6 +56,7 @@
 #include "uform/encoder/geometry.hpp"
 #include "uform/encoder/ram_tower.hpp" // `ram_steps`
 #include "uform/encoder/tower.hpp"     // `tower_status_of`
+#include "uform/media/video.hpp"       // `demux_video`, `decode_video_frames`
 
 #include "uform/uform.h" // `uform_model_load_ram`, `uform_text_encode` - the class cells' path
 
@@ -590,6 +591,65 @@ static case_result_t test_failed_step_leaves_no_stats() {
     return {};
 }
 
+#if UFORM_WITH_CODECS
+
+/** Eight 32×32 H.264 pictures as raw Annex-B, four of them bidirectional and referenced by none. */
+static constexpr u8_t reordered_clip_k[] = {
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x40, 0x0A, 0xE8, 0x84, 0xB6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00,
+    0x00, 0x03, 0x02, 0x81, 0xE2, 0x44, 0xA2, 0x40, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE0, 0x49, 0x2C, 0x80, 0x00,
+    0x00, 0x01, 0x65, 0x88, 0x84, 0x01, 0xFF, 0x35, 0xC7, 0x80, 0xA8, 0x73, 0x60, 0x60, 0x34, 0xC7, 0x60, 0x7A, 0xC9,
+    0x71, 0x8C, 0x3F, 0xC8, 0xF2, 0xF1, 0x1D, 0x53, 0x40, 0x28, 0x0B, 0x81, 0x15, 0x32, 0x57, 0xD0, 0xAD, 0x74, 0x4D,
+    0x93, 0xE9, 0xE2, 0xD0, 0x60, 0xC5, 0xC9, 0x03, 0xB5, 0xAE, 0xB2, 0xFA, 0xA1, 0x77, 0xEA, 0xB4, 0xFB, 0xCC, 0x63,
+    0x17, 0x70, 0x25, 0xCA, 0x6E, 0x45, 0x62, 0x94, 0x85, 0x39, 0xDE, 0x05, 0xA4, 0x62, 0xC2, 0x84, 0xAF, 0xB9, 0xAE,
+    0xB1, 0xBD, 0x42, 0xB1, 0x50, 0x08, 0x60, 0xC1, 0xB6, 0x4F, 0xF5, 0x12, 0xE7, 0x7D, 0x42, 0x0F, 0x14, 0x84, 0x4F,
+    0x79, 0x88, 0x52, 0x28, 0x1F, 0x06, 0xF7, 0x85, 0x16, 0x91, 0x5C, 0xBF, 0x6C, 0x3D, 0x4A, 0x1E, 0xCA, 0x73, 0x2F,
+    0x26, 0x04, 0xAB, 0x90, 0x06, 0x6E, 0xCA, 0x12, 0xF1, 0x4C, 0x2C, 0x5D, 0x7A, 0x3F, 0x04, 0xAD, 0x7E, 0xC6, 0x0B,
+    0x7F, 0xFE, 0xDA, 0xB9, 0xF7, 0x14, 0xFF, 0x5F, 0x0F, 0x6E, 0xDC, 0x7C, 0xB7, 0x64, 0xBE, 0x2B, 0x9C, 0xE5, 0xFE,
+    0xAA, 0x2B, 0xD0, 0x44, 0x2D, 0xB5, 0x7F, 0x8B, 0xBC, 0x11, 0x26, 0xFA, 0x51, 0xD0, 0xD3, 0x74, 0x35, 0x58, 0x74,
+    0xE2, 0xA6, 0xCA, 0x7B, 0x19, 0xF4, 0xE2, 0x6E, 0x5B, 0x60, 0x78, 0x1F, 0xF5, 0x31, 0x9D, 0x3A, 0x43, 0x01, 0x4D,
+    0x83, 0x27, 0xD9, 0x85, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x26, 0xD8, 0xFF, 0xEC, 0x0C, 0x23, 0xBD, 0x0B, 0xB0,
+    0x2D, 0xD7, 0x75, 0xD6, 0x1C, 0x99, 0x13, 0x7A, 0xE8, 0xCF, 0xFB, 0x09, 0xE2, 0x85, 0x79, 0x00, 0x00, 0x00, 0x01,
+    0x01, 0x9E, 0x42, 0xF2, 0x4F, 0xFB, 0x69, 0x41, 0x00, 0x00, 0x00, 0x01, 0x01, 0x9E, 0x44, 0xF2, 0x4F, 0xFE, 0xEE,
+    0xE8, 0x90, 0xE4, 0xF4, 0xAC, 0x0C, 0xFE, 0xF0, 0x35, 0xC4, 0x56, 0xF0, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x4C,
+    0x78, 0x43, 0x26, 0x53, 0x0F, 0xFF, 0xEB, 0x26, 0xD3, 0xB4, 0xD8, 0xCB, 0x4F, 0x2D, 0x91, 0x00, 0x00, 0x00, 0x01,
+    0x01, 0x9E, 0x68, 0xD4, 0x93, 0xFF, 0xDC, 0x81, 0x00, 0x00, 0x00, 0x01, 0x01, 0x9E, 0x6A, 0xD4, 0x93, 0xFF, 0xDC,
+    0x81, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x6E, 0x93, 0xC2, 0x1E, 0x4C, 0xA6, 0x07, 0xFF, 0xEB, 0x18, 0x48, 0x97};
+
+/** A clip whose container ranks its pictures wrongly decodes to the frames a decode that skips
+ *  nothing samples, as does one it ranks rightly. */
+static case_result_t test_broken_display_order_decodes_in_full() {
+    static constexpr u64_t offsets_k[] = {0, 232, 262, 274, 297, 319, 331, 343, 361};
+    static constexpr u32_t displayed_k[] = {0, 3, 1, 2, 6, 4, 5, 7}, decoded_k[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    static constexpr u32_t repeated_k[] = {1, 3, 1, 2, 6, 4, 5, 7}, outside_k[] = {0, 3, 1, 2, 6, 4, 5, 1u << 30};
+    auto [clip, demux_status] = media::demux_video(std::as_bytes(std::span {reordered_clip_k}));
+    if (!expect_true(demux_status && !st::failed(clip.packet_offsets.resize(std::size(offsets_k))),
+                     "the clip should allocate"))
+        return {};
+    clip.frames = 8;
+    std::copy(std::begin(offsets_k), std::end(offsets_k), clip.packet_offsets.data());
+    video_batch_shape_t const shape {.patch_side = 16, .tube_frames = 2};
+    using cells_t = std::array<pixel_t, 2 * 4 * 2 * 16 * 16 * 3>;
+    auto const decode = [&](std::span<u32_t const> order, cells_t& cells) {
+        if (st::failed(clip.display_order.resize(order.size())))
+            return expected_t::fail(status_code_t::out_of_memory_k, "The order should allocate");
+        std::copy(order.begin(), order.end(), clip.display_order.data());
+        return media::decode_video_frames(clip, {2, 2, 2}, shape, {cells.data(), {2, 4, 2, 16, 16, 3}});
+    };
+    static cells_t full, ranked, broken;
+    expected_t const decoded = decode({}, full);
+    if (decoded.status_ == status_code_t::unsupported_k) return case_result_t::skipped("needs FFmpeg 8");
+    if (!expect_true(decoded, "the clip decodes: {}", decoded.description_)) return {};
+    expect_true(decode(displayed_k, ranked) && ranked == full, "a right order samples the full decode's frames");
+    std::span<u32_t const> const broken_orders[] {decoded_k, repeated_k, outside_k, std::span {displayed_k}.first(3)};
+    for (std::span<u32_t const> const order : broken_orders)
+        expect_true(decode(order, broken) && broken == full, "a wrong order samples the full decode's frames");
+    ++clip.packet_offsets.back();
+    expect_true(decode({}, broken).status_ == status_code_t::invalid_argument_k, "a packet past the stream is refused");
+    return {};
+}
+
+#endif
+
 /** Compares the serial floor's BFloat16 @p reference with the Rust crate's dumps at @p states_path
  *  and @p embeddings_path , which skips without them. */
 static case_result_t test_rust_parity(char const* states_path, char const* embeddings_path, encoded_t const& reference,
@@ -623,6 +683,59 @@ static case_result_t test_token_vectors_unit_length(encoded_t const& reference, 
         worst = std::fmax(worst, std::fabs(std::sqrt(squares) - 1));
     }
     expect_true(worst < 1e-2, "token vectors have unit length: worst deviation {:.4e}", worst);
+    return {};
+}
+
+/** Encodes through @p encode_on_floor a copy of @p checkpoint , saved to @p path , whose token head
+ *  has zero rows appended up to a width past @p blocks_widest , the columns of the blocks' widest
+ *  buffer, and compares with the narrow head's @p reference : the same vectors with zeros behind
+ *  them, and nothing else moved. */
+template <typename encode_type_>
+static case_result_t test_token_head_wider_than_blocks(checkpoint_to_load_t const& checkpoint, std::string const& path,
+                                                       uform_scalar_t quantization, std::size_t blocks_widest,
+                                                       encoded_t const& reference,
+                                                       encode_type_ const& encode_on_floor) {
+    if constexpr (UFORM_OS_WASI_) return case_result_t::skipped("needs durable saves, which WASI refuses");
+    if (!precision_compiled(quantization)) return case_result_t::skipped(left_out_k);
+    sz::string_view_t const widened {"model.token_head.projection"};
+    bf16r2_view_t const head = checkpoint[widened];
+    if (head.empty()) return case_result_t::skipped("needs a checkpoint with a token head");
+    std::size_t const narrow = head.extent(0), hidden = head.extent(1);
+    std::size_t const columns = fu::max_of(narrow, blocks_widest) + 16;
+    std::vector<nk_bf16_t> wide_head(columns * hidden);
+    std::copy_n(head.data(), narrow * hidden, wide_head.data());
+
+    checkpoint_to_save_t saved;
+    for (checkpoint_metadata_t const& pair : checkpoint.metadata())
+        expect_true(saved.metadata(pair.key.view(), pair.value.view()), "metadata {}", pair.key.view());
+    for (checkpoint_entry_t const& entry : checkpoint.entries()) {
+        if (entry.dtype != checkpoint_dtype_t::bf16_k) continue; // the choices' temperatures, which no encode reads
+        sz::string_view_t const name = entry.name.view();
+        bf16r2_view_t const tensor = name == widened ? bf16r2_view_t {wide_head.data(), columns, hidden}
+                                                     : checkpoint[name];
+        expect_true(saved.insert(name, tensor), "insert {}", name);
+    }
+    expected_t const written = saved.save(sz::string_view_t {path});
+    if (!expect_true(written, "save: {}", written.description_)) return {};
+    auto [wide, load_status] = checkpoint_to_load_t::make(sz::string_view_t {path});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    if (!expect_true(load_status, "load: {}", load_status.description_)) return {};
+    auto [geometry, read_status] = geometry_t::from(wide);
+    if (!expect_true(read_status, "geometry: {}", read_status.description_)) return {};
+
+    encoded_t encoded, expected = reference;
+    case_result_t const result = encode_on_floor(wide, geometry, quantization, encoded);
+    if (encoded.states.empty()) return result;
+    std::size_t const rows = reference.token_vectors.size() / narrow;
+    expected.token_vectors.assign(rows * columns, 0.0f);
+    for (std::size_t row = 0; row != rows; ++row)
+        std::copy_n(reference.token_vectors.data() + row * narrow, narrow,
+                    expected.token_vectors.data() + row * columns);
+    if (!expect_true(encoded.token_vectors.size() == expected.token_vectors.size(), "every token has a wide vector"))
+        return {};
+    check_agreement("the wide token head's", encoded, expected, hidden, 1e-2);
+    expect_true(encoded.embeddings == reference.embeddings, "the embeddings keep every bit under a wide token head");
     return {};
 }
 
@@ -1207,6 +1320,9 @@ int main(int argc, char** argv) {
     run_test_case("test_fused_products(uform_scalar_bf16_k)", test_fused_products<bf16_serial_products_kit_t>);
     run_test_case("test_fused_products(uform_scalar_e4m3_k)", test_fused_products<e4m3_serial_products_kit_t>);
     run_test_case("test_rescale_edges", test_rescale_edges);
+#if UFORM_WITH_CODECS
+    run_test_case("test_broken_display_order_decodes_in_full", test_broken_display_order_decodes_in_full);
+#endif
     run_test_case("test_threads_read_their_near_copy", test_threads_read_their_near_copy);
     auto [geometry, read_status] = geometry_t::from(checkpoint);
     if (!expect_true(read_status, "geometry: {}", read_status.description_)) return finish_test_run();
@@ -1222,7 +1338,8 @@ int main(int argc, char** argv) {
     nk_allocator_t heap {};
     [[maybe_unused]] nk_status_t const heaped = nk_allocator_init_heap(&heap, nk_default_alignment_k);
     // A precision this build leaves out, or the floor has no kits for, leaves its reference empty
-    auto const encode_on_floor = [&](uform_scalar_t quantization, encoded_t& reference) {
+    auto const encode_on_floor = [&](checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
+                                     uform_scalar_t quantization, encoded_t& encoded) {
         using floor_tables_t = encoder_class_tables<vendored_residency_t::ram_k, cpu_ladder_floor_k>;
         auto [floor, status] = floor_tables_t::find(quantization);
         if (!precision_compiled(quantization))
@@ -1231,16 +1348,25 @@ int main(int argc, char** argv) {
                        : case_result_t {};
         if (!status) return case_result_t::skipped(status.status_.note);
         if (!expect_true(floor != nullptr, "tower: the floor has no variant")) return case_result_t {};
-        return encode(*floor, checkpoint, geometry, pool, nullptr, heap, [] { return true; }, reference);
+        return encode(*floor, checkpoint, geometry, pool, nullptr, heap, [] { return true; }, encoded);
     };
-    case_result_t const bf16_encoded = encode_on_floor(uform_scalar_bf16_k, bf16_reference);
-    case_result_t const e4m3_encoded = encode_on_floor(uform_scalar_e4m3_k, e4m3_reference);
+    case_result_t const bf16_encoded = encode_on_floor(checkpoint, geometry, uform_scalar_bf16_k, bf16_reference);
+    case_result_t const e4m3_encoded = encode_on_floor(checkpoint, geometry, uform_scalar_e4m3_k, e4m3_reference);
     if (!expect_true((bf16_encoded.skip_reason || !bf16_reference.states.empty()) &&
                          (e4m3_encoded.skip_reason || !e4m3_reference.states.empty()),
                      "the floor encodes in every precision it does not skip"))
         return finish_test_run();
     run_test_case("test_token_vectors_unit_length", test_token_vectors_unit_length, bf16_reference,
                   geometry.token_width);
+    std::size_t const blocks_widest = fu::max_of<std::size_t>(3 * geometry.hidden, 2 * geometry.ffn());
+    run_test_case("test_token_head_wider_than_blocks(uform_scalar_bf16_k)", [&] {
+        return test_token_head_wider_than_blocks(checkpoint, std::string {path} + ".wide", uform_scalar_bf16_k,
+                                                 blocks_widest, bf16_reference, encode_on_floor);
+    });
+    run_test_case("test_token_head_wider_than_blocks(uform_scalar_e4m3_k)", [&] {
+        return test_token_head_wider_than_blocks(checkpoint, std::string {path} + ".wide", uform_scalar_e4m3_k,
+                                                 blocks_widest, e4m3_reference, encode_on_floor);
+    });
     run_class_parity(cpu_ladder_t {}, path, bf16_reference, e4m3_reference);
     per_gpu_array<uform_gpu_device_t> const listed = listed_gpu_devices();
     for (i32_t const device : test_run.settings.devices) {
