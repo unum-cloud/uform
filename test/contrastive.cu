@@ -1125,7 +1125,7 @@ static case_result_t test_distributed(contrastive_forces_t computed) {
     if (!expect_true(spawn_status, "streams: {}", spawn_status.description_)) return {};
     per_gpu_array<gpu_arena_t> arenas;
     contrastive_relations_t owners[max_gpus_per_host_k];
-    contrastive_relations_view_t relations[max_gpus_per_host_k];
+    gpu_segments_inputs_t inputs[max_gpus_per_host_k];
     bf16r2_view_t towers[max_gpus_per_host_k];
     bf16r2_span_t grads[max_gpus_per_host_k];
     contrastive_segments_config_t config;
@@ -1157,7 +1157,7 @@ static case_result_t test_distributed(contrastive_forces_t computed) {
         expected_t staged = owners[rank].upload_self_edges(vertices_k, {}, {}, rank * std::size_t(vertices_k), 1.0f,
                                                            streams.stream(rank));
         if (!expect_true(staged, "distributed relations: {}", staged.description_)) return {};
-        relations[rank] = owners[rank].view();
+        inputs[rank].relations = owners[rank].view();
     }
     // A one-process world: the whole box is one host_domain and one multimem_domain (D=1), so the
     // colocated domain is the trivial identity and no exchange happens.
@@ -1177,7 +1177,7 @@ static case_result_t test_distributed(contrastive_forces_t computed) {
     auto [distributed, make_distributed_status] = distributed_contrastive_segments_t::make(
         domain, colocated, arenas, streams, {towers, gpus}, {grads, gpus}, config, {prefix_dims, 1}, numerics);
     if (!expect_true(make_distributed_status, "distributed make: {}", make_distributed_status.description_)) return {};
-    expected_t ran = distributed({relations, gpus}, contrastive_recipe_t {}, streams);
+    expected_t ran = distributed({inputs, gpus}, streams);
     if (!expect_true(ran, "distributed run: {}", ran.description_)) return {};
     for (std::size_t rank = 0; rank != gpus; ++rank) {
         if ((streams.stream(rank)).bind().failed()) return {};
@@ -1257,7 +1257,7 @@ static case_result_t test_cross_domain() {
 
     per_gpu_array<gpu_arena_t> arenas;
     std::vector<contrastive_relations_t> owners(gpus);
-    std::vector<contrastive_relations_view_t> relations(gpus);
+    std::vector<gpu_segments_inputs_t> inputs(gpus);
     std::vector<bf16r2_view_t> towers(gpus);
     std::vector<bf16r2_span_t> grads(gpus);
     contrastive_segments_config_t config;
@@ -1291,7 +1291,7 @@ static case_result_t test_cross_domain() {
         expected_t staged = owners[rank].upload_self_edges(vertices_k, {}, {}, global_rank * std::size_t(vertices_k),
                                                            1.0f, streams.stream(rank));
         if (!expect_true(staged, "cross-domain relations: {}", staged.description_)) return {};
-        relations[rank] = owners[rank].view();
+        inputs[rank].relations = owners[rank].view();
     }
     // The composition roots, in main-order: the ONE multimem domain, the ONE colocated domain.
     auto [multimem, make_multimem_status] = multimem_domain_t::make(
@@ -1311,7 +1311,7 @@ static case_result_t test_cross_domain() {
     if (!expect_true(make_distributed_status, "cross-domain make: {}", make_distributed_status.description_)) return {};
     sz::string_view_t const tier = multimem.description();
     u32_t const world_domains = distributed.world_domains();
-    expected_t ran = distributed(relations, contrastive_recipe_t {}, streams);
+    expected_t ran = distributed(inputs, streams);
     if (!expect_true(ran, "cross-domain run over {} domains on {}: {}", world_domains, tier, ran.description_))
         return {};
     for (u32_t rank = 0; rank != gpus; ++rank) {

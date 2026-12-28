@@ -921,13 +921,11 @@ expected_t trainer_t::step(batch_source_t source, optimizer_step_t optimizer_ste
     }
     drawn_batches += batches; // before the gate, so a step it refuses never draws them again
     if (config.contrasts()) {
+        per_gpu_array<gpu_segments_inputs_t> inputs;
         for (base_replica_t const& replica : replicas)
-            if (expected_t checked = contrastive.check(replica.relations.view()); !checked) return checked;
-        for (std::size_t member = 0; member != gpus; ++member)
-            if (expected_t contrasted = contrastive(member, replicas[member].relations.view(),
-                                                    replicas[member].recipe(config), streams->stream(member));
-                !contrasted)
-                return contrasted;
+            if (inputs.push_back({replica.relations.view(), replica.recipe(config)}) != status_code_t::success_k)
+                return expected_t::fail(status_code_t::out_of_memory_k, "Contrastive input table full");
+        if (expected_t contrasted = contrastive(inputs.view(), *streams); !contrasted) return contrasted;
     }
     if (config.late_interacts()) {
         per_gpu_array<gpu_tokens_inputs_t> inputs;
@@ -1020,11 +1018,12 @@ expected<retrieval_t> trainer_t::evaluate(batch_source_t source, data_step_t dat
         if (encoded) encoded = replica.gather_vertices(0, segments, streams->stream(member));
         if (!encoded) return result_t::fail(std::move(encoded));
     }
-    for (std::size_t member = 0; member != gpus; ++member)
-        if (expected_t scored = contrastive.evaluate(member, replicas[member].relations.view(),
-                                                     replicas[member].recipe(config), streams->stream(member));
-            !scored)
-            return result_t::fail(std::move(scored));
+    per_gpu_array<gpu_segments_inputs_t> inputs;
+    for (base_replica_t const& replica : replicas)
+        if (inputs.push_back({replica.relations.view(), replica.recipe(config)}) != status_code_t::success_k)
+            return result_t::fail(status_code_t::out_of_memory_k, "Contrastive input table full");
+    if (expected_t scored = contrastive.evaluate(inputs.view(), *streams); !scored)
+        return result_t::fail(std::move(scored));
     std::size_t const rows = segments;
     nk::tensor<f32_t, pinned_alloc<f32_t>, 3> tables;
     if (!allocate_uninitialized(tables, {gpus, rows, columns}, pinned_alloc<f32_t> {}))

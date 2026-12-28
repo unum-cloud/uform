@@ -1514,128 +1514,130 @@ expected<distributed_contrastive_segments_t> distributed_contrastive_segments_t:
     return result_t {std::move(distributed)};
 }
 
-expected_t distributed_contrastive_segments_t::stage_world_tower_(std::size_t rank,
+expected_t distributed_contrastive_segments_t::enqueue_phases_(std::span<phase_t const> phases,
+                                                               std::span<gpu_segments_inputs_t const> inputs,
+                                                               cuda_executor_t& streams) noexcept {
+    for (phase_t const phase : phases)
+        for (std::size_t rank = 0; rank != inputs.size(); ++rank) {
+            executor_stream_t& stream = streams.stream(rank);
+            if (stream.bind().failed())
+                return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
+            if (expected_t staged = (this->*phase)(rank, inputs[rank], stream); !staged) return staged;
+            if (expected_t met = domain_->barrier(domain_->member_offset() + rank, stream); !met) return met;
+        }
+    return {};
+}
+
+expected_t distributed_contrastive_segments_t::operator()(std::span<gpu_segments_inputs_t const> inputs,
+                                                          cuda_executor_t& streams) noexcept {
+    std::size_t const gpus = losses_.size();
+    if (streams.size() != gpus || inputs.size() != gpus)
+        return expected_t::fail(status_code_t::invalid_argument_k, "every rank needs its inputs and stream ({} ranks)",
+                                gpus);
+    // A rank refused after others were staged would leave them at the barrier.
+    for (gpu_segments_inputs_t const& rank_inputs : inputs) {
+        if (expected_t checked = losses_[0].check(rank_inputs.relations); !checked) return checked;
+        if (rank_inputs.recipe.temperature_group_count() > config_.temperature_groups)
+            return expected_t::fail(status_code_t::unsupported_k, "the recipe selects {} temperature groups of {}",
+                                    rank_inputs.recipe.temperature_group_count(), config_.temperature_groups);
+    }
+    phase_t const phases[] = {&distributed_contrastive_segments_t::stage_,
+                              &distributed_contrastive_segments_t::differentiate_,
+                              &distributed_contrastive_segments_t::reduce_};
+    return enqueue_phases_(phases, inputs, streams);
+}
+
+expected_t distributed_contrastive_segments_t::evaluate(std::span<gpu_segments_inputs_t const> inputs,
+                                                        cuda_executor_t& streams) noexcept {
+    std::size_t const gpus = losses_.size();
+    if (streams.size() != gpus || inputs.size() != gpus)
+        return expected_t::fail(status_code_t::invalid_argument_k, "every rank needs its inputs and stream ({} ranks)",
+                                gpus);
+    phase_t const phases[] = {&distributed_contrastive_segments_t::stage_world_tower_,
+                              &distributed_contrastive_segments_t::evaluate_};
+    return enqueue_phases_(phases, inputs, streams);
+}
+
+bf16r2_view_t distributed_contrastive_segments_t::own_tower_(std::size_t rank) const noexcept {
+    return world_tower_window_.scalars != 0 ? gather_sources_[rank] : subgraph_tables_[rank][rank].to_vertices;
+}
+
+expected_t distributed_contrastive_segments_t::stage_world_tower_(std::size_t rank, gpu_segments_inputs_t const&,
                                                                   executor_stream_t& stream) noexcept {
+    // A whole world is read in place from the peers' towers, once the barrier lands every forward.
+    if (world_tower_window_.scalars == 0) return {};
+    // Overwrites member 0's window, whose last readers passed the last barrier of the call before.
     std::size_t const member = domain_->member_offset() + rank;
-    // A whole world is read in place from the peers' towers, so every peer's forward
-    // must have landed.
-    if (world_tower_window_.scalars == 0) return domain_->barrier(member, stream);
-    // Overwrites member 0's window, whose last readers passed the force barrier.
     std::size_t const world_gpu = home_domain_index_ * domain_->member_count() + member;
     bf16r3_span_t const world_tower = world_tower_();
     expected_t staged = copy_device_to_device(gather_sources_[rank].flatten<1>(),
                                               world_tower[world_gpu, nk::slice].flatten<1>(), stream);
-    if (staged) staged = domain_->barrier(member, stream);
-    if (staged && member == 0 && world_domains() > 1u) staged = gather_world_tower_(stream);
     if (staged && world_domains() > 1u) staged = domain_->barrier(member, stream);
+    if (staged && member == 0 && world_domains() > 1u) staged = gather_world_tower_(stream);
     return staged;
 }
 
-expected_t distributed_contrastive_segments_t::evaluate(std::size_t rank, contrastive_relations_view_t relations,
-                                                        contrastive_recipe_t recipe,
-                                                        executor_stream_t& stream) noexcept {
-    if (rank >= losses_.size())
-        return expected_t::fail(status_code_t::invalid_argument_k, "rank {} of {}", rank, losses_.size());
-    [[maybe_unused]] status_t const gpu_scope = (stream).bind();
-    if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
-    std::size_t const member = domain_->member_offset() + rank;
-    bf16r2_view_t const own_tower = world_tower_window_.scalars != 0 ? gather_sources_[rank]
-                                                                     : subgraph_tables_[rank][rank].to_vertices;
-    expected_t evaluated = stage_world_tower_(rank, stream);
-    if (evaluated)
-        evaluated = losses_[rank].evaluate(own_tower, std::span<gpu_subgraph_t const> {subgraph_tables_[rank]},
-                                           relations, recipe, stream);
-    // Every member has read the world tower before any member's next call stages it again.
-    if (evaluated) evaluated = domain_->barrier(member, stream);
-    return evaluated;
+expected_t distributed_contrastive_segments_t::evaluate_(std::size_t rank, gpu_segments_inputs_t const& inputs,
+                                                         executor_stream_t& stream) noexcept {
+    return losses_[rank].evaluate(own_tower_(rank), std::span<gpu_subgraph_t const> {subgraph_tables_[rank]},
+                                  inputs.relations, inputs.recipe, stream);
 }
 
-expected_t distributed_contrastive_segments_t::operator()(std::size_t rank, contrastive_relations_view_t relations,
-                                                          contrastive_recipe_t recipe,
-                                                          executor_stream_t& stream) noexcept {
-    std::size_t const gpus = losses_.size();
-    std::size_t const subgraphs = config_.gpu_subgraphs_per_step;
-    std::size_t const tower_scalars = static_cast<std::size_t>(config_.from_vertices_per_gpu) * config_.hidden;
-    std::size_t const tail_offset = window_.offset + shared_scalar_count_(config_), groups = config_.temperature_groups;
-    if (rank >= gpus) return expected_t::fail(status_code_t::invalid_argument_k, "rank {} of {}", rank, gpus);
-    if (recipe.temperature_group_count() > groups)
-        return expected_t::fail(status_code_t::unsupported_k, "the recipe selects {} temperature groups of {}",
-                                recipe.temperature_group_count(), groups);
+expected_t distributed_contrastive_segments_t::stage_(std::size_t rank, gpu_segments_inputs_t const& inputs,
+                                                      executor_stream_t& stream) noexcept {
+    if (config_.forces == contrastive_forces_t::whole_rows_k)
+        if (expected_t shared = losses_[rank].write_row_terms(
+                inputs.relations, inputs.recipe, window_row_terms_(domain_->member_offset() + rank), stream);
+            !shared)
+            return shared;
+    return stage_world_tower_(rank, inputs, stream);
+}
 
-    [[maybe_unused]] status_t const gpu_scope = (stream).bind();
-    if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
-
-    std::size_t const member = domain_->member_offset() + rank;
-    bool const computes_column_forces = config_.forces == contrastive_forces_t::rows_and_columns_k;
-    expected_t staged {};
-    if (!computes_column_forces)
-        staged = losses_[rank].write_row_terms(relations, recipe, window_row_terms_(member), stream);
-    // The barrier that lands every tower lands the terms too.
-    if (staged) staged = stage_world_tower_(rank, stream);
-    nk::tensor_view<gpu_subgraph_t, 1> const table = std::span<gpu_subgraph_t const> {subgraph_tables_[rank]};
-    f32r1_span_t const loss_out = loss_outs_[nk::range(rank, rank + 1), nk::slice];
-    bf16r1_span_t const grad_flat = from_vertices_grads_[rank].flatten<1>();
-    // The rank's own tower is stored once: in the staging list when the world is staged,
-    // otherwise as its own subgraph's table entry (subgraph index == rank when this process holds
-    // the whole world).
-    bf16r2_view_t const own_tower = world_tower_window_.scalars != 0 ? gather_sources_[rank]
-                                                                     : subgraph_tables_[rank][rank].to_vertices;
-
+expected_t distributed_contrastive_segments_t::differentiate_(std::size_t rank, gpu_segments_inputs_t const& inputs,
+                                                              executor_stream_t& stream) noexcept {
     // The window's tail holds this rank's log-β, bias and loss summands, which one reduce sums
     // across the world.
-    f32r1_span_t const tail = window_tail_(member);
-    std::size_t const gradients = 2u * groups;
+    f32r1_span_t const tail = window_tail_(domain_->member_offset() + rank);
+    std::size_t const groups = config_.temperature_groups, gradients = 2u * groups;
     f32r1_span_t const log_inverse_temperature_grad = tail[nk::range(0, groups), nk::slice];
     f32r1_span_t const bias_grad = tail[nk::range(groups, gradients), nk::slice];
     f32r1_span_t const window_loss = tail[nk::range(gradients, gradients + 1), nk::slice];
-    if (staged)
-        staged = losses_[rank](own_tower, table, relations, recipe, window_loss, from_vertices_grads_[rank], stream,
-                               log_inverse_temperature_grad, bias_grad);
-    if (staged) staged = copy_device_to_device(window_loss, loss_out, stream);
-    if (staged) staged = domain_->barrier(member, stream);
-    // Vertices past the scored columns took no force, so no reduce of one domain moves them.
-    std::size_t const scored_scalars = std::size_t {losses_[rank].columns()} * config_.hidden;
+    expected_t launched = losses_[rank](own_tower_(rank), std::span<gpu_subgraph_t const> {subgraph_tables_[rank]},
+                                        inputs.relations, inputs.recipe, window_loss, from_vertices_grads_[rank],
+                                        stream, log_inverse_temperature_grad, bias_grad);
+    if (launched)
+        launched = copy_device_to_device(window_loss, loss_outs_[nk::range(rank, rank + 1), nk::slice], stream);
+    return launched;
+}
+
+expected_t distributed_contrastive_segments_t::reduce_(std::size_t rank, gpu_segments_inputs_t const&,
+                                                       executor_stream_t& stream) noexcept {
+    std::size_t const member = domain_->member_offset() + rank;
+    std::size_t const tail_offset = window_.offset + shared_scalar_count_(config_);
+    if (config_.forces == contrastive_forces_t::whole_rows_k)
+        return domain_->reduce_scatter(member, world_scalars_[rank].span(), tail_offset, stream);
     // Level-1 reduce: in one domain, in place into this rank's own window shard (shards are
     // disjoint across ranks); across domains, into the rank's reduce member — one switch-reduced
     // window per domain, its own global shard in each — then the level-2 recursive-doubling sum.
-
+    std::size_t const tower_scalars = static_cast<std::size_t>(config_.from_vertices_per_gpu) * config_.hidden;
     f32r1_view_t column_force {};
-    if (!computes_column_forces) {
-        if (staged) staged = domain_->reduce_scatter(member, world_scalars_[rank].span(), tail_offset, stream);
-    }
-    else if (world_domains() == 1u) {
+    expected_t reduced {};
+    if (world_domains() == 1u) {
         f32r3_span_t const forces = window_forces_(member);
         f32r1_span_t const own_shard = forces[member, nk::range(0u, losses_[rank].columns()), nk::slice].flatten<1>();
-        if (staged)
-            staged = domain_->reduce_scatter(member, own_shard, window_.offset + member * tower_scalars, stream);
-        if (staged) staged = domain_->reduce_scatter(member, world_scalars_[rank].span(), tail_offset, stream);
+        reduced = domain_->reduce_scatter(member, own_shard, window_.offset + member * tower_scalars, stream);
+        if (reduced) reduced = domain_->reduce_scatter(member, world_scalars_[rank].span(), tail_offset, stream);
         column_force = f32r1_view_t {own_shard};
     }
-    else {
-        if (staged) staged = reduce_world_columns_(rank, stream, column_force);
-    }
-    // Every member has read every peer's window before any member's next call writes its own again.
-    if (staged) staged = domain_->barrier(member, stream);
-    if (staged && computes_column_forces)
-        staged = launch_kernel(&contrastive_column_fold_kernel_, dim3 {grid_size_for(scored_scalars), 1u, 1u},
-                               dim3 {kernel_block_size_default_k, 1u, 1u}, stream,
-                               grad_flat[nk::range(0, scored_scalars), nk::slice], column_force);
-    return staged;
-}
-
-expected_t distributed_contrastive_segments_t::operator()(std::span<contrastive_relations_view_t const> relations,
-                                                          contrastive_recipe_t recipe,
-                                                          cuda_executor_t& streams) noexcept {
-    std::size_t const gpus = losses_.size();
-    if (streams.size() != gpus || relations.size() != gpus)
-        return expected_t::fail(status_code_t::invalid_argument_k,
-                                "every rank needs its stream and relations ({} ranks)", gpus);
-    // A rank refused after others were staged would leave them at the barrier.
-    for (contrastive_relations_view_t const& related : relations)
-        if (expected_t checked = check(related); !checked) return checked;
-    for (std::size_t rank = 0; rank != gpus; ++rank)
-        if (expected_t staged = (*this)(rank, relations[rank], recipe, streams.stream(rank)); !staged) return staged;
-    return {};
+    else reduced = reduce_world_columns_(rank, stream, column_force);
+    // Vertices past the scored columns took no force, so no reduce of one domain moves them.
+    std::size_t const scored_scalars = std::size_t {losses_[rank].columns()} * config_.hidden;
+    bf16r1_span_t const grad_flat = from_vertices_grads_[rank].flatten<1>();
+    if (reduced)
+        reduced = launch_kernel(&contrastive_column_fold_kernel_, dim3 {grid_size_for(scored_scalars), 1u, 1u},
+                                dim3 {kernel_block_size_default_k, 1u, 1u}, stream,
+                                grad_flat[nk::range(0, scored_scalars), nk::slice], column_force);
+    return reduced;
 }
 
 expected_t distributed_contrastive_segments_t::gather_world_tower_(executor_stream_t& stream) noexcept {

@@ -1093,6 +1093,23 @@ static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t
     return {};
 }
 
+/** Sixteen batches a step score more tiles than a GPU's stream has room for, so every GPU's barrier
+ *  must be enqueued before any GPU's tiles. */
+static case_result_t test_batches_on_every_gpu(world_health_t& health, tier_t tier) {
+    if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
+    if (tier.devices.size() < 2u) return case_result_t::skipped("needs two CUDA devices");
+    trainer_config_t config = test_geometry_(test_mixture_t::tokens_k, test_run.settings.seed);
+    config.batch = multimodal_batch_shape_t {64u, 64u, 64u};
+    config.objective = objective_t::contrastive_k;
+    config.batches_per_step = 16;
+    trainer_t trainer;
+    expected_t stepped = make_trainer_(trainer, tier, config, health);
+    if (stepped) stepped = run_steps_(trainer, 0u, 1u);
+    if (stepped) stepped = trainer.synchronize();
+    expect_true(stepped, "a step of sixteen batches: {}", stepped.description_);
+    return {};
+}
+
 /** A resumed run of two batches a step draws on where the saved one stopped, and at one batch a
  *  step it moves the biases by the logarithm of two, once. */
 static case_result_t test_batches_per_step_resume(world_health_t& health, tier_t tier) {
@@ -1352,8 +1369,8 @@ int main(int argc, char** argv) {
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count <= 0) {
         for (char const* label :
              {"test_packed_rows", "test_loss_window", "test_graph_capture", "test_late_interaction_resume",
-              "test_batches_equal_one_batch", "test_batches_per_step_resume", "test_choices_replay",
-              "test_spectrum_spike", "test_spectrum_world", "test_base_conformance(\"tokens\")",
+              "test_batches_equal_one_batch", "test_batches_on_every_gpu", "test_batches_per_step_resume",
+              "test_choices_replay", "test_spectrum_spike", "test_spectrum_world", "test_base_conformance(\"tokens\")",
               "test_base_conformance(\"omni\")", "mixture_sweep"})
             run_test_case(label, [] { return case_result_t::skipped(no_gpu_device_k); });
         return finish_test_run();
@@ -1400,6 +1417,7 @@ int main(int argc, char** argv) {
     run_test_case("test_graph_capture", test_graph_capture, health, cheap);
     run_test_case("test_late_interaction_resume", test_late_interaction_resume, health, cheap);
     run_test_case("test_batches_equal_one_batch", test_batches_equal_one_batch, health, cheap);
+    run_test_case("test_batches_on_every_gpu", test_batches_on_every_gpu, health, wide);
     run_test_case("test_batches_per_step_resume", test_batches_per_step_resume, health, cheap);
     run_test_case("test_choices_replay", test_choices_replay, health, cheap);
     run_test_case("test_spectrum_spike", test_spectrum_spike, health, cheap);

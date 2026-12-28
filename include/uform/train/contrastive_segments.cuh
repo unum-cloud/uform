@@ -582,6 +582,16 @@ struct contrastive_segments_t {
     gpu_numerics_t numerics_ {};
 };
 
+/** One GPU's inputs of a distributed segments step. */
+struct gpu_segments_inputs_t {
+
+    /** The GPU's staged relation graph over its segments and the world's. */
+    contrastive_relations_view_t relations {};
+
+    /** β and bias of the GPU's rows. */
+    contrastive_recipe_t recipe {};
+};
+
 /**
  *  @brief The distributed sibling of @c contrastive_segments_t : one object owning a whole
  *      world's force evaluation.
@@ -666,39 +676,29 @@ struct distributed_contrastive_segments_t {
      *  from the retained @ref colocated_domain_t topology, never a stored copy. */
     [[nodiscard]] u32_t world_domains() const noexcept { return colocated_->multimem_domain_count(); }
 
-    /**
-     *  @brief Local rank @p rank 's slice of one distributed evaluation — pure enqueue onto
-     *      @p stream , the shape a fork/join capture body composes directly.
-     *
-     *  When no process holds the whole world, every member first stages its tower into member 0's
-     *  window and barriers; across domains member 0 then gathers the remote towers into that window
-     *  and a second barrier releases the readers. The towers and forces were baked at @ref make ,
-     *  and each call takes the rank's staged @p relations and its recipe. Ranks must be enqueued in
-     *  order @c 0..gpus-1 within a step.
-     */
-    [[nodiscard]] expected_t operator()(std::size_t rank, contrastive_relations_view_t relations,
-                                        contrastive_recipe_t recipe, executor_stream_t& stream) noexcept;
+    /** One step over every local GPU, enqueued phase by phase across @p inputs and @p streams ,
+     *  after refusing what the loss cannot serve. The towers and forces are those of @ref make . */
+    [[nodiscard]] expected_t operator()(std::span<gpu_segments_inputs_t const> inputs,
+                                        cuda_executor_t& streams) noexcept;
 
-    /** Refuse @p relations that the loss cannot serve; ask for every rank before the first call, as
-     *  a refused rank leaves the others at the barrier. */
-    [[nodiscard]] expected_t check(contrastive_relations_view_t relations) const noexcept {
-        return losses_[0].check(relations);
-    }
-
-    /** Local rank @p rank 's evaluation of the world tower, staged as a call stages it, without the
-     *  loss and its forces; ranks are enqueued in order within one evaluation. */
-    [[nodiscard]] expected_t evaluate(std::size_t rank, contrastive_relations_view_t relations,
-                                      contrastive_recipe_t recipe, executor_stream_t& stream) noexcept;
+    /** Every local GPU's evaluation of the world tower, staged and enqueued as a step's are, but
+     *  without the loss and its forces. */
+    [[nodiscard]] expected_t evaluate(std::span<gpu_segments_inputs_t const> inputs, cuda_executor_t& streams) noexcept;
 
     /** Local rank @p rank 's retrieval table of the last evaluation, on its device. */
     [[nodiscard]] f32r2_view_t retrieval(std::size_t rank) const noexcept { return losses_[rank].retrieval(); }
 
-    /** The eager convenience: every rank's slice in order over the per-rank streams, with
-     *  @b [gpus] per-rank @p relations . */
-    [[nodiscard]] expected_t operator()(std::span<contrastive_relations_view_t const> relations,
-                                        contrastive_recipe_t recipe, cuda_executor_t& streams) noexcept;
-
   private:
+
+    /** One rank's share of a phase, which ends at a barrier. */
+    using phase_t = expected_t (distributed_contrastive_segments_t::*)(std::size_t, gpu_segments_inputs_t const&,
+                                                                       executor_stream_t&) noexcept;
+
+    /** Enqueue every rank's share of a phase and its barrier before any rank's next phase. A rank
+     *  whose full stream waits at a barrier then never keeps the host from a peer's arrival. */
+    [[nodiscard]] expected_t enqueue_phases_(std::span<phase_t const> phases,
+                                             std::span<gpu_segments_inputs_t const> inputs,
+                                             cuda_executor_t& streams) noexcept;
 
     /** The scalars a GPU shares before the tail: its forces on the world's columns, or the terms
      *  of its own rows. */
@@ -717,10 +717,31 @@ struct distributed_contrastive_segments_t {
         return 2u * std::size_t {config.temperature_groups} + 1u;
     }
 
-    /** Make the world tower readable for rank @p rank : a whole world waits for every peer's
-     *  tower in place, otherwise the rank stages its tower into member 0's window and gathers
-     *  the remote domains. */
-    [[nodiscard]] expected_t stage_world_tower_(std::size_t rank, executor_stream_t& stream) noexcept;
+    /** Make the world tower readable at the phase's barrier: a whole world is read in place,
+     *  otherwise rank @p rank stages its tower into member 0's window, and member 0 gathers the
+     *  towers of the remote domains there. */
+    [[nodiscard]] expected_t stage_world_tower_(std::size_t rank, gpu_segments_inputs_t const& inputs,
+                                                executor_stream_t& stream) noexcept;
+
+    /** Share the terms of the rank's rows, if the forces need them, and stage its tower. */
+    [[nodiscard]] expected_t stage_(std::size_t rank, gpu_segments_inputs_t const& inputs,
+                                    executor_stream_t& stream) noexcept;
+
+    /** Score the rank's rows against the world, tile by tile, with their loss and its forces. */
+    [[nodiscard]] expected_t differentiate_(std::size_t rank, gpu_segments_inputs_t const& inputs,
+                                            executor_stream_t& stream) noexcept;
+
+    /** Sum the world's scalars and the column forces on the rank's rows. */
+    [[nodiscard]] expected_t reduce_(std::size_t rank, gpu_segments_inputs_t const& inputs,
+                                     executor_stream_t& stream) noexcept;
+
+    /** Rank the rank's rows against the world, tile by tile. */
+    [[nodiscard]] expected_t evaluate_(std::size_t rank, gpu_segments_inputs_t const& inputs,
+                                       executor_stream_t& stream) noexcept;
+
+    /** The rank's own tower: in the staging list when the world is staged, otherwise its own
+     *  subgraph's table entry, as the subgraph index is the rank in a whole world. */
+    [[nodiscard]] bf16r2_view_t own_tower_(std::size_t rank) const noexcept;
 
     /** Copy this domain's staged towers into the gather member's own block, all-gather the remote
      *  domains' blocks, and copy the world tower back into member 0's window. Gateway stream only,
