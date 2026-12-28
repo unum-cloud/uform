@@ -253,6 +253,7 @@ mod tests {
             store,
             cuts: if cut.is_empty() { HashMap::new() } else { HashMap::from([(KEY.into(), cut)]) },
             captions,
+            additions: HashMap::new(),
             reads_references: true,
             prefixes: Vec::new(),
             renamed: HashMap::new(),

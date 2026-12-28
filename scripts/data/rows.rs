@@ -70,7 +70,7 @@ fn write_text(text: &str, out: &mut String) {
 
 /// The number as Python's `repr` prints it: the fewest digits that name it, and the even one of two
 /// that are as near.
-fn write_float(value: f64, out: &mut String) {
+pub fn write_float(value: f64, out: &mut String) {
     if !value.is_finite() {
         out.push_str(&value.to_string().to_lowercase());
         return;

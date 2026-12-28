@@ -291,6 +291,7 @@ mod tests {
             store: Store::Folder { input: folder.join("in"), output: folder.join("out") },
             cuts: HashMap::new(),
             captions: HashMap::new(),
+            additions: HashMap::new(),
             reads_references: true,
             prefixes: vec![("set/v2".into(), vec!["positive".into()])],
             renamed: Renamed::new(),

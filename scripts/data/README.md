@@ -128,6 +128,10 @@ The first build needs CMake, a C++ compiler and `cargo`.
 With `--shard` it names one new shard where it is, which is how the builders call it.
 It can also withhold the rows that a list names, which go to a shard of excluded rows beside the dataset's tests.
 With `--captions` it removes listed captions, each with its language, from rows that stay.
+With `--new-captions` it writes new translations, each in place of every caption that its row has in that language, whichever model made it.
+The list is a Parquet file with the columns `shard`, `row`, `key`, `row_sha256`, `model`, `language` and `text`.
+A shard without the model's two columns gets them, which gives each of its rows a new fingerprint, so read those again for a later list.
+A text in the wrong script or with an HTML reference is not written: `refused.tsv` in the state folder lists it, and its row keeps what it had.
 With `--character-references` it reads HTML references in the captions of pictures, films and sounds, so `d&#39;un` becomes `d'un`.
 Texts are read in the columns that follow their release, as in `mmarco/v2:query,positive,negative`.
 A row whose name was made of a text that changed gets a new `item`, and each row whose `source` was the old one follows it.
@@ -146,6 +150,14 @@ The rows are counted over every list in the output folder, so check all datasets
 
 `wikipedia-pairs` exports three sets from the articles of USearchWiki: a section's title with its text, the words of links with the lead they reach, and a subject's title with its lead in many languages.
 Its other verb, `hold-out`, lists the articles that never train, and `export` leaves them out.
+
+`request-translations` turns a list of rows into tables of captions to translate.
+A list names each row by `shard`, `key` and, for a clip, `start_time`; `first_step` puts the rows that training needs first at the start.
+A row asks again for each language that only an older translator wrote, and for new languages until it has two.
+A picture gives its short English originals, or else the first sentence of its description.
+A clip gives its short English captions, or else the first sentence of a long one.
+A row without a usable English caption gets no translation, and the run counts such rows by dataset and reason.
+`--without` names the languages that stay with the translator they have.
 
 `pair-sets` shapes downloaded text pairs into ten sets: `stackexchange`, `hackernews`, `s2orc`, `c4-200m`, `google-text-norm`, `github-typo`, `msmarco`, `webfaq`, `webfaq-aligned` and `webfaq-negatives`.
 The three WebFAQ sets are made from its earlier releases, whose folder `--webfaq` names.

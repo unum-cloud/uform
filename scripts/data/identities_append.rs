@@ -103,6 +103,17 @@ pub fn target(old: &ArrowReaderMetadata) -> Result<Target> {
     Ok(Target { arrow, parquet, adds: true, renames, kept })
 }
 
+/// The shard's own schema, with these columns at its end.
+pub fn target_with(old: &ArrowReaderMetadata, added: Vec<Field>) -> Result<Target> {
+    let converted = ArrowSchemaConverter::new().convert(&Schema::new(added.clone()))?;
+    let root = old.parquet_schema().root_schema();
+    let fields = [root.get_fields(), converted.root_schema().get_fields()].concat();
+    let root = Type::group_type_builder(root.name()).with_fields(fields).build()?;
+    let fields: Vec<_> = old.schema().fields().iter().cloned().chain(added.into_iter().map(Arc::new)).collect();
+    let arrow = Arc::new(Schema::new_with_metadata(fields, old.schema().metadata().clone()));
+    Ok(Target { arrow, parquet: Arc::new(SchemaDescriptor::new(Arc::new(root))), ..Target::same(old) })
+}
+
 /// The places of the chunks that belong to the kept columns.
 pub fn kept_leaves(schema: &SchemaDescriptor, kept: &[usize]) -> Vec<usize> {
     (0..schema.num_columns()).filter(|&leaf| kept.contains(&schema.get_column_root_idx(leaf))).collect()
@@ -208,7 +219,12 @@ pub fn tail(old: &ParquetMetaData, target: &Target, names: &Names, edits: &Edits
             let (added, shift) = append(changed, options, &mut tail, body)?;
             for (&root_at, chunk) in roots.iter().zip(added.columns()) {
                 let [leaf] = kept_leaves(&target.parquet, &[root_at])[..] else { bail!("a changed column is nested") };
-                bytes += chunk.uncompressed_size() - chunks[leaf].0.uncompressed_size();
+                bytes += chunk.uncompressed_size();
+                if leaf == chunks.len() {
+                    chunks.push((chunk.clone(), shift));
+                    continue;
+                }
+                bytes -= chunks[leaf].0.uncompressed_size();
                 chunks[leaf] = (chunk.clone(), shift);
             }
         }

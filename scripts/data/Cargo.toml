@@ -40,6 +40,10 @@ path = "wikipedia_pairs.rs"
 name = "pair-sets"
 path = "pair_sets.rs"
 
+[[bin]]
+name = "request-translations"
+path = "request_translations.rs"
+
 [dependencies]
 anyhow = "1"
 arrow = { version = "60.2", default-features = false }
@@ -55,6 +59,7 @@ html-escape = "0.2"
 memmap2 = "0.9"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 rayon = "1"
+regex = "1"
 serde_json = "1"
 stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "a61ea95b367082782b7965865ad18b2f92e57a56", default-features = false }
 tempfile = "3"

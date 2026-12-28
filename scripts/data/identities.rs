@@ -5,6 +5,7 @@
 //! Author: Ash Vardanian
 //! Date: December 27, 2026
 
+mod identities_additions;
 mod identities_append;
 mod identities_captions;
 mod identities_name;
@@ -16,12 +17,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
-use arrow::array::{BooleanArray, RecordBatch};
+use arrow::array::{BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow::compute::filter_record_batch;
+use arrow::datatypes::Schema;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use clap::Parser;
 use corpus_tools::rows::{name_rows_of, printed_columns};
@@ -31,6 +33,7 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, Parq
 use parquet::file::metadata::ParquetMetaDataReader;
 use rayon::prelude::*;
 
+use crate::identities_additions::{Added, Additions, Counts, Refused, TRANSLATORS};
 use crate::identities_captions::{Captions, Edits, Listed};
 use crate::identities_name::{Kind, Names};
 use crate::identities_rename::Renamed;
@@ -58,7 +61,7 @@ struct Arguments {
     #[arg(long)]
     output: Option<PathBuf>,
     /// One shard that is in no corpus yet, replaced where it is.
-    #[arg(long, conflicts_with_all = ["bucket", "input", "cuts", "captions", "character_references", "state", "prefixes"])]
+    #[arg(long, conflicts_with_all = ["bucket", "input", "cuts", "captions", "new_captions", "character_references", "state", "prefixes"])]
     shard: Option<PathBuf>,
     /// Lists of rows to withhold: tab-separated, with the columns `shard`, `row` and `row_sha256`.
     #[arg(long, num_args = 1..)]
@@ -67,6 +70,11 @@ struct Arguments {
     /// the columns `model`, `language` and `text` besides.
     #[arg(long, num_args = 1..)]
     captions: Vec<PathBuf>,
+    /// Lists of new translations by `translategemma27b`, each written in place of all that its row
+    /// has in that language: Parquet, with the columns `shard`, `row`, `key`, `row_sha256`,
+    /// `model`, `language` and `text`. A shard without that translator's columns gets them.
+    #[arg(long, num_args = 1.., conflicts_with_all = ["cuts", "character_references"])]
+    new_captions: Vec<PathBuf>,
     /// Reads HTML character references, as `&#39;`, in the captions of pictures, films and sounds,
     /// and in the columns given with a prefix. A row that is named by such a text gets a new name.
     #[arg(long)]
@@ -101,6 +109,7 @@ struct Pass {
     store: Store,
     cuts: Cuts,
     captions: Captions,
+    additions: Additions,
     reads_references: bool,
     /// The start of the keys, and the columns of texts to read under it.
     prefixes: Vec<(String, Vec<String>)>,
@@ -125,6 +134,7 @@ struct Total {
     /// Texts in which character references are read, and the rows that get another name for it.
     references: usize,
     names: usize,
+    added: Counts,
     extended: usize,
     renamed: usize,
     old_bytes: u64,
@@ -142,6 +152,7 @@ impl std::ops::AddAssign for Total {
         self.captions += more.captions;
         self.references += more.references;
         self.names += more.names;
+        self.added += more.added;
         self.extended += more.extended;
         self.renamed += more.renamed;
         self.old_bytes += more.old_bytes;
@@ -206,14 +217,15 @@ impl Pass {
         self.store.read(object, &ranges.map(|(start, length)| start..start + length).collect::<Vec<_>>())
     }
 
-    /// The columns without the listed captions, once each row is found to be the listed one.
-    fn remove_captions(
+    /// Reads the row groups with these rows, once each row is found to have the listed fingerprint,
+    /// and the listed key if there is one.
+    fn read_listed(
         &self,
         object: &Object,
         pieces: Pieces,
         old: &ArrowReaderMetadata,
-        listed: &BTreeMap<usize, Listed>,
-    ) -> Result<Edits> {
+        listed: &BTreeMap<usize, (Option<&str>, &str)>,
+    ) -> Result<BTreeMap<usize, RecordBatch>> {
         let groups = identities_append::groups(old.metadata());
         let end = groups.last().map_or(0, |rows| rows.end);
         ensure!(listed.keys().all(|&row| row < end), "a listed caption is past its last row");
@@ -224,15 +236,66 @@ impl Pass {
 
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(pieces.clone(), old.clone());
         let names = name_rows_of(builder, &listed.keys().copied().collect::<Vec<_>>())?;
-        for (row, Listed { fingerprint, .. }) in listed {
-            let found = &names[row].fingerprint;
+        for (row, (key, fingerprint)) in listed {
+            let found = &names[row];
+            let key = key.unwrap_or(&found.key);
+            ensure!(found.key == key, "row {row} is {} now, and {key} in the list", found.key);
+            let found = &found.fingerprint;
             ensure!(found == fingerprint, "row {row} is {found} now, and {fingerprint} in the list");
         }
-        let edit = |group: usize| {
-            let batch = read_group(&pieces, old, &mask, group)?;
+        edited.into_iter().map(|group| Ok((group, read_group(&pieces, old, &mask, group)?))).collect()
+    }
+
+    /// The columns without the listed captions.
+    fn remove_captions(
+        &self,
+        object: &Object,
+        pieces: Pieces,
+        old: &ArrowReaderMetadata,
+        listed: &BTreeMap<usize, Listed>,
+    ) -> Result<Edits> {
+        let groups = identities_append::groups(old.metadata());
+        let rows = listed.iter().map(|(&row, listed)| (row, (None, listed.fingerprint.as_str()))).collect();
+        let batches = self.read_listed(object, pieces, old, &rows)?;
+        let edit = |(group, batch): (usize, RecordBatch)| {
             Ok((group, identities_captions::remove(&batch, groups[group].start, listed)?))
         };
-        edited.into_iter().map(edit).collect()
+        batches.into_iter().map(edit).collect()
+    }
+
+    /// Writes the new texts into the captions that stay. If the shard gains columns, every row
+    /// group gets them.
+    fn add_captions(
+        &self,
+        object: &Object,
+        pieces: Pieces,
+        old: &ArrowReaderMetadata,
+        added: &BTreeMap<usize, Added>,
+        gains: bool,
+        edits: &mut Edits,
+    ) -> Result<Counts> {
+        let rows = added.iter().map(|(&row, added)| (row, (Some(added.key.as_str()), added.fingerprint.as_str())));
+        let mut batches = self.read_listed(object, pieces, old, &rows.collect())?;
+        let mut counts = Counts { gained: gains as usize, ..Default::default() };
+        for (group, rows) in identities_append::groups(old.metadata()).into_iter().enumerate() {
+            let batch = match (batches.remove(&group), edits.get(&group)) {
+                (Some(batch), Some(changed)) => identities_captions::replace(&batch, changed)?,
+                (Some(batch), None) => batch,
+                (None, _) if gains => RecordBatch::try_new_with_options(
+                    Arc::new(Schema::empty()),
+                    Vec::new(),
+                    &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+                )?,
+                (None, _) => continue,
+            };
+            let (mut changed, more) = identities_additions::add(&batch, rows.start, added)?;
+            counts += more;
+            if let Some(removed) = edits.get(&group) {
+                changed = identities_captions::merge(removed, &changed)?;
+            }
+            edits.insert(group, changed);
+        }
+        Ok(counts)
     }
 
     /// Reads the character references in the texts that stay, and returns how many had some.
@@ -303,14 +366,14 @@ impl Pass {
         &self,
         key: &str,
         kind: &str,
-        [rows, withheld, captions, references, names]: [usize; 5],
+        [rows, withheld, captions, references, names, added]: [usize; 6],
         old: Option<&Object>,
         new: &Stored,
     ) -> Result<()> {
         let now = DateTime::from(SystemTime::now()).fmt(DateTimeFormat::DateTime)?;
         let (old_size, old_etag) = old.map_or((0, "-"), |old| (old.size, old.etag.as_str()));
         let line = format!(
-            "{now}\t{key}\t{kind}\t{rows}\t{withheld}\t{old_size}\t{old_etag}\t{}\t{}\t{}\t{}\t{captions}\t{references}\t{names}\n",
+            "{now}\t{key}\t{kind}\t{rows}\t{withheld}\t{old_size}\t{old_etag}\t{}\t{}\t{}\t{}\t{captions}\t{references}\t{names}\t{added}\n",
             new.size, new.etag, new.checksum, new.sent
         );
         let mut journal = self.journal.lock().unwrap();
@@ -325,11 +388,11 @@ impl Pass {
             return Ok(("finished before".into(), Total { skipped: 1, ..total }));
         }
         let (pieces, old, body) = self.read_footer(object)?;
-        let target = identities_append::target(&old)?;
-        let (cut, listed) = (self.cuts.get(key), self.captions.get(key));
+        let mut target = identities_append::target(&old)?;
+        let (cut, listed, added) = (self.cuts.get(key), self.captions.get(key), self.additions.get(key));
         let rows = old.metadata().file_metadata().num_rows() as usize;
         total.rows = rows;
-        if !target.adds && cut.is_none() && listed.is_none() && !self.reads_references {
+        if !target.adds && cut.is_none() && listed.is_none() && added.is_none() && !self.reads_references {
             return Ok(("has both columns".into(), Total { skipped: 1, ..total }));
         }
         let kind = match target.adds {
@@ -344,6 +407,16 @@ impl Pass {
         for (_, row) in listed.into_iter().flatten().filter(|(row, _)| !cut.is_some_and(|cut| cut.contains_key(row))) {
             total.edited += 1;
             total.captions += row.captions.len();
+        }
+        if let Some(added) = added {
+            ensure!(!target.adds, "its rows have no names yet");
+            let columns = identities_additions::columns(TRANSLATORS[0]);
+            let gains = columns.iter().all(|name| old.schema().column_with_name(name).is_none());
+            total.added = self.add_captions(object, pieces.clone(), &old, added, gains, &mut edits)?;
+            if gains {
+                let fields = columns.iter().map(|name| identities_additions::list_field(name)).collect();
+                target = identities_append::target_with(&old, fields)?;
+            }
         }
         if self.reads_references {
             total.references = self.read_references(object, pieces.clone(), &old, cut, &mut edits)?;
@@ -376,7 +449,8 @@ impl Pass {
         } else {
             self.rewrite(object, &old, &target, named, cut.unwrap_or(&BTreeMap::new()), &edits)?
         };
-        let counts = [rows - total.withheld, total.withheld, total.captions, total.references, total.names];
+        let counts =
+            [rows - total.withheld, total.withheld, total.captions, total.references, total.names, total.added.texts];
         self.write_journal(key, &kind, counts, Some(object), &stored)?;
         Ok((kind, Total { new_bytes: stored.size, sent: stored.sent, ..total }))
     }
@@ -434,7 +508,7 @@ impl Pass {
         if let Some(record) = identities_withhold::record(withheld, rows.values().cloned(), known_file)? {
             let stored = self.store.put(&record_key, record.clone(), known.as_ref())?;
             self.store.verify(&record_key, &stored, &record)?;
-            self.write_journal(&record_key, "withheld", [0, rows.len(), 0, 0, 0], known.as_ref(), &stored)?;
+            self.write_journal(&record_key, "withheld", [0, rows.len(), 0, 0, 0, 0], known.as_ref(), &stored)?;
         }
         Ok(())
     }
@@ -448,6 +522,38 @@ fn read_group(pieces: &Pieces, old: &ArrowReaderMetadata, mask: &ProjectionMask,
     let batch = reader.next().context("a row group is empty")??;
     ensure!(batch.num_rows() == rows, "a row group reads short");
     Ok(batch)
+}
+
+fn set_of(key: &str) -> String {
+    key.split('/').take(3).collect::<Vec<_>>().join("/")
+}
+
+/// What the new captions change in each set.
+fn print_additions(table: &BTreeMap<(String, String), Total>, refused: &[Refused]) {
+    let mut sets = BTreeMap::<String, (Counts, [usize; 2])>::new();
+    for ((set, _), total) in table {
+        sets.entry(set.clone()).or_default().0 += total.added;
+    }
+    for text in refused {
+        sets.entry(set_of(&text.shard)).or_default().1[(text.reason == "reference") as usize] += 1;
+    }
+    println!(
+        "set\trows touched\tcaptions added\tof them in a new language\t{} replaced\tshards that gain columns\trefused by script\trefused by reference",
+        TRANSLATORS.join(" replaced\t")
+    );
+    let mut all = (Counts::default(), [0; 2]);
+    let line = |set: &str, (counts, [script, reference]): &(Counts, [usize; 2])| {
+        let Counts { rows, texts, new_languages, replaced: [first, second, third], gained } = counts;
+        println!(
+            "{set}\t{rows}\t{texts}\t{new_languages}\t{first}\t{second}\t{third}\t{gained}\t{script}\t{reference}"
+        );
+    };
+    for (set, counts) in &sets {
+        line(set, counts);
+        all.0 += counts.0;
+        all.1 = [all.1[0] + counts.1[0], all.1[1] + counts.1[1]];
+    }
+    line("all", &all);
 }
 
 fn read_finished(path: &Path) -> Result<HashMap<String, String>> {
@@ -467,6 +573,7 @@ fn name_shard(path: &Path, text: Option<String>) -> Result<()> {
         store: Store::Folder { input: folder.into(), output: folder.into() },
         cuts: Cuts::new(),
         captions: Captions::new(),
+        additions: Additions::new(),
         reads_references: false,
         prefixes: Vec::new(),
         renamed: Renamed::new(),
@@ -500,6 +607,7 @@ fn main() -> Result<()> {
         store,
         cuts: identities_withhold::read_cuts(&arguments.cuts)?,
         captions: identities_captions::read_captions(&arguments.captions)?,
+        additions: identities_additions::read_additions(&arguments.new_captions)?,
         reads_references: arguments.character_references,
         prefixes: if arguments.prefixes.is_empty() { vec![Default::default()] } else { arguments.prefixes },
         renamed: Renamed::new(),
@@ -514,13 +622,18 @@ fn main() -> Result<()> {
     let shards = pass.list_shards()?;
     // A list may name shards outside this pass, but those that it covers have to be there
     let is_covered = |key: &&String| pass.prefixes.iter().any(|(prefix, _)| key.starts_with(prefix));
-    let listed = pass.cuts.keys().chain(pass.captions.keys()).filter(is_covered);
+    let listed = pass.cuts.keys().chain(pass.captions.keys()).chain(pass.additions.keys()).filter(is_covered);
     let unknown: Vec<_> = listed.filter(|key| !shards.iter().any(|shard| &shard.key == *key)).collect();
     if !unknown.is_empty() {
         bail!("the lists name {} shards that are not there, such as {}", unknown.len(), unknown[0]);
     }
 
     let pool = rayon::ThreadPoolBuilder::new().num_threads(arguments.jobs).build()?;
+    pass.additions.retain(|key, _| is_covered(&key));
+    let refused_texts = pool.install(|| identities_additions::refuse(&mut pass.additions));
+    if !arguments.new_captions.is_empty() {
+        identities_additions::write_refused(&refused_texts, &pass.state.join("refused.tsv"))?;
+    }
     if has_columns {
         pass.renamed = pool.install(|| pass.find_renamed(&shards))?;
     }
@@ -538,15 +651,16 @@ fn main() -> Result<()> {
     let mut table: BTreeMap<(String, String), Total> = BTreeMap::new();
     let mut renamed = BTreeSet::new();
     let (mut all, mut refused) = (Total::default(), 0);
-    if !pass.captions.is_empty() || pass.reads_references {
-        println!("shard\trows edited\tcaptions removed\ttexts read\trows renamed");
+    if !pass.captions.is_empty() || pass.reads_references || !pass.additions.is_empty() {
+        println!("shard\trows edited\tcaptions removed\ttexts read\trows renamed\tcaptions added");
     }
     for (key, done) in handled {
-        let set = key.split('/').take(3).collect::<Vec<_>>().join("/");
+        let set = set_of(&key);
         match done {
             Ok((kind, total)) => {
-                if total.edited + total.references + total.names > 0 {
-                    println!("{key}\t{}\t{}\t{}\t{}", total.edited, total.captions, total.references, total.names);
+                let counts = [total.edited, total.captions, total.references, total.names, total.added.texts];
+                if counts != [0; 5] {
+                    println!("{key}\t{}", counts.map(|count| count.to_string()).join("\t"));
                 }
                 all += total;
                 if total.renamed > 0 {
@@ -575,6 +689,7 @@ fn main() -> Result<()> {
             old_bytes,
             new_bytes,
             sent,
+            ..
         } = total;
         println!(
             "{set}\t{kind}\t{shards}\t{skipped}\t{rows}\t{withheld}\t{edited}\t{captions}\t{references}\t{names}\t{extended}\t{renamed}\t{old_bytes}\t{new_bytes}\t{sent}"
@@ -582,6 +697,9 @@ fn main() -> Result<()> {
     };
     table.iter().for_each(|((set, kind), total)| line(set, kind, total));
     line("all", "", &all);
+    if !arguments.new_captions.is_empty() {
+        print_additions(&table, &refused_texts);
+    }
     println!("source becomes corpus in {}: {}", renamed.len(), Vec::from_iter(renamed).join(" "));
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
