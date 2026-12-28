@@ -795,6 +795,7 @@ fn run(mode: Mode, request: Request, threads: Option<NonZeroUsize>, footprint: &
     fs::create_dir_all(&state)?;
     let journal_path = state.join(JOURNAL);
     let mut pool = worker_pools_and_footprint::spawn(threads)?;
+    let store = store.shared_by(pool.threads_count());
     let mut workers = Worker::each(&pool, &journal_path)?;
     let mut prefixes = if request.prefixes.is_empty() { vec![Default::default()] } else { request.prefixes };
     let references = match &request.read_references {

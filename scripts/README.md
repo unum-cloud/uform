@@ -161,6 +161,7 @@ They are one package, `corpus-tools`, and each is a binary of it, run from `scri
 ```sh
 cargo run --release --bin fetch_downloads_by_ranges -- source stackoverflow --output downloads
 cargo run --release --bin rewrite_bucket_shards -- write --input corpus --output named --state state --cuts matches/mr-tydi.tsv
+cargo run --release --bin rekey_bucket_shards_by_sha256 -- coco-captions/v4 --input corpus --output rekeyed --state rekey-state --lists matches/coco.tsv
 cargo run --release --bin check_shards_against_tests -- text 'mr-tydi/**/*.parquet' --root corpus --evals evals --miracl-sources miracl --output matches --record overlap-keys.tsv
 cargo run --release --bin check_shards_against_tests -- pictures 'open-images/*/train/*.parquet' --root corpus --tests evals/flickr30k --output matches --record overlap-keys.tsv
 cargo run --release --bin check_shards_against_tests -- keys 'docci/v4/train/*.parquet' 'docci/v4/test/*.parquet' --root corpus --output matches
@@ -199,8 +200,23 @@ The state folder keeps the names that changed, in `renamed.tsv`; use the same fo
 It refuses a listed row that has changed since the list was made.
 It also refuses to cut a shard whose rows list others by their position, in `partner_rows` or `negative_indices`, since a cut would shift them.
 
-`rewrite_bucket_shards write` keeps a journal in the state folder, with a line for each object right after it is replaced.
-A rerun skips the objects it lists where the store replaces what it reads: by their ETags in a bucket, and by their keys in a folder given as both `--input` and `--output`.
+`rekey_bucket_shards_by_sha256` names every member of a shard by the SHA-256 of its stored bytes, and changes nothing else.
+It renames only the 512-byte headers of a `.tar`, proves the new archive with another parser, and writes the Parquet file again with `key` as 32 bytes and its other chunks copied byte for byte.
+Before the first shard of a dataset is replaced, its old keys are checked against `v1`, and every row that `--lists` names is found by them.
+With `--lists`, give whole releases, as `coco-captions/v4`, since a row in a split left out would seem gone.
+Once the dataset's shards are replaced, each list is written again under `lists` in the state folder with the shard, row and new key of each row it names, and one given as `s3://<bucket>/<key>` is replaced in the store once its new bytes read back as they should.
+A list names its rows by `shard`, or `name` where it has no `shard`, and `row`, by `shard` and `key`, or by the old `key` alone, with `row_sha256` or without, as a tab-separated file with a header or as Parquet.
+Each list is read once, and its lines are sorted by the dataset they name, so a dataset that no line names and whose shards the journal holds is only listed.
+A list replaced in the store that the journal holds as it stands is not read again, and a line that already holds a new key is refused.
+`--rate` caps the bytes a second in each direction, which the workers share equally, as they share the 32 requests that may be under way at once.
+Each worker holds one whole shard twice, its archive and Parquet files, so the shards take up to twice the largest one times `--threads`.
+`--memory`, as `200G`, caps that part: a dataset gets only as many workers as fit by its largest unfinished shard, and one whose largest shard does not fit twice is refused before any of it is read.
+Beside the shards, the process holds every list not yet written, the names of the rows those lists name, and the journal's lines of the datasets still to come.
+While a dataset that a list may name is rekeyed, it also holds two copies of each of the dataset's old keys, some 60 bytes a row.
+
+`rewrite_bucket_shards write` and `rekey_bucket_shards_by_sha256` keep a journal in the state folder, with a line for each object right after it is replaced.
+A rerun skips the objects it lists where the store replaces what it reads: by their ETags in a bucket, and in a folder given as both `--input` and `--output`, `rewrite_bucket_shards` by their keys and `rekey_bucket_shards_by_sha256` by the checksums of their bytes.
+Each refuses a state folder that the other keeps, so give each its own.
 
 | Before                                | After                                             |
 | ------------------------------------- | ------------------------------------------------- |
