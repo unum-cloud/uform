@@ -35,6 +35,7 @@
 
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`
 #include "uform/utilities/types.hpp"        // `expected`, `status_t`, the scalar aliases, `b8r1_view_t`, `sz::string_t`
+#include "uform/utilities/ram_device.hpp"   // `fu_pool_t` — the reader ahead's threads
 #include "uform/loaders/direct_storage.hpp" // `gpu_direct_storage_session_t` — the reader's GDS precondition
 
 namespace unum::uform::loaders {
@@ -66,6 +67,48 @@ struct column_view_t {
 /** Where a shard keeps its media: in a column of its own, or as members of the tar beside it. */
 enum class media_place_t : u8_t { column_k, tar_k };
 
+/** A range of a file. */
+struct byte_range_t {
+    std::size_t begin = 0, end = 0;
+};
+
+/** A range of the file at @c path . */
+struct file_range_t {
+    sz::string_t path {};
+    byte_range_t range {};
+};
+
+/**
+ *  @brief Reads ranges of files on a ForkUnion pool and keeps nothing, so that the caches below
+ *      hold the bytes once a fill asks for them.
+ *
+ *  The pool excludes its caller, who trains on while its threads wait for storage, and serves no
+ *  other dispatch. It must outlive the reader, whose destructor joins the ranges already begun.
+ */
+struct file_reader_ahead_t {
+
+    /** A reader of nothing. */
+    file_reader_ahead_t() noexcept;
+    file_reader_ahead_t(file_reader_ahead_t&&) noexcept;
+    file_reader_ahead_t& operator=(file_reader_ahead_t&&) noexcept;
+    ~file_reader_ahead_t();
+
+    /** Read on @p pool , or nothing on a null one. */
+    [[nodiscard]] static expected<file_reader_ahead_t> make(fu_pool_t pool) noexcept;
+
+    /** Whether the ranges last begun are read, and then put the threads to sleep. */
+    [[nodiscard]] bool finished() noexcept;
+
+    /** Begin @p ranges and return without waiting, only once the reader has @ref finished . A range
+     *  that cannot be read is left for the fill to meet. */
+    [[nodiscard]] expected_t read(st::basic_vector<file_range_t> ranges) noexcept;
+
+  private:
+    /** What the threads share. */
+    struct state_t;
+    allocated_pointer<state_t, st::default_allocator_t> state_;
+};
+
 /** One row group as its shard's footer describes it. */
 struct row_group_footer_t {
     std::size_t rows = 0;
@@ -76,6 +119,10 @@ struct row_group_footer_t {
 
     /** The uncompressed bytes a read of the group stages, its members of a sibling tar included. */
     std::size_t bytes = 0;
+
+    /** Where the named columns lie in the shard, or all of them when none is named, and the group's
+     *  members in its sibling tar. */
+    byte_range_t columns {}, members {};
 };
 
 /** How a shard names its rows. */
@@ -224,6 +271,11 @@ struct row_group_table_t {
     [[nodiscard]] expected_t pick(fill_key_t const& key, std::size_t rows, std::size_t floor_shards,
                                   subset_epochs_t const& epochs, row_group_pick_t& pick) const noexcept;
 
+    /** Append to @p ranges what a fill of the groups in @p pick reads, their members of the tars
+     *  included when it takes its media from there. */
+    [[nodiscard]] status_code_t append_ranges(row_group_pick_t const& pick, media_place_t media_place,
+                                              st::basic_vector<file_range_t>& ranges) const noexcept;
+
     /** Where every drawable shard keeps its media. */
     [[nodiscard]] media_place_t media_place() const noexcept { return media_place_; }
 
@@ -242,6 +294,9 @@ struct row_group_table_t {
 
     /** Each shard's drawable row groups by their index within the shard, shard by shard. */
     st::basic_vector<u32_t> drawable_groups_ {};
+
+    /** @b [groups] the bytes a read of each drawable group takes of its shard, and of its tar. */
+    st::basic_vector<byte_range_t> columns_ {}, members_ {};
 
     /** @b [groups+1] cumulative complete rows over @c drawable_groups_ , the
      *  weighted search table. */

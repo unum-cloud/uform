@@ -18,7 +18,7 @@
 #define _GNU_SOURCE // `sched_getaffinity` and `CPU_COUNT`
 
 #include <stdio.h>  // `printf`, `snprintf`
-#include <stdlib.h> // `exit`, `getenv`, `strtod`, `strtoull`, `malloc`, `free`
+#include <stdlib.h> // `exit`, `getenv`, `setenv`, `strtod`, `strtoull`, `malloc`, `free`
 #include <string.h> // `memset`, `strlen`
 #include <time.h>   // `time` - the seed a random run draws, `timespec_get`
 
@@ -1308,6 +1308,12 @@ static char const* test_repels_hold_without_an_attract(void) {
 }
 
 int main(int argc, char* argv[]) {
+    // Read at the first `cuInit`, and a mesh of several GPUs refuses the lazy default
+#if UFORM_OS_WINDOWS_
+    _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+    setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+#endif
     printf("UForm %s\n- Compiled for: %s\n- This machine: %s\n", uform_version_name(), uform_capabilities_compiled(),
            uform_capabilities_available());
     start_test_run(argc, argv);

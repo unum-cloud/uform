@@ -160,6 +160,7 @@ Training is GPU-only.
 `uform_mesh_bootstrap` joins this process to a run once, through files in a directory every host sees, and after it processes talk only over NVLink and InfiniBand.
 The mesh is the process-wide half of the transport, made by the caller and freed after every trainer made over it; `uform_mesh_describe` reports the topology every process agreed on, its multimem tier, and the `gpu_class` every GPU of the run dispatches as, the best class its devices load under the executor's ceiling.
 Every process bootstraps with the same count, multicast extent, directory, job and GPU class, or the call reports `uform_status_config_mismatch_k`.
+Training on several GPUs, in one process or across peers, needs `CUDA_MODULE_LOADING=EAGER` in the environment before the process first calls `cuInit`, or the call reports the same status.
 
 `uform_trainer_init_vram` makes a trainer on a VRAM executor, owning one replica of the tower per device, its gradients, the Adafactor moments, the reconstruction heads and the learnable temperatures.
 One `uform_trainer_step` is one optimizer step over this process's share of the global batch: forward, the losses, backward, the world gradient reduction, and the update.

@@ -24,7 +24,7 @@
 #include <charconv>  // `std::from_chars` — the rows peers measured
 #include <limits>    // `std::numeric_limits`
 
-#include <cuda.h> // `cuInit`, `cuStreamSynchronize`
+#include <cuda.h> // `cuInit`, `cuModuleGetLoadingMode`, `cuStreamSynchronize`
 #include <nvml.h> // `nvmlDeviceGetComputeRunningProcesses_v3` — the bytes this process holds
 
 #include "uform/encoder/vram_kits.hpp" // `vram_products_ladder`, `vram_attention_ladder`, `vram_elementwise_ladder`
@@ -175,14 +175,23 @@ expected_t mesh_t::make(mesh_t& placed, mesh_options_t const& options, std::span
     if (options.host_domain_count > 1 && (options.directory.empty() || options.job.empty()))
         return expected_t::fail(status_code_t::invalid_argument_k, "Peers need an exchange directory and job");
     if (CUresult result = cuInit(0); result != CUDA_SUCCESS) return cuda_failure(result, "driver start failed");
-    u32_t const multimem = options.gpus_per_multimem_domain ? options.gpus_per_multimem_domain
-                                                            : static_cast<u32_t>(devices.size());
+    // A launch that must load its kernel waits behind one already spinning for that launch's GPU
+    if (devices.size() > 1 || options.host_domain_count > 1) {
+        CUmoduleLoadingMode loading = CU_MODULE_LAZY_LOADING;
+        if (CUresult result = cuModuleGetLoadingMode(&loading); result != CUDA_SUCCESS)
+            return cuda_failure(result, "module loading mode query failed");
+        if (loading != CU_MODULE_EAGER_LOADING)
+            return expected_t::fail(status_code_t::config_mismatch_k,
+                                    "Several GPUs need CUDA_MODULE_LOADING=EAGER, read at the first cuInit");
+    }
+    u32_t const members = static_cast<u32_t>(devices.size());
+    u32_t const multimem = options.gpus_per_multimem_domain ? options.gpus_per_multimem_domain : members;
     auto [topology, bootstrap_status] = mesh_topology_t::bootstrap(
         options.host_domain_index, options.host_domain_count, &pause_between_polls_, multimem, options.directory,
-        options.job, options.timeout_seconds, static_cast<u32_t>(nvidia_class_held_(options.capabilities)));
+        options.job, options.timeout_seconds, static_cast<u32_t>(nvidia_class_held_(options.capabilities)), members);
     if (!bootstrap_status) return expected_t::fail(std::move(bootstrap_status));
 
-    bool own_members = devices.size() == topology.shape.gpus_per_host_domain;
+    bool own_members = true;
     for (std::size_t local = 0; local != devices.size() && own_members; ++local) // ordinal d must name member d
         own_members = devices[local] == static_cast<i32_t>(local);
     if (!own_members)

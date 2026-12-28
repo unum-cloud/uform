@@ -80,20 +80,26 @@ struct base_options_t {
 };
 
 /** Step @p trainer from its completed steps to the last one of @p options over @p source , with
- *  telemetry, checkpoints and held-out evaluations over @p held_out on cadence, and a
- *  checkpoint at the end, or at the step a signal stopped the run before. */
+ *  telemetry, checkpoints and held-out evaluations over @p held_out on cadence, and a checkpoint
+ *  at the end, or at the step a signal stopped the run before. A step that is due both writes its
+ *  checkpoint first; an evaluation alone writes none. */
 [[nodiscard]] static int step_(trainer_t& trainer, base_options_t const& options, batch_source_t source,
                                batch_source_t held_out) noexcept {
     trainer_config_t const& config = options.config;
+    u32_t written_at = (std::numeric_limits<u32_t>::max)(); // the steps of the checkpoint this run last wrote
     auto checkpoint = [&]() noexcept {
+        if (config.checkpoint.empty() || written_at == trainer.completed_steps) return expected_t {};
         expected_t saved = trainer.save(config.checkpoint);
-        if (saved)
-            fmt::println("uform_base: checkpoint written to {} at step {}", config.checkpoint, trainer.completed_steps);
+        if (!saved) return saved;
+        written_at = trainer.completed_steps;
+        fmt::println("uform_base: checkpoint written to {} at step {}", config.checkpoint, written_at);
         return saved;
     };
     // A step or an evaluation whose rows could not be read changed nothing, so the run is saved.
     auto fail_saved = [&](expected_t const& failed) noexcept {
-        if (failed.status_ == status_code_t::io_k && !config.checkpoint.empty())
+        bool const unread = failed.status_ == status_code_t::io_k ||
+                            failed.status_ == status_code_t::invalid_argument_k; // a missing shard, say
+        if (unread)
             if (expected_t saved = checkpoint(); !saved) fmt::println(stderr, "uform_base: {}", saved.description_);
         return fail_out_(failed.description_.view());
     };
@@ -110,19 +116,17 @@ struct base_options_t {
         [[maybe_unused]] uform_continuation_t const reported = tools::verb_progress(completed, config.steps, &phase);
         if (options.report_every && completed % options.report_every == 0u)
             trainer.telemetry(optimizer_step_t {ordinal}).report();
+        if (completed == config.steps || (config.checkpoint_every && completed % config.checkpoint_every == 0u))
+            if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
         if (config.eval_every && completed % config.eval_every == 0u) {
             // One key past the training steps, so every evaluation scores the same rows.
             auto [evaluation, status] = trainer.evaluate(held_out, data_step_t {config.steps});
             if (!status) return fail_saved(status);
             evaluation.report();
         }
-        if (!config.checkpoint.empty() && config.checkpoint_every && completed % config.checkpoint_every == 0u &&
-            completed != config.steps)
-            if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
     }
     if (tools::stop_requested) tools::verb_stopped(phase);
-    if (!config.checkpoint.empty())
-        if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
+    if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
     if (expected_t drained = trainer.synchronize(); !drained) return fail_out_(drained.description_.view());
     executor_stream_t& lead = trainer.streams->stream(0);
     if (lead.bind().failed()) return fail_out_("Context entry failed for the telemetry report");
@@ -192,6 +196,14 @@ struct base_gpu_t {
         if (!spawn_status) return fail_out_("Spawning the decode threads failed");
         decoders = std::move(spawned);
     }
+    // The readers wait for storage while the steps train, so they take no cores of their own.
+    fu::pool_t readers;
+    if (!config.mixture.empty()) {
+        std::size_t const threads = fu::min_of(allowed_cores, std::size_t {16});
+        auto [spawned, spawn_status] = spawn_pool<fu::pool_t>(topology, threads, fu::caller_exclusive_k);
+        if (!spawn_status) return fail_out_("Spawning the reader threads failed");
+        readers = std::move(spawned);
+    }
     std::size_t const spawned_threads = decoders.threads_count();
 
     // The loaders open before the trainer, so the envelope leaves room for their reservoirs.
@@ -226,6 +238,7 @@ struct base_gpu_t {
                                                         {static_cast<u32_t>(config.batches_per_fill), domain_gpus},
                                                         entry_draw_t::by_weight_k, loads.stream(0));
         if (!status) return fail_out_(status.description_.view());
+        opened.readers = readers.get();
         widen(opened);
         datasets = dataset_source_t {std::move(opened), loads};
         training = batch_source_of(datasets);

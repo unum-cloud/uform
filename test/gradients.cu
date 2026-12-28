@@ -1883,8 +1883,8 @@ static void test_spectrum_replay(device_t& device) {
     if (expected_t zeroed = zero_async(pooled_grad.span(), device.stream);
         !expect_true(zeroed, "gradient zeroing: {}", zeroed.description_))
         return;
-    auto [topology, bootstrap_status] = mesh_topology_t::bootstrap(0, 1, &pause_between_polls, 0,
-                                                                   "/tmp/uform_exchange_local", "spectrum_replay");
+    auto [topology, bootstrap_status] = mesh_topology_t::bootstrap(
+        0, 1, &pause_between_polls, 0, "/tmp/uform_exchange_local", "spectrum_replay", wait_limit_k.count(), 0, 1);
     if (!expect_true(bootstrap_status, "single-domain bootstrap: {}", bootstrap_status.description_)) return;
     i32_t const devices[1] = {0};
     cuda_executor_t& streams = device.executor;

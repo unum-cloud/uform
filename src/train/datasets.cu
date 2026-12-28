@@ -4,6 +4,8 @@
  *  @date October 18, 2026
  *  @brief The mixture reader and the dataset source declared in @c uform/train/datasets.hpp .
  */
+#include <ctime> // `nanosleep` — the wait before a failed read is asked again
+
 #include <algorithm> // `std::upper_bound`, `std::any_of`, `std::sort`, `std::fill_n`
 #include <utility>   // `std::swap` — a step's batches into the mixer's table and back, `std::exchange`
 
@@ -564,6 +566,14 @@ std::size_t mixture_loaders_t::reservoir_bytes(multimodal_batch_shape_t const& s
     return result_t {std::move(fill)};
 }
 
+/** The row groups @p loader draws, null where its files count no rows. */
+[[nodiscard]] static row_group_table_t const* table_of_(mixture_loaders_t::loader_t const& loader) noexcept {
+    if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader)) return &paired->table();
+    if (auto const* tokens = std::get_if<tokens_loader_parquet_t>(&loader)) return &tokens->table();
+    if (auto const* choices = std::get_if<choices_loader_parquet_t>(&loader)) return &choices->table();
+    return nullptr;
+}
+
 expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
     trainer_config_t const& config = trainer.config;
     multimodal_batch_shape_t shape = config.batch;
@@ -605,19 +615,24 @@ expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
     st::basic_vector<entry_rows_t> rows;
     for (loader_t const& loader : opened_.loaders) {
         // Fills count the pairs or documents a batch's segments and rows hold, admitted or not.
-        entry_rows_t counted {.batch_pairs = segments};
+        entry_rows_t counted {table_of_(loader), segments};
         if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader))
-            counted = {&paired->table(),
-                       paired->batch_pairs(shape.max_rows_per_gpu, segments, shape.max_columns_per_row)};
-        else if (auto const* parquet = std::get_if<tokens_loader_parquet_t>(&loader)) counted.table = &parquet->table();
-        else if (auto const* choices = std::get_if<choices_loader_parquet_t>(&loader))
-            counted.table = &choices->table();
+            counted.batch_pairs = paired->batch_pairs(shape.max_rows_per_gpu, segments, shape.max_columns_per_row);
         if (st::failed(rows.push_back(std::move(counted))))
             return expected_t::fail(status_code_t::out_of_memory_k, "No room for the row count table");
     }
     auto [sampler, make_sampler_status] = mixture_sampler_t::make(opened_.mixture.datasets, rows, opened_.period);
     if (!make_sampler_status) return expected_t::fail(std::move(make_sampler_status));
     sampler_ = std::move(sampler);
+    auto [ahead_sampler, make_ahead_status] = mixture_sampler_t::make(opened_.mixture.datasets, rows, opened_.period);
+    if (!make_ahead_status) return expected_t::fail(std::move(make_ahead_status));
+    ahead_sampler_ = std::move(ahead_sampler);
+    auto [ahead_reader, make_reader_status] = file_reader_ahead_t::make(opened_.readers);
+    if (!make_reader_status) return expected_t::fail(std::move(make_reader_status));
+    ahead_reader_ = std::move(ahead_reader);
+    for (entry_rows_t const& entry : rows)
+        if (entry.table)
+            if (expected_t reserved = entry.table->reserve(ahead_pick_); !reserved) return reserved;
 
     if (!config.contrasts()) return {};
     u32_t const edges = config.contrastive.max_edges_per_gpu
@@ -636,12 +651,29 @@ expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
     return {};
 }
 
-/** How often a fill asks for its rows before a failed read ends the run. */
-static constexpr std::size_t read_attempts_k = 3;
+/** The seconds a fill waits before it asks again for rows the storage failed to read; a failure
+ *  past the last wait ends the run. */
+static constexpr std::time_t read_waits_k[] = {10, 20};
 
 /** Whether @p filled stopped at a read or an open that the storage failed, and at no bug. */
 [[nodiscard]] static bool failed_to_read_(expected_t const& filled) noexcept {
     return filled.status_ == status_code_t::io_k;
+}
+
+/** Report the read that @p failed and sleep @p seconds before it is asked again. */
+static void wait_to_read_again_(expected_t const& failed, std::time_t seconds) noexcept {
+    sz::string_t line;
+    if (format_into(line, "uform: {}, asked again in {} s", failed.description_.view(), seconds))
+        report_line(line.view());
+    timespec const wait {.tv_sec = seconds, .tv_nsec = 0};
+    nanosleep(&wait, nullptr);
+}
+
+/** Report that @p failed stopped the reads ahead of @p step . */
+static void report_read_ahead_(expected_t const& failed, data_step_t step) noexcept {
+    sz::string_t line;
+    if (format_into(line, "uform: nothing read ahead at step {}: {}", step.ordinal, failed.description_.view()))
+        report_line(line.view());
 }
 
 expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_report_t&) noexcept {
@@ -655,12 +687,21 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
             if (opened_.period.batch(gpu_index, step) != batch || fills_[member].holds(drawn_at)) continue;
             expected_t filled = fill_member_(trainer, member, drawn_at);
             // The same key draws the same rows, so a read the storage refused is asked again.
-            for (std::size_t attempt = 1; attempt != read_attempts_k && failed_to_read_(filled); ++attempt)
+            for (std::time_t const seconds : read_waits_k) {
+                if (!failed_to_read_(filled)) break;
+                wait_to_read_again_(filled, seconds);
                 filled = fill_member_(trainer, member, drawn_at);
-            if (!filled) return filled;
+            }
+            if (!filled) {
+                fills_[member].entries.clear(); // some of its batches may be overwritten
+                return filled;
+            }
             if (trainer.streams->stream(member).follow(load_streams_->stream(member)).failed())
                 return expected_t::fail(status_code_t::device_k, "The step cannot follow its fill");
         }
+    // A fill reads for itself what was not read ahead of it.
+    if (opened_.readers)
+        if (expected_t ahead = read_ahead_(trainer, step); !ahead) report_read_ahead_(ahead, step);
     if (opened_.pool) fu_pool_sleep(opened_.pool, 0); // idle until the next refill, whose first dispatch wakes it
     // The report waits for a fill to land, so every GPU's is queued first.
     bool const reports = trainer.config.contrasts() && trainer.mesh->topology.is_lead();
@@ -687,6 +728,56 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
                 return expected_t::fail(status_code_t::device_k, "The refill cannot follow the mix");
     if (!trainer.config.contrasts()) return {};
     return relate_(trainer);
+}
+
+expected_t dataset_source_t::read_ahead_(trainer_t& trainer, data_step_t step) noexcept {
+    if (!ahead_reader_.finished()) return {};
+    u32_t const first_gpu = trainer.mesh->topology.first_gpu_index();
+    st::basic_vector<file_range_t> ranges;
+    ahead_step_ = fu::max_of(ahead_step_, step.ordinal + 1u);
+    while (ahead_step_ <= step.ordinal + opened_.period.steps) {
+        data_step_t const drawn_at {ahead_step_++};
+        for (std::size_t member = 0; member != trainer.replicas.size(); ++member) {
+            u32_t const gpu_index = first_gpu + static_cast<u32_t>(member);
+            if (opened_.period.batch(gpu_index, drawn_at) != 0u) continue;
+            if (expected_t appended = append_fill_(trainer.config.seed, drawn_at, gpu_index, ranges); !appended)
+                return appended;
+        }
+    }
+    return ahead_reader_.read(std::move(ranges));
+}
+
+expected_t dataset_source_t::append_fill_(u64_t seed, data_step_t drawn_at, u32_t gpu_index,
+                                          st::basic_vector<file_range_t>& ranges) noexcept {
+    st::basic_vector<std::size_t> entries;
+    for (u32_t batch = 0; batch != opened_.period.steps; ++batch) {
+        auto [entry, status] = ahead_sampler_.draw(seed, drawn_at, gpu_index, batch, nullptr);
+        if (!status) return expected_t::fail(std::move(status));
+        if (st::failed(entries.push_back(std::move(entry))))
+            return expected_t::fail(status_code_t::out_of_memory_k, "No room for the batch entries");
+    }
+    std::sort(entries.begin(), entries.end());
+    subset_epochs_t const uncapped; // what texts and choices draw under
+    for (std::size_t begin = 0, end = 0; begin != entries.size(); begin = end) {
+        while (end != entries.size() && entries[end] == entries[begin]) ++end;
+        std::size_t const entry = entries[begin];
+        row_group_table_t const* const table = table_of_(opened_.loaders[entry]);
+        if (!table) continue;
+        auto const* const paired = std::get_if<paired_loader_parquet_t>(&opened_.loaders[entry]);
+        fill_key_t const key {.seed = loader_seed_(seed, opened_.mixture.datasets[entry]),
+                              .step = drawn_at,
+                              .pool = gpu_index};
+        if (expected_t picked = table->pick(key, (end - begin) * ahead_sampler_.batch_pairs(entry), floor_shards_k,
+                                            paired ? ahead_sampler_.subset_epochs(entry) : uncapped, ahead_pick_);
+            !picked)
+            return picked;
+        // Text pairs over a set of tars never open one.
+        bool const media = paired && paired->modality() != modality_t::text_k;
+        media_place_t const media_place = media ? table->media_place() : media_place_t::column_k;
+        if (table->append_ranges(ahead_pick_, media_place, ranges) != status_code_t::success_k)
+            return expected_t::fail(status_code_t::out_of_memory_k, "No room for the reads ahead");
+    }
+    return {};
 }
 
 expected_t dataset_source_t::fill_member_(trainer_t& trainer, std::size_t member, data_step_t drawn_at) noexcept {

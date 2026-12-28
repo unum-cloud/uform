@@ -534,11 +534,13 @@ struct mesh_topology_t {
      *  @param[in] gpu_class The class ordinal this host_domain's GPUs train as after any
      *      pin, from the C ABI's enumeration, which every peer must share, so no two
      *      replicas run different kernels.
+     *  @param[in] gpus_per_host_domain The GPUs this process drives, the first of those it sees;
+     *      @c 0 takes every one it sees.
      */
     [[nodiscard]] static expected<mesh_topology_t> bootstrap(
         u32_t host_domain_index, u32_t host_domain_count, mesh_pause_t poll_pause, u32_t gpus_per_multimem_domain = 0,
         sz::string_view_t directory = {}, sz::string_view_t job_id = {}, f64_t timeout_seconds = peer_timeout_seconds_k,
-        u32_t gpu_class = 0) noexcept;
+        u32_t gpu_class = 0, u32_t gpus_per_host_domain = 0) noexcept;
 
     /** Claim the next wiring generation: every process makes its transports in one order, so
      *  the @c N th claim names the same phase everywhere, and a phase that runs twice in one

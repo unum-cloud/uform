@@ -271,7 +271,7 @@ struct gpu_fill_t {
     /** The packed batches, one per step of the period; empty when a fill serves one step. */
     st::basic_vector<multimodal_batch_on_gpu_t> batches {};
 
-    /** The entry each batch drew, ascending; empty before the first fill. */
+    /** The entry each batch drew, ascending; empty before the first fill and after a failed one. */
     st::basic_vector<std::size_t> entries {};
 
     /** @b [segments] routes, @b [steps,cliques] clique tables and @b [3,rows+1] text rows
@@ -289,7 +289,7 @@ struct gpu_fill_t {
 };
 
 /** One open loader per entry of a mixture, how its fills draw, and what a run sizes its batches
- *  by. The composition root owns the storage session and the decode pool, and frees them after. */
+ *  by. The composition root owns the storage session and both pools, and frees them after. */
 struct mixture_loaders_t {
 
     /** A loader of any entry's kind and format. */
@@ -309,6 +309,9 @@ struct mixture_loaders_t {
 
     /** The decode pool, null for none. */
     fu_pool_t pool = nullptr;
+
+    /** The pool that reads the coming fills while the steps before them train, null for none. */
+    fu_pool_t readers = nullptr;
 
     /** Make one loader per entry of @p mixture over @p storage at the batch shape and seed of
      *  @p config , its media decoding on @p pool and its fills drawn by @p period . A held-out
@@ -393,6 +396,15 @@ struct dataset_source_t {
                                            std::size_t entry, data_step_t drawn_at,
                                            std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
+    /** Hand the reader the fills that this process's GPUs draw in the period after @p step , each
+     *  once, or none while it still reads those before. */
+    [[nodiscard]] expected_t read_ahead_(trainer_t& trainer, data_step_t step) noexcept;
+
+    /** Append to @p ranges what the fill that world GPU @p gpu_index draws at @p drawn_at reads of
+     *  Parquet shards; the other formats draw whole files. */
+    [[nodiscard]] expected_t append_fill_(u64_t seed, data_step_t drawn_at, u32_t gpu_index,
+                                          st::basic_vector<loaders::file_range_t>& ranges) noexcept;
+
     /** Report the cliques that landed in the last fill of GPU @p member per paired entry: their
      *  captions, negatives and cells, and the cliques drawn that found no room or no positive to
      *  decode. Waits for the fill. */
@@ -410,6 +422,15 @@ struct dataset_source_t {
 
     /** The entry draw over the entries live under their @c epochs caps. */
     mixture_sampler_t sampler_ {};
+
+    /** The same draw run ahead of the fills, as no sampler replays backward, the next step it
+     *  looks at, and the row groups of the fill it looks at. */
+    mixture_sampler_t ahead_sampler_ {};
+    u32_t ahead_step_ = 0;
+    loaders::row_group_pick_t ahead_pick_ {};
+
+    /** The reader of those fills' shards. */
+    loaders::file_reader_ahead_t ahead_reader_ {};
 
     /** Every GPU's decoder sessions, present when an entry's media need them. */
     per_gpu_array<loaders::nvjpeg_session_t> jpeg_ {};

@@ -28,15 +28,20 @@
 #include <cstring> // `std::memcmp` — a fill against its replay
 #include <cmath>   // `std::isfinite`
 
+#include <fcntl.h>    // `open`, `posix_fadvise` — a file out of the page cache
+#include <sched.h>    // `sched_yield`
+#include <sys/mman.h> // `mincore` — the pages the cache holds
 #include <sys/stat.h> // `mkdir` — the glob fixture
 #include <unistd.h>   // `symlink`
 
+#include <algorithm>        // `std::count_if`
 #include <initializer_list> // `std::initializer_list`
 #include <set>              // `std::multiset`, the rows two stripes laid
 #include <span>             // `std::span`
 #include <string>           // `std::string`, a fabricated footer
 #include <string_view>      // `std::string_view`, the Parquet fixtures' rows
 #include <utility>          // `std::move`
+#include <vector>           // `std::vector`, one flag per page
 
 #include <cuda.h> // `cuInit`, `cuStreamSynchronize`
 
@@ -1922,7 +1927,7 @@ static void test_failed_reads_are_told_apart(gpu_arena_t& arena, executor_stream
 
     std::filesystem::rename(path, moved);
     expected_t const refused = loader.fill(stream, {.seed = 42u}, {}, {&batch, 1});
-    expect_true(refused.status_ == status_code_t::io_k, "an absent shard should fail as storage does: {}",
+    expect_true(refused.status_ == status_code_t::invalid_argument_k, "an absent shard should not be asked again: {}",
                 refused.description_);
     std::filesystem::rename(moved, path);
     expected_t const filled = loader.fill(stream, {.seed = 42u}, {}, {&batch, 1});
@@ -1934,6 +1939,102 @@ static void test_failed_reads_are_told_apart(gpu_arena_t& arena, executor_stream
     std::filesystem::resize_file(path, std::filesystem::file_size(path) - 4);
     expect_true(!parquet_file_t::holds_column(session, path.c_str(), "positive"),
                 "a truncated shard should not answer which columns it holds");
+}
+
+/** Ranges read ahead leave the file's pages in the page cache, a missing file is passed over, and
+ *  a finished reader begins the next ranges. */
+static void test_reads_ahead_fill_the_page_cache() {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const path = scratch.path / "shard.bin";
+    constexpr std::size_t bytes_k = 4u << 20;
+    int const file = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    std::string const content(bytes_k, 'x');
+    if (!expect_true(file >= 0 && ::write(file, content.data(), bytes_k) == static_cast<ssize_t>(bytes_k) &&
+                         ::fsync(file) == 0 && ::posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED) == 0,
+                     "the file should write and leave the cache"))
+        return;
+    void* const mapped = ::mmap(nullptr, bytes_k, PROT_READ, MAP_SHARED, file, 0);
+    ::close(file);
+    if (!expect_true(mapped != MAP_FAILED, "the file should map")) return;
+
+    fu::topology_t topology;
+    if (!expect_true(!fu::failed(topology.harvest()), "topology discovery failed")) return;
+    auto [pool, spawn_status] = spawn_pool<fu::pool_t>(topology, 2, fu::caller_exclusive_k);
+    if (!expect_true(spawn_status, "the reader pool should spawn: {}", spawn_status.description_)) return;
+    auto [reader, make_reader_status] = file_reader_ahead_t::make(pool.get());
+    if (!expect_true(make_reader_status, "the reader should make: {}", make_reader_status.description_)) return;
+    auto const range_of = [](std::string const& at, std::size_t begin, std::size_t end) {
+        st::basic_vector<file_range_t> ranges;
+        file_range_t range {.range = {begin, end}};
+        expect_true(!sz::failed(range.path.assign(sz::string_view_t {at.c_str()})) &&
+                        !st::failed(ranges.push_back(std::move(range))),
+                    "the range should allocate");
+        return ranges;
+    };
+    auto const read = [&](std::string const& at, std::size_t begin, std::size_t end) {
+        expected_t const begun = reader.read(range_of(at, begin, end));
+        expect_true(begun, "the range should begin: {}", begun.description_);
+        while (!reader.finished()) ::sched_yield();
+    };
+    read(path + ".missing", 0, bytes_k);
+    read(path, 0, bytes_k / 2);
+    read(path, bytes_k / 2, bytes_k);
+
+    std::vector<unsigned char> resident(bytes_k / static_cast<std::size_t>(::sysconf(_SC_PAGESIZE)));
+    bool const counted = ::mincore(mapped, bytes_k, resident.data()) == 0;
+    std::size_t const cached = static_cast<std::size_t>(
+        std::count_if(resident.begin(), resident.end(), [](unsigned char page) { return (page & 1u) != 0; }));
+    expect_true(counted && cached == resident.size(), "{} of {} pages are cached", cached, resident.size());
+    ::munmap(mapped, bytes_k);
+}
+
+/** The 16-byte identities of a shard read beside its texts when its writer indexed the pages. */
+static void test_page_index_leaves_identities_readable(executor_stream_t& stream) {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const path = scratch.path.string() + "/shard.parquet";
+    if (!expect_true(write_parquet_fixture(
+                         path.c_str(), "{\"caption\":\"a cat\",\"item\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}\n"),
+                     "the shard should write"))
+        return;
+    sz::string_view_t const columns[] = {"caption", "item"};
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    auto const read = parquet_file_t::make(session, path.c_str(), std::span<sz::string_view_t const> {columns}, stream);
+    if (!expect_true(read, "the shard should read: {}", read.description_)) return;
+    expect_true(read->column(1).payload.size() == 16, "the identity takes {} bytes", read->column(1).payload.size());
+}
+
+/** A footer places the named columns of a row group in the shard and its members in the tar, the
+ *  bytes read ahead of a fill. */
+static void test_footer_places_a_row_group() {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const path = scratch.path.string() + "/shard.parquet";
+    if (!expect_true(write_parquet_fixture(path.c_str(), "{\"anchor\":[\"a cat\"],\"positive\":\"meow\"," //
+                                                         "\"tar_byte_offset\":512,\"tar_byte_length\":4}\n"),
+                     "the shard should write"))
+        return;
+    std::FILE* const tar = std::fopen((scratch.path / "shard.tar").c_str(), "wb");
+    if (!expect_true(tar != nullptr && std::fclose(tar) == 0, "the tar should open")) return;
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    auto const size_of = [&](std::span<sz::string_view_t const> columns) {
+        auto const footer = parquet_file_t::read_footer(session, path.c_str(), columns);
+        if (!expect_true(footer && footer->row_groups.size() == 1, "the footer should read")) return std::size_t {0};
+        row_group_footer_t const& group = footer->row_groups[0];
+        expect_true(group.members.begin == 512 && group.members.end == 516, "the member spans {} to {}, not 512 to 516",
+                    group.members.begin, group.members.end);
+        expect_true(group.columns.begin >= 4 && group.columns.end < std::filesystem::file_size(path),
+                    "the columns span {} to {}", group.columns.begin, group.columns.end);
+        return group.columns.end - group.columns.begin;
+    };
+    sz::string_view_t const columns[] = {"positive", "anchor"};
+    std::size_t const one = size_of(std::span {columns}.first(1)), both = size_of(columns);
+    expect_true(one != 0 && one < both, "one column takes {} bytes and two take {}", one, both);
 }
 
 /** A text pair reads its own column, even over a set whose media lie in tars beside its shards. */
@@ -2212,6 +2313,7 @@ int main(int argc, char** argv) {
     run_test_case("test_media_fill_their_rows", test_media_fill_their_rows);
     run_test_case("test_captions_share_their_budget", test_captions_share_their_budget);
     run_test_case("test_visits_favour_no_position", test_visits_favour_no_position);
+    run_test_case("test_reads_ahead_fill_the_page_cache", test_reads_ahead_fill_the_page_cache);
 
     int device_count = 0;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count == 0) {
@@ -2256,11 +2358,13 @@ int main(int argc, char** argv) {
     run_test_case("test_paired_loader_refuses_unreadable_captions", test_paired_loader_refuses_unreadable_captions,
                   stream, pool);
     run_test_case("test_failed_reads_are_told_apart", test_failed_reads_are_told_apart, arena, stream, pool);
+    run_test_case("test_page_index_leaves_identities_readable", test_page_index_leaves_identities_readable, stream);
     run_test_case("test_text_pairs_pass_over_a_tar_index", test_text_pairs_pass_over_a_tar_index, arena, stream, pool);
     run_test_case("test_paired_stripes_split_one_pool", test_paired_stripes_split_one_pool, arena, stream, pool);
 
     // cuDF opens a shard only where a card is visible, though its footer stays on the host.
     run_test_case("test_uuid_columns_are_typed", test_uuid_columns_are_typed);
+    run_test_case("test_footer_places_a_row_group", test_footer_places_a_row_group);
 
     // Tier D — every UFORM_TEST_AUDIO clip through the audio decode contract.
     for_each_env_input("UFORM_TEST_AUDIO", [&](sz::string_view_t path) {

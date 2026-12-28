@@ -11,7 +11,9 @@
 #include <cstring> // `std::memcpy` — a footer statistic's bytes, `std::strlen`
 
 #include <dirent.h>   // vendor-boundary: POSIX `opendir` / `readdir` — the raw directory scan, no glob to link
+#include <fcntl.h>    // vendor-boundary: POSIX `open` — the reads ahead of a fill
 #include <sys/stat.h> // vendor-boundary: POSIX `stat` — the footerless formats' byte-size file weight
+#include <unistd.h>   // vendor-boundary: POSIX `pread`, `close`
 
 #include <algorithm> // `std::sort`, `std::upper_bound` — the shard order and the row-group draw, `std::find_if`, `std::all_of`
 #include <limits> // `std::numeric_limits` — a statistic-less group's unbounded span
@@ -40,6 +42,7 @@
 #include <cuda/stream_ref>        // `cuda::stream_ref` — the stream every cuDF and RMM call takes
 #include <rmm/device_buffer.hpp>  // `rmm::device_buffer` — the gathered tar members
 
+#include <forkunion/atomics.hpp>   // `fu::standard_atomic_ref` — the range the readers claim next
 #include <stringzilla/compare.hpp> // `sz::starts_with`, `sz::remove_suffix`
 #include <stringzilla/find.hpp>    // `sz::split_characters`, `sz::find_first_of`, `sz::contains`
 
@@ -176,13 +179,17 @@ struct flat_column_t {
                           "column {} is not string, list<uint8>, list<int32>, or list<string>", name);
 }
 
-/** The failure @p error stands for over the shards at @p paths : a file that did not open or a read
- *  that failed is @c io_k , which a caller may ask again, and the rest is a bug. */
+/** The failure @p error stands for over the shards at @p paths : a missing file or a refused
+ *  permission is @c invalid_argument_k , any other open or read that failed is @c io_k , which a
+ *  caller may ask again, and the rest is a bug. */
 [[nodiscard]] static expected_t raised_(std::exception const& error, sz::strings_view_t paths) noexcept {
-    bool const storage = dynamic_cast<kvikio::CUfileException const*>(&error) != nullptr ||
-                         dynamic_cast<std::system_error const*>(&error) != nullptr;
-    return expected_t::fail(storage ? status_code_t::io_k : status_code_t::internal_k,
-                            "Reading {} shards from {} failed: {}", paths.size(), paths[0], error.what());
+    auto const* const system = dynamic_cast<std::system_error const*>(&error);
+    status_code_t status = status_code_t::internal_k;
+    if (system &&
+        (system->code() == std::errc::no_such_file_or_directory || system->code() == std::errc::permission_denied))
+        status = status_code_t::invalid_argument_k;
+    else if (system || dynamic_cast<kvikio::CUfileException const*>(&error)) status = status_code_t::io_k;
+    return expected_t::fail(status, "Reading {} shards from {} failed: {}", paths.size(), paths[0], error.what());
 }
 
 /** Make @p rows empty lists of strings, what a shard without an optional column holds of it. */
@@ -192,6 +199,18 @@ struct flat_column_t {
     return cudf::make_lists_column(static_cast<cudf::size_type>(rows),
                                    cudf::make_column_from_scalar(zero, static_cast<cudf::size_type>(rows + 1), stream),
                                    cudf::make_empty_column(cudf::type_id::STRING), 0, rmm::device_buffer {});
+}
+
+/** Take the page index out of @p footer , with which cuDF writes through a null pointer when it
+ *  reads a fixed-width binary column of a shard that also holds a text one. */
+static void drop_page_index_(cudf::io::parquet::FileMetaData& footer) noexcept {
+    for (cudf::io::parquet::RowGroup& row_group : footer.row_groups)
+        for (cudf::io::parquet::ColumnChunk& chunk : row_group.columns) {
+            chunk.offset_index.reset();
+            chunk.column_index.reset();
+            chunk.offset_index_offset = chunk.column_index_offset = 0;
+            chunk.offset_index_length = chunk.column_index_length = 0;
+        }
 }
 
 /** Append the view of @p loaded , the shard at @p path , to @p views with one column per name of
@@ -307,7 +326,8 @@ inline constexpr char tar_length_column_k[] = "tar_byte_length";
             return result_t::fail(status_code_t::out_of_memory_k, "tar path allocation failed for {}", paths[shard]);
         auto source = cudf::io::datasource::create(std::string {tar.c_str()}); // vendor-boundary
         if (!source->supports_device_read())
-            return result_t::fail(status_code_t::io_k, "the tar beside {} cannot be read to the device", paths[shard]);
+            return result_t::fail(status_code_t::unsupported_k, "the tar beside {} cannot be read to the device",
+                                  paths[shard]);
         // Members are named `<key>.<column>`, as in WebDataset; a tar of other members means the
         // shard simply lacks the column, which must fail rather than read image bytes as text.
         std::uint8_t member_name[100] = {}; // the USTAR header's name field
@@ -414,6 +434,108 @@ shard_format_t ul::shard_format_of(sz::string_view_t path_or_glob) noexcept {
     return shard_format_t::unknown_k;
 }
 
+struct file_reader_ahead_t::state_t {
+    fu_pool_t pool = nullptr;
+
+    /** What the threads read. */
+    st::basic_vector<file_range_t> reading {};
+
+    /** The first range of @c reading that no thread has claimed. */
+    std::size_t next = 0;
+
+    /** The dispatch in flight, zero for none. */
+    fu_generation_t generation = 0;
+
+    ~state_t() noexcept {
+        if (generation == 0) return;
+        fu::standard_atomic_ref<std::size_t>(next).store(reading.size(), std::memory_order_relaxed);
+        fu_pool_unsafe_join(pool, generation);
+    }
+};
+
+file_reader_ahead_t::file_reader_ahead_t() noexcept = default;
+file_reader_ahead_t::file_reader_ahead_t(file_reader_ahead_t&&) noexcept = default;
+file_reader_ahead_t& file_reader_ahead_t::operator=(file_reader_ahead_t&&) noexcept = default;
+file_reader_ahead_t::~file_reader_ahead_t() = default;
+
+expected<file_reader_ahead_t> file_reader_ahead_t::make(fu_pool_t pool) noexcept {
+    using result_t = expected<file_reader_ahead_t>;
+    file_reader_ahead_t reader;
+    if (!pool) return result_t {std::move(reader)};
+    reader.state_ = allocate_unique<state_t>(st::default_allocator_t {});
+    if (!reader.state_) return result_t::fail(status_code_t::out_of_memory_k, "No room for the reads ahead");
+    reader.state_->pool = pool;
+    fu_pool_sleep(pool, 0); // until the first ranges
+    return result_t {std::move(reader)};
+}
+
+/** Read @p range of the file at @p path into @p passing , which each read overwrites. */
+static void read_through_(char const* path, byte_range_t range, bytes_span_t passing) noexcept {
+    int const file = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0) return;
+    while (range.begin < range.end) {
+        std::size_t const wanted = fu::min_of(passing.size(), range.end - range.begin);
+        ssize_t const read = ::pread(file, passing.data(), wanted, static_cast<off_t>(range.begin));
+        if (read <= 0) break;
+        range.begin += static_cast<std::size_t>(read);
+    }
+    ::close(file);
+}
+
+bool file_reader_ahead_t::finished() noexcept {
+    if (!state_ || state_->generation == 0) return true;
+    fu_bool_t complete = 0;
+    if (fu_pool_is_complete(state_->pool, state_->generation, &complete) != fu_success_k || !complete) return false;
+    fu_pool_unsafe_join(state_->pool, state_->generation);
+    state_->generation = 0;
+    fu_pool_sleep(state_->pool, 0);
+    return true;
+}
+
+expected_t file_reader_ahead_t::read(st::basic_vector<file_range_t> ranges) noexcept {
+    if (!state_ || ranges.empty()) return {};
+    state_->reading = std::move(ranges);
+    state_->next = 0;
+    auto const read_ranges = [](fu_lambda_context_t context, std::size_t, std::size_t) noexcept {
+        state_t& state = *static_cast<state_t*>(context);
+        st::basic_vector<b8_t> passing;
+        if (st::failed(passing.resize(st::assume_uninitialized, std::size_t {1u << 20}))) return;
+        fu::standard_atomic_ref<std::size_t> const next(state.next);
+        for (std::size_t index; (index = next.fetch_add(1, std::memory_order_relaxed)) < state.reading.size();)
+            read_through_(state.reading[index].path.c_str(), state.reading[index].range, passing);
+    };
+    if (fu_pool_unsafe_for_threads(state_->pool, read_ranges, state_.get(), &state_->generation) != fu_success_k)
+        return expected_t::fail(status_code_t::internal_k, "The reader threads did not start");
+    return {};
+}
+
+/** Append @p range of the file at @p path in pieces small enough for several threads to share. */
+[[nodiscard]] static status_code_t append_pieces_(sz::string_view_t path, byte_range_t range,
+                                                  st::basic_vector<file_range_t>& ranges) noexcept {
+    constexpr std::size_t piece_bytes_k = 8u << 20;
+    for (; range.begin < range.end; range.begin += piece_bytes_k) {
+        file_range_t piece {.range = {range.begin, fu::min_of(range.begin + piece_bytes_k, range.end)}};
+        if (sz::failed(piece.path.assign(path)) || st::failed(ranges.push_back(std::move(piece))))
+            return status_code_t::out_of_memory_k;
+    }
+    return status_code_t::success_k;
+}
+
+status_code_t row_group_table_t::append_ranges(row_group_pick_t const& pick, media_place_t media_place,
+                                               st::basic_vector<file_range_t>& ranges) const noexcept {
+    for (u32_t const group : pick.drawn) {
+        std::size_t const shard = static_cast<std::size_t>(
+            std::upper_bound(shard_offsets_.begin(), shard_offsets_.end(), group) - shard_offsets_.begin() - 1);
+        status_code_t status = append_pieces_(paths_[shard].view(), columns_[group], ranges);
+        sz::string_t tar;
+        if (status == status_code_t::success_k && media_place == media_place_t::tar_k &&
+            tar_path_of_(paths_[shard], tar))
+            status = append_pieces_(tar.view(), members_[group], ranges);
+        if (status != status_code_t::success_k) return status;
+    }
+    return status_code_t::success_k;
+}
+
 expected_t row_group_table_t::append_shard(sz::string_view_t path, shard_footer_t const& footer) noexcept {
     if ((shard_offsets_.empty() && st::failed(shard_offsets_.push_back(0))) ||
         (group_prefix_.empty() && st::failed(group_prefix_.push_back(0))))
@@ -429,6 +551,8 @@ expected_t row_group_table_t::append_shard(sz::string_view_t path, shard_footer_
         std::size_t const complete_rows = footer.row_groups[group].complete_rows;
         if (complete_rows == 0) continue;
         if (st::failed(drawable_groups_.push_back(static_cast<u32_t>(group))) ||
+            st::failed(columns_.push_back(byte_range_t {footer.row_groups[group].columns})) ||
+            st::failed(members_.push_back(byte_range_t {footer.row_groups[group].members})) ||
             st::failed(group_prefix_.push_back(group_prefix_.back() + complete_rows)))
             return expected_t::fail(status_code_t::out_of_memory_k, "row-group table append failed for {}", path);
     }
@@ -621,7 +745,10 @@ expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const
                 groups.assign(row_groups[path].begin(), row_groups[path].end());
                 options.set_row_groups({std::move(groups)});
             }
-            auto loaded = cudf::io::read_parquet(options, cudf_stream);
+            auto sources = cudf::io::make_datasources(options.get_source());
+            auto footers = cudf::io::read_parquet_footers(sources);
+            drop_page_index_(footers.front());
+            auto loaded = cudf::io::read_parquet(std::move(sources), std::move(footers), options, cudf_stream);
             if (loaded.tbl == nullptr)
                 return result_t::fail(status_code_t::invalid_argument_k, "read of {} returned no table", paths[path]);
             if (expected_t viewed = append_shard_view_(loaded, paths[path], names, required, columns.size(),
@@ -674,6 +801,29 @@ expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const
             unread += static_cast<std::size_t>(schema[field].num_children), --unread;
     }
     return nullptr;
+}
+
+/** The range that holds the @p columns of @p row_group , or all of them when none is named, and the
+ *  index of its members when their media lie in a tar. */
+[[nodiscard]] static byte_range_t range_of_(cudf::io::parquet::RowGroup const& row_group,
+                                            sz::strings_view_t columns) noexcept {
+    byte_range_t range {(std::numeric_limits<std::size_t>::max)(), 0};
+    for (cudf::io::parquet::ColumnChunk const& chunk : row_group.columns) {
+        cudf::io::parquet::ColumnChunkMetaData const& pages = chunk.meta_data;
+        if (pages.path_in_schema.empty()) continue;
+        std::string_view const name {pages.path_in_schema.front()};
+        bool read = columns.empty() || name == tar_offset_column_k || name == tar_length_column_k;
+        for (std::size_t column = 0; column != columns.size(); ++column)
+            read |= std::string_view {columns[column]} == name;
+        if (!read) continue;
+        // A dictionary, where the writer kept one, comes before the data.
+        bool const dictionary = pages.dictionary_page_offset > 0;
+        std::size_t const begin = static_cast<std::size_t>(
+            dictionary ? fu::min_of(pages.dictionary_page_offset, pages.data_page_offset) : pages.data_page_offset);
+        range.begin = fu::min_of(range.begin, begin);
+        range.end = fu::max_of(range.end, begin + static_cast<std::size_t>(pages.total_compressed_size));
+    }
+    return range;
 }
 
 expected<shard_footer_t> parquet_file_t::read_footer(gpu_direct_storage_session_t const&, sz::string_view_t path,
@@ -747,6 +897,7 @@ expected<shard_footer_t> parquet_file_t::read_footer(gpu_direct_storage_session_
             cudf::io::parquet::RowGroup const& row_group = footer.row_groups[group];
             row_group_footer_t& facts = shard.row_groups[group];
             facts.rows = static_cast<std::size_t>(row_group.num_rows);
+            facts.columns = range_of_(row_group, columns);
             // Every alternative is missing from at most as many rows as the fullest one is.
             std::size_t incomplete_rows = 0, alternative_nulls = alternatives == 0 ? 0 : facts.rows;
             // A sidecar group's members span from its least offset to its greatest plus its longest
@@ -772,6 +923,9 @@ expected<shard_footer_t> parquet_file_t::read_footer(gpu_direct_storage_session_
             }
             facts.complete_rows = complete ? facts.rows - fu::min_of(incomplete_rows + alternative_nulls, facts.rows)
                                            : 0;
+            if (statistics == 3)
+                facts.members = {static_cast<std::size_t>(first_member),
+                                 static_cast<std::size_t>(last_member + longest_member)};
             spans[group] = statistics == 3 ? static_cast<std::size_t>(last_member + longest_member - first_member)
                                            : (std::numeric_limits<std::size_t>::max)();
         }
@@ -851,7 +1005,8 @@ expected<jsonl_file_t> jsonl_file_t::make(gpu_direct_storage_session_t const&, s
                            .lines(true)
                            .build();
         cudf::io::table_with_metadata loaded = cudf::io::read_json(options, cudf_stream);
-        if (loaded.tbl == nullptr) return result_t::fail(status_code_t::io_k, "empty JSONL read of {}", path);
+        if (loaded.tbl == nullptr)
+            return result_t::fail(status_code_t::invalid_argument_k, "empty JSONL read of {}", path);
 
         // Select `field` among the decoded top-level columns by name.
         std::string const wanted {field}; // vendor-boundary

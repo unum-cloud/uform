@@ -490,9 +490,10 @@ typedef struct uform_mesh_bootstrap_t {
     uform_mesh_options_t options;
 } uform_mesh_bootstrap_t;
 
-/** Joins this process to the run's mesh; every process of the run calls it with
- *  the same count, multicast extent, directory, job and GPU class, or the call
- *  reports @c uform_status_config_mismatch_k. */
+/** Joins this process to the run's mesh; every process of the run calls it with the same
+ *  count, multicast extent, directory, job and GPU class, or the call reports
+ *  @c uform_status_config_mismatch_k. So does a mesh of several GPUs, here or across
+ *  processes, unless @c CUDA_MODULE_LOADING was @c EAGER at the process's first @c cuInit. */
 UFORM_EXPORT void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments);
 
 /** How a mesh's NVLink domains reduce. */

@@ -20,7 +20,8 @@ using namespace unum::uform::utilities;
 expected<mesh_topology_t> mesh_topology_t::bootstrap(u32_t host_domain_index, u32_t host_domain_count,
                                                      mesh_pause_t poll_pause, u32_t gpus_per_multimem_domain,
                                                      sz::string_view_t directory, sz::string_view_t job_id,
-                                                     f64_t timeout_seconds, u32_t gpu_class) noexcept {
+                                                     f64_t timeout_seconds, u32_t gpu_class,
+                                                     u32_t gpus_per_host_domain) noexcept {
     if (host_domain_count == 0 || host_domain_index >= host_domain_count)
         return expected<mesh_topology_t>::fail( //
             status_code_t::invalid_argument_k,
@@ -28,7 +29,7 @@ expected<mesh_topology_t> mesh_topology_t::bootstrap(u32_t host_domain_index, u3
             host_domain_index, host_domain_count);
     auto [local, discover_status] = discover_mesh_shape();
     if (!discover_status) return expected<mesh_topology_t>::fail(std::move(discover_status));
-    u32_t const local_devices = local.gpus_per_host_domain;
+    u32_t const local_devices = gpus_per_host_domain ? gpus_per_host_domain : local.gpus_per_host_domain;
 
     // The multimem extent is explicit configuration (see the parameter docs); the
     // nesting invariants are enforced by the same make_mesh_shape every hand-configured
