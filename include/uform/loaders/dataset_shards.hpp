@@ -196,7 +196,7 @@ struct reservoir_bound_t {
 inline constexpr u64_t file_draw_salt_k = 0x9E3779B97F4A7C15ull;
 inline constexpr u64_t row_draw_salt_k = 0xD1B54A32D192ED03ull;
 
-/** The fewest shards a pair loader's fill draws from. */
+/** The fewest shards a fill draws from. */
 inline constexpr std::size_t floor_shards_k = 2;
 
 /** What a shard's file holds, told by its extension. */

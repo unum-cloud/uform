@@ -391,10 +391,11 @@ struct paired_loader_parquet_t {
     [[nodiscard]] expected_t land_sample_(sz::string_view_t positive, pair_pool_t_& sample,
                                           executor_stream_t& stream) const noexcept;
 
-    /** Admit cliques of the rows of @p sample , as a fill does, into a batch of its own rows of
-     *  @p columns , keyed by @p seed , and count them: zero when no row makes a clique. */
-    [[nodiscard]] expected<std::size_t> admit_sample_(pair_pool_t_ const& sample, std::size_t columns,
-                                                      u64_t seed) const noexcept;
+    /** The cells of batch rows of @p columns that a clique of @p sample takes on average, the ones
+     *  no text fits counted in: every row of it makes a clique once, keyed by @p seed , as a fill
+     *  does. Zero when none can. */
+    [[nodiscard]] expected<f64_t> pack_sample_(pair_pool_t_ const& sample, std::size_t columns,
+                                               u64_t seed) const noexcept;
 
     /** The captions a clique of @p row takes in the order @p key picks, into @p taken : the true
      *  ones that share the budget, then the wrong ones that repeat none of the row's true ones. */

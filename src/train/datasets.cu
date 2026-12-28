@@ -6,7 +6,7 @@
  */
 #include <ctime> // `nanosleep` — the wait before a failed read is asked again
 
-#include <algorithm> // `std::upper_bound`, `std::any_of`, `std::sort`, `std::fill_n`
+#include <algorithm> // `std::upper_bound`, `std::sort`, `std::fill_n`
 #include <utility>   // `std::swap` — a step's batches into the mixer's table and back, `std::exchange`
 
 #include <cuda.h> // `cuStreamSynchronize`
@@ -248,17 +248,6 @@ bool mixture_t::pairs() const noexcept {
 }
 
 multimodal_batch_shape_t mixture_t::shape(multimodal_batch_shape_t shape) const noexcept {
-    // The paired loader's clique holds an anchor, a positive, and a negative when the
-    // entry names one.
-    std::span<mixture_entry_t const> const entries = datasets;
-    if (pairs())
-        shape.max_clique_segments = std::any_of(
-                                        entries.begin(), entries.end(),
-                                        [](mixture_entry_t const& entry) {
-                                            return !std::get<paired_columns_t>(entry.columns).negative_target.empty();
-                                        })
-                                        ? 3u
-                                        : 2u;
     if (names(modality_t::image_k)) shape.image = image_batch_shape_t {16u};
     if (names(modality_t::video_k)) shape.video = video_batch_shape_t {16u, 3u, 2u, 0u, shape.video.frames};
     if (names(modality_t::audio_k)) shape.audio = audio_batch_shape_t {320u, 16000u};
@@ -461,10 +450,6 @@ struct open_resources_t_ {
 [[nodiscard]] static expected<mixture_loaders_t::loader_t> open_(paired_columns_t const& columns,
                                                                  mixture_entry_t const& entry,
                                                                  open_resources_t_ const& with) noexcept {
-    if (entry.modality == modality_t::video_k && with.config.nvdec_engines == 0)
-        return expected<mixture_loaders_t::loader_t>::fail(
-            status_code_t::invalid_argument_k, "{} holds video: --nvdec-engines names the GPU's NVDEC engine count",
-            entry.name.view());
     return adopt_(paired_loader_parquet_t::make(
         with.session, entry.glob.view(), loader_seed_(with.config.seed, entry), with.pool,
         {columns.positive_anchor, columns.negative_anchor, columns.shared, columns.positive_target.view(),
@@ -561,7 +546,7 @@ std::size_t mixture_loaders_t::reservoir_bytes(multimodal_batch_shape_t const& s
     if (!allocate_uninitialized(fill.routes, {segments}, alloc) ||
         !allocate_uninitialized(fill.clique_cells, {steps, cliques}, alloc) ||
         !allocate_uninitialized(fill.clique_first, {steps, cliques}, alloc) ||
-        !allocate_uninitialized(fill.text_rows, {std::size_t {3}, rows + 1u}, alloc))
+        !allocate_uninitialized(fill.row_scratch, {std::size_t {3}, rows + 1u}, alloc))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the mix routes");
     return result_t {std::move(fill)};
 }
@@ -600,7 +585,7 @@ expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
                 return expected_t::fail(status_code_t::out_of_memory_k, "nvJPEG session table full");
         }
         if (opened_.mixture.names(modality_t::video_k)) {
-            auto [nvdec, status] = nvdec_session_t::make(nvdec_config_t {config.nvdec_engines});
+            auto [nvdec, status] = nvdec_session_t::make();
             if (!status) return expected_t::fail(std::move(status));
             if (nvdec_.push_back(std::move(nvdec)) != status_code_t::success_k)
                 return expected_t::fail(status_code_t::out_of_memory_k, "NVDEC session table full");
@@ -714,7 +699,7 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
         gpu_fill_t& fill = fills_[member];
         u32_t const batch = opened_.period.batch(first_gpu + static_cast<u32_t>(member), step);
         mixed = mix_batches(fill.batches, batch, shape_, fill.drawn_at, trainer.config.seed, fill.routes.span(),
-                            fill.clique_cells.span(), fill.clique_first.span(), fill.text_rows.span(),
+                            fill.clique_cells.span(), fill.clique_first.span(), fill.row_scratch.span(),
                             step_batches_[member], trainer.streams->stream(member));
     }
     for (std::size_t member = 0; member != gpus && mixed; ++member)

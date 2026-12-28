@@ -725,8 +725,7 @@ static void test_media_fill_their_rows() {
                 "images and audio take half a row, video a whole one, text packs freely");
     for (modality_t const modality : {modality_t::image_k, modality_t::audio_k})
         expect_true(media_cells(modality, 4096u) == half_row, "a wider row holds more stills, not larger ones");
-    expect_true(media_cells(modality_t::video_k, 8192u) == video_cells_k, "a wider row holds clips of {} cells",
-                video_cells_k);
+    expect_true(media_cells(modality_t::video_k, 8192u) == 8192u, "a clip takes the whole of a wider row");
     um::patch_grid_t const square = um::image_patch_grid(half_row, um::image_extent_t {224u, 224u});
     expect_true(square.rows == 22u && square.columns == 23u, "a 224² image fills a 22×23 grid, got {}×{}", square.rows,
                 square.columns);
@@ -742,11 +741,11 @@ static void test_media_fill_their_rows() {
     expect_true(clip.temporal_groups == 16u && clip_cells <= columns && clip_cells * 50u >= columns * 45u,
                 "a 32-frame 128² clip keeps its 16 tubes and fills ≥90% of the row, got {}×{}×{}", clip.temporal_groups,
                 clip.patch_rows, clip.patch_columns);
-    um::video_grid_t const wide = um::video_tube_grid(32u, um::image_extent_t {128u, 128u}, video_shape,
-                                                      media_cells(modality_t::video_k, 4096u));
+    u32_t const wide_row = media_cells(modality_t::video_k, 4096u);
+    um::video_grid_t const wide = um::video_tube_grid(32u, um::image_extent_t {128u, 128u}, video_shape, wide_row);
     u32_t const wide_cells = u32_t {wide.temporal_groups} * wide.patch_rows * wide.patch_columns;
-    expect_true(wide.temporal_groups == 16u && wide_cells <= video_cells_k && wide_cells * 50u >= video_cells_k * 45u,
-                "the same clip keeps its tubes and fills ≥90% of {} cells, got {}×{}×{}", video_cells_k,
+    expect_true(wide.temporal_groups == 16u && wide_cells <= wide_row && wide_cells * 50u >= wide_row * 45u,
+                "the same clip keeps its tubes and fills ≥90% of {} cells, got {}×{}×{}", wide_row,
                 wide.temporal_groups, wide.patch_rows, wide.patch_columns);
     video_shape.frame_stride = 0u;
     struct source_t {
@@ -1864,7 +1863,7 @@ static void test_reservoir_bound_covers_draws() {
  *  clique holds it. */
 static void test_paired_loader_measures_cliques(executor_stream_t& stream, fu::pool_t& pool) {
     struct fixture_t {
-        std::size_t caption, even_positive, odd_positive;
+        std::size_t rows, caption, even_positive, odd_positive;
         f64_t clique_cells;
     };
     u32_t const columns = 256u;
@@ -1881,12 +1880,13 @@ static void test_paired_loader_measures_cliques(executor_stream_t& stream, fu::p
     paired_loader_parquet_config_t config;
     config.positive_anchor = anchor, config.negative_anchor = negative_anchor,
     config.positive_target = sz::string_view_t {"positive"};
-    for (fixture_t const& fixture : {fixture_t {64, 64, 600, 224.0}, fixture_t {8, 150, 150, 256.0}}) {
+    for (fixture_t const& fixture :
+         {fixture_t {64, 64, 64, 600, 224.0}, fixture_t {64, 8, 150, 150, 256.0}, fixture_t {1, 8, 150, 150, 256.0}}) {
         scratch_directory_t const scratch;
         if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
         std::string const path = scratch.path.string() + "/shard.parquet", caption(fixture.caption, 'c');
         std::string rows;
-        for (std::size_t row = 0; row != 64; ++row)
+        for (std::size_t row = 0; row != fixture.rows; ++row)
             rows += R"({"caption":[")" + caption + R"("],"wrong":[")" + caption + R"("],"positive":")" +
                     std::string(row % 2 ? fixture.odd_positive : fixture.even_positive, 'p') + "\"}\n";
         if (!expect_true(write_parquet_fixture(path.c_str(), rows), "the shard should write")) return;
@@ -2402,21 +2402,21 @@ int main(int argc, char** argv) {
     // Video — external only (a codec-bearing clip can't be embedded cheaply); each file at
     // one representation, then two representations at distinct frame strides (a dense and a
     // sparse temporal sampling).
-    auto [nvdec, make_nvdec_status] = nvdec_session_t::make(nvdec_config_t {1u});
-    if (make_nvdec_status) {
-        for_each_env_input("UFORM_TEST_VIDEO", [&](sz::string_view_t path) {
-            st::basic_vector<b8_t> const clip = read_fixture(path);
-            stack_array<u32_t, 1> one_stride;
-            [[maybe_unused]] status_t const pushed = one_stride.push_back(1u);
-            run_test_case(R"(test_video_decode("video-1view"))", test_video_decode, "video-1view", clip,
-                          one_stride.view(), arena, stream, pool, nvdec);
-            stack_array<u32_t, 2> two_strides;
-            [[maybe_unused]] status_t const pushed_unit = two_strides.push_back(1u);
-            [[maybe_unused]] status_t const pushed_strided = two_strides.push_back(4u);
-            run_test_case(R"(test_video_decode("video-2view"))", test_video_decode, "video-2view", clip,
-                          two_strides.view(), arena, stream, pool, nvdec);
-        });
-    }
+    for_each_env_input("UFORM_TEST_VIDEO", [&](sz::string_view_t path) {
+        auto [nvdec, make_nvdec_status] = nvdec_session_t::make();
+        if (!expect_true(make_nvdec_status, "nvdec_session_t::make should succeed: {}", make_nvdec_status.description_))
+            return;
+        st::basic_vector<b8_t> const clip = read_fixture(path);
+        stack_array<u32_t, 1> one_stride;
+        [[maybe_unused]] status_t const pushed = one_stride.push_back(1u);
+        run_test_case(R"(test_video_decode("video-1view"))", test_video_decode, "video-1view", clip, one_stride.view(),
+                      arena, stream, pool, nvdec);
+        stack_array<u32_t, 2> two_strides;
+        [[maybe_unused]] status_t const pushed_unit = two_strides.push_back(1u);
+        [[maybe_unused]] status_t const pushed_strided = two_strides.push_back(4u);
+        run_test_case(R"(test_video_decode("video-2view"))", test_video_decode, "video-2view", clip, two_strides.view(),
+                      arena, stream, pool, nvdec);
+    });
 
     // Decode fault-isolation over the first real audio fixture.
     run_test_case("test_audio_fault_isolation", test_audio_fault_isolation, arena, stream, pool,

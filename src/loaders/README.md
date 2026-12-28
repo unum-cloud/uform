@@ -78,9 +78,9 @@ mixed    GPU 0 ▣▤▥▦   GPU 1 ▦▣▤▥   GPU 2 ▥▦▣▤   GPU 3 �
   Whatever cannot fit drops whole and loudly, never split: a clique that cannot land on its destination drops in the mixer.
 - __Segments share rows.__
   A segment never crosses a row, and several share one row back to back, so short texts and small images pack many per row.
-- __Texts trail.__
-  The paired loader and the mixer's clique routing lay media out first and the texts after them, each text in the first row with room.
-  `route_destination_` in `src/encoder/multimodal_batch.cu` lands each clique whole, though its texts may stand apart.
+- __Cliques land whole.__
+  The paired loader lays media out first and the texts after them, each text in the first row with room.
+  `route_destination_` in `src/encoder/multimodal_batch.cu` lands a clique's media and texts alike, each segment in the first row with room, so they may stand apart.
 - __The post-mix batch sets the budgets.__
   The model trains on what the mixer delivers, so every capacity must hold at the destination, not only where a fill packed it.
 - __Keyed and reproducible.__

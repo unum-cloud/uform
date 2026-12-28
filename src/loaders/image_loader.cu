@@ -805,8 +805,8 @@ expected_t image_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvjpeg_se
 
     // Row groups, drawn by their rows and keyed by (seed,step,rank), until they cover the fill;
     // from at least two shards unless the dataset is one.
-    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_images, 2, {},
-                                        pick_);
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_images,
+                                        floor_shards_k, {}, pick_);
         !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};

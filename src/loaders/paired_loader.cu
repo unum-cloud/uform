@@ -15,6 +15,7 @@
 
 #include <algorithm>    // `std::upper_bound`, `std::lower_bound`, `std::clamp`
 #include <charconv>     // `std::from_chars`, the element a caption column's name picks
+#include <numeric>      // `std::accumulate`
 #include <span>         // `std::as_bytes`, `std::as_writable_bytes`
 #include <string_view>  // `std::string_view`, a caption column's name
 #include <system_error> // `std::errc`
@@ -39,9 +40,6 @@ inline constexpr u64_t negative_draw_salt_k = 0xBF58476D1CE4E5B9ull;
 
 /** The columns naming a row by UUID: the entry it is, and what that entry was cut from. */
 inline constexpr sz::string_view_t uuid_columns_k[2] = {{"item", 4}, {"source", 6}};
-
-/** The rows of the batch that measures a clique, enough for its last one hardly to count. */
-inline constexpr std::size_t sampled_batch_rows_k = 128;
 
 /** A segment shape table, @b [segments,2] for images and @b [segments,3] for videos. */
 using segment_shapes_span_t = nk::tensor_span<u16_t, 2>;
@@ -583,15 +581,13 @@ expected<paired_loader_parquet_t> paired_loader_parquet_t::make(gpu_direct_stora
                                                          list_length(negative_column));
         loader.clique_cells_ = mean_clique_cells(whole_column, loader.rows());
     }
-    // One row group's texts may be longer than most, so its batch tells only how its cliques pack
-    // against their own mean.
-    auto [admitted, admit_status] = loader.admit_sample_(sample, columns, seed);
-    if (!admit_status) return result_t::fail(std::move(admit_status));
-    if (admitted != 0)
-        loader.clique_cells_ *=
-            static_cast<f64_t>(sampled_batch_rows_k * columns) / static_cast<f64_t>(admitted) /
-            mean_clique_cells([&](std::size_t column) noexcept -> column_totals_t_ const& { return sampled[column]; },
-                              sample.rows);
+    // One row group's texts may be longer than most, so it tells only how its cliques pack against
+    // their own mean.
+    auto [packed_cells, pack_status] = loader.pack_sample_(sample, columns, seed);
+    if (!pack_status) return result_t::fail(std::move(pack_status));
+    f64_t const sampled_cells = mean_clique_cells(
+        [&](std::size_t column) noexcept -> column_totals_t_ const& { return sampled[column]; }, sample.rows);
+    if (packed_cells != 0.0) loader.clique_cells_ *= packed_cells / sampled_cells;
     if (modality == modality_t::text_k) {
         if (sz::failed(loader.positive_.assign(config.positive_target)))
             return result_t::fail(status_code_t::out_of_memory_k, "Positive column name staging failed");
@@ -643,31 +639,28 @@ caption_counts_t_ paired_loader_parquet_t::take_captions_(caption_table_t_ const
     return counts;
 }
 
-expected<std::size_t> paired_loader_parquet_t::admit_sample_(pair_pool_t_ const& sample, std::size_t columns,
-                                                             u64_t seed) const noexcept {
-    using result_t = expected<std::size_t>;
+expected<f64_t> paired_loader_parquet_t::pack_sample_(pair_pool_t_ const& sample, std::size_t columns,
+                                                      u64_t seed) const noexcept {
+    using result_t = expected<f64_t>;
     constexpr splitmix64_hash_t hash {};
     bool const media = modality_ != modality_t::text_k;
     std::size_t const rows = sample.rows;
-    std::size_t const media_per_row = media ? columns / media_cells(modality_, static_cast<u32_t>(columns)) : 1;
     st::basic_vector<u32_t> room;
     st::basic_vector<taken_caption_t_> taken;
-    if (st::failed(room.resize(st::assume_uninitialized, sampled_batch_rows_k + clique_segments())) ||
+    if (st::failed(room.resize(st::assume_uninitialized, rows * clique_segments())) ||
         st::failed(taken.resize(captions_per_clique_ + negative_anchors_per_clique_)))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the sampled cliques");
     text_rows_t_ texts {std::span<u32_t> {room}, static_cast<u32_t>(columns)};
+    std::size_t cliques = 0, cells = 0, wide_texts = 0;
     auto const place = [&](std::span<u64_t const> offsets, u64_t element, std::size_t prefix_bytes) noexcept {
-        texts.place(static_cast<u32_t>(
-            fu::min_of<std::size_t>(prefix_bytes + offsets[element + 1] - offsets[element], columns)));
+        std::size_t const kept = fu::min_of<std::size_t>(prefix_bytes + offsets[element + 1] - offsets[element],
+                                                         columns);
+        texts.place(static_cast<u32_t>(kept));
+        cells += kept;
+        wide_texts += kept > columns / 2;
     };
-    std::size_t admitted = 0, admitted_before_pass = 0;
-    for (std::size_t draw = 0;; ++draw) {
-        // Passes repeat a small group's rows in fresh orders, and one without a clique
-        // ends the draw.
-        if (draw % rows == 0 && draw != 0 && admitted == admitted_before_pass) break;
-        if (draw % rows == 0) admitted_before_pass = admitted;
-        std::size_t const row = epoch_permutation(hash(seed, draw / rows, row_draw_salt_k), data_step_t {0},
-                                                  draw % rows, rows);
+    for (std::size_t draw = 0; draw != rows; ++draw) {
+        std::size_t const row = epoch_permutation(hash(seed, row_draw_salt_k), data_step_t {0}, draw, rows);
         u64_t const key = hash(seed, draw);
         elements_t const positive = media ? elements_t {0, 1} : elements_of_(sample.positive_groups, row);
         if (positive.count == 0) continue;
@@ -686,11 +679,17 @@ expected<std::size_t> paired_loader_parquet_t::admit_sample_(pair_pool_t_ const&
                     if (unlike == negative_targets_per_clique_) return;
                     place(sample.negative_offsets, element, target_prefix_.size()), ++unlike;
                 });
-        std::size_t const media_rows = media ? divide_round_up(admitted + 1, media_per_row) : 0u;
-        if (texts.opened + media_rows > sampled_batch_rows_k) break;
-        ++admitted;
+        ++cliques;
     }
-    return result_t {std::size_t {admitted}};
+    if (cliques == 0) return result_t {0.0};
+    // Later texts would still fill the last row opened, so only the rows before it tell the waste.
+    std::size_t const closed = texts.opened == 0 ? 0 : texts.opened - 1;
+    std::size_t const left = std::accumulate(room.begin(), room.begin() + closed, std::size_t {0});
+    f64_t const filled = closed == 0 ? 1.0 : 1.0 - static_cast<f64_t>(left) / static_cast<f64_t>(closed * columns);
+    std::size_t const media_cells = media ? ue::media_cells(modality_, static_cast<u32_t>(columns)) : 0;
+    // Two texts over half a row never share one, which a group of a few rows would not tell.
+    f64_t const text_cells = fu::max_of(static_cast<f64_t>(cells) / filled, static_cast<f64_t>(wide_texts * columns));
+    return result_t {text_cells / static_cast<f64_t>(cliques) + static_cast<f64_t>(media_cells)};
 }
 
 /** The extents a media shape has: two for an image, three for a video and none otherwise. */

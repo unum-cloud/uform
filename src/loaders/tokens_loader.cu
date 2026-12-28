@@ -220,8 +220,8 @@ expected_t tokens_loader_parquet_t::fill(executor_stream_t& gpu_stream, tokens_b
 
     // Draw row groups by the keyed weighted pick shared with `drawn_shards`, then decode only them
     // into one device reservoir; the true pool size is the decoded row count.
-    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_segments, 2,
-                                        {}, pick_);
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_segments,
+                                        floor_shards_k, {}, pick_);
         !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
@@ -244,8 +244,8 @@ expected_t tokens_loader_parquet_t::fill(executor_stream_t& gpu_stream, tokens_b
 expected<sz::strings_view_t> tokens_loader_parquet_t::drawn_shards(u32_t gpu_rank, u32_t training_step,
                                                                    std::size_t target_segments) noexcept {
     using result_t = expected<sz::strings_view_t>;
-    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, target_segments, 2,
-                                        {}, pick_);
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, target_segments,
+                                        floor_shards_k, {}, pick_);
         !picked)
         return result_t::fail(std::move(picked));
     return result_t {std::span<sz::string_view_t const> {pick_.paths}};

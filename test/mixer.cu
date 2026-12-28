@@ -369,61 +369,42 @@ struct mirrored_mix_t {
                                                 multimodal_batch_shape_t const& shape, u64_t seed, data_step_t step,
                                                 numbering_t numbering) {
     u32_t const columns_per_row = shape.max_columns_per_row;
-    auto const cells_of = [&](clique_segment_t const& segment) noexcept {
-        return segment.modality == modality_t::text_k ? segment.length
-                                                      : ue::media_cells(segment.modality, columns_per_row);
-    };
     u64_t total_cells = 0, walked_cells = 0;
     for (clique_segments_t const& source : sources)
-        for (clique_segment_t const& segment : source) total_cells += cells_of(segment);
+        for (clique_segment_t const& segment : source) total_cells += segment.length;
     u64_t const window_begin = total_cells * destination / sources.size();
     u64_t const window_end = total_cells * (destination + 1u) / sources.size();
     std::size_t const world_cliques = std::size_t {shape.max_cliques_per_gpu} * sources.size();
 
     mirrored_mix_t mirror;
     std::vector<u32_t> room;
-    u32_t clips = 0, stills = 0, landed_cliques = 0;
+    u32_t landed_cliques = 0;
     for (std::size_t world_rank = 0; world_rank != world_cliques && walked_cells < window_end; ++world_rank) {
         std::size_t const world_clique = epoch_permutation(seed, step, world_rank, world_cliques);
         clique_segments_t clique;
         u64_t const clique_begin = walked_cells;
         for (clique_segment_t const& segment : sources[world_clique / shape.max_cliques_per_gpu])
             if (segment.clique == world_clique % shape.max_cliques_per_gpu && segment.length != 0u)
-                clique.push_back(segment), walked_cells += cells_of(segment);
+                clique.push_back(segment), walked_cells += segment.length;
         if (clique_begin < window_begin || clique.empty()) continue;
 
         std::vector<u32_t> trial_room = room;
-        u32_t trial_clips = clips, trial_stills = stills;
         for (clique_segment_t& segment : clique) {
             segment.clique = landed_cliques;
-            if (segment.modality != modality_t::text_k) {
-                u32_t& cursor = segment.modality == modality_t::video_k ? trial_clips : trial_stills;
-                segment.offset = round_up_to_multiple(cursor, cells_of(segment));
-                cursor = segment.offset + segment.length;
-                continue;
-            }
             u32_t const opened = static_cast<u32_t>(trial_room.size());
             u32_t const row = ue::first_row_with_room(trial_room.data(), opened, segment.length);
             if (row == opened) trial_room.push_back(columns_per_row);
             segment.offset = (row + 1u) * columns_per_row - trial_room[row];
             trial_room[row] -= segment.length;
         }
-        if (divide_round_up(trial_clips, columns_per_row) + divide_round_up(trial_stills, columns_per_row) +
-                    trial_room.size() >
-                shape.max_rows_per_gpu ||
+        if (trial_room.size() > shape.max_rows_per_gpu ||
             mirror.segments.size() + clique.size() > shape.max_segments_per_gpu) {
             mirror.dropped += static_cast<u32_t>(clique.size());
             continue;
         }
         mirror.segments.insert(mirror.segments.end(), clique.begin(), clique.end());
-        room = trial_room, clips = trial_clips, stills = trial_stills, ++landed_cliques;
+        room = trial_room, ++landed_cliques;
     }
-    // The stills' rows follow the clips', and the texts' both.
-    u32_t const stills_begin = round_up_to_multiple(clips, columns_per_row);
-    u32_t const trail_begin = stills_begin + round_up_to_multiple(stills, columns_per_row);
-    for (clique_segment_t& segment : mirror.segments)
-        if (segment.modality != modality_t::video_k)
-            segment.offset += segment.modality == modality_t::text_k ? trail_begin : stills_begin;
     if (numbering == numbering_t::by_offset_k)
         std::sort(
             mirror.segments.begin(), mirror.segments.end(),
@@ -765,11 +746,11 @@ static case_result_t test_routes_cliques(u32_t rows, u32_t columns_per_row, u32_
     [[maybe_unused]] status_t const gpu_scope = (stream).bind();
     gpu_arena_alloc<u32_t> const alloc {members.arenas[0]};
     u32r1_tensor_arena_t routes;
-    u32r2_tensor_arena_t clique_cells, clique_first, text_rows;
+    u32r2_tensor_arena_t clique_cells, clique_first, row_scratch;
     if (!expect_true(allocate_uninitialized(routes, {std::size_t {shape.max_segments_per_gpu}}, alloc) &&
                          allocate_uninitialized(clique_cells, {std::size_t {2}, pad_clique}, alloc) &&
                          allocate_uninitialized(clique_first, {std::size_t {2}, pad_clique}, alloc) &&
-                         allocate_uninitialized(text_rows, {std::size_t {3}, std::size_t {rows} + 1u}, alloc),
+                         allocate_uninitialized(row_scratch, {std::size_t {3}, std::size_t {rows} + 1u}, alloc),
                      "the deal's scratch should allocate"))
         return {};
     auto [deals, make_deals_status] = stand_up_members_(1u, shape);
@@ -788,7 +769,7 @@ static case_result_t test_routes_cliques(u32_t rows, u32_t columns_per_row, u32_
     // One batch dealt alone, then both of a fill, whose first deal stays loaded for the mix below.
     for (auto const& [count, destination] : {std::pair {1u, 0u}, std::pair {2u, 1u}, std::pair {2u, 0u}}) {
         expected_t dealt = ue::mix_batches(std::span {filled}.first(count), destination, shape, step, seed,
-                                           routes.span(), clique_cells.span(), clique_first.span(), text_rows.span(),
+                                           routes.span(), clique_cells.span(), clique_first.span(), row_scratch.span(),
                                            members.loaded[0], stream);
         if (dealt)
             dealt = verify_cliques_(members.loaded[0],

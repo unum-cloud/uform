@@ -274,10 +274,10 @@ struct gpu_fill_t {
     /** The entry each batch drew, ascending; empty before the first fill and after a failed one. */
     st::basic_vector<std::size_t> entries {};
 
-    /** @b [segments] routes, @b [steps,cliques] clique tables and @b [3,rows+1] text rows
-     *  of the mix. */
+    /** @b [segments] routes, @b [steps,cliques] clique tables and @b [3,rows+1] row
+     *  scratch of the mix. */
     u32r1_tensor_arena_t routes {};
-    u32r2_tensor_arena_t clique_cells {}, clique_first {}, text_rows {};
+    u32r2_tensor_arena_t clique_cells {}, clique_first {}, row_scratch {};
 
     /** The step whose key drew the batches. */
     data_step_t drawn_at {};

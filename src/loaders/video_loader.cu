@@ -366,10 +366,6 @@ static __global__ void tile_tubes_kernel_(pixel_t* tiled, pixel_t const* frames,
     return cudaVideoCodec_H264;
 }
 
-/** Baseline decode-surface count — covers the reordering depth of the mainstream profiles when a
- *  stream's own @c min_num_decode_surfaces is smaller. */
-inline constexpr int default_decode_surface_count_k = 20;
-
 /** The one decoder-create recipe: 8-bit NV12 4:2:0, scaling each coded frame to the
  *  clip's grid target. */
 [[nodiscard]] static CUVIDDECODECREATEINFO make_decoder_create_info(
@@ -384,7 +380,6 @@ inline constexpr int default_decode_surface_count_k = 20;
     create_info.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
     create_info.ulNumOutputSurfaces = 2u;
     create_info.ulCreationFlags = cudaVideoCreate_PreferCUVID;
-    create_info.ulNumDecodeSurfaces = default_decode_surface_count_k;
     create_info.vidLock = context_lock;
     create_info.ulWidth = coded_width;
     create_info.ulHeight = coded_height;
@@ -403,7 +398,8 @@ extern "C" int CUDAAPI on_video_sequence(void* user_data, CUVIDEOFORMAT* format)
     if (engine == nullptr || engine->current == nullptr || format == nullptr) return 0;
     video_decode_context_t* context = engine->current;
     if (format->bit_depth_luma_minus8 != 0 || format->bit_depth_chroma_minus8 != 0 ||
-        format->chroma_format != cudaVideoChromaFormat_420) {
+        format->chroma_format != cudaVideoChromaFormat_420 ||
+        format->min_num_decode_surfaces > nvdec_max_decode_surfaces_k) {
         context->status = status_code_t::unsupported_k;
         return 0;
     }
@@ -421,13 +417,9 @@ extern "C" int CUDAAPI on_video_sequence(void* user_data, CUVIDEOFORMAT* format)
                                         static_cast<u32_t>(format->display_area.top),
                                         static_cast<u32_t>(format->display_area.right - format->display_area.left),
                                         static_cast<u32_t>(format->display_area.bottom - format->display_area.top)};
-    // Honor the stream's minimum DPB depth — high-reference HEVC / AV1 needs more surfaces than the
-    // baseline, and a decoder built below `min_num_decode_surfaces` faults. Cap at the ceiling the
-    // engine's parser was built to index so decoder and parser never disagree.
+    // Pictures held back from display keep their surfaces beside those the stream refers to.
     unsigned long const decode_surfaces = fu::min_of<unsigned long>(
-        fu::max_of<unsigned long>(default_decode_surface_count_k, format->min_num_decode_surfaces) +
-            nvdec_queued_pictures_k,
-        nvdec_max_decode_surfaces_k);
+        format->min_num_decode_surfaces + nvdec_queued_pictures_k, nvdec_max_decode_surfaces_k);
     if (resizable && entry.decoder != nullptr && format->coded_width <= entry.max_width &&
         format->coded_height <= entry.max_height && decode_surfaces <= entry.decode_surfaces) {
         CUVIDRECONFIGUREDECODERINFO reconfigure {};
@@ -628,18 +620,8 @@ nvdec_session_t::nvdec_session_t(nvdec_session_t&&) noexcept = default;
 nvdec_session_t& nvdec_session_t::operator=(nvdec_session_t&&) noexcept = default;
 nvdec_session_t::~nvdec_session_t() noexcept = default;
 
-expected<nvdec_session_t> nvdec_session_t::make(nvdec_config_t config) noexcept {
+expected<nvdec_session_t> nvdec_session_t::make() noexcept {
     using result_t = expected<nvdec_session_t>;
-    // There is no runtime query for a GPU's NVDEC engine count (NVML exposes only decoder
-    // utilization), so the caller — which knows the deployment GPU — states how many concurrent
-    // decode engines to run. Each engine holds a real decoder with a surface pool, so this is not
-    // free to over-provision; it is not defaulted.
-    if (config.engine_count == 0)
-        return result_t::fail(status_code_t::invalid_argument_k,
-                              "need engine_count>0 — the concurrent decode-engine count; set it to the target GPU's " //
-                              "NVDEC engine count (no runtime query for it exists)");
-    u32_t const engine_count = config.engine_count;
-
     allocated_pointer<nvdec_state_t, st::default_allocator_t> state = allocate_unique<nvdec_state_t>(
         st::default_allocator_t {});
     if (state == nullptr) return result_t::fail(status_code_t::out_of_memory_k, "No room for the NVDEC session state");
@@ -650,6 +632,11 @@ expected<nvdec_session_t> nvdec_session_t::make(nvdec_config_t config) noexcept 
         return result_t::fail(status_code_t::device_k, "libnvcuvid dynamic load failed");
     if (state->cuvid->cuvidCtxLockCreate(&state->context_lock, state->context) != CUDA_SUCCESS)
         return result_t::fail(status_code_t::device_k, "NVDEC context lock creation failed");
+    CUVIDDECODECAPS caps {};
+    caps.eCodecType = cudaVideoCodec_H264, caps.eChromaFormat = cudaVideoChromaFormat_420;
+    if (state->cuvid->cuvidGetDecoderCaps(&caps) != CUDA_SUCCESS || caps.nNumNVDECs == 0)
+        return result_t::fail(status_code_t::unsupported_k, "The GPU reports no video decoder");
+    std::size_t const engine_count = caps.nNumNVDECs;
     if (st::failed(state->engines.resize(engine_count)))
         return result_t::fail(status_code_t::out_of_memory_k, "NVDEC engine table allocation failed ({} engines)",
                               engine_count);
@@ -1415,8 +1402,8 @@ expected_t video_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_ses
 
     // Row groups, drawn by their rows and keyed by (seed,step,rank), until they cover the fill;
     // from at least two shards unless the dataset is one.
-    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_clips, 2, {},
-                                        pick_);
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_clips,
+                                        floor_shards_k, {}, pick_);
         !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};

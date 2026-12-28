@@ -24,9 +24,9 @@
  *
  *  @section video_multi_engine Saturating the physical decode units — GPU-driven
  *
- *  A GPU has several physical NVDEC engines. @ref unum::uform::loaders::nvdec_session_t holds
- *  @c engine_count independent decode @b engines — each with its own per-codec NVDEC parser plus a
- *  decoder reconfigured to every clip's sequence header — and
+ *  A GPU has several physical NVDEC engines. @ref unum::uform::loaders::nvdec_session_t holds one
+ *  independent decode @b engine for each — with its own per-codec NVDEC parser plus a decoder
+ *  reconfigured to every clip's sequence header — and
  *  @ref unum::uform::loaders::nvdec_session_t::decode_into feeds the drawn clips across them in
  *  @b interleaved packets from a @b single host thread, so decode work stays submitted to every
  *  engine at once. The GPU is the master: decode is hardware-asynchronous, so the parallelism is in
@@ -93,23 +93,11 @@ using namespace unum::uform::encoder;
  *  tubes into a column sub-range of one row. */
 using media::pixel_tubes_span_t;
 
-/** The baked knob of the @ref unum::uform::loaders::nvdec_session_t — the engine budget. Each
- *  decoder grows to the largest clip its engine meets, so no size is configured. */
-struct nvdec_config_t {
-
-    /** Concurrent decode engines to stand up — @b required (0 is rejected). Each engine owns a
-     *  per-codec parser / decoder entry table with its own surface pool, so this is not free to
-     *  over-provision. Set it to the target GPU's physical NVDEC engine count; there is no runtime
-     *  query for that count (NVML exposes only decoder utilization), so the caller — which knows
-     *  the deployment GPU — must state it. */
-    u32_t engine_count = 0;
-};
-
-/** The multi-engine NVDEC RAII context: @c engine_count decode engines (each a per-codec parser /
- *  decoder entry table) plus the shared context lock — made once at the composition root with a
- *  current context on the target device, threaded by reference. The engines own no streams; decode
- *  rides the caller's stream. Move-only; all vendor state behind a pimpl. It @b takes the run's
- *  CPU pool per call (for demux) rather than owning one. */
+/** The multi-engine NVDEC RAII context: as many decode engines as the GPU reports, each a table of
+ *  one parser and decoder per codec that grows to the largest clip it meets, plus the shared
+ *  context lock — made once at the composition root with a current context on the target device,
+ *  threaded by reference. The engines own no streams; decode rides the caller's stream. Move-only;
+ *  all vendor state behind a pimpl. The CPU pool that demux needs is the run's, lent per call. */
 struct nvdec_session_t {
 
     /** An empty session, as a failed @ref make binds. */
@@ -123,7 +111,7 @@ struct nvdec_session_t {
     /** Stand up the engines' per-codec NVDEC parser / decoder entries and the shared context lock
      *  — once, at setup, with a current context on the target device. No streams: decode rides
      *  the caller's stream. */
-    [[nodiscard]] static expected<nvdec_session_t> make(nvdec_config_t config) noexcept;
+    [[nodiscard]] static expected<nvdec_session_t> make() noexcept;
 
     /**
      *  @brief Decode the drawn @p clips into the @p videos tube grid, one segment per

@@ -89,7 +89,7 @@ void pad_segment(multimodal_batch_on_cpu_t& batch, std::size_t segment, u32_t of
  *      clique's cells, which the routing shares out.
  *  @param[out] clique_first Scratch shaped as @p clique_cells of every filled
  *      clique's first segment.
- *  @param[out] text_rows @b [3,max_rows_per_gpu+1] scratch of the rows the texts open.
+ *  @param[out] row_scratch @b [3,max_rows_per_gpu+1] scratch of the rows the mix opens.
  *  @param[out] mixed The destination batch, distinct storage from every @p filled . Its segments
  *      number clique by clique, so their offsets may descend, and only another mix may read it.
  *  @param[in] stream The GPU's stream.
@@ -97,7 +97,7 @@ void pad_segment(multimodal_batch_on_cpu_t& batch, std::size_t segment, u32_t of
 [[nodiscard]] expected_t mix_batches(std::span<multimodal_batch_on_gpu_t const> filled, std::size_t destination,
                                      multimodal_batch_shape_t const& shape, data_step_t data_step, u64_t seed,
                                      u32r1_span_t routes, u32r2_span_t clique_cells, u32r2_span_t clique_first,
-                                     u32r2_span_t text_rows, multimodal_batch_on_gpu_t& mixed,
+                                     u32r2_span_t row_scratch, multimodal_batch_on_gpu_t& mixed,
                                      executor_stream_t& stream) noexcept;
 
 /**
@@ -227,9 +227,9 @@ struct multimodal_batch_mixer_t {
      *  clique, which the routing shares out by cells. */
     per_gpu_array<u32r2_tensor_arena_t> clique_cells_ {}, clique_first_ {};
 
-    /** Per-member @b [world_gpus,3,max_rows_per_gpu+1] rows the texts of every world GPU's
-     *  mix open. */
-    per_gpu_array<nk::tensor<u32_t, gpu_arena_alloc<u32_t>, 3>> text_rows_ {};
+    /** Per-member @b [world_gpus,3,max_rows_per_gpu+1] scratch of the rows every world
+     *  GPU's mix opens. */
+    per_gpu_array<nk::tensor<u32_t, gpu_arena_alloc<u32_t>, 3>> row_scratch_ {};
 
     /** Per-member @b [world_gpus,max_segments_per_gpu] identities and modalities of every world
      *  GPU's mix, read through the sources once the world pass completes them. */

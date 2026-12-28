@@ -317,14 +317,14 @@ struct multimodal_batch_shape_t {
     }
 };
 
-/** The cells of a video clip, and of an image or audio clip, in rows that hold whole clips. */
-inline constexpr u32_t video_cells_k = 4096u, still_cells_k = 512u;
+/** The cells of an image or audio clip in rows that hold whole pairs of them. */
+inline constexpr u32_t still_cells_k = 512u;
 
-/** The cells one media item fills, zero for freely packed text. Rows that hold no whole number of
- *  @ref video_cells_k give a clip the whole row, and those that hold no whole number of pairs of
- *  @ref still_cells_k give an image or audio clip half of it. */
+/** The cells one media item fills, zero for freely packed text: a video clip takes the whole row,
+ *  and an image or audio clip half of a row that holds no whole number of pairs of
+ *  @ref still_cells_k . */
 [[nodiscard]] constexpr u32_t media_cells(modality_t modality, u32_t columns) noexcept {
-    if (modality == modality_t::video_k) return columns % video_cells_k == 0u ? video_cells_k : columns;
+    if (modality == modality_t::video_k) return columns;
     if (modality == modality_t::image_k || modality == modality_t::audio_k)
         return columns % (2u * still_cells_k) == 0u ? still_cells_k : columns / 2u;
     return 0u;

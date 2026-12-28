@@ -265,9 +265,6 @@ struct trainer_config_t {
      *  into the storage it was parsed from, valid while it lives. */
     sz::string_view_t mixture {};
 
-    /** The NVDEC engines a GPU has, which no query reports; a mixture with video needs it. */
-    u32_t nvdec_engines = 0;
-
     /** How many steps' batches one data fill packs per GPU, so its reads are paid once per that
      *  many steps, which each train on a share of every batch. At most @c max_gpus_per_host_k . */
     std::size_t batches_per_fill = 16;

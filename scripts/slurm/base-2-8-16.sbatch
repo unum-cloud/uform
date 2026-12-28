@@ -17,7 +17,6 @@
 #   UFORM_CHECKPOINT_EVERY — steps between checkpoints beside the final one, 100 by default
 #   UFORM_ROWS             — rows per GPU, left to the measuring pass when unset
 #   UFORM_RESUME           — a checkpoint on the shared filesystem to resume from
-#   UFORM_NVDEC_ENGINES    — the NVDEC engines per GPU, which a video mixture needs
 #
 # Unset rows are left to the measuring pass, which takes the most every GPU of both nodes holds.
 #
@@ -52,7 +51,6 @@ mkdir -p "${UFORM_EXCHANGE_DIR}"
 optional=()
 if [[ -n "${UFORM_ROWS:-}" ]]; then optional+=(--rows "${UFORM_ROWS}"); fi
 if [[ -n "${UFORM_RESUME:-}" ]]; then optional+=(--resume "${UFORM_RESUME}"); fi
-if [[ -n "${UFORM_NVDEC_ENGINES:-}" ]]; then optional+=(--nvdec-engines "${UFORM_NVDEC_ENGINES}"); fi
 
 tier="${UFORM_TIER:?set UFORM_TIER to tiny|small|medium|large|xl}"
 mixture="${UFORM_MIXTURE:?set UFORM_MIXTURE to a scripts/mixtures/*.json}"

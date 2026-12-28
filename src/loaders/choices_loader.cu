@@ -95,8 +95,8 @@ expected_t choices_loader_parquet_t::fill(executor_stream_t& gpu_stream, u32_t g
     std::size_t const width = batches[0].segment_choices.extent(1), total_segments = unroll * segments;
     if (width == 0) return expected_t::fail(status_code_t::unsupported_k, "The batches have no choice columns");
 
-    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_segments, 2,
-                                        {}, pick_);
+    if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_segments,
+                                        floor_shards_k, {}, pick_);
         !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};

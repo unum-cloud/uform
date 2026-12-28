@@ -33,7 +33,7 @@
 #include <cstring> // `std::strlen`
 #include <cstdio>  // `std::setvbuf`, `stdout`
 
-#include <array>       // `std::array` - the flag table
+#include <array>       // `std::array` - the names a flag may take
 #include <limits>      // `std::numeric_limits` - the bounds of the 32-bit counts
 #include <string_view> // `std::string_view`
 #include <type_traits> // `std::extent_v` - the modality table's length
@@ -350,9 +350,9 @@ static constexpr std::array<std::string_view, count_> names_of_(
     std::string_view tier_name, mixture, eval_mixture, checkpoint, resume, telemetry;
     count_t steps {config.steps, 0, u32_max_k}, rows {0, 0, u32_max_k},
         warmup_steps {config.warmup_steps, 0, u32_max_k}, cycle_start {config.cycle_start, 0, u32_max_k},
-        nvdec_engines {config.nvdec_engines, 0, u32_max_k}, video_frames {0, 0, u32_max_k},
-        batches_per_fill {config.batches_per_fill}, checkpoint_every {config.checkpoint_every, 0, u32_max_k},
-        report_every {options.report_every, 0, u32_max_k}, eval_every {config.eval_every, 0, u32_max_k};
+        video_frames {0, 0, u32_max_k}, batches_per_fill {config.batches_per_fill},
+        checkpoint_every {config.checkpoint_every, 0, u32_max_k}, report_every {options.report_every, 0, u32_max_k},
+        eval_every {config.eval_every, 0, u32_max_k};
     // A negative rate is no value a flag parses to, so it stands for the tier's own.
     double learning_rate = -1, late_interaction_weight = config.late_interaction.weight,
            choices_weight = config.choices.weight, brier_weight = config.choices.brier_weight,
@@ -364,7 +364,7 @@ static constexpr std::array<std::string_view, count_> names_of_(
     choice_t objective_choice {objective_names};
     choice_t pair_loss_choice {pair_loss_names};
     switch_t eager = switch_t::absent_k;
-    std::array<flag_t, 28> const flags {{
+    flag_t const flags[] {
         {"--tier", "name", "tiny, small, medium, large or xl: the width, depth, rows and learning rate", &tier_name},
         {"--mixture", "path", "a mixture JSON, or the synthetic tokens or omni draw", &mixture},
         {"--objective", "name", "masked, contrastive or joint: which losses a step relaxes", &objective_choice},
@@ -374,7 +374,6 @@ static constexpr std::array<std::string_view, count_> names_of_(
         {"--warmup-steps", "count", "linear warmup steps, zero for a tenth of the cycle up to 400", &warmup_steps},
         {"--cycle-start", "step", "the completed step the warmup and the cosine start over from", &cycle_start},
         {"--seed", "seed", "the run's base seed, which every draw derives from", &seed},
-        {"--nvdec-engines", "count", "the NVDEC engines a GPU has, which a video mixture needs", &nvdec_engines},
         {"--video-frames", "count", "frames a clip keeps while its picture alone scales, zero to scale both",
          &video_frames},
         {"--batches-per-fill", "count", "steps' batches one data fill packs per GPU and mixes, at most 32",
@@ -397,7 +396,7 @@ static constexpr std::array<std::string_view, count_> names_of_(
         {"--resume", "path", "a checkpoint to continue from, at its saved step", &resume},
         {"--telemetry", "names", "signals or timings, comma-separated: the extra ledger channels", &telemetry},
         {"--eager", "", "run every step eagerly, without capturing the model region", &eager},
-    }};
+    };
     tools::parse_or_exit(argc, argv, "uform_base --tier <name> [flags]", flags);
 
     trainer_tier_t const* tier = nullptr;
@@ -464,7 +463,6 @@ static constexpr std::array<std::string_view, count_> names_of_(
     if (cycle_start.value > steps.value) exit_unparsed_("--cycle-start", cycle_start.value, "a step within --steps");
     config.cycle_start = static_cast<u32_t>(cycle_start.value);
     config.seed = seed;
-    config.nvdec_engines = static_cast<u32_t>(nvdec_engines.value);
     config.batch.video.frames = static_cast<u32_t>(video_frames.value);
     if (batches_per_fill.value > max_gpus_per_host_k)
         exit_unparsed_("--batches-per-fill", batches_per_fill.value, "at most 32 batches, as many as one mix takes");
