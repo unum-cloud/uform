@@ -234,15 +234,20 @@ struct draw_plan_t {
     [[nodiscard]] static expected<draw_plan_t> load(checkpoint_to_load_t const& checkpoint) noexcept;
 };
 
-/** The one place data enters a step: a fill and the state it is called with, which fills every
- *  replica's batch, and the relations when the objective contrasts, for one data step. The
- *  functions a source has no use for are null. */
+/** The one place data enters a step: a fill of every replica's batch for one data step, the
+ *  relations of the batches filled when the objective contrasts, and the state both are called
+ *  with. The functions a source has no use for are null. */
 struct batch_source_t {
 
     /** Fill every replica's batch of @p trainer for @p data_step , counting cut items into
-     *  @p report . */
-    expected_t (*fill)(void* state, trainer_t& trainer, data_step_t data_step,
-                       step_report_t& report) noexcept = nullptr;
+     *  @p report . Its segments are the step's from @p first_segment on, alike on every GPU, and
+     *  the answer is one past the last that any GPU fills. */
+    expected<u32_t> (*fill)(void* state, trainer_t& trainer, data_step_t data_step, u32_t first_segment,
+                            step_report_t& report) noexcept = nullptr;
+
+    /** Relate the first @p segments of every replica's step, which the fills since segment zero
+     *  answered. */
+    expected_t (*relate)(void* state, trainer_t& trainer, u32_t segments) noexcept = nullptr;
 
     /** The source every function casts back to its type. */
     void* state = nullptr;
@@ -256,6 +261,9 @@ struct batch_source_t {
 
     /** The device bytes a fill of batches of @p shape can take outside the arena. */
     std::size_t (*reservoir_bytes)(void const* state, multimodal_batch_shape_t const& shape) noexcept = nullptr;
+
+    /** The forces the source's relations let a GPU compute; the default serves every graph. */
+    contrastive_forces_t forces = contrastive_forces_t::rows_and_columns_k;
 };
 
 /** The sources that hold memory of a trainer's arenas, detached when this goes. */
@@ -281,14 +289,24 @@ concept a_reserving_source = requires(source_type_ const& source, multimodal_bat
     { source.reservoir_bytes(shape) } noexcept -> std::same_as<std::size_t>;
 };
 
-/** The batch source of any type with a matching @c fill member, and with those of the other
- *  members that it has; the source must outlive the result and every trainer made with it. */
+/** A source that names the forces its relations let a GPU compute. */
+template <typename source_type_>
+concept a_forces_source = requires {
+    { source_type_::forces_k } -> std::convertible_to<contrastive_forces_t>;
+};
+
+/** The batch source of any type with matching @c fill and @c relate members, and with those of the
+ *  other members that it has; the source must outlive the result and every trainer made with it. */
 template <typename source_type_>
 [[nodiscard]] batch_source_t batch_source_of(source_type_& source) noexcept {
     batch_source_t erased;
     erased.state = &source;
-    erased.fill = [](void* state, trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept {
-        return static_cast<source_type_*>(state)->fill(trainer, data_step, report);
+    erased.fill = [](void* state, trainer_t& trainer, data_step_t data_step, u32_t first_segment,
+                     step_report_t& report) noexcept {
+        return static_cast<source_type_*>(state)->fill(trainer, data_step, first_segment, report);
+    };
+    erased.relate = [](void* state, trainer_t& trainer, u32_t segments) noexcept {
+        return static_cast<source_type_*>(state)->relate(trainer, segments);
     };
     if constexpr (an_attachable_source<source_type_>) {
         erased.attach = [](void* state, trainer_t& trainer) noexcept {
@@ -300,13 +318,20 @@ template <typename source_type_>
         erased.reservoir_bytes = [](void const* state, multimodal_batch_shape_t const& shape) noexcept {
             return static_cast<source_type_ const*>(state)->reservoir_bytes(shape);
         };
+    if constexpr (a_forces_source<source_type_>) erased.forces = source_type_::forces_k;
     return erased;
 }
 
 /** The keyed synthetic draw: every world GPU draws distinct data from the run seed,
  *  with self-edge relations. */
 struct synthetic_source_t {
-    [[nodiscard]] expected_t fill(trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept;
+
+    /** A vertex attracts its own copy alone. */
+    static constexpr contrastive_forces_t forces_k = contrastive_forces_t::whole_rows_k;
+
+    [[nodiscard]] expected<u32_t> fill(trainer_t& trainer, data_step_t data_step, u32_t first_segment,
+                                       step_report_t& report) noexcept;
+    [[nodiscard]] expected_t relate(trainer_t& trainer, u32_t segments) noexcept;
 };
 
 /** One edge set over a step's items as compressed sparse rows, each item's neighbours an entry of
@@ -366,7 +391,9 @@ struct items_source_t {
     /** Free everything @ref attach allocated and forget the items. */
     void detach() noexcept { *this = {}; }
 
-    [[nodiscard]] expected_t fill(trainer_t& trainer, data_step_t data_step, step_report_t& report) noexcept;
+    [[nodiscard]] expected<u32_t> fill(trainer_t& trainer, data_step_t data_step, u32_t first_segment,
+                                       step_report_t& report) noexcept;
+    [[nodiscard]] expected_t relate(trainer_t& trainer, u32_t segments) noexcept;
 
     /** The mesh-wide vertex item @p item landed on in the last step, or @c ~0u when it
      *  had no tokens. */
@@ -378,7 +405,6 @@ struct items_source_t {
 
   private:
     [[nodiscard]] expected_t pack_(trainer_t& trainer, step_report_t& report) noexcept;
-    [[nodiscard]] expected_t relate_(trainer_t& trainer) noexcept;
 
     per_gpu_array<multimodal_batch_on_gpu_t> loaded_ {};
     per_gpu_array<multimodal_batch_on_cpu_t> staged_ {};
@@ -475,6 +501,13 @@ struct trainer_t {
     /** Optimizer steps taken, counted across resumes — the step a checkpoint records. */
     u32_t completed_steps = 0;
 
+    /** Batches the steps drew, those of a step the spike gate refused among them, counted across
+     *  resumes. */
+    u32_t drawn_batches = 0;
+
+    /** @b [batches_per_step+1] the first segment of every batch of a step, then their count. */
+    st::basic_vector<u32_t> batch_offsets {};
+
     /** The completed steps at the last telemetry read, where the losses and the dropped counters
      *  restart. */
     u32_t read_steps = 0;
@@ -515,6 +548,9 @@ struct trainer_t {
      *      with the optimizer's moments and masters and the contrastive temperatures it holds; the
      *      state it misses restarts, the masters re-seeded from the loaded weights.
      *
+     *  A sigmoid loss over @c k times the batches a step of the checkpoint sees @c k times the
+     *  negatives a row, so its biases move by @c −ln(k) and a line says so.
+     *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k A matrix the checkpoint misses that @ref load_weights
      *    does not seed.
@@ -527,9 +563,10 @@ struct trainer_t {
      *  @c backward_graphs . */
     [[nodiscard]] expected_t capture() noexcept;
 
-    /** One optimizer step: @p source fills the batches, then per replica the preamble and the
-     *  forward region, the contrastive collective, the pooled-code regularizers, per replica the
-     *  backward region, the spike gate, and per replica the optimizer's slice. */
+    /** One optimizer step: @p source fills the step's batches and every replica encodes its own,
+     *  then the contrastive collective and the pooled-code regularizers over all of them, per batch
+     *  and replica the backward region, the spike gate, and per replica the optimizer's slice.
+     *  Every batch but the last is encoded again before its backward. */
     [[nodiscard]] expected_t step(batch_source_t source, optimizer_step_t optimizer_step,
                                   step_report_t& report) noexcept;
 
@@ -551,6 +588,15 @@ struct trainer_t {
 
     /** Wait until every replica's stream drains. */
     [[nodiscard]] expected_t synchronize() noexcept;
+
+  private:
+
+    /** Queue the forward region of replica @p member , captured or eager, in its bound context. */
+    [[nodiscard]] expected_t forward_(std::size_t member) noexcept;
+
+    /** Queue the backward region of replica @p member for one @p batch of the step and sum its
+     *  gradients. The last batch is still encoded; any other is encoded again first. */
+    [[nodiscard]] expected_t backward_(std::size_t member, u32_t batch) noexcept;
 };
 
 } // namespace unum::uform::train

@@ -126,7 +126,7 @@ struct base_options_t {
         if (completed == last_step || (config.checkpoint_every && completed % config.checkpoint_every == 0u))
             if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
         if (config.eval_every && completed % config.eval_every == 0u) {
-            // One key past the training steps, so every evaluation scores the same rows.
+            // One key for every evaluation, so all of them score the same rows.
             auto [evaluation, status] = trainer.evaluate(held_out, data_step_t {config.steps});
             if (!status) return fail_saved(status);
             evaluation.report();
@@ -359,9 +359,10 @@ static constexpr std::array<std::string_view, count_> names_of_(
     std::string_view tier_name, mixture, eval_mixture, checkpoint, resume, telemetry;
     count_t steps {config.steps, 0, u32_max_k}, rows {0, 0, u32_max_k},
         warmup_steps {config.warmup_steps, 0, u32_max_k}, cycle_start {config.cycle_start, 0, u32_max_k},
-        video_frames {0, 0, u32_max_k}, batches_per_fill {config.batches_per_fill},
-        checkpoint_every {config.checkpoint_every, 0, u32_max_k}, report_every {options.report_every, 0, u32_max_k},
-        planned_steps {0, 0, u32_max_k}, eval_every {config.eval_every, 0, u32_max_k};
+        video_frames {0, 0, u32_max_k}, batches_per_step {config.batches_per_step, 1, u32_max_k},
+        batches_per_fill {config.batches_per_fill}, checkpoint_every {config.checkpoint_every, 0, u32_max_k},
+        report_every {options.report_every, 0, u32_max_k}, planned_steps {0, 0, u32_max_k},
+        eval_every {config.eval_every, 0, u32_max_k};
     // A negative rate is no value a flag parses to, so it stands for the tier's own.
     double learning_rate = -1, late_interaction_weight = config.late_interaction.weight,
            choices_weight = config.choices.weight, brier_weight = config.choices.brier_weight,
@@ -386,6 +387,8 @@ static constexpr std::array<std::string_view, count_> names_of_(
         {"--seed", "seed", "the run's base seed, which every draw derives from", &seed},
         {"--video-frames", "count", "frames a clip keeps while its picture alone scales, zero to scale both",
          &video_frames},
+        {"--batches-per-step", "count", "batches a GPU encodes in one step for one contrastive loss over all of them",
+         &batches_per_step},
         {"--batches-per-fill", "count", "steps' batches one data fill packs per GPU and mixes, at most 32",
          &batches_per_fill},
         {"--pair-loss", "name", "the contrastive pair loss, each starting at its own logit scale", &pair_loss_choice},
@@ -475,6 +478,7 @@ static constexpr std::array<std::string_view, count_> names_of_(
     config.warmup_steps = static_cast<u32_t>(warmup_steps.value);
     if (cycle_start.value > steps.value) exit_unparsed_("--cycle-start", cycle_start.value, "a step within --steps");
     config.cycle_start = static_cast<u32_t>(cycle_start.value);
+    config.batches_per_step = static_cast<u32_t>(batches_per_step.value);
     config.seed = seed;
     config.batch.video.frames = static_cast<u32_t>(video_frames.value);
     if (batches_per_fill.value > max_gpus_per_host_k)

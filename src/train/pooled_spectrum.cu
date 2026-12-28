@@ -294,24 +294,16 @@ static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
     }
 }
 
-/**
- *  @brief Each CTA's squared sum over its stripe of one gradient matrix, into
- *      @c partials[matrix,block] .
- *
- *  __grid_size__ @c [blocks,matrices] ; no dynamic shared memory.
- */
+/** Each CTA's squared sum over its stripe of the gradients. __grid_size__ @c [blocks,1,1] . */
 static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
-    spectrum_energy_kernel_(nk::tensor_view<spectrum_gradient_range_t, 1> gradients, f32r2_span_t partials) {
-    spectrum_gradient_range_t const matrix = gradients[blockIdx.y];
+    spectrum_energy_kernel_(f32r1_view_t gradients, f32r1_span_t partials) {
     std::size_t const stride = std::size_t {gridDim.x} * blockDim.x;
     f32_t energy = 0.0f;
-    for (std::size_t index = std::size_t {blockIdx.x} * blockDim.x + threadIdx.x; index < matrix.count;
-         index += stride) {
-        f32_t const value = __bfloat162float(matrix.data[index]);
-        energy = __fmaf_rn(value, value, energy);
-    }
+    for (std::size_t index = std::size_t {blockIdx.x} * blockDim.x + threadIdx.x; index < gradients.extent(0);
+         index += stride)
+        energy = __fmaf_rn(gradients[index], gradients[index], energy);
     f32_t const total = block_reduce_broadcast<kernel_block_size_default_k>(energy);
-    if (threadIdx.x == 0u) partials[blockIdx.y, blockIdx.x] = total;
+    if (threadIdx.x == 0u) partials[blockIdx.x] = total;
 }
 
 /**
@@ -320,43 +312,16 @@ static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
  *  __grid_size__ @c [1,1,1] ; no dynamic shared memory.
  */
 static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
-    spectrum_energy_fold_kernel_(f32r2_view_t partials, f32r1_span_t energy) {
-    std::size_t const matrices = partials.extent(0), blocks = partials.extent(1);
+    spectrum_energy_fold_kernel_(f32r1_view_t partials, f32r1_span_t energy) {
     f32_t partial = 0.0f;
-    for (std::size_t index = threadIdx.x; index < matrices * blocks; index += blockDim.x)
-        partial += partials[index / blocks, index % blocks];
+    for (std::size_t index = threadIdx.x; index < partials.extent(0); index += blockDim.x) partial += partials[index];
     f32_t const total = block_reduce_broadcast<kernel_block_size_default_k>(partial);
     if (threadIdx.x == 0u) energy[0] = total;
 }
 
-/** Upload where every gradient of @p rank_weights lives into @p table , waiting on @p stream
- *  because the pageable host table dies on return. */
-[[nodiscard]] static expected_t upload_gradient_table_(std::span<differentiable_weights_t const> rank_weights,
-                                                       nk::tensor_span<spectrum_gradient_range_t, 1> table,
-                                                       std::size_t rank, executor_stream_t& stream) noexcept {
-    st::basic_vector<spectrum_gradient_range_t> ranges;
-    if (st::failed(ranges.resize(rank_weights.size())))
-        return expected_t::fail(status_code_t::out_of_memory_k, "gradient table staging failed (rank={})", rank);
-    for (std::size_t matrix = 0; matrix != rank_weights.size(); ++matrix) {
-        bf16r2_view_t const gradient = rank_weights[matrix].weights_grad;
-        if (!gradient.is_contiguous())
-            return expected_t::fail(status_code_t::unsupported_k, "gradient matrix {} of rank {} is strided", matrix,
-                                    rank);
-        ranges[matrix].data = gradient.data();
-        ranges[matrix].count = gradient.numel();
-    }
-    expected_t uploaded = copy_host_to_device<spectrum_gradient_range_t>(
-        std::span<spectrum_gradient_range_t const> {ranges}, table, stream);
-    if (!uploaded) return uploaded;
-    if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
-        return cuda_failure(result, "gradient table upload failed (rank={})", rank);
-    return uploaded;
-}
-
 expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
     multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas, cuda_executor_t& streams,
-    std::span<differentiable_weights_t const> weights, std::size_t weights_per_rank, pooled_spectrum_config_t config,
-    ut::gpu_numerics_t const& numerics, f64_t timeout_seconds) noexcept {
+    pooled_spectrum_config_t config, ut::gpu_numerics_t const& numerics, f64_t timeout_seconds) noexcept {
     using result_t = expected<distributed_pooled_spectrum_t>;
     std::size_t const gpus = arenas.size();
     std::size_t const rows = config.rows_per_gpu, hidden = config.hidden;
@@ -384,10 +349,6 @@ expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
                               hidden, rows, config.rows_per_world);
     if (coding_rate && numerics.of<ue::bf16_block_precision_t>().symmetric == nullptr)
         return result_t::fail(status_code_t::unsupported_k, "No symmetric BFloat16 Gram kernel here");
-    if (gated && (weights_per_rank == 0 || weights.size() != gpus * weights_per_rank))
-        return result_t::fail(status_code_t::invalid_argument_k,
-                              "the gate measures {} matrices on each of {} ranks, the table holds {}", weights_per_rank,
-                              gpus, weights.size());
 
     distributed_pooled_spectrum_t spectrum;
     spectrum.config_ = config;
@@ -403,7 +364,6 @@ expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
 
     // NumKong's 16-byte row strides: the transposed rows pad to 8 BFloat16 columns.
     std::size_t const rows_padded = round_up_to_multiple(rows, std::size_t {8});
-    std::size_t const energy_blocks = gated ? divide_round_up(std::size_t {kernel_grid_cap_k}, weights_per_rank) : 0u;
     for (std::size_t rank = 0; rank != gpus; ++rank) {
         [[maybe_unused]] status_t const gpu_scope = (streams.stream(rank)).bind();
         if (gpu_scope.failed()) return result_t::fail(status_code_t::device_k, "context entry failed (rank={})", rank);
@@ -422,17 +382,12 @@ expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
                         allocate_uninitialized(state.projections, {rows}, f32_alloc);
         if (gated)
             allocated = allocated &&
-                        allocate_uninitialized(state.gradients, {weights_per_rank},
-                                               gpu_arena_alloc<spectrum_gradient_range_t> {arenas[rank]}) &&
-                        allocate_uninitialized(state.energy_partials, {weights_per_rank, energy_blocks}, f32_alloc) &&
+                        allocate_uninitialized(state.energy_partials, {std::size_t {kernel_grid_cap_k}}, f32_alloc) &&
                         allocate_uninitialized(state.energy, {1}, f32_alloc);
         if (!allocated)
             return result_t::fail(status_code_t::out_of_memory_k, "spectrum scratch allocation failed (rank={})", rank);
         expected_t staged = zero_async(state.terms.span(), streams.stream(rank));
         if (staged) staged = zero_async(state.transposed.span(), streams.stream(rank));
-        if (staged && gated)
-            staged = upload_gradient_table_(weights.subspan(rank * weights_per_rank, weights_per_rank),
-                                            state.gradients.span(), rank, streams.stream(rank));
         if (!staged) return result_t::fail(std::move(staged));
     }
 
@@ -566,25 +521,25 @@ expected_t distributed_pooled_spectrum_t::operator()(std::size_t rank, bf16r2_vi
     return staged;
 }
 
-expected_t distributed_pooled_spectrum_t::measure_gradients(std::size_t rank, executor_stream_t& stream) noexcept {
+expected_t distributed_pooled_spectrum_t::measure_gradients(std::size_t rank, f32r1_view_t gradients,
+                                                            executor_stream_t& stream) noexcept {
     if (rank >= ranks_.size())
         return expected_t::fail(status_code_t::invalid_argument_k, "rank {} of {}", rank, ranks_.size());
     if (!(config_.spike_threshold > 0.0f))
         return expected_t::fail(status_code_t::invalid_argument_k, "Spike gate is off, nothing measures gradients");
+    if (gradients.empty()) return expected_t::fail(status_code_t::invalid_argument_k, "No gradients to measure");
     [[maybe_unused]] status_t const gpu_scope = (stream).bind();
     if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
     spectrum_rank_t& state = ranks_[rank];
     std::size_t const begin = window_.offset + gram_scalars_(config_);
     f32r1_span_t const payload = domain_->payload(domain_->member_offset() + rank);
-    f32r2_span_t const partials = state.energy_partials.span();
+    f32r1_span_t const partials = state.energy_partials[nk::range(0u, grid_size_for(gradients.extent(0))), nk::slice];
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
-    expected_t measured = launch_kernel(
-        &spectrum_energy_kernel_,
-        dim3 {static_cast<u32_t>(partials.extent(1)), static_cast<u32_t>(partials.extent(0)), 1u}, block_shape, stream,
-        state.gradients.view(), partials);
+    expected_t measured = launch_kernel(&spectrum_energy_kernel_, dim3 {u32_t(partials.extent(0)), 1u, 1u}, block_shape,
+                                        stream, gradients, partials);
     if (measured)
         measured = launch_kernel(&spectrum_energy_fold_kernel_, dim3 {1u, 1u, 1u}, block_shape, stream,
-                                 f32r2_view_t {partials}, payload[nk::range(begin, begin + 1u), nk::slice]);
+                                 f32r1_view_t {partials}, payload[nk::range(begin, begin + 1u), nk::slice]);
     if (measured) measured = world_sum_(rank, begin, energy_reduce_, state.energy.span(), stream);
     return measured;
 }

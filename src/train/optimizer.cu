@@ -457,6 +457,44 @@ expected<distributed_adafactor_t> distributed_adafactor_t::make(
     return result_t {std::move(optimizer)};
 }
 
+/** Add a matrix's BFloat16 @p gradients onto its Float32 @p sums . __grid_size__ grid-stride. */
+static __global__ void adafactor_add_gradient_kernel_(bf16r1_view_t gradients, f32r1_span_t sums) {
+    std::size_t const stride = std::size_t {gridDim.x} * blockDim.x;
+    for (std::size_t index = std::size_t {blockIdx.x} * blockDim.x + threadIdx.x; index < sums.extent(0);
+         index += stride)
+        sums[index] = __fadd_rn(sums[index], __bfloat162float(gradients[index]));
+}
+
+expected_t distributed_adafactor_t::accumulate(std::size_t rank, gradient_accumulation_t accumulation,
+                                               executor_stream_t& stream) noexcept {
+    if (rank >= ranks_.size())
+        return expected_t::fail(status_code_t::invalid_argument_k, "rank {} of {}", rank, ranks_.size());
+    if (stream.bind().failed()) return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
+    f32r1_span_t const sums {domain_->payload(domain_->member_offset() + rank).data() + window_.offset,
+                             ranks_[rank].state.gradient_scalars()};
+    ut::gpu_numerics_t const& numerics = ranks_[rank].state.numerics_;
+    nk::tensor_view<adafactor_state_t, 1> const states = ranks_[rank].state.states();
+    expected_t added {};
+    for (std::size_t index = 0; added && index != states.extent(0); ++index) {
+        adafactor_state_t const& state = states[index];
+        std::size_t const scalars = state.weights.extent(0) * state.weights.extent(1);
+        f32r1_span_t const sum = sums[nk::range(state.gradient_offset, state.gradient_offset + scalars), nk::slice];
+        switch (accumulation) {
+        case gradient_accumulation_t::overwrite_k:
+            added = numkong_result(numerics.cast(state.weights_grad.data(), nk_bf16_k, sum.data(), nk_f32_k, scalars,
+                                                 numkong_stream(stream)),
+                                   "gradient staging");
+            break;
+        case gradient_accumulation_t::add_k:
+            added = launch_kernel(&adafactor_add_gradient_kernel_, dim3 {grid_size_for(scalars), 1u, 1u},
+                                  dim3 {kernel_block_size_default_k, 1u, 1u}, stream,
+                                  bf16r1_view_t {state.weights_grad.flatten<1>()}, sum);
+            break;
+        }
+    }
+    return added;
+}
+
 expected_t distributed_adafactor_t::step(std::size_t rank, optimizer_step_t optimizer_step, f32_t learning_rate,
                                          executor_stream_t& stream) noexcept {
     std::size_t const gpus = ranks_.size();
@@ -465,29 +503,8 @@ expected_t distributed_adafactor_t::step(std::size_t rank, optimizer_step_t opti
     if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
     std::size_t const member = domain_->member_offset() + rank;
     gpu_fault_t* const fault = domain_->member(member).fault;
-    f32_t* const window_base = domain_->payload(member).data() + window_.offset;
-    ut::gpu_numerics_t const& numerics = ranks_[rank].state.numerics_;
-    auto stage = [&]() noexcept -> expected_t {
-        expected_t staged {};
-        nk::tensor_view<adafactor_state_t, 1> const states = ranks_[rank].state.states();
-        for (std::size_t index = 0; index != states.extent(0) && staged; ++index) {
-            adafactor_state_t const& state = states[index];
-            std::size_t const scalars = state.weights.extent(0) * state.weights.extent(1);
-            staged = numkong_result(
-                numerics.cast(state.weights_grad.data(), nk_bf16_k, window_base + state.gradient_offset, nk_f32_k,
-                              scalars, numkong_stream(stream)),
-                "gradient staging");
-        }
-        return staged;
-    };
-    bool const gateway_across_domains = member == 0 && !world_reduce_->identity();
-    expected_t staged = gateway_across_domains ? expected_t {} : stage();
-    if (staged) staged = domain_->barrier(member, stream);
-    if (staged && gateway_across_domains) staged = stage(); // once every member read the last mean out of its window
-    if (!staged) return staged;
-    std::size_t const scalars = ranks_[rank].state.gradient_scalars();
-    if (staged)
-        staged = ledger_->probe_signal(ranks_[rank].staged_window, f32r1_view_t {window_base, scalars}, fault, stream);
+    expected_t staged = domain_->barrier(member, stream);
+    if (staged) staged = ledger_->probe_signal(ranks_[rank].staged_window, accumulated(rank), fault, stream);
     if (!staged) return staged;
     // The mean over gpus_per_colocated_domain, so the update's learning-rate semantics are
     // world-size-invariant — the same scalar on every rank, keeping the replicas bitwise identical.
@@ -496,8 +513,8 @@ expected_t distributed_adafactor_t::step(std::size_t rank, optimizer_step_t opti
     if (world_reduce_->identity()) {
         // Materialise the domain mean locally; the world IS the domain.
         staged = reduce_gradient_(*domain_, member, ranks_[rank].reduced.span(), window_.offset, world_scale, stream);
-        // Every peer reads this member's window in its reduce, so no member stages the next step
-        // until all have.
+        // Every peer reads this member's window in its reduce, so no member accumulates the next
+        // step until all have.
         if (staged) staged = domain_->barrier(member, stream);
         if (staged)
             staged = ledger_->probe_signal(ranks_[rank].world_payload, ranks_[rank].reduced.view(), fault, stream);
@@ -506,16 +523,6 @@ expected_t distributed_adafactor_t::step(std::size_t rank, optimizer_step_t opti
         return staged;
     }
     return world_gradient_step_(rank, optimizer_step, learning_rate, stream);
-}
-
-expected_t distributed_adafactor_t::step(optimizer_step_t optimizer_step, f32_t learning_rate,
-                                         cuda_executor_t& streams) noexcept {
-    std::size_t const gpus = ranks_.size();
-    if (streams.size() != gpus)
-        return expected_t::fail(status_code_t::invalid_argument_k, "every rank needs its stream ({} ranks)", gpus);
-    for (std::size_t rank = 0; rank != gpus; ++rank)
-        if (expected_t staged = step(rank, optimizer_step, learning_rate, streams.stream(rank)); !staged) return staged;
-    return {};
 }
 
 expected_t distributed_adafactor_t::load(checkpoint_to_load_t const& checkpoint, cuda_executor_t& streams) noexcept {
@@ -555,6 +562,8 @@ expected_t distributed_adafactor_t::world_gradient_step_(std::size_t rank, optim
     if (staged && member != 0) // reads the mean out of the gateway's window, peer-mapped wherever its process sits
         staged = ledger_->probe_signal(ranks_[rank].world_readback, f32r1_view_t {world_mean}, fault, stream);
     if (staged) staged = ranks_[rank].state.step(optimizer_step, learning_rate, stream, f32r1_view_t {world_mean});
+    // Every member has read the mean before the gateway's next gradient overwrites it.
+    if (staged) staged = domain_->barrier(member, stream);
     return staged;
 }
 
@@ -696,4 +705,14 @@ expected_t learnable_temperatures_t::load(checkpoint_to_load_t const& checkpoint
         loaded = restore_groups_(checkpoint, prefix_.view(), "temperature_moments", saved_groups, moments_.span(),
                                  stream);
     return loaded;
+}
+
+/** Add @p shift to every bias. __grid_size__ @c [1,1,1] ; threads stripe the groups. */
+static __global__ void shift_biases_kernel_(f32r1_span_t biases, f32_t shift) {
+    for (std::size_t group = threadIdx.x; group < biases.extent(0); group += blockDim.x) biases[group] += shift;
+}
+
+expected_t learnable_temperatures_t::shift_biases(f32_t shift, executor_stream_t& stream) noexcept {
+    return launch_kernel(&shift_biases_kernel_, dim3 {1u, 1u, 1u}, dim3 {kernel_block_size_default_k, 1u, 1u}, stream,
+                         biases_.span(), shift);
 }

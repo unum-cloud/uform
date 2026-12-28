@@ -462,7 +462,7 @@ static void test_plan_spreads_a_cap_over_the_steps() {
     auto [sampler, status] = ut::mixture_sampler_t::make(entries, rows, {.steps = 1, .domain_gpus = gpus});
     if (!expect_true(status, "the sampler should make: {}", status.description_)) return;
     ut::draw_plan_t draws;
-    if (!expect_true(sampler.plan(draws, 0, steps, 100.0), "the draws should plan")) return;
+    if (!expect_true(sampler.plan(draws, 0, steps, 1, 100.0), "the draws should plan")) return;
     // In the order of names: image, rare, text.
     f64_t const pairs[3] = {draws.subsets[1].rate / 0.5, draws.subsets[2].rate, draws.subsets[0].rate};
     expect_true(std::abs(draws.subsets[1].rate * steps - 1.5 * 4000) < 1e-6,
@@ -507,7 +507,7 @@ static void test_plan_resumes_from_a_checkpoint() {
     f32_t const tensor[1] = {};
     if (!expect_true(checkpoint.insert("tensor", {tensor, 1, 1}), "a checkpoint holds a tensor")) return;
     if (!expect_true(
-            whole.plan(draws, 0, steps, 3.0) && draws.save(checkpoint, resumed_at) && checkpoint.save(path.c_str()),
+            whole.plan(draws, 0, steps, 1, 3.0) && draws.save(checkpoint, resumed_at) && checkpoint.save(path.c_str()),
             "the showings should save"))
         return;
     auto [loaded, load_status] = checkpoint_to_load_t::make(path.c_str());
@@ -518,13 +518,13 @@ static void test_plan_resumes_from_a_checkpoint() {
                      again_status.description_))
         return;
 
-    if (!expect_true(resumed.plan(again, resumed_at, steps, 3.0), "the draws should plan again")) return;
+    if (!expect_true(resumed.plan(again, resumed_at, steps, 1, 3.0), "the draws should plan again")) return;
     bool agrees = true;
     for (u32_t step = resumed_at; step != steps; ++step)
         agrees &= whole.draw(0xE90C5ull, {step}, 0, 0) == resumed.draw(0xE90C5ull, {step}, 0, 0);
     expect_true(agrees, "a resumed run draws as the uninterrupted one");
 
-    if (!expect_true(changed.plan(other, resumed_at, steps, 3.0) && other.subsets.size() == 3,
+    if (!expect_true(changed.plan(other, resumed_at, steps, 1, 3.0) && other.subsets.size() == 3,
                      "the draws should plan over other sets"))
         return;
     // By name the image set and the joining one, then the set that left.
@@ -547,13 +547,13 @@ static void test_plan_ends_with_the_data() {
     auto [sampler, status] = ut::mixture_sampler_t::make(entries, rows, {});
     if (!expect_true(status, "the sampler should make: {}", status.description_)) return;
     ut::draw_plan_t draws;
-    if (!expect_true(sampler.plan(draws, 0, 1000, 3.0), "the draws should plan")) return;
+    if (!expect_true(sampler.plan(draws, 0, 1000, 1, 3.0), "the draws should plan")) return;
     expect_true(draws.last_step == 110, "110 batches end the run at step {}", draws.last_step);
     expect_true(
         std::abs(draws.subsets[1].rate * 110 - 1000) < 1e-6 && std::abs(draws.subsets[0].rate * 110 - 100) < 1e-6,
         "whole steps show {} and {} rows", draws.subsets[1].rate * 110, draws.subsets[0].rate * 110);
     draws.subsets[1].shown = draws.subsets[0].shown = 1001;
-    expect_true(!sampler.plan(draws, 110, 1000, 3.0), "a run with every set at its cap has nothing to plan");
+    expect_true(!sampler.plan(draws, 110, 1000, 1, 3.0), "a run with every set at its cap has nothing to plan");
 }
 
 /** A balanced draw takes a language of a hundred times the rows ten times as often, however many

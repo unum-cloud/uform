@@ -75,6 +75,11 @@ void pad_segment(multimodal_batch_on_cpu_t& batch, std::size_t segment, u32_t of
 [[nodiscard]] expected_t upload(multimodal_batch_on_cpu_t const& staged, multimodal_batch_on_gpu_t& loaded,
                                 executor_stream_t& stream) noexcept;
 
+/** Copy every column of @p loaded that @ref upload restores into @p kept , after the work queued on
+ *  @p stream , whose device is bound first. */
+[[nodiscard]] expected_t download(multimodal_batch_on_gpu_t const& loaded, multimodal_batch_on_cpu_t& kept,
+                                  executor_stream_t& stream) noexcept;
+
 /**
  *  @brief Route cliques of one GPU's @p filled batches into @p mixed , destination @p destination
  *      of the mixer's keyed bijection over all their cliques, so a call per destination trains each

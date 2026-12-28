@@ -25,7 +25,8 @@
  *        @c K ;
  *      - from-vertex forces: @c from_vertices_grad[:,seg] += G_seg·N_seg , with @c G_seg the suffix sum of
  *        the per-prefix @c d(raw) blocks over the prefixes containing the segment;
- *      - to-vertex forces: @c subgraph.to_vertices_grad[:,seg] += G_segᵀ·V_seg .
+ *      - to-vertex forces, unless @c contrastive_forces_t::whole_rows_k leaves none:
+ *        @c subgraph.to_vertices_grad[:,seg] += G_segᵀ × V_seg .
  *
  *  Hand-rolled kernels keep only the O(R² · K) and O(R · H · K) epilogues: norms, the scaled-cosine
  *  scaling, the pair loss with the relation resolution, the @c d(raw) build and its suffix
@@ -74,10 +75,15 @@
  *  — @c infiniband_all_reduce across domains — then cast). Ordering is the caller's; no rank writes
  *  memory another rank reads during the loss.
  *
+ *  Under @c contrastive_forces_t::whole_rows_k the ranks share four scalars a row before the loss
+ *  and no force after it. The cosine is symmetric, so the two gradients of a pair add before the
+ *  product: @c d(raw)[i,j] = (β_i × g[i,j] + β_j × g[j,i]) / (‖i‖ × ‖j‖) , and @c g[j,i] needs
+ *  the weights of row @c j , its bias, and the relation of @c j to @c i .
+ *
  *  @section traffic What the distributed case actually moves
  *
  *  With @c D multimem_domains, @c R vertex rows per domain and @c H hidden, one loss step exchanges
- *  per domain, each way:
+ *  per domain, each way, under @c contrastive_forces_t::rows_and_columns_k :
  *
  *      - vertex all-gather: @c (D-1)·R·H·2 bytes — recursive doubling sends @c 2^r subgraphs in round
  *        @c r , summing to every other domain's BFloat16 vertices exactly once;
@@ -147,6 +153,33 @@ enum class contrastive_pair_loss_form_t : u32_t {
     sigmoid_k = 2,
 };
 
+/** Which forces a GPU computes from the pairs of its rows. */
+enum class contrastive_forces_t : u32_t {
+
+    /** The force of every pair on its row and on its column. A column belongs to any GPU, so the
+     *  GPUs sum the column forces of the whole world. Serves every loss, and three cases need it:
+     *  the ranked form, where the gradient of a pair depends on every score of its row; edges that
+     *  name a vertex of another GPU, as those of a caller's own items may; and a world of more than
+     *  one multimem domain, where the row terms are not shared yet. */
+    rows_and_columns_k = 0,
+
+    /** The whole force on its own rows, adding to every pair the gradient that the other vertex's
+     *  row has for it, so no force leaves the GPU. The GPUs share the @ref row_term_t of every
+     *  row instead. Serves the balanced and sigmoid forms over self-edges and over cliques that
+     *  stay on one GPU, as those of a dataset do. */
+    whole_rows_k = 1,
+};
+
+/** What the gradient of a pair in one row takes besides its score and relation, in the columns of
+ *  a table of rows. */
+enum class row_term_t : u32_t {
+    attract_k = 0,
+    repel_k,
+    inverse_temperature_k,
+    bias_k,
+    count_k,
+};
+
 /** Floor on a per-vertex @c Σw denominator so a fully-masked row yields a finite zero loss and
  *  zero gradient instead of a divide-by-zero. */
 inline constexpr f32_t weight_sum_floor_k = 1.0e-12f;
@@ -199,8 +232,12 @@ struct gpu_subgraph_t {
 
     /** @b [to_vertices_per_gpu,hidden] Float32 output — this rank's force contribution
      *  to the subgraph's to-vertices; Float32 so the caller can reduce-scatter-sum
-     *  without per-rank rounding. */
+     *  without per-rank rounding. Empty under @c whole_rows_k . */
     f32r2_span_t to_vertices_grad {};
+
+    /** @b [to_vertices_per_gpu,row_terms] what @ref contrastive_segments_t::write_row_terms wrote
+     *  on this block's GPU, under @c whole_rows_k alone. */
+    f32r2_view_t row_terms {};
 };
 
 /** The validated Matryoshka prefix widths — a fixed-capacity value type every kernel takes by
@@ -256,13 +293,21 @@ struct matryoshka_prefixes_t {
     return recipe.bias_device[static_cast<u32_t>(temperature_group)];
 }
 
+/** What gives a pair the gradient that its other vertex's row has for it: the graph over every row
+ *  of this GPU, and the @b [to_vertices_per_mesh,row_terms] table of the world's rows. An empty
+ *  table leaves each pair the gradient of its own row alone. */
+struct contrastive_other_rows_t {
+    contrastive_relations_view_t relations {};
+    f32r2_view_t row_terms {};
+};
+
 /**
  *  @brief The pair loss over whole anchor rows, the component every contrastive loss owns: it turns
  *      a stash of scaled scores into logit gradients in place, then folds the loss and the
  *      temperature summands.
  *
  *  Row @c r is local vertex @c r , and candidate @c s · per_subgraph+n of the stash is global
- *  vertex @c s · per_subgraph+n , so the subgraphs tile the global axis in order. Under
+ *  vertex @c s · to_vertices_per_gpu+n , so every GPU's last vertices may stay out of it. Under
  *  @c balanced_k every cell is a sigmoid BCE on @c β · score+bias , its attract and repel halves
  *  normalized apart, and under @c sigmoid_k every repel is weighed on the attracts' scale instead.
  *  Under @c ranked_k , row @c i scores @c Σ_p Σ_n w_p · w_n · softplus(x_n−x_p)/(Σw_p · Σw_n) over
@@ -272,12 +317,12 @@ struct matryoshka_prefixes_t {
 struct contrastive_pair_loss_t {
 
     /** Allocate the @b [3,rows] accumulator, and under @c ranked_k the
-     *  @b [rows_per_tile,candidates_per_row] gradient stash the positives' scores must outlive.
-     *  Zero @p rows_per_tile makes one tile of all the rows. */
+     *  @b [scores_per_tile] gradient stash the positives' scores must outlive. Zero
+     *  @p scores_per_tile makes one tile of all the rows. */
     [[nodiscard]] static expected<contrastive_pair_loss_t> make(gpu_arena_t& arena, u32_t rows,
                                                                 u32_t candidates_per_row,
                                                                 contrastive_pair_loss_form_t form,
-                                                                u32_t rows_per_tile = 0) noexcept;
+                                                                std::size_t scores_per_tile = 0) noexcept;
 
     /**
      *  @brief Rewrite @p logits from scaled scores into @c d(loss)/d(logit) and write the loss and
@@ -306,10 +351,11 @@ struct contrastive_pair_loss_t {
     }
 
     /** Rewrite the @p logits of a tile whose first row is @p row_begin and keep its rows' summands;
-     *  @p relations and @p recipe describe the tile's rows alone. */
+     *  @p relations and @p recipe describe the tile's rows alone. The @p other_rows add the
+     *  gradient that each pair's other row has for the same score, but nothing to the summands. */
     [[nodiscard]] expected_t differentiate(f32r4_span_t logits, u32_t row_begin, contrastive_relations_view_t relations,
                                            contrastive_recipe_t recipe, f32r1_view_t live_anchors,
-                                           executor_stream_t& stream) noexcept;
+                                           contrastive_other_rows_t other_rows, executor_stream_t& stream) noexcept;
 
     /** Fold every row's summands into the outputs of a call. */
     [[nodiscard]] expected_t finalize(contrastive_recipe_t recipe, f32r1_span_t loss_out, executor_stream_t& stream,
@@ -321,9 +367,12 @@ struct contrastive_pair_loss_t {
      *  @ref pair_loss_row_t order. */
     f32r2_tensor_arena_t from_vertex_accumulator_ {};
 
-    /** @b [rows_per_tile,candidates_per_row] one prefix's ranked gradients, written while its
-     *  scores are still read; empty unless @c ranked_k . */
-    f32r2_tensor_arena_t ranked_grad_ {};
+    /** @b [scores_per_tile] one prefix's ranked gradients, written while its scores are still read;
+     *  empty unless @c ranked_k . */
+    f32r1_tensor_arena_t ranked_grad_ {};
+
+    /** Candidates of a row when every subgraph's vertices are scored, which number them. */
+    u32_t candidates_per_row_ = 0;
 
     /** The pair loss baked at @ref make . */
     contrastive_pair_loss_form_t form_ = contrastive_pair_loss_form_t::balanced_k;
@@ -349,8 +398,14 @@ struct contrastive_segments_config_t {
     /** Learnable β and bias entries the recipe selects by group, sizing the temperature grads. */
     u32_t temperature_groups = 1;
 
+    /** The batches whose vertices one call scores, while its grids hold the pairs of one. */
+    u32_t batches_per_step = 1;
+
     /** The pair loss over each anchor row. */
     contrastive_pair_loss_form_t pair_loss = contrastive_pair_loss_form_t::balanced_k;
+
+    /** The forces a call computes; the default serves every loss and graph. */
+    contrastive_forces_t forces = contrastive_forces_t::rows_and_columns_k;
 };
 
 /** The segments contrastive loss as a function object: shapes, Matryoshka prefixes, and every
@@ -382,7 +437,8 @@ struct contrastive_segments_t {
      *  @param[in] gpu_subgraphs @b [gpu_subgraphs_per_step] descriptors, each
      *      @b [to_vertices_per_gpu,hidden] , tiling the global vertex axis in order.
      *  @param[in] relations The staged relation graph view; @c from_vertices_per_gpu() must equal
-     *      the baked rows, and a captured call replays the live rows it was recorded with.
+     *      the baked rows. Rows and columns past the live ends take no part, and a captured call
+     *      replays the live ends it was recorded with.
      *  @param[in] recipe β / bias / ambient-repulsion weight, host scalars or
      *      per-temperature-group device entries.
      *  @param[out] loss_out @b [1] Float32 rank-local summand of the mean over the live vertices of
@@ -400,6 +456,14 @@ struct contrastive_segments_t {
                                         executor_stream_t& stream, f32r1_span_t log_inverse_temperature_grad = {},
                                         f32r1_span_t bias_grad = {}) noexcept;
 
+    /** Refuse @p relations that @c whole_rows_k cannot weigh, before any GPU waits for another. */
+    [[nodiscard]] expected_t check(contrastive_relations_view_t relations) const noexcept;
+
+    /** Write the @ref row_term_t of every row that a call scores as a column into @p row_terms ,
+     *  @b [rows,row_terms] , which every GPU's next call reads under @c whole_rows_k . */
+    [[nodiscard]] expected_t write_row_terms(contrastive_relations_view_t relations, contrastive_recipe_t recipe,
+                                             f32r2_span_t row_terms, executor_stream_t& stream) noexcept;
+
     /** Score the vertices as a call does, at the full width and without the loss, then fold each
      *  row's retrieval into the @b [rows,retrieval_columns] table @ref retrieval reads. */
     [[nodiscard]] expected_t evaluate(bf16r2_view_t from_vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
@@ -410,9 +474,23 @@ struct contrastive_segments_t {
      *  @ref retrieval_column_t order. */
     [[nodiscard]] f32r2_view_t retrieval() const noexcept { return retrieval_.view(); }
 
+    /** Vertices of every subgraph the last call scored; those past them took no force. */
+    [[nodiscard]] u32_t columns() const noexcept { return static_cast<u32_t>(logits_.extent(3)); }
+
   private:
 
-    /** Validate a call's views, then write the live count and every vertex's prefix norms. */
+    /** The vertices of every subgraph that a call over @p relations scores. */
+    [[nodiscard]] u32_t scored_columns_(contrastive_relations_view_t relations) const noexcept {
+        // Whole multiples of 8 keep every row of every grid on NumKong's 16-byte boundary.
+        u32_t const live = fu::max_of(relations.to_vertices.scored(config_.to_vertices_per_gpu), 1u);
+        return fu::min_of(config_.to_vertices_per_gpu, round_up_to_multiple(live, 8u));
+    }
+
+    /** Shape the grids of pairs for @p columns vertices of every subgraph. */
+    [[nodiscard]] expected_t lay_out_(u32_t columns) noexcept;
+
+    /** Validate a call's views and lay out the columns it scores, then write the live count and
+     *  every vertex's prefix norms. */
     [[nodiscard]] expected_t prepare_(bf16r2_view_t from_vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
                                       contrastive_relations_view_t relations, executor_stream_t& stream) noexcept;
 
@@ -422,19 +500,28 @@ struct contrastive_segments_t {
                                     nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs, contrastive_recipe_t recipe,
                                     executor_stream_t& stream) noexcept;
 
-    /** Add the forces of the rows @c [begin,end) with one subgraph onto the rows and the subgraph's
-     *  vertices, from the logit gradients in @ref logits_ . */
+    /** Whether a call computes the forces on the columns too. */
+    [[nodiscard]] bool computes_column_forces_() const noexcept {
+        return config_.forces == contrastive_forces_t::rows_and_columns_k;
+    }
+
+    /** Add the forces of the rows @c [begin,end) with one subgraph onto the rows, and onto the
+     *  subgraph's vertices if a call computes them, from the logit gradients in @ref logits_ . */
     [[nodiscard]] expected_t add_forces_(bf16r2_view_t from_vertices, u32_t begin, u32_t end, gpu_subgraph_t subgraph,
                                          std::size_t subgraph_index, contrastive_relations_view_t relations,
                                          contrastive_recipe_t recipe, executor_stream_t& stream) noexcept;
 
-    /** Rows scored at once, the @c rows_per_tile of the tensors below. */
+    /** Rows the last @ref lay_out_ made room for, the @c rows_per_tile of the tensors below. */
     [[nodiscard]] u32_t rows_per_tile_() const noexcept { return static_cast<u32_t>(logits_.extent(2)); }
 
     /** The baked geometry and the validated prefix ladder — every capacity a call
      *  is checked against. */
     matryoshka_prefixes_t prefixes_ {};
     contrastive_segments_config_t config_ {};
+
+    /** The pairs the grids hold of every subgraph and prefix: @c hidden rows against the vertices
+     *  of one batch. */
+    std::size_t pairs_per_tile_ = 0;
 
     /** @b [rows,retrieval_columns] per-row retrieval sums of the last @ref evaluate . */
     f32r2_tensor_arena_t retrieval_ {};
@@ -451,7 +538,8 @@ struct contrastive_segments_t {
 
     /** @b [prefixes,subgraphs,rows_per_tile,neighbors] per-prefix raw dot products of every
      *  subgraph, and the logits over the same cells: the scaled cosines (β · cos, no bias) the pair
-     *  loss rewrites into logit gradients. A tile is as many rows as the vertices are wide. */
+     *  loss rewrites into logit gradients. A tile is @c hidden rows, or as many as
+     *  @ref pairs_per_tile_ holds over the neighbors scored. */
     f32r4_tensor_arena_t raw_dot_ {}, logits_ {};
 
     /** @b [prefixes,rows_per_tile,neighbors] raw-dot gradient of one subgraph block. */
@@ -464,11 +552,15 @@ struct contrastive_segments_t {
     /** The pair loss over whole rows, baked from the config's form. */
     contrastive_pair_loss_t pair_loss_ {};
 
+    /** @b [to_vertices_per_mesh,row_terms] this GPU's copy of the terms of every scored row, by its
+     *  global vertex; empty unless @c whole_rows_k . */
+    f32r2_tensor_arena_t row_terms_ {};
+
     /** @b [1] live vertices of the global axis, counted every call — the mean divisor. */
     f32r1_tensor_arena_t live_vertices_ {};
 
     /** @b [prefixes,rows_per_tile] / @b [prefixes,neighbors] one tile's deterministic cosine
-     *  self-coefficients. */
+     *  self-coefficients, the second only where a call forces the columns. */
     f32r2_tensor_arena_t from_vertex_self_coefficients_ {}, to_vertex_self_coefficients_ {};
 
     /** @b [rows,hidden] Float32 owned-vertex force accumulator, cast to BFloat16 at the end. */
@@ -476,11 +568,11 @@ struct contrastive_segments_t {
 
     /** @b [rows_per_tile,hidden] and @b [neighbors,hidden] one tile's segment products before they
      *  add onto either side's force — zeroed every call, since no prefix writes the channels past
-     *  the last one. */
+     *  the last one. The second is empty under @c whole_rows_k . */
     f32r2_tensor_arena_t from_vertices_grad_products_ {}, to_vertices_grad_products_ {};
 
     /** @b [neighbors,rows_per_tile] BFloat16 transpose of one segment's gradient, its rows padded
-     *  to 8: the to-vertex force's A operand. */
+     *  to 8: the to-vertex force's A operand, empty under @c whole_rows_k . */
     bf16r1_tensor_arena_t gradient_transposed_ {};
 
     /** The one NumKong pack every product's B operand passes through, sized for the largest. */
@@ -502,23 +594,24 @@ struct contrastive_segments_t {
  *  and the subgraph columns of one global vertex axis, so the row-side and column-side forces of
  *  every vertex always fold — a bipartite mesh is a different signature, not a flag. One call runs:
  *  the world-tower staging and gather (when no process holds the whole world), then per rank the
- *  loss (row force straight into the caller's gradient, column forces into the domain window), the
- *  round barrier, the switch reduce-scatter, the cross-domain force all-reduce, and the column fold
- *  — enqueue-only, deterministic, capture-friendly.
+ *  loss, with the row force straight into the caller's gradient, the round barrier and the switch
+ *  reduce-scatter. Under @c rows_and_columns_k the column forces pass through the domain window,
+ *  cross the domains and fold onto the gradient; under @c whole_rows_k the row terms pass through
+ *  that window before the loss instead. A call is enqueue-only, deterministic, capture-friendly.
  */
 struct distributed_contrastive_segments_t {
 
     /** How many Float32 payload scalars this consumer will @c reserve from the shared
-     *  @ref multimem_domain_t over @p shape — for main's domain sizing. The column forces and the
-     *  temperature gradients share one window, and a world no single process holds whole also needs
-     *  the BFloat16 world tower, staged in member 0's window. */
+     *  @ref multimem_domain_t over @p shape — for main's domain sizing. The column forces, or the
+     *  row terms, and the temperature gradients share one window, and a world no single process
+     *  holds whole also needs the BFloat16 world tower, staged in member 0's window. */
     [[nodiscard]] static constexpr std::size_t payload_scalars_needed(contrastive_segments_config_t config,
                                                                       mesh_shape_t const& shape) noexcept {
-        std::size_t const forces = static_cast<std::size_t>(config.gpu_subgraphs_per_step) *
-                                   config.from_vertices_per_gpu * config.hidden;
-        std::size_t const window = forces + world_scalar_count_(config);
+        std::size_t const window = shared_scalar_count_(config) + world_scalar_count_(config);
         if (shape.gpus_per_host_domain == shape.gpus_per_colocated_domain) return window;
-        return multimem_domain_t::window_scalars(window) + forces * sizeof(bf16_t) / sizeof(f32_t);
+        std::size_t const world_tower = static_cast<std::size_t>(config.gpu_subgraphs_per_step) *
+                                        config.from_vertices_per_gpu * config.hidden;
+        return multimem_domain_t::window_scalars(window) + world_tower * sizeof(bf16_t) / sizeof(f32_t);
     }
 
     /**
@@ -586,6 +679,12 @@ struct distributed_contrastive_segments_t {
     [[nodiscard]] expected_t operator()(std::size_t rank, contrastive_relations_view_t relations,
                                         contrastive_recipe_t recipe, executor_stream_t& stream) noexcept;
 
+    /** Refuse @p relations that the loss cannot serve; ask for every rank before the first call, as
+     *  a refused rank leaves the others at the barrier. */
+    [[nodiscard]] expected_t check(contrastive_relations_view_t relations) const noexcept {
+        return losses_[0].check(relations);
+    }
+
     /** Local rank @p rank 's evaluation of the world tower, staged as a call stages it, without the
      *  loss and its forces; ranks are enqueued in order within one evaluation. */
     [[nodiscard]] expected_t evaluate(std::size_t rank, contrastive_relations_view_t relations,
@@ -600,6 +699,17 @@ struct distributed_contrastive_segments_t {
                                         contrastive_recipe_t recipe, cuda_executor_t& streams) noexcept;
 
   private:
+
+    /** The scalars a GPU shares before the tail: its forces on the world's columns, or the terms
+     *  of its own rows. */
+    [[nodiscard]] static constexpr std::size_t shared_scalar_count_(contrastive_segments_config_t config) noexcept {
+        std::size_t const rows = config.from_vertices_per_gpu;
+        switch (config.forces) {
+        case contrastive_forces_t::whole_rows_k: return rows * std::size_t(row_term_t::count_k);
+        case contrastive_forces_t::rows_and_columns_k: break;
+        }
+        return rows * config.gpu_subgraphs_per_step * config.hidden;
+    }
 
     /** The scalars riding the force window's tail into the world reduce: the log-β and bias
      *  gradients of every temperature group, then the loss summand. */
@@ -627,7 +737,16 @@ struct distributed_contrastive_segments_t {
     }
 
     /** Member @p member 's replica of this consumer's window up to its scalar tail: the
-     *  @b [subgraphs,rows,hidden] column forces. */
+     *  @b [rows,row_terms] terms of its rows, under @c whole_rows_k . */
+    [[nodiscard]] f32r2_span_t window_row_terms_(std::size_t member) noexcept {
+        f32r1_span_t const payload = domain_->payload(member);
+        f32r1_span_t const window = payload[nk::range(window_.offset, window_.offset + window_.scalars), nk::slice];
+        std::size_t const rows = config_.from_vertices_per_gpu, terms = std::size_t(row_term_t::count_k);
+        return window[nk::range(0, rows * terms), nk::slice].reshape<2>({rows, terms});
+    }
+
+    /** Member @p member 's replica of this consumer's window up to its scalar tail: the
+     *  @b [subgraphs,rows,hidden] column forces, under @c rows_and_columns_k . */
     [[nodiscard]] f32r3_span_t window_forces_(std::size_t member) noexcept {
         std::size_t const subgraphs = config_.gpu_subgraphs_per_step, rows = config_.from_vertices_per_gpu;
         std::size_t const hidden = config_.hidden;
@@ -636,10 +755,10 @@ struct distributed_contrastive_segments_t {
         return window[nk::range(0, subgraphs * rows * hidden), nk::slice].reshape<3>({subgraphs, rows, hidden});
     }
 
-    /** The @ref world_scalar_count_ tail past @ref window_forces_ : every temperature group's log-β
-     *  summand, then its bias summand, then the loss. */
+    /** The @ref world_scalar_count_ tail past the shared forces or terms: every temperature
+     *  group's log-β summand, then its bias summand, then the loss. */
     [[nodiscard]] f32r1_span_t window_tail_(std::size_t member) noexcept {
-        std::size_t const tail_begin = window_.offset + window_forces_(member).numel();
+        std::size_t const tail_begin = window_.offset + shared_scalar_count_(config_);
         f32r1_span_t const payload = domain_->payload(member);
         return payload[nk::range(tail_begin, window_.offset + window_.scalars), nk::slice];
     }

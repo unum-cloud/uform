@@ -194,8 +194,11 @@ struct checkpoint_to_load_t {
     /** Every indexed tensor's record, in file order, for a tool copying the checkpoint whole. */
     [[nodiscard]] std::span<checkpoint_entry_t const> entries() const noexcept { return entries_; }
 
+    /** The unsigned metadata value of @p key , or @p missing when the file has none. */
+    [[nodiscard]] u64_t metadata_u64(sz::string_view_t key, u64_t missing) const noexcept;
+
     /** The @c step metadata the file was saved at; @c 0 when absent. */
-    [[nodiscard]] u64_t step() const noexcept;
+    [[nodiscard]] u64_t step() const noexcept { return metadata_u64("step", 0); }
 
     /** How many tensors the container indexed. */
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }

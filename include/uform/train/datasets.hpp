@@ -216,13 +216,15 @@ struct mixture_sampler_t {
     /**
      *  @brief Plan the draws from @p first_step to @p planned_steps , each dataset capped at its
      *      own @c epochs or else at @p epochs , less the showings that @p draws holds.
+     *  @param[in] batches_per_step The batches that every GPU draws at a step.
      *  @param[in,out] draws What the run has shown, and then the plan. A subset it does not name
      *      has shown nothing, and one that no entry reads any more keeps its showings.
      *
      *  Planning again from a later step to the same end, with the showings the plan expected by
      *  then, gives the same rates, so a resumed run of the same mixture goes on as it was.
      */
-    [[nodiscard]] expected_t plan(draw_plan_t& draws, u32_t first_step, u32_t planned_steps, f64_t epochs) noexcept;
+    [[nodiscard]] expected_t plan(draw_plan_t& draws, u32_t first_step, u32_t planned_steps, u32_t batches_per_step,
+                                  f64_t epochs) noexcept;
 
     /** The entry batch @p batch of world GPU @p gpu_index 's fill draws at @p step . */
     [[nodiscard]] std::size_t draw(u64_t seed, data_step_t step, u32_t gpu_index, u32_t batch) const noexcept;
@@ -342,6 +344,9 @@ struct mixture_loaders_t {
 struct dataset_source_t {
     using loader_t = mixture_loaders_t::loader_t;
 
+    /** Every clique is built from the segments of one GPU. */
+    static constexpr contrastive_forces_t forces_k = contrastive_forces_t::whole_rows_k;
+
     /** A source of no datasets, which holds no memory and cannot fill. */
     dataset_source_t() noexcept = default;
 
@@ -360,7 +365,8 @@ struct dataset_source_t {
 
     /** Plan the draws of @p trainer 's steps from the ones it completed to @p planned_steps . */
     [[nodiscard]] expected_t plan(trainer_t& trainer, u32_t planned_steps) noexcept {
-        return sampler_.plan(trainer.draws, trainer.completed_steps, planned_steps, opened_.mixture.epochs);
+        return sampler_.plan(trainer.draws, trainer.completed_steps, planned_steps, trainer.config.batches_per_step,
+                             opened_.mixture.epochs);
     }
 
     /** Free everything @ref attach made and forget the fills; the loaders stay open. */
@@ -368,7 +374,13 @@ struct dataset_source_t {
 
     /** Mix every GPU's batch of @p step from the fill that serves it, reading each fill not held
      *  yet; the mixer then routes them into the replicas. */
-    [[nodiscard]] expected_t fill(trainer_t& trainer, data_step_t step, step_report_t& report) noexcept;
+    [[nodiscard]] expected<u32_t> fill(trainer_t& trainer, data_step_t step, u32_t first_segment,
+                                       step_report_t& report) noexcept;
+
+    /** Rebuild every replica's relations over the first @p segments of every GPU, which the fills
+     *  since segment zero landed: those of a clique attract each other, and a segment of text alone
+     *  its own copy. */
+    [[nodiscard]] expected_t relate(trainer_t& trainer, u32_t segments) noexcept;
 
   private:
 
@@ -412,9 +424,9 @@ struct dataset_source_t {
      *  decode. Waits for the fill. */
     [[nodiscard]] expected_t report_cliques_(trainer_t& trainer, std::size_t member) noexcept;
 
-    /** Rebuild every replica's relations over the world's vertices, PAD read off the mixer's world
-     *  lengths: the segments of a clique attract each other, and text alone keeps self-edges. */
-    [[nodiscard]] expected_t relate_(trainer_t& trainer) noexcept;
+    /** Append the mixed batches' segments to the step's from @p first_segment on, and answer the
+     *  end of those any GPU fills, where the next batch's begin. */
+    [[nodiscard]] expected<u32_t> land_segments_(trainer_t& trainer, u32_t first_segment) noexcept;
 
     /** The open loaders, which outlive every attachment. */
     mixture_loaders_t opened_ {};
@@ -446,9 +458,16 @@ struct dataset_source_t {
     /** The world's shuffle of the step's batches. */
     multimodal_batch_mixer_t mixer_ {};
 
-    /** @b [gpus,segments] every mixed segment's clique, length, role and modality across this
-     *  process's GPUs, landed for the relations, and the temperature group each row takes. */
-    u32r2_tensor_pinned_t cliques_ {}, lengths_ {};
+    /** Every GPU's @b [world_gpus,segments] identities and modalities of the step's segments. */
+    per_gpu_array<nk::tensor<segment_identity_t, gpu_arena_alloc<segment_identity_t>, 2>> world_identities_ {};
+    per_gpu_array<nk::tensor<modality_t, gpu_arena_alloc<modality_t>, 2>> world_modalities_ {};
+
+    /** @b [world_gpus,segments] the length of every segment of the world's step. */
+    u32r2_tensor_pinned_t lengths_ {};
+
+    /** @b [gpus,segments] the clique, role and modality of the step's segments on the GPUs of this
+     *  process, no two batches sharing a clique, and the temperature group each row takes. */
+    u32r2_tensor_pinned_t cliques_ {};
     nk::tensor<segment_role_t, pinned_alloc<segment_role_t>, 2> roles_ {};
     nk::tensor<modality_t, pinned_alloc<modality_t>, 2> modalities_ {};
     nk::tensor<temperature_group_t, pinned_alloc<temperature_group_t>, 2> groups_ {};

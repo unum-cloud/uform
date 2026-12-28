@@ -54,7 +54,7 @@
 
 #include <cstdint> // `std::uint32_t`
 
-#include <algorithm> // `std::fill_n`
+#include <algorithm> // `std::any_of`, `std::fill_n`
 #include <limits>    // `std::numeric_limits`, the live end nobody named
 #include <memory>    // `std::allocator_traits`, the edge owner's per-type rebinding
 #include <utility>   // `std::to_underlying`, a role's row of the table
@@ -179,8 +179,8 @@ struct contrastive_vertices_view_t {
     /** The modality the retrieval ranks a row's best positive among; empty ranks every vertex. */
     modality_view_t modality {};
 
-    /** One past the last vertex that is not PAD, as the host that numbered them knows; the largest
-     *  value promises nothing. */
+    /** One past the last vertex of any one GPU that is not PAD, as the host that numbered them
+     *  knows; the largest value promises nothing. */
     u32_t live_end = (std::numeric_limits<u32_t>::max)();
 
     /** The vertices worth scoring of the first @p count . */
@@ -191,6 +191,14 @@ struct contrastive_vertices_view_t {
 [[nodiscard]] inline u32_t live_end_of(u32r1_view_t lengths) noexcept {
     u32_t end = static_cast<u32_t>(lengths.extent(0));
     while (end != 0u && lengths[end - 1u] == 0u) --end;
+    return end;
+}
+
+/** The @c live_end of a side whose GPUs have host @p lengths , @b [gpus,vertices] . */
+[[nodiscard]] inline u32_t live_end_of(u32r2_view_t lengths) noexcept {
+    u32_t end = 0;
+    for (std::size_t gpu = 0; gpu != lengths.extent(0); ++gpu)
+        end = fu::max_of(end, live_end_of(lengths[gpu, nk::slice]));
     return end;
 }
 
@@ -220,6 +228,9 @@ struct contrastive_relations_view_t {
     /** The @b [from_vertices_per_gpu] rows, and the @b [to_vertices_per_mesh] candidates by
      *  global ID. */
     contrastive_vertices_view_t from_vertices {}, to_vertices {};
+
+    /** Whether an edge names a vertex of another GPU, whose own edges this graph does not hold. */
+    bool crosses_gpus = false;
 
     /** Where the rows' positives come from. */
     contrastive_positives_t positives = contrastive_positives_t::own_copy_k;
@@ -708,6 +719,11 @@ struct contrastive_relations_t {
                 from_vertices_per_gpu + 1u, attract_.offsets.capacity(), attract.ids.extent(0), attract_.ids.capacity(),
                 repel.ids.extent(0), repel_.ids.capacity(), ignore.ids.extent(0), ignore_.ids.capacity());
 
+        auto crosses = [&](contrastive_edges_view_t edges) noexcept {
+            return std::any_of(edges.ids.data(), edges.ids.data() + edges.ids.extent(0), [&](u32_t id) noexcept {
+                return id < self_edge_base || id - self_edge_base >= from_vertices_per_gpu;
+            });
+        };
         expected_t copied = attract_.copy(attract, stream);
         if (copied) copied = repel_.copy(repel, stream);
         if (copied) copied = ignore_.copy(ignore, stream);
@@ -717,6 +733,7 @@ struct contrastive_relations_t {
                  .ignore = ignore_.view(),
                  .from_vertices = from_vertices,
                  .to_vertices = to_vertices,
+                 .crosses_gpus = crosses(attract) || crosses(repel) || crosses(ignore),
                  .positives = contrastive_positives_t::named_k,
                  .self_edge_base = self_edge_base,
                  .ambient_repulsion_weight = ambient_repulsion_weight};
@@ -724,9 +741,9 @@ struct contrastive_relations_t {
     }
 
     /** Stage the zero-edge self-edge default: every vertex attracts its own copy, over a zeroed
-     *  offsets row that names no edge, and the length columns are adopted as in @ref upload . */
-    [[nodiscard]] expected_t upload_self_edges(u32_t from_vertices_per_gpu, u32r1_view_t from_vertex_effective_length,
-                                               u32r1_view_t to_vertex_effective_length, std::size_t self_edge_base,
+     *  offsets row that names no edge, and both sides' columns are adopted as in @ref upload . */
+    [[nodiscard]] expected_t upload_self_edges(u32_t from_vertices_per_gpu, contrastive_vertices_view_t from_vertices,
+                                               contrastive_vertices_view_t to_vertices, std::size_t self_edge_base,
                                                f32_t ambient_repulsion_weight, executor_stream_t& stream) noexcept {
         if (from_vertices_per_gpu == 0 || !nk::succeeded(attract_.offsets.resize({from_vertices_per_gpu + 1u})))
             return expected_t::fail(status_code_t::unsupported_k,
@@ -734,8 +751,8 @@ struct contrastive_relations_t {
                                     from_vertices_per_gpu, attract_.offsets.capacity());
         if (expected_t reset = zero_async(attract_.offsets.span(), stream); !reset) return reset;
         view_ = {.attract = {.offsets = attract_.offsets.view()},
-                 .from_vertices = {.effective_length = from_vertex_effective_length},
-                 .to_vertices = {.effective_length = to_vertex_effective_length},
+                 .from_vertices = from_vertices,
+                 .to_vertices = to_vertices,
                  .positives = contrastive_positives_t::own_copy_k,
                  .self_edge_base = self_edge_base,
                  .ambient_repulsion_weight = ambient_repulsion_weight};

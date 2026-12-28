@@ -49,6 +49,7 @@
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;
+using encoder::multimodal_batch_on_cpu_t;
 using encoder::multimodal_batch_on_gpu_t;
 using encoder::multimodal_batch_shape_t;
 
@@ -177,6 +178,10 @@ struct trainer_config_t {
      *  them. */
     u32_t steps = 100;
 
+    /** The batches a GPU encodes in one step, whose segments one contrastive loss compares. All
+     *  but the last are encoded again for their backward. */
+    u32_t batches_per_step = 1;
+
     /** The peak Adafactor learning rate the warmup ramps to and the cosine decays from. */
     f32_t learning_rate = 5.0e-4f;
 
@@ -280,6 +285,11 @@ struct trainer_config_t {
      *  across runs — replicas step in lockstep on it. */
     [[nodiscard]] f32_t learning_rate_for(optimizer_step_t optimizer_step) const noexcept;
 
+    /** The most segments the batches of one GPU's step hold. */
+    [[nodiscard]] u32_t max_step_segments_per_gpu() const noexcept {
+        return batches_per_step * batch.max_segments_per_gpu;
+    }
+
     /** Whether the objective reconstructs masked inputs. */
     [[nodiscard]] bool reconstructs() const noexcept { return objective != objective_t::contrastive_k; }
 
@@ -381,9 +391,15 @@ struct base_replica_t {
      *  tower's backward consumes. */
     bf16r2_tensor_arena_t normalized_grad {};
 
-    /** The pooled vertices @b [max_segments, hidden] the contrastive loss scores,
-     *  and their forces. */
+    /** The pooled vertices @b [max_segments, hidden] of the encoded batch, and their forces. */
     bf16r2_tensor_arena_t vertices {}, vertices_grad {};
+
+    /** The vertices @b [max_step_segments, hidden] of every batch of a step, back to back, and
+     *  their forces; empty at one batch a step, when the loss scores @ref vertices in place. */
+    bf16r2_tensor_arena_t step_vertices {}, step_vertices_grad {};
+
+    /** Every batch of a step but the last, kept on the host until its second encoding. */
+    st::basic_vector<multimodal_batch_on_cpu_t> kept_batches {};
 
     /** The relation graph over this replica's vertex rows, restaged every step. */
     contrastive_relations_t relations {};
@@ -392,7 +408,7 @@ struct base_replica_t {
      *  late-interaction loss, each present when the run trains it. */
     learnable_temperatures_t temperatures {}, token_temperatures {};
 
-    /** The @b [max_segments] temperature group of every vertex row. */
+    /** The @b [max_step_segments] temperature group of every vertex row. */
     nk::tensor<temperature_group_t, gpu_arena_alloc<temperature_group_t>, 1> temperature_groups {};
 
     /** The @b [vertices_per_mesh] live length of every vertex of the mesh by global id, zero for PAD. */
@@ -441,6 +457,24 @@ struct base_replica_t {
     /** The captured backward region: the tower's backward from the vertex forces, the masked forces
      *  and the token-vector forces, joined at the final-norm states. Pure enqueue, shape-stable. */
     [[nodiscard]] expected_t backward_region(executor_stream_t& stream) noexcept;
+
+    /** The @b [max_step_segments, hidden] vertices the contrastive loss scores. */
+    [[nodiscard]] bf16r2_view_t scored_vertices() const noexcept {
+        return step_vertices.empty() ? vertices.view() : step_vertices.view();
+    }
+
+    /** The forces the contrastive loss and the regularizers write for @ref scored_vertices . */
+    [[nodiscard]] bf16r2_span_t scored_vertices_grad() noexcept {
+        return step_vertices_grad.empty() ? vertices_grad.span() : step_vertices_grad.span();
+    }
+
+    /** Copy the vertices of @ref batch to the step's segments @c [begin,end) , clearing the rest
+     *  when they begin at zero. */
+    [[nodiscard]] expected_t gather_vertices(u32_t begin, u32_t end, executor_stream_t& stream) noexcept;
+
+    /** Copy the forces of the step's segments @c [begin,end) back to the vertices of @ref batch
+     *  and clear the rest. */
+    [[nodiscard]] expected_t scatter_vertices_grad(u32_t begin, u32_t end, executor_stream_t& stream) noexcept;
 
     /** The contrastive recipe over this replica's device temperatures and vertex groups. */
     [[nodiscard]] contrastive_recipe_t recipe(trainer_config_t const& config) const noexcept;

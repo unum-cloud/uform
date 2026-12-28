@@ -186,6 +186,16 @@ struct adafactor_t {
     f32r1_tensor_arena_t first_moments_ {};
 };
 
+/** What a backward's gradients do to the sum of the step's. */
+enum class gradient_accumulation_t : u8_t {
+
+    /** They replace it, as the first of a step do. */
+    overwrite_k = 0,
+
+    /** They add onto it. */
+    add_k = 1,
+};
+
 /** The world-wide optimizer: one @ref adafactor_t per rank plus the two-level gradient reduce
  *  over the main-owned domains. Every rank's replica takes a bitwise-identical step — the reduce is
  *  switch-deterministic and the states start identical. */
@@ -242,15 +252,20 @@ struct distributed_adafactor_t {
         std::span<differentiable_weights_t const> weights, std::size_t weights_per_rank, adafactor_config_t config,
         gpu_numerics_t const& numerics, cuda_executor_t& streams, telemetry_ledger_t& ledger) noexcept;
 
+    /** Write or add local rank @p rank 's BFloat16 gradients of one backward to its Float32 window,
+     *  whose sum the next @ref step takes. Pure enqueue, with no barrier. */
+    [[nodiscard]] expected_t accumulate(std::size_t rank, gradient_accumulation_t accumulation,
+                                        executor_stream_t& stream) noexcept;
+
     /**
      *  @brief Local rank @p rank 's slice of one world step — pure enqueue onto @p stream , the shape a
      *      fork/join capture body composes directly.
      *
-     *  Stage the rank's BFloat16 grads into its window, barrier, materialise the switch-reduced
-     *  world gradient, barrier again so no member restages its window while a peer still reads it,
-     *  and take the identical Adafactor step; across multimem_domains the gateway stages after the
-     *  barrier, all-reduces and publishes the world mean in its window, and a second barrier lets
-     *  every rank read it. Ordering contract: this consumer's advance/barrier phase must follow the
+     *  Barrier once every rank's gradients are accumulated, materialise the switch-reduced world
+     *  gradient, barrier again so no member accumulates while a peer still reads its window, and
+     *  take the identical Adafactor step; across multimem_domains the gateway all-reduces and
+     *  publishes the world mean in its window, and further barriers let every rank read it before
+     *  the next gradient. Ordering contract: this consumer's advance/barrier phase must follow the
      *  same cross-consumer order on every rank (see @ref multimem_domain_t ); ranks are enqueued in
      *  order @c 0..gpus-1 within a step. @p optimizer_step and the scheduled @p learning_rate must
      *  be identical on every rank of the step — replicas step in lockstep.
@@ -258,9 +273,12 @@ struct distributed_adafactor_t {
     [[nodiscard]] expected_t step(std::size_t rank, optimizer_step_t optimizer_step, f32_t learning_rate,
                                   executor_stream_t& stream) noexcept;
 
-    /** The eager convenience: every rank's slice in order over the per-rank streams. */
-    [[nodiscard]] expected_t step(optimizer_step_t optimizer_step, f32_t learning_rate,
-                                  cuda_executor_t& streams) noexcept;
+    /** The @b [gradient_scalars] sum of local rank @p rank 's gradients since the last
+     *  @c gradient_accumulation_t::overwrite_k . */
+    [[nodiscard]] f32r1_view_t accumulated(std::size_t rank) const noexcept {
+        return {domain_->payload(domain_->member_offset() + rank).data() + window_.offset,
+                ranks_[rank].state.gradient_scalars()};
+    }
 
     /** Insert the first rank's state into @p checkpoint — the ranks are identical. */
     [[nodiscard]] expected_t save(checkpoint_to_save_t& checkpoint, executor_stream_t& stream) const noexcept {
@@ -341,6 +359,9 @@ struct learnable_temperatures_t {
      */
     [[nodiscard]] expected_t load(checkpoint_to_load_t const& checkpoint, std::span<u32_t const> saved_groups,
                                   executor_stream_t& stream) noexcept;
+
+    /** Add @p shift to the bias of every group. */
+    [[nodiscard]] expected_t shift_biases(f32_t shift, executor_stream_t& stream) noexcept;
 
     [[nodiscard]] f32r1_view_t inverse_temperatures() const noexcept { return inverse_temperatures_.view(); }
     [[nodiscard]] f32r1_view_t biases() const noexcept { return biases_.view(); }

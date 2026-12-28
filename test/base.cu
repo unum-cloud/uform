@@ -63,6 +63,7 @@ namespace ue = unum::uform::encoder;
 using ue::audio_batch_shape_t;
 using ue::image_batch_shape_t;
 using ue::modality_t;
+using ue::multimodal_batch_on_cpu_t;
 using ue::multimodal_batch_shape_t;
 using ue::video_batch_shape_t;
 using namespace unum::uform::utilities;
@@ -654,7 +655,10 @@ static void test_sources_detach_first() {
     struct source_t {
         std::string& detached;
         char name;
-        [[nodiscard]] expected_t fill(trainer_t&, data_step_t, step_report_t&) noexcept { return {}; }
+        [[nodiscard]] expected<u32_t> fill(trainer_t&, data_step_t, u32_t first_segment, step_report_t&) noexcept {
+            return expected<u32_t> {first_segment};
+        }
+        [[nodiscard]] expected_t relate(trainer_t&, u32_t) noexcept { return {}; }
         [[nodiscard]] expected_t attach(trainer_t&) noexcept { return {}; }
         void detach() noexcept { detached += name; }
     } training {detached, 't'}, held_out {detached, 'h'};
@@ -942,6 +946,207 @@ static case_result_t test_late_interaction_resume(world_health_t& health, tier_t
     return {};
 }
 
+/** Fills a step from batches kept on the host. */
+struct kept_source_t {
+    std::span<multimodal_batch_on_cpu_t const> batches {};
+
+    [[nodiscard]] expected<u32_t> fill(trainer_t& trainer, data_step_t data_step, u32_t first_segment,
+                                       step_report_t&) noexcept {
+        if (expected_t filled = upload(batches[data_step.ordinal], trainer.replicas[0].batch,
+                                       trainer.streams->stream(0));
+            !filled)
+            return expected<u32_t>::fail(std::move(filled));
+        return expected<u32_t> {first_segment + trainer.config.batch.max_segments_per_gpu};
+    }
+    [[nodiscard]] expected_t relate(trainer_t& trainer, u32_t segments) noexcept {
+        return synthetic_source_t {}.relate(trainer, segments);
+    }
+};
+
+/** Write @p first and then @p second , two batches of one shape, into @p whole , whose rows and
+ *  segments are twice theirs. */
+static void join_batches_(multimodal_batch_on_cpu_t const& first, multimodal_batch_on_cpu_t const& second,
+                          multimodal_batch_on_cpu_t& whole) noexcept {
+    auto join = [&](auto column) noexcept {
+        auto const &head = first.*column, &tail = second.*column;
+        auto& both = whole.*column;
+        std::copy_n(head.data(), head.numel(), both.data());
+        std::copy_n(tail.data(), tail.numel(), both.data() + head.numel());
+    };
+    join(&multimodal_batch_on_cpu_t::segment_lengths), join(&multimodal_batch_on_cpu_t::segment_modality);
+    join(&multimodal_batch_on_cpu_t::segment_clique), join(&multimodal_batch_on_cpu_t::segment_role);
+    join(&multimodal_batch_on_cpu_t::segment_prefix_length), join(&multimodal_batch_on_cpu_t::segment_identity);
+    join(&multimodal_batch_on_cpu_t::segment_side), join(&multimodal_batch_on_cpu_t::tokens);
+    join(&multimodal_batch_on_cpu_t::image_shapes), join(&multimodal_batch_on_cpu_t::video_shapes);
+    join(&multimodal_batch_on_cpu_t::images), join(&multimodal_batch_on_cpu_t::videos);
+    join(&multimodal_batch_on_cpu_t::audio_samples);
+    std::size_t const segments = first.segment_lengths.numel();
+    for (std::size_t segment = 0; segment != segments; ++segment)
+        whole.segment_offsets[segment] = first.segment_offsets[segment];
+    for (std::size_t segment = 0; segment <= segments; ++segment)
+        whole.segment_offsets[segments + segment] = second.segment_offsets[segment] +
+                                                    static_cast<u32_t>(first.tokens.numel());
+}
+
+/** Download the Float32 vector @p values and drain @p stream . */
+[[nodiscard]] static std::vector<f32_t> read_floats_(f32r1_view_t values, executor_stream_t& stream) {
+    f32r1_tensor_pinned_t staging = make_uninitialized<f32r1_tensor_pinned_t>({values.numel()});
+    if (!staging || !copy_device_to_host(values, staging.span(), stream) ||
+        cuStreamSynchronize(native_stream(stream)) != CUDA_SUCCESS)
+        return {};
+    return {staging.data(), staging.data() + values.numel()};
+}
+
+/** The L2 norm of @p left minus @p right relative to that of @p right . */
+[[nodiscard]] static f64_t relative_distance_(std::span<f32_t const> left, std::span<f32_t const> right) noexcept {
+    f64_t distance = 0.0, norm = 0.0;
+    for (std::size_t index = 0; index != right.size(); ++index) {
+        f64_t const difference = f64_t(left[index]) - f64_t(right[index]);
+        distance += difference * difference, norm += f64_t(right[index]) * f64_t(right[index]);
+    }
+    return norm > 0.0 ? std::sqrt(distance / norm) : std::sqrt(distance);
+}
+
+/** Two batches a step take the step one batch of all their rows takes: the same loss, temperature
+ *  gradients and gradient of every matrix. The second encoding of the first repeats its vertices
+ *  bit for bit, though a segment whose media lie in the grid has lost its length. */
+static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t tier) {
+    if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
+    trainer_config_t config = test_geometry_(test_mixture_t::omni_k, test_run.settings.seed);
+    config.objective = objective_t::contrastive_k;
+    config.tcr_lambda = 0.1f;
+    config.lipschitz_lambda = 1.0e-3f;
+    config.batches_per_step = 2;
+    trainer_config_t whole_config = config;
+    whole_config.batches_per_step = 1;
+    whole_config.batch.max_rows_per_gpu *= 2u, whole_config.batch.max_segments_per_gpu *= 2u;
+
+    trainer_t split, whole;
+    expected_t ready = make_trainer_(split, tier, config, health);
+    if (ready) ready = make_trainer_(whole, tier, whole_config, health);
+    if (!expect_true(ready, "split trainers bring-up: {}", ready.description_)) return {};
+    executor_stream_t& split_stream = split.streams->stream(0);
+    if (!expect_true(split_stream.bind().succeeded(), "split context entry")) return {};
+    base_replica_t& lead = split.replicas[0];
+
+    std::vector<multimodal_batch_on_cpu_t> halves, joined;
+    for (u32_t half = 0; half != 2u; ++half) {
+        auto [batch, status] = multimodal_batch_on_cpu_t::make(pinned_alloc_t {}, config.batch);
+        expected_t drawn = status ? lead.draw(config, 0u, data_step_t {half}, split_stream)
+                                  : expected_t::fail(std::move(status));
+        if (drawn) drawn = download(lead.batch, batch, split_stream);
+        if (drawn) drawn = split.synchronize();
+        if (!expect_true(drawn, "batch {} draw: {}", half, drawn.description_)) return {};
+        halves.push_back(std::move(batch));
+    }
+    halves[0].segment_lengths[1] = 0u;
+    auto [both, both_status] = multimodal_batch_on_cpu_t::make(pinned_alloc_t {}, whole_config.batch);
+    if (!expect_true(both_status, "whole batch: {}", both_status.description_)) return {};
+    join_batches_(halves[0], halves[1], both);
+    joined.push_back(std::move(both));
+
+    kept_source_t split_source {halves}, whole_source {joined};
+    step_report_t report;
+    expected_t stepped = split.step(batch_source_of(split_source), optimizer_step_t {0u}, report);
+    if (stepped) stepped = whole.step(batch_source_of(whole_source), optimizer_step_t {0u}, report);
+    if (!expect_true(stepped, "split steps: {}", stepped.description_)) return {};
+
+    executor_stream_t& whole_stream = whole.streams->stream(0);
+    std::vector<f32_t> const split_temperatures = read_floats_(split.contrastive.temperature_grads(0), split_stream);
+    std::vector<f32_t> const whole_temperatures = read_floats_(whole.contrastive.temperature_grads(0), whole_stream);
+    std::vector<f32_t> const split_gradients = read_floats_(split.optimizer.accumulated(0), split_stream);
+    std::vector<f32_t> const whole_gradients = read_floats_(whole.optimizer.accumulated(0), whole_stream);
+    f32_t const split_loss = split.telemetry(optimizer_step_t {0u}).composite();
+    f32_t const whole_loss = whole.telemetry(optimizer_step_t {0u}).composite();
+    // Each backward rounds its gradients to BFloat16, so two of them round once more than one.
+    expect_true(std::fabs(split_loss - whole_loss) <= 1.0e-5f * std::fabs(whole_loss), "the loss {} against {}",
+                split_loss, whole_loss);
+    expect_true(!whole_temperatures.empty() && split_temperatures.size() == whole_temperatures.size() &&
+                    relative_distance_(split_temperatures, whole_temperatures) <= 1.0e-5,
+                "the temperature gradients differ by {:.3g}",
+                relative_distance_(split_temperatures, whole_temperatures));
+    if (!expect_true(!whole_gradients.empty() && split_gradients.size() == whole_gradients.size(),
+                     "{} gradients against {}", split_gradients.size(), whole_gradients.size()))
+        return {};
+    std::size_t begin = 0;
+    for (differentiable_weights_t const& matrix : lead.weights) {
+        std::size_t const scalars = matrix.weights.numel();
+        f64_t const distance = relative_distance_(std::span {split_gradients}.subspan(begin, scalars),
+                                                  std::span {whole_gradients}.subspan(begin, scalars));
+        expect_true(distance <= 0x1.0p-7, "the gradient of {} differs by {:.3g}", matrix.name.view(), distance);
+        begin += scalars;
+    }
+
+    std::size_t const scalars = lead.vertices.numel();
+    nk::tensor<bf16_t, pinned_alloc<bf16_t>, 2> encoded =
+        make_uninitialized<nk::tensor<bf16_t, pinned_alloc<bf16_t>, 2>>({2u, scalars});
+    u32_t const segments = config.batch.max_segments_per_gpu;
+    bf16r2_view_t const scored = lead.scored_vertices();
+    expected_t copied = copy_device_to_host(scored[nk::range(0u, segments), nk::slice].flatten<1>(),
+                                            encoded[0, nk::slice], split_stream);
+    if (copied) copied = copy_device_to_host(lead.vertices.view().flatten<1>(), encoded[1, nk::slice], split_stream);
+    if (copied) copied = split.synchronize();
+    expect_true(copied && std::memcmp(&encoded[0, 0], &encoded[1, 0], scalars * sizeof(bf16_t)) == 0,
+                "the second encoding repeats the first bit for bit: {}", copied.description_);
+    if (expected_t drained = whole.synchronize(); !drained)
+        expect_true(false, "split end-of-case drain: {}", drained.description_);
+    return {};
+}
+
+/** A resumed run of two batches a step draws on where the saved one stopped, and at one batch a
+ *  step it moves the biases by the logarithm of two, once. */
+static case_result_t test_batches_per_step_resume(world_health_t& health, tier_t tier) {
+    if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
+    trainer_config_t config = test_geometry_(test_mixture_t::tokens_k, test_run.settings.seed);
+    config.objective = objective_t::contrastive_k;
+    config.batches_per_step = 2;
+    scratch_directory_t const scratch;
+    sz::string_t path;
+    if (!expect_true(format_into(path, "{}/two.safetensors", scratch.path.c_str()),
+                     "checkpoint path formatting failed"))
+        return {};
+    st::basic_vector<bf16_t> weights[2];
+    std::vector<f32_t> biases;
+    for (bool const resumes : {false, true}) {
+        trainer_t trainer;
+        expected_t stepped = make_trainer_(trainer, tier, config, health);
+        if (stepped) stepped = resumes ? trainer.resume(path.view()) : run_steps_(trainer, 0u, 2u);
+        if (stepped && !resumes) stepped = trainer.save(path.view());
+        if (stepped && !resumes)
+            biases = read_floats_(trainer.replicas[0].temperatures.biases(), trainer.streams->stream(0));
+        if (stepped) stepped = run_steps_(trainer, 2u, 3u);
+        if (stepped) stepped = trainer.synchronize();
+        if (!expect_true(stepped, "steps of two batches: {}", stepped.description_)) return {};
+        expect_true(trainer.drawn_batches == 6u, "three steps of two drew {}", trainer.drawn_batches);
+        auto [snapshot, status] = snapshot_weights_(trainer.replicas[0].weights, trainer.streams->stream(0));
+        if (!expect_true(status, "weights download: {}", status.description_)) return {};
+        weights[resumes] = std::move(snapshot);
+    }
+    expect_true(snapshots_match_(weights[0], weights[1]), "a resumed step repeats the uninterrupted one");
+
+    config.batches_per_step = 1;
+    config.learning_rate = config.min_learning_rate = 0.0f; // so only the count moves the biases
+    trainer_t halved;
+    expected_t resumed = make_trainer_(halved, tier, config, health);
+    if (resumed) resumed = halved.resume(path.view());
+    for (u32_t ordinal = 2; ordinal != 4u; ++ordinal) {
+        if (resumed) resumed = run_steps_(halved, ordinal, ordinal + 1u);
+        if (!expect_true(resumed, "resume at one batch a step: {}", resumed.description_)) return {};
+        std::vector<f32_t> const moved = read_floats_(halved.replicas[0].temperatures.biases(),
+                                                      halved.streams->stream(0));
+        expect_true(!biases.empty() && moved.size() == biases.size() &&
+                        std::fabs(moved[0] - biases[0] - std::log(2.0f)) < 1.0e-5f,
+                    "half the segments move the bias {} by ln 2 once", biases.empty() ? 0.0f : biases[0]);
+    }
+
+    config.batches_per_step = 2, config.objective = objective_t::joint_k;
+    trainer_t refused;
+    expected_t const made = trainer_t::make(refused, tier.mesh, tier.streams, config, tier.devices, tier.numerics);
+    expect_true(made.status_ == status_code_t::unsupported_k, "reconstruction refuses two batches a step: {}",
+                made.description_);
+    return {};
+}
+
 /** Calibrated choices train end to end through the items source the C verb drives: four text
  *  states, each offering two or three legal bytes against a one-hot or soft target, replay eight
  *  captured steps with the masked term weighted out — the choices term reads finite and positive
@@ -1090,7 +1295,7 @@ static case_result_t test_spectrum_world(world_health_t& health, tier_t wide, ti
             wait_limit_k.count());
         if (!make_domain_status) return expected_t::fail(std::move(make_domain_status));
         auto [spectrum, make_spectrum_status] = distributed_pooled_spectrum_t::make(
-            domain, mesh.colocated, arenas.span(), streams, {}, 0, config, numerics, wait_limit_k.count());
+            domain, mesh.colocated, arenas.span(), streams, config, numerics, wait_limit_k.count());
         if (!make_spectrum_status) return expected_t::fail(std::move(make_spectrum_status));
         for (std::size_t rank = 0; rank != devices.size(); ++rank)
             if (expected_t shaped = spectrum(rank, pooled[rank].view(), pooled_grad[rank].span(), streams.stream(rank));
@@ -1147,7 +1352,8 @@ int main(int argc, char** argv) {
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count <= 0) {
         for (char const* label :
              {"test_packed_rows", "test_loss_window", "test_graph_capture", "test_late_interaction_resume",
-              "test_choices_replay", "test_spectrum_spike", "test_spectrum_world", "test_base_conformance(\"tokens\")",
+              "test_batches_equal_one_batch", "test_batches_per_step_resume", "test_choices_replay",
+              "test_spectrum_spike", "test_spectrum_world", "test_base_conformance(\"tokens\")",
               "test_base_conformance(\"omni\")", "mixture_sweep"})
             run_test_case(label, [] { return case_result_t::skipped(no_gpu_device_k); });
         return finish_test_run();
@@ -1193,6 +1399,8 @@ int main(int argc, char** argv) {
     run_test_case("test_loss_window", test_loss_window, health, cheap);
     run_test_case("test_graph_capture", test_graph_capture, health, cheap);
     run_test_case("test_late_interaction_resume", test_late_interaction_resume, health, cheap);
+    run_test_case("test_batches_equal_one_batch", test_batches_equal_one_batch, health, cheap);
+    run_test_case("test_batches_per_step_resume", test_batches_per_step_resume, health, cheap);
     run_test_case("test_choices_replay", test_choices_replay, health, cheap);
     run_test_case("test_spectrum_spike", test_spectrum_spike, health, cheap);
     run_test_case("test_spectrum_world", test_spectrum_world, health, wide, cheap);

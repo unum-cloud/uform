@@ -428,7 +428,8 @@ expected_t mixture_sampler_t::fill_batches_(f64_t batches) noexcept {
     return std::string_view {first.subset.view()} < std::string_view {second.subset.view()};
 }
 
-expected_t mixture_sampler_t::plan(draw_plan_t& draws, u32_t first_step, u32_t planned_steps, f64_t epochs) noexcept {
+expected_t mixture_sampler_t::plan(draw_plan_t& draws, u32_t first_step, u32_t planned_steps, u32_t batches_per_step,
+                                   f64_t epochs) noexcept {
     if (planned_steps <= first_step)
         return expected_t::fail(status_code_t::invalid_argument_k, "No step to plan from {} up to {}", first_step,
                                 planned_steps);
@@ -464,8 +465,8 @@ expected_t mixture_sampler_t::plan(draw_plan_t& draws, u32_t first_step, u32_t p
         }
     }
 
-    // Every GPU draws one batch a step, so data for fewer batches end the run before its time.
-    f64_t const batches = static_cast<f64_t>(period_.domain_gpus);
+    // Every GPU draws its batches at every step, so data for fewer end the run before its time.
+    f64_t const batches = static_cast<f64_t>(period_.domain_gpus) * batches_per_step;
     f64_t supplied = 0.0;
     for (std::size_t position = 0; position != count; ++position)
         supplied += caps_[position] / static_cast<f64_t>(batch_pairs(by_modality_[position]));
@@ -747,17 +748,29 @@ expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
             if (expected_t reserved = entry.table->reserve(ahead_pick_); !reserved) return reserved;
 
     if (!config.contrasts()) return {};
+    std::size_t const world_gpus = trainer.mesh->topology.shape.gpus_per_colocated_domain;
+    u32_t const capacity = config.max_step_segments_per_gpu();
+    for (std::size_t member = 0; member != gpus && opened_.mixture.pairs(); ++member) {
+        gpu_arena_t& arena = trainer.arenas[member];
+        nk::tensor<segment_identity_t, gpu_arena_alloc<segment_identity_t>, 2> identities;
+        nk::tensor<modality_t, gpu_arena_alloc<modality_t>, 2> modalities;
+        if (!allocate_uninitialized(identities, {world_gpus, capacity}, gpu_arena_alloc<segment_identity_t> {arena}) ||
+            !allocate_uninitialized(modalities, {world_gpus, capacity}, gpu_arena_alloc<modality_t> {arena}) ||
+            world_identities_.push_back(std::move(identities)) != status_code_t::success_k ||
+            world_modalities_.push_back(std::move(modalities)) != status_code_t::success_k)
+            return expected_t::fail(status_code_t::out_of_memory_k, "No room for the segments of the world");
+    }
     u32_t const edges = config.contrastive.max_edges_per_gpu
                             ? config.contrastive.max_edges_per_gpu
-                            : relation_edges_capacity(static_cast<u32_t>(segments), shape.max_clique_segments);
-    bool const allocated = allocate_uninitialized(cliques_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
-                           allocate_uninitialized(lengths_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
-                           allocate_uninitialized(roles_, {gpus, segments}, pinned_alloc<segment_role_t> {}) &&
-                           allocate_uninitialized(modalities_, {gpus, segments}, pinned_alloc<modality_t> {}) &&
-                           allocate_uninitialized(groups_, {gpus, segments}, pinned_alloc<temperature_group_t> {}) &&
-                           !st::failed(clique_groups_.resize(segments));
+                            : relation_edges_capacity(capacity, shape.max_clique_segments);
+    bool const allocated = allocate_uninitialized(cliques_, {gpus, capacity}, pinned_alloc<u32_t> {}) &&
+                           allocate_uninitialized(lengths_, {world_gpus, capacity}, pinned_alloc<u32_t> {}) &&
+                           allocate_uninitialized(roles_, {gpus, capacity}, pinned_alloc<segment_role_t> {}) &&
+                           allocate_uninitialized(modalities_, {gpus, capacity}, pinned_alloc<modality_t> {}) &&
+                           allocate_uninitialized(groups_, {gpus, capacity}, pinned_alloc<temperature_group_t> {}) &&
+                           !st::failed(clique_groups_.resize(capacity));
     if (!allocated) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the relation scratch");
-    auto [edge_sets, make_edge_sets_status] = contrastive_edges_pinned_t::make(static_cast<u32_t>(segments), edges);
+    auto [edge_sets, make_edge_sets_status] = contrastive_edges_pinned_t::make(capacity, edges);
     if (!make_edge_sets_status) return expected_t::fail(std::move(make_edge_sets_status));
     edges_ = std::move(edge_sets);
     return {};
@@ -788,7 +801,9 @@ static void report_read_ahead_(expected_t const& failed, data_step_t step) noexc
         report_line(line.view());
 }
 
-expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_report_t&) noexcept {
+expected<u32_t> dataset_source_t::fill(trainer_t& trainer, data_step_t step, u32_t first_segment,
+                                       step_report_t&) noexcept {
+    using result_t = expected<u32_t>;
     std::size_t const gpus = trainer.replicas.size();
     u32_t const first_gpu = trainer.mesh->topology.first_gpu_index();
     for (std::size_t member = 0; member != gpus; ++member) {
@@ -804,10 +819,10 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
         }
         if (!filled) {
             fills_[member].entries.clear(); // some of its batches may be overwritten
-            return filled;
+            return result_t::fail(std::move(filled));
         }
         if (trainer.streams->stream(member).follow(load_streams_->stream(member)).failed())
-            return expected_t::fail(status_code_t::device_k, "The step cannot follow its fill");
+            return result_t::fail(status_code_t::device_k, "The step cannot follow its fill");
     }
     // A fill reads for itself what was not read ahead of it.
     if (opened_.readers)
@@ -817,7 +832,8 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
     bool const reports = trainer.config.contrasts() && trainer.mesh->topology.is_lead();
     for (std::size_t member = 0; member != gpus; ++member)
         if (reports && fills_[member].holds(step))
-            if (expected_t reported = report_cliques_(trainer, member); !reported) return reported;
+            if (expected_t reported = report_cliques_(trainer, member); !reported)
+                return result_t::fail(std::move(reported));
     // Every step takes a share of each batch its fill packed; a fill of one batch lands in place.
     expected_t mixed;
     for (std::size_t member = 0; member != gpus && mixed && opened_.period.steps != 1u; ++member) {
@@ -830,14 +846,13 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_rep
     for (std::size_t member = 0; member != gpus && mixed; ++member)
         mixed = mixer_(member, step, step_batches_.view(), trainer.replicas[member].batch,
                        trainer.streams->stream(member));
-    if (!mixed) return mixed;
+    if (!mixed) return result_t::fail(std::move(mixed));
     // Peers read a GPU's batches in place, so its next refill follows every GPU's mix.
     for (std::size_t member = 0; member != gpus; ++member)
         for (std::size_t peer = 0; peer != gpus; ++peer)
             if (load_streams_->stream(member).follow(trainer.streams->stream(peer)).failed())
-                return expected_t::fail(status_code_t::device_k, "The refill cannot follow the mix");
-    if (!trainer.config.contrasts()) return {};
-    return relate_(trainer);
+                return result_t::fail(status_code_t::device_k, "The refill cannot follow the mix");
+    return trainer.config.contrasts() ? land_segments_(trainer, first_segment) : result_t {first_segment};
 }
 
 expected_t dataset_source_t::read_ahead_(trainer_t& trainer, data_step_t step) noexcept {
@@ -1037,73 +1052,98 @@ expected_t dataset_source_t::report_cliques_(trainer_t& trainer, std::size_t mem
     return {};
 }
 
-expected_t dataset_source_t::relate_(trainer_t& trainer) noexcept {
-    trainer_config_t const& config = trainer.config;
-    std::size_t const gpus = trainer.replicas.size();
-    u32_t const segments = config.batch.max_segments_per_gpu;
-    std::size_t const world_segments = std::size_t {segments} * trainer.mesh->topology.shape.gpus_per_colocated_domain;
-    u32_t const first = trainer.mesh->topology.first_gpu_index();
-    if (!opened_.mixture.pairs()) {
-        for (std::size_t member = 0; member != gpus; ++member) {
-            [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(member)).bind();
-            if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-            base_replica_t& replica = trainer.replicas[member];
-            if (expected_t related = replica.relations.upload_self_edges(
-                    segments, replica.batch.segment_lengths.view(), mixer_.world_lengths(member).flatten<1>(),
-                    std::size_t {first + member} * segments, config.contrastive.ambient_repulsion_weight,
-                    trainer.streams->stream(member));
-                !related)
-                return related;
-        }
-        return {};
-    }
-
-    for (std::size_t member = 0; member != gpus; ++member) {
-        [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(member)).bind();
-        if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-        multimodal_batch_on_gpu_t const& mixed = trainer.replicas[member].batch;
-        expected_t copied = copy_device_to_host(mixed.segment_clique.view(), cliques_[member, nk::slice],
-                                                trainer.streams->stream(member));
-        if (copied)
-            copied = copy_device_to_host(mixed.segment_lengths.view(), lengths_[member, nk::slice],
-                                         trainer.streams->stream(member));
-        if (copied)
-            copied = copy_device_to_host(mixed.segment_role.view(), roles_[member, nk::slice],
-                                         trainer.streams->stream(member));
-        if (copied)
-            copied = copy_device_to_host(mixed.segment_modality.view(), modalities_[member, nk::slice],
-                                         trainer.streams->stream(member));
-        if (!copied) return copied;
-    }
-    if (expected_t drained = trainer.synchronize(); !drained) return drained;
-
-    for (std::size_t member = 0; member != gpus; ++member) {
-        u32_t const vertex_base = (first + static_cast<u32_t>(member)) * segments;
-        if (expected_t related = relate_roles(cliques_[member, nk::slice], roles_[member, nk::slice],
-                                              lengths_[member, nk::slice], f32r1_view_t {}, vertex_base, edges_);
-            !related)
-            return related;
-
+expected<u32_t> dataset_source_t::land_segments_(trainer_t& trainer, u32_t first_segment) noexcept {
+    using result_t = expected<u32_t>;
+    std::size_t const world_gpus = lengths_.extent(0), capacity = lengths_.extent(1);
+    u32_t const segments = trainer.config.batch.max_segments_per_gpu;
+    auto const landed = nk::range(first_segment, first_segment + segments);
+    bool const pairs = opened_.mixture.pairs();
+    // The rest of the axis stays PAD until a later batch lands there.
+    if (first_segment == 0u) std::fill_n(lengths_.data(), lengths_.numel(), 0u);
+    for (std::size_t member = 0; member != trainer.replicas.size(); ++member) {
         base_replica_t& replica = trainer.replicas[member];
         executor_stream_t& stream = trainer.streams->stream(member);
-        [[maybe_unused]] status_t const gpu_scope = (stream).bind();
-        if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-        expected_t staged = replica.relations.upload(
-            edges_.attract(), edges_.repel(), edges_.ignore(),
-            {replica.batch.segment_lengths.view(), replica.batch.segment_identity.view(),
-             replica.batch.segment_modality.view(), live_end_of(lengths_[member, nk::slice])},
-            {mixer_.world_lengths(member).flatten<1>(), mixer_.world_identities(member).flatten<1>(),
-             mixer_.world_modalities(member).flatten<1>()},
-            world_segments, vertex_base, config.contrastive.ambient_repulsion_weight, stream);
+        if (stream.bind().failed()) return result_t::fail(status_code_t::device_k, "Context entry failed");
+        u32r2_view_t const mixed_lengths = mixer_.world_lengths(member);
+        nk::tensor_view<segment_identity_t, 2> const mixed_identities = mixer_.world_identities(member);
+        nk::tensor_view<modality_t, 2> const mixed_modalities = mixer_.world_modalities(member);
+        u32r2_span_t const world_lengths {replica.to_vertex_lengths.data(), world_gpus, capacity};
+        expected_t copied;
+        if (first_segment == 0u) copied = zero_async(replica.to_vertex_lengths.span(), stream);
+        for (std::size_t gpu = 0; copied && gpu != world_gpus; ++gpu) {
+            copied = copy_device_to_device(mixed_lengths[gpu, nk::slice], world_lengths[gpu, landed, nk::slice],
+                                           stream);
+            if (copied && member == 0) // every GPU derives the same world
+                copied = copy_device_to_host(mixed_lengths[gpu, nk::slice], lengths_[gpu, landed, nk::slice], stream);
+            if (copied && pairs)
+                copied = copy_device_to_device(mixed_identities[gpu, nk::slice],
+                                               world_identities_[member][gpu, landed, nk::slice], stream);
+            if (copied && pairs)
+                copied = copy_device_to_device(mixed_modalities[gpu, nk::slice],
+                                               world_modalities_[member][gpu, landed, nk::slice], stream);
+        }
+        multimodal_batch_on_gpu_t const& mixed = replica.batch;
+        if (copied && pairs)
+            copied = copy_device_to_host(mixed.segment_clique.view(), cliques_[member, landed, nk::slice], stream);
+        if (copied && pairs)
+            copied = copy_device_to_host(mixed.segment_role.view(), roles_[member, landed, nk::slice], stream);
+        if (copied && pairs)
+            copied = copy_device_to_host(mixed.segment_modality.view(), modalities_[member, landed, nk::slice], stream);
+        if (!copied) return result_t::fail(std::move(copied));
+    }
+    if (expected_t drained = trainer.synchronize(); !drained) return result_t::fail(std::move(drained));
+    // A batch numbers its cliques from zero, below its segments, so they move past earlier ones.
+    for (std::size_t member = 0; member != trainer.replicas.size() && pairs; ++member)
+        for (std::size_t segment = first_segment; segment != first_segment + segments; ++segment)
+            if (cliques_[member, segment] < segments) cliques_[member, segment] += first_segment;
+    u32_t filled = 0;
+    for (std::size_t gpu = 0; gpu != world_gpus; ++gpu)
+        filled = fu::max_of(filled, live_end_of(lengths_[gpu, landed, nk::slice]));
+    return result_t {first_segment + filled};
+}
+
+expected_t dataset_source_t::relate(trainer_t& trainer, u32_t segments) noexcept {
+    trainer_config_t const& config = trainer.config;
+    std::size_t const world_gpus = lengths_.extent(0);
+    u32_t const capacity = config.max_step_segments_per_gpu(), first = trainer.mesh->topology.first_gpu_index();
+    for (std::size_t member = 0; member != trainer.replicas.size(); ++member) {
+        base_replica_t& replica = trainer.replicas[member];
+        executor_stream_t& stream = trainer.streams->stream(member);
+        if (stream.bind().failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
+        std::size_t const gpu = first + member;
+        u32_t const vertex_base = static_cast<u32_t>(gpu) * capacity;
+        u32r1_view_t const lengths = lengths_[gpu, nk::slice];
+        u32r2_view_t const world_lengths {replica.to_vertex_lengths.data(), world_gpus, capacity};
+        contrastive_vertices_view_t from_vertices {.effective_length = world_lengths[gpu, nk::slice],
+                                                   .live_end = live_end_of(lengths)};
+        contrastive_vertices_view_t to_vertices {.effective_length = world_lengths.flatten<1>(), .live_end = segments};
+        if (!opened_.mixture.pairs()) {
+            if (expected_t related = replica.relations.upload_self_edges(
+                    capacity, from_vertices, to_vertices, vertex_base, config.contrastive.ambient_repulsion_weight,
+                    stream);
+                !related)
+                return related;
+            continue;
+        }
+        from_vertices.identity = world_identities_[member][gpu, nk::slice];
+        from_vertices.modality = world_modalities_[member][gpu, nk::slice];
+        to_vertices.identity = world_identities_[member].view().flatten<1>();
+        to_vertices.modality = world_modalities_[member].view().flatten<1>();
+        expected_t staged = relate_roles(cliques_[member, nk::slice], roles_[member, nk::slice], lengths,
+                                         f32r1_view_t {}, vertex_base, edges_);
+        if (staged)
+            staged = replica.relations.upload(edges_.attract(), edges_.repel(), edges_.ignore(), from_vertices,
+                                              to_vertices, world_gpus * capacity, vertex_base,
+                                              config.contrastive.ambient_repulsion_weight, stream);
         // Every row takes its clique's positive target's group, so a caption shares its image's.
-        std::fill_n(clique_groups_.data(), segments, temperature_group_t {0});
+        std::fill_n(clique_groups_.data(), capacity, temperature_group_t {0});
         for (u32_t segment = 0; segment != segments; ++segment)
-            if (lengths_[member, segment] != 0u && roles_[member, segment] == segment_role_t::positive_target_k &&
-                cliques_[member, segment] < segments)
+            if (lengths[segment] != 0u && roles_[member, segment] == segment_role_t::positive_target_k &&
+                cliques_[member, segment] < capacity)
                 clique_groups_[cliques_[member, segment]] = temperature_group_t {
                     config.contrastive.temperature_group_of_modality[std::size_t(modalities_[member, segment])]};
-        for (u32_t segment = 0; segment != segments; ++segment)
-            groups_[member, segment] = lengths_[member, segment] != 0u && cliques_[member, segment] < segments
+        for (u32_t segment = 0; segment != capacity; ++segment)
+            groups_[member, segment] = lengths[segment] != 0u && cliques_[member, segment] < capacity
                                            ? clique_groups_[cliques_[member, segment]]
                                            : temperature_group_t {0};
         if (staged) staged = copy_host_to_device(groups_[member, nk::slice], replica.temperature_groups.span(), stream);

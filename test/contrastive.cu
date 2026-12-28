@@ -395,7 +395,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
                                       {effective_view, identities}, num_vertices, 0, ambient_weight, stream);
     }
     else
-        staged = relations.upload_self_edges(u32_t(num_vertices), effective_view, effective_view, 0, ambient_weight,
+        staged = relations.upload_self_edges(u32_t(num_vertices), {effective_view}, {effective_view}, 0, ambient_weight,
                                              stream);
     if (!expect_true(staged, "relations upload: {}", staged.description_)) return {};
 
@@ -409,7 +409,9 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     recipe.ambient_repulsion_weight = ambient_weight;
 
     contrastive_relations_view_t live_relations = relations.view();
-    if (padded) live_relations.from_vertices.live_end = live_end_of(std::span<u32_t const> {host_effective});
+    if (padded)
+        live_relations.from_vertices.live_end = live_end_of(u32r1_view_t {std::span<u32_t const> {host_effective}});
+    live_relations.to_vertices.live_end = live_relations.from_vertices.live_end;
     auto run_once = [&]() noexcept -> expected_t {
         return loss(bf16r2_view_t {tower, num_vertices, hidden}, {&subgraph, 1}, live_relations, recipe,
                     f32r1_span_t {loss_out, 1}, bf16r2_span_t {grad, num_vertices, hidden}, stream);
@@ -780,6 +782,13 @@ static case_result_t test_negatives() {
     expected_t overflow = relations.upload({{overflow_offsets, 5}, {overflowing_ids, 6}, {overflow_scores, 6}},
                                            {{empty_offsets, 5}, {}, {}}, {}, {}, {}, 8, 0, 1.0f, stream);
     expect_true(!overflow, "edge-capacity overflow is rejected loudly");
+    u32_t one_edge_offsets[5] = {0, 1, 1, 1, 1};
+    for (u32_t id : {3u, 4u}) {
+        expected_t uploaded = relations.upload({{one_edge_offsets, 5}, {&id, 1}, {scores, 1}},
+                                               {{empty_offsets, 5}, {}, {}}, {}, {}, {}, 8, 0, 1.0f, stream);
+        cuStreamSynchronize(native_stream(stream));
+        expect_true(uploaded && relations.view().crosses_gpus == (id == 4u), "vertex {} of two GPUs of four", id);
+    }
     infiniband_coordinates_t coordinates;
     expect_true(!infiniband_coordinates_t::from_text("lid banana\n", coordinates), "corrupt coordinates are rejected");
     return {};
@@ -791,14 +800,22 @@ struct loss_readout_t {
     f64_t loss = 0.0, log_inverse_temperature_grad = 0.0, bias_grad = 0.0;
 };
 
-/** The sharded oracle: one global batch split across a simulated two-host, eight-GPU world on one
- *  device. Every simulated rank scores its rows against all sixteen subgraphs, and the per-rank
- *  loss and temperature summands must add up to one global call and to the Float64 oracle, PAD rows
- *  excluded from the mean. Under @c roles_k each rank holds a triplet, a multi-positive clique and
- *  a pair, and the triplets' anchors share an item or a source with those four ranks away. */
+/**
+ *  @brief The sharded oracle: one global batch split across a simulated two-host, eight-GPU world
+ *      on one device.
+ *
+ *  Every simulated rank scores its rows against all sixteen subgraphs, and the per-rank loss and
+ *  temperature summands must add up to one global call and to the Float64 oracle, PAD rows excluded
+ *  from the mean. Under @c roles_k each rank holds a triplet and a target with four anchors, whose
+ *  attraction to it outweighs its own to them, and the triplets' anchors share an item or a source
+ *  with those four ranks away.
+ *
+ *  With two temperature groups, ranks that compute the whole force on their own rows must then land
+ *  on the global call's row and column forces added together.
+ */
 static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_loss_form_t form) {
     if (!cuda_devices_visible_(1)) return case_result_t::skipped(no_gpu_device_k);
-    constexpr u32_t ranks_k = 16, vertices_k = 8, hidden_k = 64, world_k = ranks_k * vertices_k;
+    constexpr u32_t ranks_k = 16, vertices_k = 16, live_k = 8, hidden_k = 64, world_k = ranks_k * vertices_k;
     constexpr f32_t beta_k = 2.5f, bias_k = -1.5f;
     u32_t const prefixes[1] = {hidden_k};
     int const stream_devices[] = {static_cast<int>(0)};
@@ -809,7 +826,8 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     auto [arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
 
-    // Every third rank ends in a PAD row, which neither scores nor counts toward the mean.
+    // Every rank ends in PAD rows, which the sharded loss leaves out, and every third one has one
+    // more, which neither scores nor counts toward the mean.
     st::basic_vector<f64_t> host_tower, scaled;
     st::basic_vector<contrastive_pair_relation_t> relation_row;
     std::vector<bf16_t> staging(world_k * hidden_k);
@@ -823,14 +841,15 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     u32_t live_vertices = 0;
     host_cliques_t world_cliques;
     for (u32_t vertex = 0; vertex != world_k; ++vertex) {
-        host_lengths[vertex] = (vertex / vertices_k) % 3u == 0u && vertex % vertices_k == vertices_k - 1u ? 0u : 4u;
+        u32_t const rank = vertex / vertices_k, local = vertex % live_k;
+        bool const padded = vertex % vertices_k >= live_k || (rank % 3u == 0u && local == live_k - 1u);
+        host_lengths[vertex] = padded ? 0u : 4u;
         live_vertices += host_lengths[vertex] != 0u;
         using role_t = segment_role_t;
-        u32_t const rank = vertex / vertices_k, local = vertex % vertices_k;
-        u32_t const local_cliques[vertices_k] = {0, 0, 0, 1, 1, 1, 2, 2};
-        role_t const local_roles[vertices_k] = {
-            role_t::positive_anchor_k, role_t::positive_target_k, role_t::negative_target_k, role_t::positive_anchor_k,
-            role_t::positive_target_k, role_t::positive_target_k, role_t::positive_anchor_k, role_t::positive_target_k};
+        u32_t const local_cliques[live_k] = {0, 0, 0, 1, 1, 1, 1, 1};
+        role_t const local_roles[live_k] = {
+            role_t::positive_anchor_k, role_t::positive_target_k, role_t::negative_target_k, role_t::positive_target_k,
+            role_t::positive_anchor_k, role_t::positive_anchor_k, role_t::positive_anchor_k, role_t::positive_anchor_k};
         segment_identity_t identity {.source = {{rank * 3u + local_cliques[local], 1}}};
         if (local == 0u) (rank % 2u == 0u ? identity.item : identity.source) = {{rank % 4u + 1u}};
         world_cliques.add(rank * 3u + local_cliques[local], local_roles[local], host_lengths[vertex],
@@ -842,11 +861,12 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     u32r1_span_t const world_lengths {arena.allocate_object<u32_t>(world_k), world_k};
     nk::tensor_span<segment_identity_t, 1> const world_identities {arena.allocate_object<segment_identity_t>(world_k),
                                                                    world_k};
-    // Two temperature groups of one value, so their gradients add up to the oracle's; the groups'
-    // period of six divides no tile, so a tile that reads another's groups moves both sums.
-    f32r1_span_t const temperatures {arena.allocate_object<f32_t>(4), 4};
-    f32r2_span_t const outputs {arena.allocate_object<f32_t>(5 * (ranks_k + 1)), ranks_k + 1, 5};
-    f32_t const host_temperatures[4] = {beta_k, beta_k, bias_k, bias_k};
+    // The groups' period of six divides no tile, so a tile that reads another's groups moves both
+    // of their gradients.
+    constexpr u32_t groups_k = 2, outputs_k = 1u + 2u * groups_k;
+    f32r1_span_t const temperatures {arena.allocate_object<f32_t>(2 * groups_k), 2 * groups_k};
+    f32r2_span_t const outputs {arena.allocate_object<f32_t>(outputs_k * (ranks_k + 1)), ranks_k + 1, outputs_k};
+    f32_t const host_temperatures[2 * groups_k] = {beta_k, beta_k, bias_k, bias_k};
     nk::tensor_span<temperature_group_t, 1> const groups {arena.allocate_object<temperature_group_t>(world_k), world_k};
     temperature_group_t host_groups[world_k];
     for (u32_t vertex = 0; vertex != world_k; ++vertex) host_groups[vertex] = temperature_group_t {vertex / 3u % 2u};
@@ -859,13 +879,13 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     if (uploaded) uploaded = copy_host_to_device(std::span<temperature_group_t const> {host_groups}, groups, stream);
     if (!expect_true(uploaded, "world upload: {}", uploaded.description_)) return {};
     contrastive_recipe_t recipe;
-    recipe.inverse_temperature_device = temperatures[nk::range(0, 2), nk::slice];
-    recipe.bias_device = temperatures[nk::range(2, 4), nk::slice];
+    recipe.inverse_temperature_device = temperatures[nk::range(0u, groups_k), nk::slice];
+    recipe.bias_device = temperatures[nk::range(groups_k, 2u * groups_k), nk::slice];
+    recipe.from_vertex_temperature_group = groups;
 
-    // One loss call over the rows from `first_vertex`, its five outputs in row `call`.
-    auto run_call = [&](contrastive_segments_t& loss, contrastive_relations_t& relations, host_edges_t& edges,
-                        u32_t first_vertex, u32_t rows, nk::tensor_view<gpu_subgraph_t, 1> subgraphs,
-                        u32_t call) noexcept -> expected_t {
+    // The graph of the rows from `first_vertex`, which end where the live ones of a rank do.
+    auto relate = [&](contrastive_relations_t& relations, host_edges_t& edges, u32_t first_vertex,
+                      u32_t rows) noexcept -> expected<contrastive_relations_view_t> {
         auto const owned = nk::range(first_vertex, first_vertex + rows);
         expected_t staged {};
         if (graph == oracle_graph_t::roles_k) {
@@ -879,15 +899,24 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
                 staged = expected_t::fail(status_code_t::device_k, "relation staging drain failed");
         }
         else
-            staged = relations.upload_self_edges(rows, world_lengths[owned, nk::slice], world_lengths, first_vertex,
+            staged = relations.upload_self_edges(rows, {world_lengths[owned, nk::slice]}, {world_lengths}, first_vertex,
                                                  1.0f, stream);
-        contrastive_recipe_t owned_recipe = recipe;
-        owned_recipe.from_vertex_temperature_group = groups[owned, nk::slice];
-        if (staged)
-            staged = loss(tower[owned, nk::slice], subgraphs, relations.view(), owned_recipe,
-                          outputs[call, nk::range(0, 1), nk::slice], row_grad[owned, nk::slice], stream,
-                          outputs[call, nk::range(1, 3), nk::slice], outputs[call, nk::range(3, 5), nk::slice]);
-        return staged;
+        if (!staged) return expected<contrastive_relations_view_t>::fail(std::move(staged));
+        contrastive_relations_view_t live_relations = relations.view();
+        if (rows == vertices_k) live_relations.from_vertices.live_end = live_relations.to_vertices.live_end = live_k;
+        return expected<contrastive_relations_view_t> {live_relations};
+    };
+    // One loss call over the rows from `first_vertex`, its outputs in row `call`.
+    auto run_call = [&](contrastive_segments_t& loss, contrastive_relations_t& relations, host_edges_t& edges,
+                        u32_t first_vertex, u32_t rows, nk::tensor_view<gpu_subgraph_t, 1> subgraphs,
+                        u32_t call) noexcept -> expected_t {
+        auto const owned = nk::range(first_vertex, first_vertex + rows);
+        auto [related, relate_status] = relate(relations, edges, first_vertex, rows);
+        if (!relate_status) return std::move(relate_status);
+        return loss(tower[owned, nk::slice], subgraphs, related, recipe.slice_rows(first_vertex, first_vertex + rows),
+                    outputs[call, nk::range(0u, 1u), nk::slice], row_grad[owned, nk::slice], stream,
+                    outputs[call, nk::range(1u, 1u + groups_k), nk::slice],
+                    outputs[call, nk::range(1u + groups_k, outputs_k), nk::slice]);
     };
 
     contrastive_segments_config_t sharded_config;
@@ -937,11 +966,11 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     if (ran) ran = run_call(global_loss, global_relations, global_edges, 0, world_k, {whole, 1}, ranks_k);
     if (!expect_true(ran, "sharded enqueue: {}", ran.description_)) return {};
     cuStreamSynchronize(native_stream(stream));
-    f32_t host_outputs[ranks_k + 1][5];
+    f32_t host_outputs[ranks_k + 1][outputs_k];
     cuMemcpyDtoH(host_outputs, device_address(outputs.data()), sizeof(host_outputs));
-    f64_t sharded_outputs[5] = {};
+    f64_t sharded_outputs[outputs_k] = {};
     for (u32_t rank = 0; rank != ranks_k; ++rank)
-        for (std::size_t output = 0; output != 5; ++output) sharded_outputs[output] += host_outputs[rank][output];
+        for (u32_t output = 0; output != outputs_k; ++output) sharded_outputs[output] += host_outputs[rank][output];
     loss_readout_t const sharded {sharded_outputs[0], sharded_outputs[1] + sharded_outputs[2],
                                   sharded_outputs[3] + sharded_outputs[4]};
 
@@ -988,11 +1017,88 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     expect_true(relative(sharded.bias_grad, oracle.bias_grad) < float64_tolerance,
                 "sharded bias gradient {:.9f} vs Float64 {:.9f}: {:.2e}", sharded.bias_grad, oracle.bias_grad,
                 relative(sharded.bias_grad, oracle.bias_grad));
+
+    // The ranks fit one tile each, and the world takes several.
+    sharded_config.forces = global_config.forces = contrastive_forces_t::whole_rows_k;
+    auto [rank_loss, make_rank_loss_status] = contrastive_segments_t::make(arena, sharded_config, {prefixes, 1},
+                                                                           numerics);
+    if (form == contrastive_pair_loss_form_t::ranked_k) {
+        expect_true(!make_rank_loss_status, "the ranked form cannot weigh another row's pairs");
+        return {};
+    }
+    auto [world_loss, make_world_loss_status] = contrastive_segments_t::make(arena, global_config, {prefixes, 1},
+                                                                             numerics);
+    if (!expect_true(make_rank_loss_status && make_world_loss_status, "whole rows: {}{}",
+                     make_rank_loss_status.description_, make_world_loss_status.description_))
+        return {};
+    // The groups part ways, so a row that weighs another's pairs by its own temperature is off.
+    f32_t const parted_temperatures[2 * groups_k] = {beta_k, 2.0f * beta_k, bias_k, 0.5f * bias_k};
+    ran = copy_host_to_device(std::span {parted_temperatures}, temperatures, stream);
+    if (ran) ran = run_call(global_loss, global_relations, global_edges, 0, world_k, {whole, 1}, ranks_k);
+    if (!expect_true(ran, "global call: {}", ran.description_)) return {};
+    std::vector<f32_t> column_forces(world_k * hidden_k);
+    cuStreamSynchronize(native_stream(stream));
+    cuMemcpyDtoH(host_outputs, device_address(outputs.data()), sizeof(host_outputs));
+    cuMemcpyDtoH(staging.data(), device_address(row_grad.data()), staging.size() * sizeof(bf16_t));
+    cuMemcpyDtoH(column_forces.data(), device_address(column_grad.data()), column_forces.size() * sizeof(f32_t));
+    f64_t global_outputs[outputs_k] = {};
+    std::copy_n(host_outputs[ranks_k], outputs_k, global_outputs);
+    st::basic_vector<f64_t> row_forces, whole_forces;
+    if (!expect_true(!st::failed(row_forces.resize(staging.size())) &&
+                         !st::failed(whole_forces.resize(staging.size())) && widen_from_bf16(staging, row_forces),
+                     "force staging failed"))
+        return {};
+
+    constexpr u32_t terms_k = u32_t(row_term_t::count_k);
+    f32r2_span_t const row_terms {arena.allocate_object<f32_t>(world_k * terms_k), world_k, terms_k};
+    // The split into `calls` whole-row calls against the global call's row and column forces.
+    auto check_whole_rows = [&](contrastive_segments_t& loss, contrastive_relations_t& relations, host_edges_t& edges,
+                                u32_t calls) noexcept {
+        u32_t const rows = world_k / calls;
+        gpu_subgraph_t shards[ranks_k];
+        expected_t launched {};
+        for (u32_t call = 0; call != calls && launched; ++call) {
+            auto const owned = nk::range(call * rows, (call + 1u) * rows);
+            auto [related, relate_status] = relate(relations, edges, call * rows, rows);
+            launched = std::move(relate_status);
+            shards[call].to_vertices = tower[owned, nk::slice];
+            shards[call].global_offset = std::size_t {call} * rows;
+            shards[call].row_terms = row_terms[owned, nk::slice];
+            if (launched)
+                launched = loss.write_row_terms(related, recipe.slice_rows(call * rows, (call + 1u) * rows),
+                                                row_terms[owned, nk::slice], stream);
+        }
+        for (u32_t call = 0; call != calls && launched; ++call)
+            launched = run_call(loss, relations, edges, call * rows, rows, {shards, calls}, call);
+        if (!expect_true(launched, "whole rows in {} calls: {}", calls, launched.description_)) return;
+        cuStreamSynchronize(native_stream(stream));
+        cuMemcpyDtoH(host_outputs, device_address(outputs.data()), sizeof(host_outputs));
+        cuMemcpyDtoH(staging.data(), device_address(row_grad.data()), staging.size() * sizeof(bf16_t));
+        if (!expect_true(widen_from_bf16(staging, whole_forces), "force widening failed")) return;
+        for (u32_t output = 0; output != outputs_k; ++output) {
+            f64_t summed = 0.0;
+            for (u32_t call = 0; call != calls; ++call) summed += host_outputs[call][output];
+            expect_true(relative(summed, global_outputs[output]) < tolerance,
+                        "output {} of whole rows in {} calls is {:.9f}, not {:.9f}", output, calls, summed,
+                        global_outputs[output]);
+        }
+        f64_t squared_error = 0.0, squared_norm = 0.0;
+        for (std::size_t scalar = 0; scalar != whole_forces.size(); ++scalar) {
+            f64_t const expected_force = row_forces[scalar] + column_forces[scalar];
+            squared_error += (whole_forces[scalar] - expected_force) * (whole_forces[scalar] - expected_force);
+            squared_norm += expected_force * expected_force;
+        }
+        f64_t const force_error = std::sqrt(squared_error / squared_norm);
+        expect_true(force_error < 0x1p-7, "whole-row forces in {} calls are {:.2e} off the row and column forces",
+                    calls, force_error);
+    };
+    check_whole_rows(rank_loss, sharded_relations, sharded_edges, ranks_k);
+    check_whole_rows(world_loss, global_relations, global_edges, 1u);
     return {};
 }
 
 /** The distributed tier: every visible GPU vs the single-GPU global reference on identical data. */
-static case_result_t test_distributed() {
+static case_result_t test_distributed(contrastive_forces_t computed) {
     int device_count = 0;
     if (cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count < 2)
         return case_result_t::skipped("needs two CUDA devices");
@@ -1027,6 +1133,7 @@ static case_result_t test_distributed() {
     config.hidden = hidden_k;
     config.to_vertices_per_gpu = vertices_k;
     config.gpu_subgraphs_per_step = gpus;
+    config.forces = computed;
     // The composition-root order: topology → arenas (visibility declared) → streams → the ONE
     // multimem domain → the ONE colocated domain → the consumer, which uses all of it.
     for (std::size_t rank = 0; rank != gpus; ++rank) {
@@ -2513,6 +2620,7 @@ int main(int argc, char** argv) {
 
     run_test_case("test_pool_parity", test_pool_parity);
     using graph_t = oracle_graph_t;
+    using forces_t = contrastive_forces_t;
     constexpr contrastive_pair_loss_form_t balanced_k = contrastive_pair_loss_form_t::balanced_k;
     constexpr contrastive_pair_loss_form_t ranked_k = contrastive_pair_loss_form_t::ranked_k;
     constexpr contrastive_pair_loss_form_t sigmoid_k = contrastive_pair_loss_form_t::sigmoid_k;
@@ -2566,7 +2674,8 @@ int main(int argc, char** argv) {
                   balanced_k);
     run_test_case("test_sharded_oracle(graph_t::roles_k, ranked_k)", test_sharded_oracle, graph_t::roles_k, ranked_k);
     run_test_case("test_sharded_oracle(graph_t::roles_k, sigmoid_k)", test_sharded_oracle, graph_t::roles_k, sigmoid_k);
-    run_test_case("test_distributed", test_distributed);
+    run_test_case("test_distributed(rows_and_columns_k)", test_distributed, forces_t::rows_and_columns_k);
+    run_test_case("test_distributed(whole_rows_k)", test_distributed, forces_t::whole_rows_k);
     run_test_case("test_tokens_oracle", test_tokens_oracle);
     run_test_case("test_tokens_distributed", test_tokens_distributed);
     run_test_case("test_items_sides", test_items_sides);

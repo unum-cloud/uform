@@ -399,9 +399,9 @@ sz::string_view_t checkpoint_to_load_t::metadata(sz::string_view_t key) const no
     return {};
 }
 
-u64_t checkpoint_to_load_t::step() const noexcept {
-    sz::string_view_t const text = metadata("step");
-    u64_t step = 0;
-    (void)std::from_chars(text.data(), text.data() + text.size(), step);
-    return step;
+u64_t checkpoint_to_load_t::metadata_u64(sz::string_view_t key, u64_t missing) const noexcept {
+    sz::string_view_t const text = metadata(key);
+    u64_t value = 0;
+    auto const [parsed_end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return error == std::errc {} && parsed_end == text.data() + text.size() ? value : missing;
 }

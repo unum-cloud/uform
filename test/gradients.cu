@@ -1895,7 +1895,7 @@ static void test_spectrum_replay(device_t& device) {
     auto [colocated, make_colocated_status] = colocated_domain_t::make(topology);
     if (!expect_true(make_colocated_status, "colocated domain: {}", make_colocated_status.description_)) return;
     auto [spectrum, make_spectrum_status] = distributed_pooled_spectrum_t::make(
-        domain, colocated, std::span<gpu_arena_t> {&arena, 1}, streams, {}, 0, config, device.numerics);
+        domain, colocated, std::span<gpu_arena_t> {&arena, 1}, streams, config, device.numerics);
     if (!expect_true(make_spectrum_status, "spectrum: {}", make_spectrum_status.description_)) return;
 
     f32_t terms[2][2] = {};

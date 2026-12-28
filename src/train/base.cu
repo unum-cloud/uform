@@ -639,16 +639,27 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
     if (config.contrasts()) {
         u32_t const segments = shape.max_segments_per_gpu;
         u32_t const groups = fu::max_of(config.contrastive.temperature_groups, 1u);
+        u32_t const step_segments = config.max_step_segments_per_gpu();
         u32_t const edges = config.contrastive.max_edges_per_gpu
                                 ? config.contrastive.max_edges_per_gpu
-                                : relation_edges_capacity(segments, shape.max_clique_segments);
-        bool const allocated = allocate_uninitialized(replica.vertices, {segments, config.hidden}, bf16_alloc) &&
-                               allocate_uninitialized(replica.vertices_grad, {segments, config.hidden}, bf16_alloc) &&
-                               allocate_uninitialized(replica.temperature_groups, {segments},
-                                                      gpu_arena_alloc<temperature_group_t> {arena}) &&
-                               allocate_uninitialized(replica.to_vertex_lengths, {vertices_per_mesh}, u32_alloc);
+                                : relation_edges_capacity(step_segments, shape.max_clique_segments);
+        bool allocated = allocate_uninitialized(replica.vertices, {segments, config.hidden}, bf16_alloc) &&
+                         allocate_uninitialized(replica.vertices_grad, {segments, config.hidden}, bf16_alloc) &&
+                         allocate_uninitialized(replica.temperature_groups, {step_segments},
+                                                gpu_arena_alloc<temperature_group_t> {arena}) &&
+                         allocate_uninitialized(replica.to_vertex_lengths, {vertices_per_mesh}, u32_alloc);
+        if (config.batches_per_step > 1u)
+            allocated = allocated &&
+                        allocate_uninitialized(replica.step_vertices, {step_segments, config.hidden}, bf16_alloc) &&
+                        allocate_uninitialized(replica.step_vertices_grad, {step_segments, config.hidden}, bf16_alloc);
         if (!allocated) return result_t::fail(status_code_t::out_of_memory_k, "No room for the contrastive scratch");
-        auto [relations, make_relations_status] = contrastive_relations_t::make(arena, segments, edges);
+        for (u32_t kept = 1; kept != config.batches_per_step; ++kept) {
+            auto [kept_batch, make_kept_status] = multimodal_batch_on_cpu_t::make(pinned_alloc_t {}, shape);
+            if (!make_kept_status) return result_t::fail(std::move(make_kept_status));
+            if (st::failed(replica.kept_batches.push_back(std::move(kept_batch))))
+                return result_t::fail(status_code_t::out_of_memory_k, "No room for {} kept batches", kept);
+        }
+        auto [relations, make_relations_status] = contrastive_relations_t::make(arena, step_segments, edges);
         if (!make_relations_status) return result_t::fail(std::move(make_relations_status));
         replica.relations = std::move(relations);
         auto [temperatures, make_temperatures_status] = learnable_temperatures_t::make(
@@ -881,6 +892,26 @@ expected_t base_replica_t::forward_region(trainer_config_t const& config, execut
 
 expected_t base_replica_t::backward_region(executor_stream_t& stream) noexcept {
     return tower.backward(vertices_grad.view(), normalized_grad.view(), batch, stream, token_vectors_grad.view());
+}
+
+expected_t base_replica_t::gather_vertices(u32_t begin, u32_t end, executor_stream_t& stream) noexcept {
+    if (step_vertices.empty()) return {};
+    expected_t gathered {};
+    if (begin == 0u) gathered = zero_async(step_vertices.span(), stream);
+    if (gathered)
+        gathered = copy_device_to_device(bf16r1_view_t {vertices[nk::range(0u, end - begin), nk::slice].flatten<1>()},
+                                         step_vertices[nk::range(begin, end), nk::slice].flatten<1>(), stream);
+    return gathered;
+}
+
+expected_t base_replica_t::scatter_vertices_grad(u32_t begin, u32_t end, executor_stream_t& stream) noexcept {
+    if (step_vertices_grad.empty()) return {};
+    expected_t scattered = zero_async(vertices_grad.span(), stream);
+    if (scattered)
+        scattered = copy_device_to_device(
+            bf16r1_view_t {step_vertices_grad[nk::range(begin, end), nk::slice].flatten<1>()},
+            vertices_grad[nk::range(0u, end - begin), nk::slice].flatten<1>(), stream);
+    return scattered;
 }
 
 contrastive_recipe_t base_replica_t::recipe(trainer_config_t const& config) const noexcept {

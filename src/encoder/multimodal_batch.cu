@@ -126,32 +126,47 @@ void ue::pad_segment(multimodal_batch_on_cpu_t& batch, std::size_t segment, u32_
     }
 }
 
+/** Pass every column of @p from with its twin in @p into to @p copy , but the dropped counts. */
+template <typename from_type_, typename into_type_, typename copy_type_>
+static void each_column_(from_type_ const& from, into_type_& into, copy_type_&& copy) noexcept {
+    copy(from.segment_offsets, into.segment_offsets);
+    copy(from.segment_lengths, into.segment_lengths);
+    copy(from.segment_modality, into.segment_modality);
+    copy(from.segment_clique, into.segment_clique);
+    copy(from.segment_role, into.segment_role);
+    copy(from.segment_prefix_length, into.segment_prefix_length);
+    copy(from.segment_identity, into.segment_identity);
+    copy(from.segment_side, into.segment_side);
+    if (from.segment_choices.extent(1) != 0) {
+        copy(from.segment_choices, into.segment_choices);
+        copy(from.segment_choice_targets, into.segment_choice_targets);
+    }
+    copy(from.tokens, into.tokens);
+    copy(from.image_shapes, into.image_shapes);
+    copy(from.video_shapes, into.video_shapes);
+    copy(from.images, into.images);
+    copy(from.videos, into.videos);
+    copy(from.audio_samples, into.audio_samples);
+}
+
 expected_t ue::upload(multimodal_batch_on_cpu_t const& staged, multimodal_batch_on_gpu_t& loaded,
                       executor_stream_t& stream) noexcept {
     expected_t copied;
-    auto copy = [&](auto const& from, auto& into) noexcept {
+    each_column_(staged, loaded, [&](auto const& from, auto& into) noexcept {
         if (copied)
             copied = copy_host_to_device(from.view().template flatten<1>(), into.span().template flatten<1>(), stream);
-    };
-    copy(staged.segment_offsets, loaded.segment_offsets);
-    copy(staged.segment_lengths, loaded.segment_lengths);
-    copy(staged.segment_modality, loaded.segment_modality);
-    copy(staged.segment_clique, loaded.segment_clique);
-    copy(staged.segment_role, loaded.segment_role);
-    copy(staged.segment_prefix_length, loaded.segment_prefix_length);
-    copy(staged.segment_identity, loaded.segment_identity);
-    copy(staged.segment_side, loaded.segment_side);
-    if (staged.segment_choices.extent(1) != 0) {
-        copy(staged.segment_choices, loaded.segment_choices);
-        copy(staged.segment_choice_targets, loaded.segment_choice_targets);
-    }
-    copy(staged.tokens, loaded.tokens);
-    copy(staged.image_shapes, loaded.image_shapes);
-    copy(staged.video_shapes, loaded.video_shapes);
-    copy(staged.images, loaded.images);
-    copy(staged.videos, loaded.videos);
-    copy(staged.audio_samples, loaded.audio_samples);
+    });
     if (copied) copied = zero_async(loaded.dropped.span(), stream);
+    return copied;
+}
+
+expected_t ue::download(multimodal_batch_on_gpu_t const& loaded, multimodal_batch_on_cpu_t& kept,
+                        executor_stream_t& stream) noexcept {
+    expected_t copied;
+    each_column_(loaded, kept, [&](auto const& from, auto& into) noexcept {
+        if (copied)
+            copied = copy_device_to_host(from.view().template flatten<1>(), into.span().template flatten<1>(), stream);
+    });
     return copied;
 }
 

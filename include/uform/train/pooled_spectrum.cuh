@@ -69,12 +69,6 @@ struct pooled_spectrum_config_t {
 
 #if defined(__CUDACC__)
 
-/** One gradient matrix the spike gate's energy kernel reads, flattened. */
-struct spectrum_gradient_range_t {
-    bf16_t const* data = nullptr; // device-boundary
-    std::size_t count = 0;
-};
-
 /**
  *  @brief Total Coding Rate over the world's pooled rows, the rank-local Lipschitz penalty and the
  *      gradient spike gate, as one function object baked at @ref make , each call a pure enqueue.
@@ -102,17 +96,13 @@ struct distributed_pooled_spectrum_t {
      *      are wired on member 0 in every process, unwired where another process drives it.
      *  @param[in] arenas @b [gpus] per-rank arenas, one per member this process drives.
      *  @param[in] streams @b [gpus] per-rank streams; their contexts scope every device's setup.
-     *  @param[in] weights Rank-major @b [gpus·weights_per_rank] weights table the gate
-     *      measures; empty while the gate is off.
-     *  @param[in] weights_per_rank Matrices one rank registers.
      *  @param[in] config The baked geometry and weights.
      *  @param[in] numerics The NumKong kernels every rank's Gram calls.
      *  @param[in] timeout_seconds Deadline on the all-reduces' rendezvous and flag waits.
      */
     [[nodiscard]] static expected<distributed_pooled_spectrum_t> make(
         multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas,
-        cuda_executor_t& streams, std::span<differentiable_weights_t const> weights, std::size_t weights_per_rank,
-        pooled_spectrum_config_t config, gpu_numerics_t const& numerics,
+        cuda_executor_t& streams, pooled_spectrum_config_t config, gpu_numerics_t const& numerics,
         f64_t timeout_seconds = peer_timeout_seconds_k) noexcept;
 
     /**
@@ -130,9 +120,10 @@ struct distributed_pooled_spectrum_t {
      *  @c R , identical on every rank, then the rank's top Gram eigenvalue @c σ² . */
     [[nodiscard]] f32r1_view_t terms(std::size_t rank) const noexcept { return ranks_[rank].terms.view(); }
 
-    /** Enqueue local rank @p rank 's squared gradient L2 norm and its sum over the world, after
-     *  the rank's backward; ranks are enqueued in order within a step. */
-    [[nodiscard]] expected_t measure_gradients(std::size_t rank, executor_stream_t& stream) noexcept;
+    /** Enqueue the squared L2 norm of local rank @p rank 's @p gradients , as a step's backwards
+     *  summed them, and its sum over the world; ranks are enqueued in order within a step. */
+    [[nodiscard]] expected_t measure_gradients(std::size_t rank, f32r1_view_t gradients,
+                                               executor_stream_t& stream) noexcept;
 
     /**
      *  @brief Read the world's gradient L2 norm off rank 0 through @p stream , its stream, and
@@ -172,10 +163,8 @@ struct distributed_pooled_spectrum_t {
         /** @b [2] the coding rate and the top eigenvalue of the last call. */
         f32r1_tensor_arena_t terms {};
 
-        /** @b [matrices] the rank's gradient matrices, and @b [matrices,blocks] each CTA's
-         *  squared sum. */
-        nk::tensor<spectrum_gradient_range_t, gpu_arena_alloc<spectrum_gradient_range_t>, 1> gradients {};
-        f32r2_tensor_arena_t energy_partials {};
+        /** @b [blocks] each CTA's squared sum of the gradients. */
+        f32r1_tensor_arena_t energy_partials {};
 
         /** @b [1] the world's squared gradient L2 norm. */
         f32r1_tensor_arena_t energy {};
