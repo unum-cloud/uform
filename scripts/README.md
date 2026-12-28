@@ -274,6 +274,14 @@ cargo run --release --bin translate_captions_and_texts -- request rows.parquet -
 cargo run --release --bin translate_captions_and_texts -- write-back --tables 'ready/third/*/*.parquet' --root bucket --leave-out article-zh.parquet --skipped captions-skipped-zh-clips.parquet --remove article-zh.parquet --stored first second --output lists
 ```
 
+`annotate_spatial_captions` derives columns of training shards from outside labels, as lists that `rewrite_bucket_shards write` appends.
+Its verb `spatial-captions` gives each clip of Charades up to four sentences of where Action Genome's labels put two objects around the person, each with a twin that exchanges their places.
+It reads the labels only if their SHA-256 is that of the file it was checked on, and refuses a pickle that names a global, builds an object or calls anything before it is decoded.
+
+```sh
+cargo run --release --bin annotate_spatial_captions -- spatial-captions --labels labels.pkl --input corpus --output spatial.parquet charades/v4/train
+```
+
 ## Packing Shards
 
 `pack_downloads_into_shards` turns downloads into training shards, one verb for each kind of download:

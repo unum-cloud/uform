@@ -294,6 +294,12 @@ mod tests {}
 
 CORPUS_TOOLS_PATHS = ["scripts/corpus_tools.rs", "scripts/datasets/*.rs", "scripts/library/*.rs", "scripts/tools/*.rs"]
 
+# The one dataset whose own code a tool calls, past its entry in `DATASETS`.
+CORPUS_DATASET_OF_TOOL = {
+    "scripts/tools/annotate_spatial_captions.rs": "charades",
+    "scripts/tools/pack_downloads_into_shards.rs": "wikipedia",
+}
+
 CORPUS_SHARED_STATE = (r"\b(\w*Mutex|\w*RwLock|Atomic[A-Z][a-z0-9]+|OnceLock|OnceCell|LazyLock|LazyCell|RefCell|UnsafeCell|Condvar)\b" +
                        r"|\bstatic\s+mut\b|\bthread_local!")
 
@@ -301,12 +307,38 @@ def _corpus_code(c):
     """The lines of a corpus tool's file with comments blanked, so a check judges only the code."""
     return blank(c.lines(), "comments")
 
+def _corpus_datasets_named(text):
+    """The names that follow each `datasets::` on the first line of the text, those in braces on later lines included."""
+    names = []
+    start = text.find("datasets::")
+    count = text.split("\n")[0].count("datasets::")
+    for _ in range(count):
+        rest = text[start + len("datasets::"):]
+        if rest.startswith("{"):
+            depth = 0
+            inside = ""
+            for at in range(len(rest)):
+                if rest[at] == "}":
+                    depth -= 1
+                if depth == 0 and at > 0:
+                    break
+                if depth == 1:
+                    inside += rest[at]
+                if rest[at] == "{":
+                    depth += 1
+            named = inside.split(",")
+        else:
+            named = [rest]
+        names += [re.sub(r"^\s*(\w+|\*|).*", r"\1", name.strip().split("\n")[0], 1) for name in named if name.strip()]
+        start = text.find("datasets::", start + 1)
+    return names
+
 def _corpus_imports(c):
     """A tool reaches only the library and the datasets, and a dataset file or a library module only the library."""
     path = c.path()
     folder = path.split("/")[1]
     declares_files = folder == "corpus_tools.rs" or path.endswith("/mod.rs")
-    is_packer = path == "scripts/tools/pack_downloads_into_shards.rs"
+    called = ["find_dataset", "find_set", CORPUS_DATASET_OF_TOOL.get(path)]
     code = _corpus_code(c)
     found = []
     for hit in c.hits(["crate", "dataset", "module", "include"]):
@@ -317,8 +349,8 @@ def _corpus_imports(c):
                 found.append("line %d: crate::%s - use crate::library:: alone" % (hit.line, reached))
             elif folder == "tools" and re.search(r"\buse\s+crate::", line):
                 found.append("line %d: use crate::%s reaches into another file" % (hit.line, reached))
-        elif hit.key == "dataset" and folder == "tools" and re.search(r"\bdatasets::\w", line):
-            if not re.search(r"\bdatasets::find_(dataset|set)\b", line) and not (is_packer and re.search(r"\bdatasets::wikipedia\b", line)):
+        elif hit.key == "dataset" and folder == "tools":
+            if [name for name in _corpus_datasets_named("\n".join(code[hit.line - 1:])) if name not in called]:
                 found.append("line %d: a tool finds a dataset by its name, with find_dataset or find_set" % hit.line)
         elif hit.key == "module" and re.match(r"\s*(pub(\([a-z]+\))?\s+)?mod\s", line):
             if not declares_files or re.search(r"\bmod\s+tools\b", line):
@@ -338,6 +370,15 @@ check("corpus_imports", _corpus_imports, paths = CORPUS_TOOLS_PATHS, view = "raw
 example(rejects = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""use crate::fetch_downloads_by_ranges::Fetcher;
 """))
 example(rejects = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""use corpus_tools::datasets::nexar;
+"""))
+example(rejects = "corpus_imports", path = "scripts/tools/annotate_spatial_captions.rs", text = source_file("scripts/tools/annotate_spatial_captions.rs", r"""use corpus_tools::datasets::{charades, nexar};
+"""))
+example(rejects = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""use corpus_tools::{datasets::{
+    find_set,
+    nexar::DATASET,
+}, library};
+"""))
+example(accepts = "corpus_imports", path = "scripts/tools/annotate_spatial_captions.rs", text = source_file("scripts/tools/annotate_spatial_captions.rs", r"""use corpus_tools::datasets::{charades::{Clip, Labels}, find_set};
 """))
 example(rejects = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""mod probe_sources;
 """))

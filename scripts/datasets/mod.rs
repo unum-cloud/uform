@@ -8,6 +8,7 @@ pub mod aeslc;
 pub mod audiocaps;
 pub mod audioset;
 pub mod c4_200m;
+pub mod charades;
 pub mod code_contests;
 pub mod code_search_net;
 pub mod compile_ir;
@@ -53,6 +54,7 @@ pub const DATASETS: &[&Dataset] = &[
     &audiocaps::DATASET,
     &audioset::DATASET,
     &c4_200m::DATASET,
+    &charades::DATASET,
     &code_contests::DATASET,
     &code_search_net::DATASET,
     &compile_ir::DATASET,

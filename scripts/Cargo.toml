@@ -15,6 +15,10 @@ path = "corpus_tools.rs"
 doctest = false
 
 [[bin]]
+name = "annotate_spatial_captions"
+path = "tools/annotate_spatial_captions.rs"
+
+[[bin]]
 name = "check_shards_against_tests"
 path = "tools/check_shards_against_tests.rs"
 
@@ -57,6 +61,7 @@ numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKo
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+serde-pickle = "1.2"
 serde_json = "1"
 stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "d898e2e4d03bb4cda6eb44f85fdbe2988dd6250d", default-features = false }
 tar = { version = "0.4", default-features = false }
