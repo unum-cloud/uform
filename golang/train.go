@@ -238,8 +238,9 @@ type BatchShape struct {
 	MaxSegmentsPerDevice uint
 	// MaxColumnsPerRow is the positions one row spans.
 	MaxColumnsPerRow uint
-	// MaxBagsPerDevice is the bags one device's step carries; zero keeps every item its own unit.
-	MaxBagsPerDevice uint
+	// MaxCliquesPerDevice is the cliques one device's step carries; zero keeps every item
+	// its own unit.
+	MaxCliquesPerDevice uint
 	// MaxChoicesPerItem is the legal bytes one item offers at most; zero makes no choices.
 	MaxChoicesPerItem uint
 	// Image is the image geometry.
@@ -501,8 +502,8 @@ type TrainerStepStats struct {
 //
 // Mirrors uform_trainer_step_t.
 type TrainerStepConfig struct {
-	// Bags holds the bag of each item; empty keeps every item its own bag.
-	Bags []uint32
+	// Cliques holds the clique of each item; empty keeps every item its own clique.
+	Cliques []uint32
 	// TemperatureGroups holds the temperature group of each item; empty puts every item in group zero.
 	TemperatureGroups []uint32
 	// Sides holds the late-interaction side of each item; empty takes none into late interaction.
@@ -834,10 +835,10 @@ func (receiver trainerReceiver) step(call *callWithResult[Rows], completion C.uf
 	if uint(len(modalities)) != count {
 		return fail(StatusShapeMismatch, "every item needs one modality")
 	}
-	if (len(options.Bags) != 0 && uint(len(options.Bags)) != count) ||
+	if (len(options.Cliques) != 0 && uint(len(options.Cliques)) != count) ||
 		(len(options.TemperatureGroups) != 0 && uint(len(options.TemperatureGroups)) != count) ||
 		(len(options.Sides) != 0 && uint(len(options.Sides)) != count) {
-		return fail(StatusShapeMismatch, "pass no bags, groups or sides, or one per item")
+		return fail(StatusShapeMismatch, "pass no cliques, groups or sides, or one per item")
 	}
 	if options.Choices.Entries() != 0 && (options.Choices.Entries() != count || options.ChoiceTargets.Entries() != count) {
 		return fail(StatusShapeMismatch, "every item needs its choices and their targets")
@@ -861,7 +862,7 @@ func (receiver trainerReceiver) step(call *callWithResult[Rows], completion C.uf
 		count:              C.size_t(count),
 		modalities:         (*C.uform_modality_t)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(modalities)), len(modalities))),
 		contents:           contents.lower(&call.call),
-		bags:               call.uint32s(options.Bags),
+		cliques:            call.uint32s(options.Cliques),
 		temperature_groups: call.uint32s(options.TemperatureGroups),
 		sides:              (*C.uform_late_interaction_side_t)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(options.Sides)), len(options.Sides))),
 		choices:            options.Choices.lower(&call.call),

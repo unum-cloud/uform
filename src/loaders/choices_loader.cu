@@ -71,14 +71,14 @@ expected<choices_loader_parquet_t> choices_loader_parquet_t::make(gpu_direct_sto
     sz::string_view_t const columns[3] = {config.state, config.choices, config.targets};
     std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
-        auto [metadata, read_status] = parquet_file_t::table_metadata(session, path,
-                                                                      std::span<sz::string_view_t const> {columns});
+        auto [footer, read_status] = parquet_file_t::read_footer(session, path,
+                                                                 std::span<sz::string_view_t const> {columns});
         if (!read_status) return result_t::fail(std::move(read_status));
-        if (metadata.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, metadata); !appended)
+        if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
+        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += metadata.group_rows.size();
-        loader.reservoir_.charge(metadata);
+        groups += footer.row_groups.size();
+        loader.reservoir_.charge(footer);
     }
     if (loader.rows() == 0)
         return result_t::fail(status_code_t::invalid_argument_k, "{} holds no row with a state, choices and targets",
@@ -223,12 +223,6 @@ expected_t choices_loader_parquet_t::fill(executor_stream_t& gpu_stream, u32_t g
         if (staged)
             staged = copy_host_to_device(std::span<f32_t const> {targets},
                                          loaded.segment_choice_targets.span().flatten<1>(), gpu_stream);
-        // A choice names no bag, role, key, prefix or side, so none keeps stale bytes.
-        if (staged) staged = zero_async(loaded.segment_bag.span(), gpu_stream);
-        if (staged) staged = zero_async(loaded.segment_side.span(), gpu_stream);
-        if (staged) staged = zero_async(loaded.segment_role.span(), gpu_stream);
-        if (staged) staged = zero_async(loaded.segment_key.span(), gpu_stream);
-        if (staged) staged = zero_async(loaded.segment_prefix_length.span(), gpu_stream);
         if (staged)
             staged = launch_kernel(&choices_states_kernel_, dim3 {static_cast<u32_t>(segments), 1u, 1u},
                                    dim3 {kernel_block_size_default_k, 1u, 1u}, gpu_stream, states.payload,

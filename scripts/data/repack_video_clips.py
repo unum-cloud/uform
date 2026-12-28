@@ -20,7 +20,7 @@ stays small. Captioned clips of a source already in the existing `clips-*` shard
     captions:    list<string>  # the descriptions overlapping the clip
     grounding:   list<string>  # the labels overlapping the clip, empty when none
     video_id:    string        # the source video's name
-    source:      string        # the corpus name
+    corpus:      string        # the corpus name
     category:    string        # the source's class or label, empty when none
     start_time:  double        # the clip's start within the source video, seconds
     end_time:    double        # the clip's end within the source video, seconds
@@ -75,6 +75,7 @@ import pyarrow.parquet as pq
 import xxhash
 from acquire_shared import data_root
 from huggingface_hub import snapshot_download
+from sharding import name_rows
 
 CLIP_SECONDS = 10.0
 WHOLE_BELOW_SECONDS = 20.0
@@ -109,7 +110,7 @@ SCHEMA = pa.schema(
         ("captions", pa.list_(pa.string())),
         ("grounding", pa.list_(pa.string())),
         ("video_id", pa.string()),
-        ("source", pa.string()),
+        ("corpus", pa.string()),
         ("category", pa.string()),
         ("start_time", pa.float64()),
         ("end_time", pa.float64()),
@@ -323,7 +324,7 @@ def _clip_rows(source: Source, corpus: str, scratch_root: Path, media: Path) -> 
             "captions": _overlapping(source.spans, start, end),
             "grounding": _overlapping(source.grounding, start, end),
             "video_id": source.video_id,
-            "source": corpus,
+            "corpus": corpus,
             "category": source.category,
             "start_time": start,
             "end_time": end,
@@ -365,6 +366,7 @@ class _ShardWriter:
             self._flush_group()
         if self.writer is not None:
             self.writer.close()
+            name_rows(f"{self._path()}.pending")
             self.closed.append((self._path(), self.shard_rows))
             self.writer, self.index, self.shard_rows, self.shard_bytes = None, self.index + 1, 0, 0
 

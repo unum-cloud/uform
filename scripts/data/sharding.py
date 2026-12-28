@@ -27,6 +27,7 @@ Date: July 5, 2026
 
 import contextlib
 import os
+import subprocess
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
@@ -81,6 +82,16 @@ def already_done(final_path: str | os.PathLike) -> bool:
     only the still-missing shards in its own partition.
     """
     return Path(final_path).exists()
+
+
+def name_rows(shard: str | os.PathLike) -> None:
+    """Give a finished shard its `item` and `source` columns, by the one rule of the whole corpus.
+
+    @param[in] shard The Parquet file, replaced where it is; name it before the rename that commits it.
+    """
+    manifest = Path(__file__).resolve().parent / "Cargo.toml"
+    tool = ["cargo", "run", "--quiet", "--release", "--manifest-path", str(manifest), "--bin", "identities", "--"]
+    subprocess.run([*tool, "--shard", str(shard)], check=True)
 
 
 @contextlib.contextmanager

@@ -205,8 +205,8 @@ struct BatchShape(ImplicitlyCopyable):
     """Items one device's step holds across all its rows, which is also its pooling axis."""
     var max_columns_per_row: c_size_t
     """Positions one row spans, the sequence length."""
-    var max_bags_per_device: c_size_t
-    """Bags one device's step holds; zero keeps every item its own routing unit."""
+    var max_cliques_per_device: c_size_t
+    """Cliques one device's step holds; zero keeps every item its own routing unit."""
     var max_choices_per_item: c_size_t
     """Legal bytes one item offers to choose from at most; zero makes no choices."""
     var image: ImageShape
@@ -222,7 +222,7 @@ struct BatchShape(ImplicitlyCopyable):
         max_rows_per_device: Int = 0,
         max_segments_per_device: Int = 0,
         max_columns_per_row: Int = 0,
-        max_bags_per_device: Int = 0,
+        max_cliques_per_device: Int = 0,
         max_choices_per_item: Int = 0,
         image: ImageShape = ImageShape(),
         video: VideoShape = VideoShape(),
@@ -232,7 +232,7 @@ struct BatchShape(ImplicitlyCopyable):
         self.max_rows_per_device = c_size_t(max_rows_per_device)
         self.max_segments_per_device = c_size_t(max_segments_per_device)
         self.max_columns_per_row = c_size_t(max_columns_per_row)
-        self.max_bags_per_device = c_size_t(max_bags_per_device)
+        self.max_cliques_per_device = c_size_t(max_cliques_per_device)
         self.max_choices_per_item = c_size_t(max_choices_per_item)
         self.image = image
         self.video = video
@@ -615,7 +615,8 @@ struct Edges[origin: ImmOrigin = ImmUntrackedOrigin](Defaultable, ImplicitlyCopy
 struct Relations[origin: ImmOrigin = ImmUntrackedOrigin](Defaultable, ImplicitlyCopyable):
     """The contrastive targets of one step, resolved per pair in this order: a pair `ignore` names is
     skipped, one `attract` names pulls together, one `repel` names pushes apart, and every other pair
-    follows the run's negatives.
+    follows the run's negatives. An item with no attract edge pushes its repels apart under
+    `PairLossForm.BALANCED` alone, as the other forms weigh them against its attracts.
 
     Parameters:
         origin: The caller's edge sets, kept alive for as long as the relations are used.
@@ -656,7 +657,7 @@ struct Relations[origin: ImmOrigin = ImmUntrackedOrigin](Defaultable, Implicitly
 
 
 struct TrainerStepConfig[
-    bags_origin: ImmOrigin = ImmUntrackedOrigin,
+    cliques_origin: ImmOrigin = ImmUntrackedOrigin,
     groups_origin: ImmOrigin = ImmUntrackedOrigin,
     sides_origin: ImmOrigin = ImmUntrackedOrigin,
     choices_origin: ImmOrigin = ImmUntrackedOrigin,
@@ -667,8 +668,8 @@ struct TrainerStepConfig[
     """The routing, targets and report slot of a training step, `uform_trainer_step_t`; every array is
     optional and, when given, holds one entry per item."""
 
-    var bags: Span[UInt32, Self.bags_origin]
-    """The bag of each item, items sharing a bag landing on one device; empty keeps every item its own."""
+    var cliques: Span[UInt32, Self.cliques_origin]
+    """The clique of each item, items sharing a clique landing on one device; empty keeps every item its own."""
     var temperature_groups: Span[UInt32, Self.groups_origin]
     """The temperature group of each item; empty puts every item in group zero."""
     var sides: Span[LateInteractionSide, Self.sides_origin]
@@ -687,7 +688,7 @@ struct TrainerStepConfig[
     def __init__(
         out self,
         *,
-        bags: Span[UInt32, Self.bags_origin] = Span[UInt32, Self.bags_origin](),
+        cliques: Span[UInt32, Self.cliques_origin] = Span[UInt32, Self.cliques_origin](),
         temperature_groups: Span[UInt32, Self.groups_origin] = Span[UInt32, Self.groups_origin](),
         sides: Span[LateInteractionSide, Self.sides_origin] = Span[LateInteractionSide, Self.sides_origin](),
         choices: Optional[TapeView[Self.choices_origin]] = Optional[TapeView[Self.choices_origin]](),
@@ -699,7 +700,7 @@ struct TrainerStepConfig[
         ](),
     ):
         """Names only the arrays and knobs a step uses."""
-        self.bags = bags
+        self.cliques = cliques
         self.temperature_groups = temperature_groups
         self.sides = sides
         self.choices = choices
@@ -768,7 +769,7 @@ struct TrainerStepArguments(ImplicitlyCopyable):
     var count: c_size_t
     var modalities: Optional[Pointer[Modality, ImmUntrackedOrigin]]
     var contents: TapeViewArguments
-    var bags: Optional[Pointer[UInt32, ImmUntrackedOrigin]]
+    var cliques: Optional[Pointer[UInt32, ImmUntrackedOrigin]]
     var temperature_groups: Optional[Pointer[UInt32, ImmUntrackedOrigin]]
     var sides: Optional[Pointer[LateInteractionSide, ImmUntrackedOrigin]]
     var choices: TapeViewArguments
@@ -823,7 +824,7 @@ struct _TrainerStepCall[origin: ImmOrigin](Call):
     receiver compared it before it built the call."""
     var modalities: Optional[Pointer[Modality, ImmUntrackedOrigin]]
     var contents: TapeViewArguments
-    var bags: Optional[Pointer[UInt32, ImmUntrackedOrigin]]
+    var cliques: Optional[Pointer[UInt32, ImmUntrackedOrigin]]
     var temperature_groups: Optional[Pointer[UInt32, ImmUntrackedOrigin]]
     var sides: Optional[Pointer[LateInteractionSide, ImmUntrackedOrigin]]
     var choices: TapeViewArguments
@@ -858,7 +859,7 @@ struct _TrainerStepCall[origin: ImmOrigin](Call):
                 c_size_t(self.count),
                 self.modalities,
                 self.contents,
-                self.bags,
+                self.cliques,
                 self.temperature_groups,
                 self.sides,
                 self.choices,
@@ -894,7 +895,7 @@ def _step_call[
     origin: ImmOrigin,
     modalities_origin: ImmOrigin,
     contents_origin: ImmOrigin,
-    bags_origin: ImmOrigin,
+    cliques_origin: ImmOrigin,
     groups_origin: ImmOrigin,
     sides_origin: ImmOrigin,
     choices_origin: ImmOrigin,
@@ -906,7 +907,7 @@ def _step_call[
     contents: TapeView[contents_origin],
     arena: Optional[Pointer[Arena[ImmUntrackedOrigin], origin]],
     config: TrainerStepConfig[
-        bags_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
+        cliques_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
     ],
     made_on: Address = NULL_ADDRESS,
 ) -> _TrainerStepCall[origin]:
@@ -917,7 +918,7 @@ def _step_call[
         return length == 0 or length == count
 
     var refused = len(modalities) != count or not (
-        optional_length(len(config.bags))
+        optional_length(len(config.cliques))
         and optional_length(len(config.temperature_groups))
         and optional_length(len(config.sides))
     )
@@ -933,7 +934,7 @@ def _step_call[
         made_on,
         _array(modalities),
         contents.arguments(),
-        _array(config.bags),
+        _array(config.cliques),
         _array(config.temperature_groups),
         _array(config.sides),
         optional_tape(config.choices),
@@ -1194,7 +1195,7 @@ trait TrainVerbs:
     def step[
         modalities_origin: ImmOrigin,
         contents_origin: ImmOrigin,
-        bags_origin: ImmOrigin,
+        cliques_origin: ImmOrigin,
         groups_origin: ImmOrigin,
         sides_origin: ImmOrigin,
         choices_origin: ImmOrigin,
@@ -1207,7 +1208,7 @@ trait TrainVerbs:
         modalities: Span[Modality, modalities_origin],
         contents: TapeView[contents_origin],
         config: TrainerStepConfig[
-            bags_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
+            cliques_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
         ] = TrainerStepConfig(),
     ) raises Error:
         """Applies one optimizer step over this process's items and every peer's; every process of the run
@@ -1230,7 +1231,7 @@ trait TrainVerbs:
     def step[
         modalities_origin: ImmOrigin,
         contents_origin: ImmOrigin,
-        bags_origin: ImmOrigin,
+        cliques_origin: ImmOrigin,
         groups_origin: ImmOrigin,
         sides_origin: ImmOrigin,
         choices_origin: ImmOrigin,
@@ -1244,7 +1245,7 @@ trait TrainVerbs:
         contents: TapeView[contents_origin],
         mut arena: Arena,
         config: TrainerStepConfig[
-            bags_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
+            cliques_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
         ] = TrainerStepConfig(),
     ) raises Error -> Rows[_UnionOrigin[origin_of(arena), arena.origin]]:
         """The same step, also landing the pooled embedding of every item in `arena`, as the contrastive
@@ -1318,7 +1319,7 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
     def step[
         modalities_origin: ImmOrigin,
         contents_origin: ImmOrigin,
-        bags_origin: ImmOrigin,
+        cliques_origin: ImmOrigin,
         groups_origin: ImmOrigin,
         sides_origin: ImmOrigin,
         choices_origin: ImmOrigin,
@@ -1332,7 +1333,7 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         contents: TapeView[contents_origin],
         mut arena: Arena,
         config: TrainerStepConfig[
-            bags_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
+            cliques_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
         ] = TrainerStepConfig(),
     ) -> Deferred[
         _TrainerStepCall[_UnionOrigin[origin_of(arena), arena.origin]],
@@ -1341,7 +1342,7 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
                 _anchor[Self.origin](),
                 _anchor[modalities_origin](),
                 _anchor[contents_origin](),
-                _anchor[bags_origin](),
+                _anchor[cliques_origin](),
                 _anchor[groups_origin](),
                 _anchor[sides_origin](),
                 _anchor[choices_origin](),
@@ -1365,7 +1366,7 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
     def step[
         modalities_origin: ImmOrigin,
         contents_origin: ImmOrigin,
-        bags_origin: ImmOrigin,
+        cliques_origin: ImmOrigin,
         groups_origin: ImmOrigin,
         sides_origin: ImmOrigin,
         choices_origin: ImmOrigin,
@@ -1378,7 +1379,7 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         modalities: Span[Modality, modalities_origin],
         contents: TapeView[contents_origin],
         config: TrainerStepConfig[
-            bags_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
+            cliques_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
         ] = TrainerStepConfig(),
     ) -> Deferred[
         _TrainerStepCall[ImmUntrackedOrigin],
@@ -1387,7 +1388,7 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
                 _anchor[Self.origin](),
                 _anchor[modalities_origin](),
                 _anchor[contents_origin](),
-                _anchor[bags_origin](),
+                _anchor[cliques_origin](),
                 _anchor[groups_origin](),
                 _anchor[sides_origin](),
                 _anchor[choices_origin](),

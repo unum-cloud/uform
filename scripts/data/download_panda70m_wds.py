@@ -16,6 +16,7 @@ Date: July 5, 2026
 # ///
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from acquire import acquire
 
 
@@ -24,9 +25,11 @@ def _transform(table: pa.Table) -> pa.Table:
 
     The muxer flattens the JSON sidecar (`caption` / `duration` / `timestamp` / `matching_score`); we
     keep only the `caption` anchor and the `mp4` payload, plus `key` because `verify_round_trip` reads
-    the payload column and `key` back from the produced parquet.
+    the payload column and `key` back from the produced parquet. A `key` is `<video>.<clip>`, and
+    `film` names what several clips were cut from.
     """
-    return table.select(["caption", "mp4", "key"])
+    film = pc.replace_substring_regex(table.column("key"), r"\.[^.]*$", "")
+    return table.select(["caption", "mp4", "key"]).append_column("film", film)
 
 
 if __name__ == "__main__":

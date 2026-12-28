@@ -16,9 +16,9 @@
  *  @c UFORM_TEST_IMAGE , @c UFORM_TEST_VIDEO ), each a comma-separated path list, so CI can point
  *  the same suite at arbitrarily-shaped real media: the decode assertions are @b shape-agnostic —
  *  the modality tag, the segment geometry, the factorization products, and finite content — never a
- *  baked resolution. With no fixture set, a decode tier simply skips; there is no embedded stand-in
- *  media in the suite. The paired fill reads the image entries of every @c UFORM_TEST_MIXTURE
- *  mixture the same way.
+ *  baked resolution. With no fixture set, a decode tier simply skips; the suite embeds only the few
+ *  bytes of media a loader must drop. The paired fill reads the image entries of every
+ *  @c UFORM_TEST_MIXTURE mixture the same way.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
@@ -31,13 +31,17 @@
 #include <sys/stat.h> // `mkdir` — the glob fixture
 #include <unistd.h>   // `symlink`
 
-#include <utility> // `std::move`
-#include <span>    // `std::span`
+#include <initializer_list> // `std::initializer_list`
+#include <span>             // `std::span`
+#include <string>           // `std::string`, a fabricated footer
+#include <string_view>      // `std::string_view`, the Parquet fixtures' rows
+#include <utility>          // `std::move`
 
 #include <cuda.h> // `cuInit`, `cuStreamSynchronize`
 
 #include <forkunion/forkunion.hpp> // `fu::pool_t`, `fu::topology_t` — the CPU decode pool
 #include <stringzilla/find.hpp>    // `sz::split`
+#include <stringzilla/hash.hpp>    // `sz::hash` — a caption's text name
 
 #include "uform/utilities/array.hpp"              // `stack_array` — the host-oracle and staging scratch
 #include "uform/utilities/vram_nvidia_memory.hpp" // `gpu_arena_t`, `gpu_arena_alloc_t`, `pinned_alloc`, the tensor aliases
@@ -150,6 +154,38 @@ struct fabricated_tape_t {
         return result_t {std::move(tape)};
     }
 };
+
+/** Five white 160×160 HEVC frames as raw Annex-B, which leave an engine holding an HEVC decoder. */
+static constexpr u8_t white_clip_k[] = {
+    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0xBA, 0x02, 0x40, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01,
+    0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0xA0, 0x14, 0x20, 0x28,
+    0x59, 0x6E, 0x92, 0x93, 0x0B, 0xC0, 0x5A, 0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x10,
+    0x10, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC0, 0x73, 0xC1, 0x89, 0x00, 0x00, 0x01, 0x28, 0x01, 0xAC, 0xD2,
+    0x92, 0x10, 0xCE, 0x04, 0x57, 0x7D, 0xE9, 0xC9, 0x7B, 0xA4, 0xF5, 0x40, 0x0D, 0x33, 0x91, 0xE5, 0x40, 0x0E,
+    0xB8, 0x38, 0x6A, 0x12, 0x24, 0x72, 0x10, 0x15, 0x7E, 0x34, 0xE0, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0,
+    0x09, 0x78, 0x86, 0x95, 0x2A, 0xC0, 0x9D, 0xF2, 0x0F, 0xF0, 0x12, 0xF0, 0x17, 0xF0, 0x1D, 0x90, 0x00, 0x00,
+    0x00, 0x01, 0x02, 0x01, 0xD0, 0x11, 0xFE, 0x21, 0x85, 0x4A, 0xB0, 0x9D, 0xF2, 0x0F, 0xF0, 0x12, 0xF0, 0x17,
+    0xF0, 0x1D, 0x90, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0, 0x19, 0xFE, 0x21, 0x85, 0x4A, 0xB0, 0x9D, 0xF2,
+    0x0F, 0xF0, 0x12, 0xF0, 0x17, 0xF0, 0x1D, 0x90, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0, 0x21, 0xFE, 0x21,
+    0xA5, 0x4A, 0xB0, 0x9D, 0xF2, 0x0F, 0xF0, 0x12, 0xF0, 0x17, 0xF0, 0x1D, 0x90};
+
+/** Two white 160×160 Main 10 HEVC frames as raw Annex-B: they demux, and the 8-bit decode refuses
+ *  them. */
+static constexpr u8_t ten_bit_clip_k[] = {
+    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0xBA, 0x02, 0x40, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x02,
+    0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0xA0, 0x14, 0x20, 0x28,
+    0x4D, 0x96, 0xE9, 0x29, 0x30, 0xBC, 0x05, 0xA0, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC0, 0x73, 0xC1, 0x89, 0x00, 0x00, 0x01, 0x28, 0x01, 0xAC, 0xD2,
+    0x92, 0x10, 0xCE, 0x04, 0x57, 0x7D, 0xE9, 0xC9, 0x7B, 0xA4, 0xF5, 0x40, 0x0D, 0x33, 0x91, 0xE5, 0x40, 0x0E,
+    0xB8, 0x38, 0x6A, 0x12, 0x24, 0x72, 0x10, 0x15, 0x7E, 0x34, 0xE0, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0,
+    0x09, 0x78, 0x86, 0x95, 0x2A, 0xC0, 0x9D, 0xF2, 0x0F, 0xF0, 0x12, 0xF0, 0x17, 0xF0, 0x1D, 0x90};
+
+/** A 64×64 PNG cut after its header: it probes, and its pixels do not decode. */
+static constexpr u8_t corrupt_png_k[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00,
+                                         0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
+                                         0x00, 0x40, 0x08, 0x06, 0x00, 0x00, 0x00, 0xAA, 0x69, 0x71, 0xDE};
 
 /**
  *  @brief Read a file's bytes into an @c st::basic_vector , or an empty one if @p path is empty or
@@ -269,6 +305,76 @@ static void test_jpeg_probe_resumes_past_metadata() {
     expect_true(probe_whole_status && whole.extent.width == 640, "the whole blob probes in one window");
 }
 
+/** One element of a Parquet schema in preorder: a group with children, or a leaf of a physical
+ *  type and, for fixed-size binary, its bytes. */
+struct parquet_element_t {
+    char const* name;
+    int children = 0, type = 0, type_length = 0;
+};
+
+/** Write a Parquet shard of @p elements and no rows at @p path : its magic, a footer in Thrift's
+ *  compact protocol, the footer's length and the magic again. */
+[[nodiscard]] static bool write_parquet_schema(std::string const& path,
+                                               std::initializer_list<parquet_element_t> elements) {
+    // A field opens with its step from the last ID and its type: 5 an i32, 6 an i64, 8 a string,
+    // 9 a list. Every number here is under 64, so its zigzag takes one byte.
+    std::string footer {0x15, 2, 0x19, static_cast<char>(elements.size() << 4 | 12)};
+    for (parquet_element_t const& element : elements) {
+        if (element.children == 0)
+            footer += {0x15, static_cast<char>(2 * element.type), 0x15, static_cast<char>(2 * element.type_length)};
+        footer += {element.children == 0 ? '\x15' : '\x35', 2, 0x18, static_cast<char>(std::strlen(element.name))};
+        footer += element.name;
+        if (element.children != 0) footer += {0x15, static_cast<char>(2 * element.children)};
+        footer += '\0';
+    }
+    footer += {0x16, 0, 0x19, 12, 0};
+    u32_t const length = static_cast<u32_t>(footer.size());
+    footer.insert(0, "PAR1").append(reinterpret_cast<char const*>(&length), sizeof(length)).append("PAR1");
+    std::FILE* const file = std::fopen(path.c_str(), "wb");
+    if (file == nullptr) return false;
+    bool const written = std::fwrite(footer.data(), 1, footer.size(), file) == footer.size();
+    return std::fclose(file) == 0 && written;
+}
+
+/** A shard's footer says whether UUID columns name its rows. A list's element called @c item is
+ *  none of them, and a text column under either name or one column without the other is refused. */
+static void test_uuid_columns_are_typed() {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    constexpr int bytes_k = 6, fixed_bytes_k = 7;
+    std::string const typed = scratch.path / "typed.parquet", bare = scratch.path / "bare.parquet",
+                      text = scratch.path / "text.parquet", half = scratch.path / "half.parquet";
+    bool const written =
+        write_parquet_schema(typed, {{"schema", 3},
+                                     {"caption", 0, bytes_k},
+                                     {"item", 0, fixed_bytes_k, 16},
+                                     {"source", 0, fixed_bytes_k, 16}}) &&
+        write_parquet_schema(
+            bare, {{"schema", 2}, {"captions", 1}, {"list", 1}, {"item", 0, bytes_k}, {"image", 0, bytes_k}}) &&
+        write_parquet_schema(
+            text, {{"schema", 3}, {"caption", 0, bytes_k}, {"item", 0, fixed_bytes_k, 16}, {"source", 0, bytes_k}}) &&
+        write_parquet_schema(half, {{"schema", 2}, {"caption", 0, bytes_k}, {"item", 0, fixed_bytes_k, 16}});
+    if (!expect_true(written, "the shards should write")) return;
+
+    gpu_direct_storage_session_t const session;
+    sz::string_view_t const names[2] = {"item", "source"};
+    auto const footer_of = [&](std::string const& path) {
+        return parquet_file_t::read_footer(session, path.c_str(), std::span<sz::string_view_t const> {}, 0, 0,
+                                           std::span<sz::string_view_t const> {names});
+    };
+    auto const both = footer_of(typed), none = footer_of(bare), refused = footer_of(text), lone = footer_of(half);
+    expect_true(both && both->row_naming == row_naming_t::by_columns_k, "both columns name the rows: {}",
+                both.description_);
+    expect_true(none && none->row_naming == row_naming_t::by_place_k, "a list's element is no column of its own: {}",
+                none.description_);
+    expect_true(refused.status_ == status_code_t::invalid_argument_k &&
+                    sz::contains(refused.description_.view(), "the source column"),
+                "a text source is refused by name: {}", refused.description_);
+    expect_true(lone.status_ == status_code_t::invalid_argument_k &&
+                    sz::contains(lone.description_.view(), "the column item without source"),
+                "an item without a source is refused: {}", lone.description_);
+}
+
 /** `**` spans zero and two directory levels, a symlinked directory under `*` matches, and a
  *  trailing `**` is refused. */
 static void test_glob_spans_depths_and_symlinks() {
@@ -305,7 +411,9 @@ static void test_mixture_sampler_retires_capped_entries() {
     auto const entry_of = [](char const* name, f64_t weight, std::size_t epochs, modality_t modality) {
         ut::mixture_entry_t entry;
         [[maybe_unused]] sz::status_t const named = entry.name.assign(sz::string_view_t {name});
-        [[maybe_unused]] sz::status_t const anchored = entry.anchor.assign(sz::string_view_t {"caption"});
+        sz::string_t caption;
+        [[maybe_unused]] sz::status_t const captioned = caption.assign(sz::string_view_t {"caption"});
+        [[maybe_unused]] st::status_t const anchored = entry.positive_anchor.push_back(std::move(caption));
         entry.weight = weight, entry.epochs = epochs, entry.modality = modality;
         return entry;
     };
@@ -385,16 +493,23 @@ static void test_file_pick_is_weighted_and_distinct() {
     sz::string_view_t const names[5] = {"a", "b", "c", "d", "e"};
     row_group_draw_t shards;
     for (std::size_t shard = 0; shard != rows.size(); ++shard) {
-        parquet_length_metadata_t footer;
+        shard_footer_t footer;
         footer.rows = rows[shard] * groups_per_shard;
-        if (!expect_true(!st::failed(footer.group_complete_rows.resize(groups_per_shard, std::size_t {rows[shard]})) &&
-                             !st::failed(footer.group_rows.resize(groups_per_shard, std::size_t {rows[shard]})),
+        if (!expect_true(!st::failed(footer.row_groups.resize(
+                             groups_per_shard, row_group_footer_t {.rows = rows[shard], .complete_rows = rows[shard]})),
                          "footer scratch alloc failed"))
             return;
         if (expected_t appended = shards.append_shard(names[shard], footer);
             !expect_true(appended, "a shard should append: {}", appended.description_))
             return;
     }
+    shard_footer_t tar_footer;
+    tar_footer.media_place = media_place_t::tar_k;
+    if (!expect_true(!st::failed(tar_footer.row_groups.resize(1, row_group_footer_t {.rows = 1, .complete_rows = 1})),
+                     "footer scratch failed"))
+        return;
+    expect_true(shards.append_shard("f", tar_footer).status_ == status_code_t::invalid_argument_k,
+                "a shard with its media in a tar should not join shards with a media column");
     if (expected_t reserved = shards.reserve(rows.size() * groups_per_shard);
         !expect_true(reserved, "the pick storage should reserve: {}", reserved.description_))
         return;
@@ -799,8 +914,9 @@ static case_result_t test_audio_fault_isolation(gpu_arena_t& arena, executor_str
 }
 
 /**
- *  @brief Decode @p blob into a one-row RGBA image batch and assert: one @c image_k segment, its
- *      @c (patch_rows,patch_cols) factoring its length, sub-row placement, and a valid alpha byte.
+ *  @brief Decode a corrupt PNG and then @p blob into a one-row RGBA image batch and assert: the PNG
+ *      is dropped without taking cells, and @p blob is an @c image_k segment at the row origin,
+ *      with an @c image_shapes entry that factors its length and a valid alpha byte.
  *  @param[in] label The case label the diagnostics print.
  *  @param[in] blob The encoded image bytes; an empty blob skips the case.
  *  @param[in,out] arena The device arena.
@@ -822,14 +938,13 @@ static case_result_t test_image_decode(sz::string_view_t label, st::basic_vector
     if (!expect_true(make_batch_status, "[{}] image batch make: {}", label, to_string(make_batch_status.status_)))
         return {};
 
-    bytes_view_t one = blob;
-    auto [tape, make_tape_status] = fabricated_tape_t::make(arena, stream, {&one, 1});
+    bytes_view_t const blobs[] = {std::as_bytes(std::span {corrupt_png_k}), blob};
+    auto [tape, make_tape_status] = fabricated_tape_t::make(arena, stream, blobs);
     if (!expect_true(make_tape_status, "[{}] image tape: {}", label, to_string(make_tape_status.status_))) return {};
-    stack_array<u64_t, 1> drawn;
-    [[maybe_unused]] status_t const pushed = drawn.push_back(0);
+    u64_t const drawn[] = {0, 1};
     image_batch_shape_t const representation {patch, channels};
     std::span<image_batch_shape_t const> const representations {&representation, 1};
-    expected_t decoded = decode_images(jpeg, pool.get(), tape.view(), drawn.view(), representations,
+    expected_t decoded = decode_images(jpeg, pool.get(), tape.view(), std::span {drawn}, representations,
                                        batch.images.span(), batch.image_shapes.span(), batch.segment_offsets.span(),
                                        batch.segment_lengths.span(), batch.segment_modality.span(),
                                        batch.dropped.span(), stream);
@@ -855,17 +970,19 @@ static case_result_t test_image_decode(sz::string_view_t label, st::basic_vector
         !expect_true(synced == CUDA_SUCCESS, "[{}] image readback sync failed", label))
         return {};
 
-    u32_t const patch_rows = shapes[0, 0], patch_cols = shapes[0, 1];
-    expect_true(modality[0] == modality_t::image_k, "[{}] first segment must be image_k (got {})", label,
-                static_cast<int>(modality[0]));
-    expect_true(lengths[0] > 0u && lengths[0] <= columns, "[{}] one image is a sub-row segment (length {} of {})",
-                label, lengths[0], columns);
-    expect_true(patch_rows * patch_cols == lengths[0],
+    expect_true(modality[0] == modality_t::text_k && lengths[0] == 0u,
+                "[{}] a corrupt PNG must drop, not fail the batch (length {})", label, lengths[0]);
+    u32_t const patch_rows = shapes[1, 0], patch_cols = shapes[1, 1];
+    expect_true(modality[1] == modality_t::image_k, "[{}] the image's segment must be image_k (got {})", label,
+                static_cast<int>(modality[1]));
+    expect_true(lengths[1] > 0u && lengths[1] <= columns, "[{}] one image is a sub-row segment (length {} of {})",
+                label, lengths[1], columns);
+    expect_true(patch_rows * patch_cols == lengths[1],
                 "[{}] image_shapes (rows,cols)=({},{}) must multiply to the segment length {}", label, patch_rows,
-                patch_cols, lengths[0]);
-    expect_true(offsets[0] == 0u, "[{}] first segment must start at the row origin (got {})", label, offsets[0]);
+                patch_cols, lengths[1]);
+    expect_true(offsets[1] == 0u, "[{}] the image must start at the row origin (got {})", label, offsets[1]);
     u32_t max_alpha = 0u;
-    std::size_t const live_pixels = std::size_t {lengths[0]} * patch * patch; // cells × pixels-per-patch
+    std::size_t const live_pixels = std::size_t {lengths[1]} * patch * patch; // cells × pixels-per-patch
     for (std::size_t p = 0; p != live_pixels; ++p) max_alpha = fu::max_of<u32_t>(max_alpha, pixels[p, 3]); // alpha lane
     expect_true(max_alpha <= 255u, "[{}] alpha channel must be a valid byte", label); // shape-agnostic
     return {};
@@ -951,9 +1068,11 @@ static case_result_t test_image_batch_matches_single(std::span<st::basic_vector<
 }
 
 /**
- *  @brief Decode @p clip into one video batch, one representation per entry of @p frame_strides ,
- *      and assert each emits a @c video_k segment whose derived
- *      @c (temporal_groups,patch_rows,patch_cols) is self-consistent and fits the grid.
+ *  @brief Decode a white clip, a 10-bit one, an unreadable one and @p clip in turn, one
+ *      representation per entry of @p frame_strides , and assert the middle two hold no cells.
+ *
+ *  The others must emit @c video_k segments without a black frame, whose @c video_shapes entry is
+ *  self-consistent and fits the grid. A batch of only unreadable clips must fail.
  *
  *  Distinct strides yield distinct temporal factorizations. The footprint is derived from the
  *  fixture's native resolution and clamped to a row, so a fixture of any size downscales to fit.
@@ -964,15 +1083,14 @@ static case_result_t test_image_batch_matches_single(std::span<st::basic_vector<
  *  @param[in,out] arena The device arena.
  *  @param[in,out] stream The stream every stage enqueues on.
  *  @param[in,out] pool The CPU demux pool.
- *  @param[in,out] nvdec The multi-engine NVDEC session.
+ *  @param[in,out] nvdec A one-engine NVDEC session, so every clip meets its predecessor's decoder.
  */
 static case_result_t test_video_decode(sz::string_view_t label, st::basic_vector<b8_t> const& clip,
                                        std::span<u32_t const> frame_strides, gpu_arena_t& arena,
                                        executor_stream_t& stream, fu::pool_t& pool, nvdec_session_t& nvdec) {
-    if (clip.empty()) return case_result_t::skipped("needs a readable UFORM_TEST_VIDEO fixture");
     u32_t const columns = 4096u, patch = 32u, channels = 3u, tube_frames = 2u, max_segments = 8u;
     multimodal_batch_shape_t shape {};
-    shape.max_rows_per_gpu = 2u;
+    shape.max_rows_per_gpu = max_segments;
     shape.max_segments_per_gpu = max_segments;
     shape.max_columns_per_row = columns;
     shape.video.patch_side = patch;
@@ -988,24 +1106,34 @@ static case_result_t test_video_decode(sz::string_view_t label, st::basic_vector
             video_batch_shape_t {patch, channels, tube_frames, stride});
     }
 
-    bytes_view_t one = clip;
-    auto [tape, make_tape_status] = fabricated_tape_t::make(arena, stream, {&one, 1});
+    char const unreadable[] = "no video container";
+    bytes_view_t const clips[] = {std::as_bytes(std::span {white_clip_k}), std::as_bytes(std::span {ten_bit_clip_k}),
+                                  std::as_bytes(std::span {unreadable}), clip};
+    auto [tape, make_tape_status] = fabricated_tape_t::make(arena, stream, clips);
     if (!expect_true(make_tape_status, "[{}] video tape: {}", label, to_string(make_tape_status.status_))) return {};
-    stack_array<u64_t, 1> drawn;
-    [[maybe_unused]] status_t const pushed = drawn.push_back(0);
-    expected_t decoded = decode_videos(nvdec, pool.get(), tape.view(), drawn.view(), representations.view(),
-                                       batch.videos.span(), batch.video_shapes.span(), batch.segment_offsets.span(),
-                                       batch.segment_lengths.span(), batch.segment_modality.span(), stream);
+    auto decode = [&](u64r1_view_t drawn) noexcept {
+        return decode_videos(nvdec, pool.get(), tape.view(), drawn, representations.view(), batch.videos.span(),
+                             batch.video_shapes.span(), batch.segment_offsets.span(), batch.segment_lengths.span(),
+                             batch.segment_modality.span(), stream);
+    };
+    u64_t const drawn[] = {0, 1, 2, 3};
+    expect_true(!decode(std::span {drawn}.subspan(2, 1)), "[{}] a batch of unreadable clips must fail", label);
+    if (clip.empty()) return case_result_t::skipped("needs a readable UFORM_TEST_VIDEO fixture");
+    expected_t decoded = decode(std::span {drawn});
     expect_true(static_cast<bool>(decoded), "[{}] decode_videos should succeed: {}", label, to_string(decoded.status_));
     if (!decoded) return {};
 
     modr1_tensor_pinned_t modality = make_zeros<modr1_tensor_pinned_t>({max_segments});
     u32r1_tensor_pinned_t lengths = make_zeros<u32r1_tensor_pinned_t>({max_segments});
+    u32r1_tensor_pinned_t offsets = make_zeros<u32r1_tensor_pinned_t>({max_segments + 1u});
     u16r2_tensor_pinned_t shapes = make_zeros<u16r2_tensor_pinned_t>({max_segments, 3u});
-    if (!expect_true(modality && lengths && shapes, "[{}] video readback alloc", label)) return {};
+    pixelr1_tensor_pinned_t pixels = make_zeros<pixelr1_tensor_pinned_t>({batch.videos.numel()});
+    if (!expect_true(modality && lengths && offsets && shapes && pixels, "[{}] video readback alloc", label)) return {};
     if (!expect_true(
             copy_device_to_host(batch.segment_modality.view(), modality.span(), stream) &&
                 copy_device_to_host(batch.segment_lengths.view(), lengths.span(), stream) &&
+                copy_device_to_host(batch.segment_offsets.view(), offsets.span(), stream) &&
+                copy_device_to_host(batch.videos.view().flatten<1>(), pixels.span(), stream) &&
                 copy_device_to_host(batch.video_shapes.view().flatten<1>(), shapes.span().flatten<1>(), stream),
             "[{}] video readback copy failed", label))
         return {};
@@ -1013,22 +1141,35 @@ static case_result_t test_video_decode(sz::string_view_t label, st::basic_vector
         !expect_true(synced == CUDA_SUCCESS, "[{}] video readback sync failed", label))
         return {};
 
-    bool all_video = true, all_consistent = true, all_fit = true, any_live = false;
-    for (std::size_t v = 0; v != representations.size(); ++v) {
-        all_video = all_video && modality[v] == modality_t::video_k; // dropped or live, a drawn segment is video_k
-        u32_t const product = static_cast<u32_t>(shapes[v, 0]) * shapes[v, 1] * shapes[v, 2];
-        if (lengths[v] != 0u) {
-            any_live = true;
-            all_consistent = all_consistent && product == lengths[v];
-            all_fit = all_fit && lengths[v] <= columns;
+    std::size_t const views = representations.size(), first = 3 * views; // the segments of `clip`
+    std::size_t const frame_pixels = std::size_t {patch} * patch * channels, cell_pixels = tube_frames * frame_pixels;
+    bool dropped = true, all_video = true, all_consistent = true, all_live = true, all_lit = true;
+    for (std::size_t v = views; v != first; ++v) dropped = dropped && lengths[v] == 0u;
+    for (std::size_t v = 0; v != first + views; ++v) {
+        if (v >= views && v < first) continue;
+        all_video = all_video && modality[v] == modality_t::video_k;
+        all_live = all_live && lengths[v] != 0u && lengths[v] <= columns;
+        all_consistent = all_consistent && static_cast<u32_t>(shapes[v, 0]) * shapes[v, 1] * shapes[v, 2] == lengths[v];
+        std::size_t const cells = std::size_t {shapes[v, 1]} * shapes[v, 2]; // one frame's share of a tube group
+        // An odd count of sampled frames pads the last tube, so its last frame goes unchecked.
+        for (std::size_t frame = 0; frame + 1 != std::size_t {shapes[v, 0]} * tube_frames; ++frame) {
+            u32_t brightest = 0;
+            for (std::size_t cell = frame / tube_frames * cells; cell != (frame / tube_frames + 1) * cells; ++cell)
+                for (std::size_t p = 0; p != frame_pixels; ++p)
+                    brightest = fu::max_of<u32_t>(
+                        brightest, pixels[(offsets[v] + cell) * cell_pixels + frame % tube_frames * frame_pixels + p]);
+            all_lit = all_lit && brightest > 64u;
         }
     }
+    expect_true(dropped, "[{}] the 10-bit and the unreadable clip must hold no cells, got {} and {}", label,
+                lengths[views], lengths[2 * views]);
     expect_true(all_video, "[{}] every representation must emit a video_k segment", label);
-    expect_true(all_consistent, "[{}] each live segment's (tg,pr,pc) must multiply to its length", label);
-    expect_true(all_fit, "[{}] each live segment must fit one row ({} columns)", label, columns);
-    expect_true(any_live, "[{}] at least one representation must produce a live segment", label);
-    if (representations.size() == 2 && lengths[0] != 0u && lengths[1] != 0u)
-        expect_true(shapes[0, 0] != shapes[1, 0] || shapes[0, 1] != shapes[1, 1] || shapes[0, 2] != shapes[1, 2],
+    expect_true(all_live, "[{}] each representation must fill cells of one row ({} columns)", label, columns);
+    expect_true(all_consistent, "[{}] each segment's (tg,pr,pc) must multiply to its length", label);
+    expect_true(all_lit, "[{}] no frame before the padding may be black", label);
+    if (views == 2)
+        expect_true(shapes[first, 0] != shapes[first + 1, 0] || shapes[first, 1] != shapes[first + 1, 1] ||
+                        shapes[first, 2] != shapes[first + 1, 2],
                     "[{}] distinct frame strides must yield distinct factorizations", label);
     return {};
 }
@@ -1226,12 +1367,12 @@ static void test_paired_fill_replays_after_back_to_back_fills(ut::mixture_entry_
     multimodal_batch_shape_t shape {};
     shape.max_rows_per_gpu = rows;
     shape.max_segments_per_gpu = segments;
-    shape.max_bags_per_gpu = segments / 2u;
+    shape.max_cliques_per_gpu = segments / 2u;
     shape.max_columns_per_row = columns;
     shape.image.patch_side = patch;
     shape.image.channels = channels;
     paired_loader_parquet_config_t config;
-    config.anchor = entry.anchor.view(), config.positive = entry.positive.view();
+    config.positive_anchor = entry.positive_anchor, config.positive_target = entry.positive_target.view();
     auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, entry.glob.view(), 42u, pool.get(),
                                                                       config, modality_t::image_k, shape);
     if (!expect_true(make_loader_status, "[{}] the paired loader should make: {}", name,
@@ -1284,6 +1425,306 @@ static void test_paired_fill_replays_after_back_to_back_fills(ut::mixture_entry_
                 "[{}] the first fill's tokens should match its replay", name);
 }
 
+/** Write the JSON lines @p rows as the Parquet shard @p path , or return false when cuDF raises. */
+bool write_parquet_fixture(char const* path, std::string_view rows) noexcept;
+
+/** The paired fill's batch on the host. */
+struct landed_pairs_t {
+    u32r1_tensor_pinned_t offsets {}, lengths {}, cliques {};
+    nk::tensor<segment_identity_t, pinned_alloc<segment_identity_t>, 1> identities {};
+    nk::tensor<segment_role_t, pinned_alloc<segment_role_t>, 1> roles {};
+    nk::tensor<token_id_t, pinned_alloc<token_id_t>, 1> tokens {};
+
+    /** Land @p batch and wait for it, false when a copy or an allocation fails. */
+    [[nodiscard]] bool land(multimodal_batch_on_gpu_t const& batch, executor_stream_t& stream) noexcept {
+        std::size_t const segments = batch.segment_lengths.extent(0);
+        offsets = make_zeros<u32r1_tensor_pinned_t>({segments + 1});
+        lengths = make_zeros<u32r1_tensor_pinned_t>({segments});
+        cliques = make_zeros<u32r1_tensor_pinned_t>({segments});
+        identities = make_zeros<decltype(identities)>({segments});
+        roles = make_zeros<decltype(roles)>({segments});
+        tokens = make_zeros<decltype(tokens)>({batch.tokens.numel()});
+        return offsets && lengths && cliques && identities && roles && tokens &&
+               copy_device_to_host(batch.segment_offsets.view(), offsets.span(), stream) &&
+               copy_device_to_host(batch.segment_lengths.view(), lengths.span(), stream) &&
+               copy_device_to_host(batch.segment_clique.view(), cliques.span(), stream) &&
+               copy_device_to_host(batch.segment_identity.view(), identities.span(), stream) &&
+               copy_device_to_host(batch.segment_role.view(), roles.span(), stream) &&
+               copy_device_to_host(batch.tokens.view().flatten<1>(), tokens.span(), stream) &&
+               cuStreamSynchronize(native_stream(stream)) == CUDA_SUCCESS;
+    }
+};
+
+/** Several caption columns lay one clique per row, its positive, then its true captions, its wrong
+ *  ones and its negatives, each named by its own text, whichever columns the row or its shard
+ *  lacks. Every positive has a length of its own, which names the row it came from. */
+static void test_paired_fill_lays_caption_columns(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const directory = scratch.path.string(), glob = directory + "/*.parquet";
+    std::size_t const shortest_positive = 40;
+    auto const positive = [&](std::size_t row) { return std::string(shortest_positive + row, 'p'); };
+    std::string const negatives = R"(,"negative":["no","never","none"])", long_text(200, 'x');
+    // A null column, a wrong caption repeating a true one, and in the second shard an absent
+    // column, two captions too long for one batch row, the first of which is also a wrong one, a
+    // label that a wrong caption repeats and an empty list of negatives.
+    std::string const first_shard =
+        R"({"anchor":["a cat","a pet"],"other":["ein Tier"],"wrong":["dog","a dog"],"positive":")" + positive(0) +
+        "\"" + negatives + "}\n" + R"({"anchor":["a car","a van"],"other":null,"wrong":["bus","a bus"],"positive":")" +
+        positive(1) + "\"" + negatives + "}\n" +
+        R"({"anchor":["a map","a plan"],"other":["Karte"],"wrong":["globe","a map"],"positive":")" + positive(2) +
+        "\"" + negatives + "}\n";
+    std::string const second_shard =
+        R"({"anchor":["a hat","a cap"],"label":null,"wrong":["shoe","a shoe"],"wrong_label":null,"positive":")" +
+        positive(3) + "\"" + negatives + "}\n" + R"({"anchor":["1)" + long_text + R"(","2)" + long_text +
+        R"("],"label":null,"wrong":["tree","1)" + long_text + R"("],"wrong_label":null,"positive":")" + positive(4) +
+        "\"" + negatives + "}\n" +
+        R"({"anchor":null,"label":["sweeping"],"wrong":["rest","sweeping"],"wrong_label":["cooking"],"positive":")" +
+        positive(5) + "\"" + negatives + "}\n" +
+        R"({"anchor":["a bed","a cot"],"label":null,"wrong":["sofa","a sofa"],"wrong_label":null,"positive":")" +
+        positive(6) + "\",\"negative\":[]}\n";
+    if (!expect_true(write_parquet_fixture((directory + "/first.parquet").c_str(), first_shard) &&
+                         write_parquet_fixture((directory + "/second.parquet").c_str(), second_shard),
+                     "the shards should write"))
+        return;
+    std::size_t const rows = 7;
+    u32_t const expected[rows][3] = {{3, 1, 3}, {2, 1, 3}, {3, 0, 3}, {2, 1, 3}, {1, 0, 3}, {1, 1, 3}, {2, 1, 0}};
+
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    u32_t const columns = 256u, segments = 64u;
+    multimodal_batch_shape_t shape {};
+    shape.max_rows_per_gpu = 16u;
+    shape.max_segments_per_gpu = segments;
+    shape.max_cliques_per_gpu = segments / 2u;
+    shape.max_columns_per_row = columns;
+    sz::string_t anchor[3], negative_anchor[2], shared[2];
+    if (!expect_true(!sz::failed(anchor[0].assign("anchor")) && !sz::failed(anchor[1].assign("other")) &&
+                         !sz::failed(anchor[2].assign("label")) && !sz::failed(negative_anchor[0].assign("wrong[1]")) &&
+                         !sz::failed(negative_anchor[1].assign("wrong_label")) &&
+                         !sz::failed(shared[0].assign("label")) && !sz::failed(shared[1].assign("wrong_label")),
+                     "the column names should allocate"))
+        return;
+    paired_loader_parquet_config_t config;
+    config.positive_anchor = anchor, config.negative_anchor = negative_anchor, config.shared = shared;
+    config.positive_target = sz::string_view_t {"positive"}, config.negative_target = sz::string_view_t {"negative"};
+    auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, glob.c_str(), 42u, pool.get(), config,
+                                                                      modality_t::text_k, shape);
+    if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
+    // The footers count the row without an anchor out, as they cannot tell that it holds a label.
+    expect_true(loader.rows() == rows - 1, "the footers count {} rows", loader.rows());
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
+
+    std::size_t laid[rows] = {};
+    for (u32_t step = 0; step != 4u; ++step) {
+        expected_t const filled = loader.fill(stream, 0u, 1u, step, {&batch, 1});
+        landed_pairs_t landed;
+        if (!expect_true(filled, "the fill should succeed: {}", filled.description_) ||
+            !expect_true(landed.land(batch, stream), "the batch should land"))
+            return;
+        std::size_t end = 0;
+        for (std::size_t first = 0; first != segments && landed.lengths[first] != 0u; first = end) {
+            std::size_t const row = landed.lengths[first] - shortest_positive;
+            if (!expect_true(row < rows, "segment {} is no positive", first)) return;
+            segment_role_t const order[4] = {segment_role_t::positive_target_k, segment_role_t::positive_anchor_k,
+                                             segment_role_t::negative_anchor_k, segment_role_t::negative_target_k};
+            u32_t counts[4] = {};
+            for (std::size_t part = 0; part != 4; ++part)
+                for (; end != segments && landed.lengths[end] != 0u && landed.cliques[end] == landed.cliques[first] &&
+                       landed.roles[end] == order[part];
+                     ++end, ++counts[part]) {
+                    std::string text;
+                    for (std::size_t cell = 0; cell != landed.lengths[end]; ++cell)
+                        text += static_cast<char>(landed.tokens[landed.offsets[end] + cell]);
+                    // The shards have no item, so a row's own place names both. A positive holds
+                    // its first true caption's content, but never a label's, which names no entry.
+                    segment_identity_t const& named = landed.identities[end];
+                    uuid128_t const entry = landed.identities[first].item, none {};
+                    bool const label = row == 5 && (part == 1 || part == 2);
+                    u64_t const content = part == 3   ? 0u
+                                          : part != 0 ? sz::hash(sz::string_view_t {text.c_str()})
+                                          : row == 5  ? 0u
+                                                      : landed.identities[first + 1].content;
+                    expect_true(!entry.is_nil() && named.item == (part < 2 && !label ? entry : none) &&
+                                    named.source == (label ? none : entry) && named.content == content,
+                                "segment {}, part {} of row {}, holds another identity", end, part, row);
+                    expect_true(landed.offsets[end] % columns + landed.lengths[end] <= columns,
+                                "segment {} crosses its row", end);
+                }
+            expect_true(counts[0] == 1 && counts[1] == expected[row][0] && counts[2] == expected[row][1] &&
+                            counts[3] == expected[row][2],
+                        "row {} laid {} true captions, {} wrong ones and {} negatives", row, counts[1], counts[2],
+                        counts[3]);
+            if (!expect_true(end != first, "segment {} opens no clique", first)) return;
+            ++laid[row];
+        }
+    }
+    for (std::size_t row = 0; row != rows; ++row) expect_true(laid[row] != 0, "row {} was never laid", row);
+}
+
+/** A caption column no fill could read is refused up front: one without a name, and a flat one that
+ *  a shard lacks. */
+static void test_paired_loader_refuses_unreadable_captions(fu::pool_t& pool) {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const directory = scratch.path.string(), glob = directory + "/*.parquet";
+    if (!expect_true(write_parquet_fixture((directory + "/first.parquet").c_str(),
+                                           "{\"anchor\":[\"a cat\"],\"flat\":\"cat\",\"positive\":\"meow\"}\n") &&
+                         write_parquet_fixture((directory + "/second.parquet").c_str(),
+                                               "{\"anchor\":[\"a dog\"],\"positive\":\"woof\"}\n"),
+                     "the shards should write"))
+        return;
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    multimodal_batch_shape_t shape {};
+    shape.max_rows_per_gpu = 4u, shape.max_segments_per_gpu = 16u, shape.max_cliques_per_gpu = 8u;
+    shape.max_columns_per_row = 256u;
+    for (char const* const refused : {"flat", "", "[0]"}) {
+        sz::string_t anchor[2];
+        if (!expect_true(!sz::failed(anchor[0].assign("anchor")) && !sz::failed(anchor[1].assign(refused)),
+                         "the column names should allocate"))
+            return;
+        paired_loader_parquet_config_t config;
+        config.positive_anchor = anchor, config.positive_target = sz::string_view_t {"positive"};
+        auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, glob.c_str(), 42u, pool.get(),
+                                                                          config, modality_t::text_k, shape);
+        expect_true(make_loader_status.status_ == status_code_t::invalid_argument_k,
+                    "caption column \"{}\" should be refused", refused);
+    }
+}
+
+/** A shard that does not open fails a fill as storage does, so the same fill may be asked again,
+ *  and a footer that cannot be read is no answer to whether a column is there. */
+static void test_failed_reads_are_told_apart(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const path = scratch.path.string() + "/shard.parquet", moved = path + ".moved";
+    if (!expect_true(write_parquet_fixture(path.c_str(), "{\"anchor\":[\"a cat\"],\"positive\":\"meow\"}\n"),
+                     "the shard should write"))
+        return;
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    multimodal_batch_shape_t shape {};
+    shape.max_rows_per_gpu = 4u, shape.max_segments_per_gpu = 16u, shape.max_cliques_per_gpu = 8u;
+    shape.max_columns_per_row = 256u;
+    sz::string_t anchor[1];
+    if (!expect_true(!sz::failed(anchor[0].assign("anchor")), "the column name should allocate")) return;
+    paired_loader_parquet_config_t config;
+    config.positive_anchor = anchor, config.positive_target = sz::string_view_t {"positive"};
+    auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, path.c_str(), 42u, pool.get(), config,
+                                                                      modality_t::text_k, shape);
+    if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
+
+    std::filesystem::rename(path, moved);
+    expected_t const refused = loader.fill(stream, 0u, 1u, 0u, {&batch, 1});
+    expect_true(refused.status_ == status_code_t::io_k, "an absent shard should fail as storage does: {}",
+                refused.description_);
+    std::filesystem::rename(moved, path);
+    expected_t const filled = loader.fill(stream, 0u, 1u, 0u, {&batch, 1});
+    expect_true(filled, "the same fill should succeed once the shard is back: {}", filled.description_);
+
+    auto const present = parquet_file_t::holds_column(session, path.c_str(), "positive");
+    auto const absent = parquet_file_t::holds_column(session, path.c_str(), "negative");
+    expect_true(present && *present && absent && !*absent, "the shard holds a positive and no negative");
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 4);
+    expect_true(!parquet_file_t::holds_column(session, path.c_str(), "positive"),
+                "a truncated shard should not answer which columns it holds");
+}
+
+/** A text pair reads its own column, even over a set whose media lie in tars beside its shards. */
+static void test_text_pairs_pass_over_a_tar_index(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const path = scratch.path.string() + "/shard.parquet";
+    // No fill should read the tar, so its bytes are no member of any kind.
+    std::FILE* const tar = std::fopen((scratch.path / "shard.tar").c_str(), "wb");
+    if (!expect_true(tar != nullptr, "the tar should open")) return;
+    bool const written = std::fputs(std::string(1024, 't').c_str(), tar) >= 0;
+    if (!expect_true(std::fclose(tar) == 0 && written, "the tar should write")) return;
+    if (!expect_true(write_parquet_fixture(path.c_str(), "{\"anchor\":[\"a cat\"],\"positive\":\"meow\"," //
+                                                         "\"tar_byte_offset\":512,\"tar_byte_length\":4}\n"),
+                     "the shard should write"))
+        return;
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    multimodal_batch_shape_t shape {};
+    shape.max_rows_per_gpu = 4u, shape.max_segments_per_gpu = 16u, shape.max_cliques_per_gpu = 8u;
+    shape.max_columns_per_row = 256u;
+    sz::string_t anchor[1];
+    if (!expect_true(!sz::failed(anchor[0].assign("anchor")), "the column name should allocate")) return;
+    paired_loader_parquet_config_t config;
+    config.positive_anchor = anchor, config.positive_target = sz::string_view_t {"positive"};
+    auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, path.c_str(), 42u, pool.get(), config,
+                                                                      modality_t::text_k, shape);
+    if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
+    expected_t const filled = loader.fill(stream, 0u, 1u, 0u, {&batch, 1});
+    landed_pairs_t landed;
+    if (!expect_true(filled, "the fill should succeed: {}", filled.description_) ||
+        !expect_true(landed.land(batch, stream), "the batch should land"))
+        return;
+    std::string text;
+    for (std::size_t cell = 0; cell != landed.lengths[0]; ++cell)
+        text += static_cast<char>(landed.tokens[landed.offsets[0] + cell]);
+    expect_true(text == "meow", "the positive should read \"meow\", not \"{}\"", text);
+}
+
+/** A corrupt positive leaves its clique empty, captions and all, and a row without one
+ *  is no pair. */
+static void test_paired_fill_drops_cliques_without_positives(gpu_arena_t& arena, executor_stream_t& stream,
+                                                             fu::pool_t& pool, nvjpeg_session_t& jpeg) {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const path = scratch.path.string() + "/shard.parquet";
+    if (!expect_true(write_parquet_fixture(path.c_str(), R"({"caption":["corrupt"],"jpg":"not an image"}
+{"caption":["missing"],"jpg":""}
+)"),
+                     "the shard should write"))
+        return;
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    u32_t const segments = 8u;
+    multimodal_batch_shape_t shape {};
+    shape.max_rows_per_gpu = 4u;
+    shape.max_segments_per_gpu = segments;
+    shape.max_cliques_per_gpu = segments / 2u;
+    shape.max_columns_per_row = 256u;
+    shape.image.patch_side = 16u;
+    shape.image.channels = 4u;
+    sz::string_t caption[1];
+    if (!expect_true(!sz::failed(caption[0].assign("caption")), "the column name should allocate")) return;
+    paired_loader_parquet_config_t config;
+    config.positive_anchor = caption, config.positive_target = sz::string_view_t {"jpg"};
+    auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, path.c_str(), 42u, pool.get(), config,
+                                                                      modality_t::image_k, shape);
+    if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
+    expected_t const filled = loader.fill(stream, jpeg, 0u, 1u, 0u, {&batch, 1});
+    landed_pairs_t landed;
+    if (!expect_true(filled, "the fill should succeed: {}", filled.description_) ||
+        !expect_true(landed.land(batch, stream), "the batch should land"))
+        return;
+    u64_t const missing = sz::hash(sz::string_view_t {"missing"});
+    bool drawn = false;
+    for (std::size_t segment = 0; segment != segments; ++segment) {
+        u64_t const content = landed.identities[segment].content;
+        expect_true(landed.lengths[segment] == 0u, "segment {} outlives its positive", segment);
+        expect_true(content != missing, "segment {} captions a missing positive", segment);
+        drawn |= content != 0u;
+    }
+    expect_true(drawn, "the corrupt row should still be drawn");
+}
+
 /**
  *  @brief The distributed sampling tier: every rank bootstraps the mesh, draws its shard set from a
  *      shared dataset (the keyed weighted pick), publishes it to the rendezvous, and asserts its
@@ -1321,10 +1762,10 @@ static case_result_t test_cross_rank_sampling() {
 
     // This rank's shard set for step 0 — 64 segments is a generous pool target that
     // draws several shards.
-    auto [shards, draw_status] = loader.drawn_shards(index, 0u, 64u);
-    if (!expect_true(draw_status, "drawn_shards should succeed: {}", draw_status.description_)) return {};
+    auto const shards = loader.drawn_shards(index, 0u, 64u);
+    if (!expect_true(static_cast<bool>(shards), "drawn_shards should succeed: {}", shards.description_)) return {};
     sz::string_t mine;
-    for (sz::string_view_t shard : shards)
+    for (sz::string_view_t shard : *shards)
         if (!expect_true(format_into(mine, "{}\n", shard), "the shard list should format")) return {};
 
     if (expected_t published = topology.publish_text("shards", mine.view());
@@ -1359,8 +1800,9 @@ int main(int argc, char** argv) {
 
     int device_count = 0;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count == 0) {
-        for (char const* label : {"test_fill_coords_routes_every_modality", "test_pack_tokens_starts_with_prefix",
-                                  "test_multimodal_packet_routes", "test_audio_fault_isolation"})
+        for (char const* label :
+             {"test_fill_coords_routes_every_modality", "test_pack_tokens_starts_with_prefix",
+              "test_multimodal_packet_routes", "test_audio_fault_isolation", "test_uuid_columns_are_typed"})
             run_test_case(label, [] { return case_result_t::skipped(no_gpu_device_k); });
         return finish_test_run();
     }
@@ -1370,6 +1812,9 @@ int main(int argc, char** argv) {
         return finish_test_run();
     }
 
+    if (expected_t installed = install_device_pools();
+        !expect_true(installed, "the device pools should install: {}", installed.description_))
+        return finish_test_run();
     int const stream_devices[] = {static_cast<int>(0)};
     auto [stream_executor, make_stream_status] = spawn_test_executor(stream_devices);
     if (!expect_true(make_stream_status, "stream make: {}", make_stream_status.description_)) return finish_test_run();
@@ -1390,6 +1835,14 @@ int main(int argc, char** argv) {
     // Tier C — the coordinate oracle, no external media.
     run_test_case("test_fill_coords_routes_every_modality", test_fill_coords_routes_every_modality, arena, stream);
     run_test_case("test_pack_tokens_starts_with_prefix", test_pack_tokens_starts_with_prefix, arena, stream);
+    run_test_case("test_paired_fill_lays_caption_columns", test_paired_fill_lays_caption_columns, arena, stream, pool);
+    run_test_case("test_paired_loader_refuses_unreadable_captions", test_paired_loader_refuses_unreadable_captions,
+                  pool);
+    run_test_case("test_failed_reads_are_told_apart", test_failed_reads_are_told_apart, arena, stream, pool);
+    run_test_case("test_text_pairs_pass_over_a_tar_index", test_text_pairs_pass_over_a_tar_index, arena, stream, pool);
+
+    // cuDF opens a shard only where a card is visible, though its footer stays on the host.
+    run_test_case("test_uuid_columns_are_typed", test_uuid_columns_are_typed);
 
     // Tier D — every UFORM_TEST_AUDIO clip through the audio decode contract.
     for_each_env_input("UFORM_TEST_AUDIO", [&](sz::string_view_t path) {
@@ -1410,6 +1863,8 @@ int main(int argc, char** argv) {
                       pool, jpeg);
         run_test_case("test_multimodal_packet_routes", test_multimodal_packet_routes, arena, stream, pool, jpeg,
                       first_env_fixture("UFORM_TEST_AUDIO"), first_env_fixture("UFORM_TEST_IMAGE"));
+        run_test_case("test_paired_fill_drops_cliques_without_positives",
+                      test_paired_fill_drops_cliques_without_positives, arena, stream, pool, jpeg);
         for_each_env_input("UFORM_TEST_MIXTURE", [&](sz::string_view_t path) {
             auto [mixture, read_status] = ut::mixture_t::read(path);
             if (!expect_true(read_status, "{} should read: {}", path, read_status.description_)) return;
@@ -1423,7 +1878,7 @@ int main(int argc, char** argv) {
     // Video — external only (a codec-bearing clip can't be embedded cheaply); each file at
     // one representation, then two representations at distinct frame strides (a dense and a
     // sparse temporal sampling).
-    auto [nvdec, make_nvdec_status] = nvdec_session_t::make(nvdec_config_t {2u});
+    auto [nvdec, make_nvdec_status] = nvdec_session_t::make(nvdec_config_t {1u});
     if (make_nvdec_status) {
         for_each_env_input("UFORM_TEST_VIDEO", [&](sz::string_view_t path) {
             st::basic_vector<b8_t> const clip = read_fixture(path);

@@ -10,7 +10,7 @@
  *  every call is checked and folded into @ref expected_t . Container parsing is the one host-bound,
  *  parallel stage, so it runs over the run's CPU pool — the pool's @b only job here. The NVDEC
  *  decode is @b not a thread-per-engine fan-out: a @b single host thread drives an @b interleaved
- *  small-chunk feed across the @c engine_count engines, so decode work stays submitted to every
+ *  per-packet feed across the @c engine_count engines, so decode work stays submitted to every
  *  physical engine at once while the silicon runs it asynchronously — the GPU is the master, the
  *  pool a slave that only demuxes. The engines own @b no streams: the whole GPU tail (the NV12 →
  *  interleaved-RGB conversion and the tube tiling) rides the caller's one stream.
@@ -18,6 +18,8 @@
 #include <cmath> // `std::fmin`, `std::fmax` — the RGB channels clamped to a byte
 
 #include <unistd.h> // `::write`, `STDERR_FILENO`
+
+#include <algorithm> // `std::upper_bound` — the next packet boundary
 
 #include <cuda.h> // vendor-boundary: the Driver API types (`CUstream`, `CUresult`) the NVDEC headers build on
 
@@ -67,6 +69,10 @@ struct codec_entry_t {
  *  parser re-clamping it. Covers the deepest DPB the mainstream HEVC / AV1 profiles this loader
  *  targets ever request. */
 inline constexpr int nvdec_max_decode_surfaces_k = 32;
+
+/** Pictures a parser holds back from display, so mapping one finds it decoded while the ones behind
+ *  it are still in the engine; NVIDIA documents 2 to 4. */
+inline constexpr unsigned int nvdec_queued_pictures_k = 4;
 
 /** Flat interleaved-RGB frames of the shared decode scratch. */
 using pixel_frames_span_t = nk::tensor_span<pixel_t, 1>;
@@ -269,8 +275,8 @@ struct tile_job_t {
 };
 
 /** Least @p index in @c [0,count] with @c prefix[index] > @p value — an in-register upper_bound so
- *  each output element finds its job in @c O(log jobs) . Zero-length jobs leave equal consecutive
- *  prefixes and so are never selected as an owner. */
+ *  each output element finds its job in <tt>O(log jobs)</tt>. A job dropped after the decode keeps its
+ *  prefix span, which the kernel skips by its zero length. */
 [[nodiscard]] static __device__ u32_t upper_bound_prefix_(u64_t const* prefix, u32_t count, u64_t value) noexcept {
     u32_t low = 0, high = count;
     while (low < high) {
@@ -416,7 +422,8 @@ extern "C" int CUDAAPI on_video_sequence(void* user_data, CUVIDEOFORMAT* format)
     // baseline, and a decoder built below `min_num_decode_surfaces` faults. Cap at the ceiling the
     // engine's parser was built to index so decoder and parser never disagree.
     unsigned long const decode_surfaces = fu::min_of<unsigned long>(
-        fu::max_of<unsigned long>(default_decode_surface_count_k, format->min_num_decode_surfaces),
+        fu::max_of<unsigned long>(default_decode_surface_count_k, format->min_num_decode_surfaces) +
+            nvdec_queued_pictures_k,
         nvdec_max_decode_surfaces_k);
     if (resizable && entry.decoder != nullptr && format->coded_width <= entry.max_width &&
         format->coded_height <= entry.max_height && decode_surfaces <= entry.decode_surfaces) {
@@ -465,7 +472,8 @@ extern "C" int CUDAAPI on_picture_decode(void* user_data, CUVIDPICPARAMS* params
     if (engine == nullptr || engine->current == nullptr) return 0;
     video_decode_context_t* context = engine->current;
     codec_entry_t& entry = engine->entries[static_cast<std::size_t>(context->codec)];
-    if (entry.decoder == nullptr) return 0;
+    // A refused clip leaves the previous clip's decoder in place.
+    if (entry.decoder == nullptr || context->status.failed()) return 0;
     // A field pair is one frame, and one packet, in decode order.
     u32_t const frame = params->second_field && context->pictures != 0 ? context->pictures - 1u : context->pictures++;
     if (context->skips && frame < context->display_order.size() && params->CurrPicIdx >= 0 &&
@@ -490,7 +498,8 @@ extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* 
     if (engine == nullptr || engine->current == nullptr) return 0;
     video_decode_context_t* context = engine->current;
     codec_entry_t& entry = engine->entries[static_cast<std::size_t>(context->codec)];
-    if (entry.decoder == nullptr) return 0;
+    // A refused clip leaves the previous clip's decoder in place.
+    if (entry.decoder == nullptr || context->status.failed()) return 0;
     if (context->frames_decoded >= context->frames_requested) return 1;
     u32_t const displayed = context->frames_displayed++;
     if (context->skips && display_info->picture_index >= 0 &&
@@ -596,7 +605,7 @@ extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* 
     CUVIDPARSERPARAMS parser_params {};
     parser_params.CodecType = to_nvdec_codec(codec);
     parser_params.ulMaxNumDecodeSurfaces = nvdec_max_decode_surfaces_k;
-    parser_params.ulMaxDisplayDelay = 0;
+    parser_params.ulMaxDisplayDelay = nvdec_queued_pictures_k;
     parser_params.pUserData = &engine;
     parser_params.pfnSequenceCallback = &on_video_sequence;
     parser_params.pfnDecodePicture = &on_picture_decode;
@@ -608,12 +617,6 @@ extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* 
     }
     return {};
 }
-
-/** The feed granularity of the interleaved decode drive — small enough that no single parse call
- *  monopolizes the one host thread, so decode work stays submitted across every engine at once.
- *  Measured on a 7-engine H100: a whole-clip-per-call feed uses one engine and runs slower than a
- *  single decoder, while 64 KB chunks reach ~6x — near the engine count. */
-inline constexpr std::size_t nvdec_feed_chunk_bytes_k = 64u * 1024u;
 
 nvdec_session_t::nvdec_session_t() noexcept = default;
 nvdec_session_t::nvdec_session_t(allocated_pointer<nvdec_state_t, st::default_allocator_t> state) noexcept
@@ -764,6 +767,10 @@ struct cursor_plan_t {
     /** The decode groups @b [group_count] — one clip decode per distinct grid and sampling. */
     st::basic_vector<decode_group_t> groups {};
 
+    /** Per-job index into @c groups @b [job_count] , meaningful only where the job's length is
+     *  nonzero. */
+    st::basic_vector<u32_t> job_groups {};
+
     /** Per-group NVDEC callback context @b [group_count] — the drive publishes and the
      *  callbacks fill it. */
     st::basic_vector<video_decode_context_t> contexts {};
@@ -818,12 +825,10 @@ struct cursor_plan_t {
     u32_t const reps_count = static_cast<u32_t>(representations.size());
     std::size_t const job_count = demuxed.size() * reps_count;
     cursor_plan_t plan;
-    st::basic_vector<u32_t>
-        job_group; // per-job index into `plan.groups`, meaningful only where the job's length is nonzero
     if (st::failed(plan.offsets.resize(max_segments + 1u)) || st::failed(plan.lengths.resize(max_segments)) ||
         st::failed(plan.modality.resize(max_segments)) || st::failed(plan.shapes.resize(job_count * 3u)) ||
         st::failed(plan.jobs.resize(job_count)) || st::failed(plan.prefix.resize(job_count + 1u)) ||
-        st::failed(job_group.resize(job_count)))
+        st::failed(plan.job_groups.resize(job_count)))
         return result_t::fail(status_code_t::out_of_memory_k, "video geometry scratch allocation failed ({} segments)",
                               max_segments);
     nk::tensor_span<u16_t, 2> const shapes {plan.shapes.data(), job_count, 3};
@@ -847,7 +852,9 @@ struct cursor_plan_t {
             video_batch_shape_t const& rep = representations[segment % reps_count];
             demuxed_t const& decoded = demuxed[clip];
             video_grid_t const grid = um::video_tube_grid(decoded.frames, decoded.extent, rep, columns);
-            length = static_cast<u32_t>(grid.temporal_groups) * grid.patch_rows * grid.patch_columns;
+            length = decoded.annex_b.empty()
+                         ? 0u
+                         : static_cast<u32_t>(grid.temporal_groups) * grid.patch_rows * grid.patch_columns;
             modality = modality_t::video_k;
             // Every clip owns one row from its start. `video_tube_grid` already clamped `length` to
             // one row, so a drop here means the grid ran out of rows, not an oversized clip.
@@ -878,7 +885,7 @@ struct cursor_plan_t {
                                                                                 grid, sampled, rep.frame_stride)
                                                            : expected<u32_t> {0u};
             if (!bind_status) return result_t::fail(std::move(bind_status));
-            job_group[segment] = group_index;
+            plan.job_groups[segment] = group_index;
         }
         plan.offsets[segment] = cursor;
         plan.lengths[segment] = length;
@@ -904,16 +911,39 @@ struct cursor_plan_t {
     // Pass 3: the group buffers now have addresses — point each live job at its group, and size the
     // per-group context table the drive publishes and the callbacks fill.
     for (std::size_t job = 0; job != job_count; ++job)
-        if (plan.jobs[job].length != 0u) plan.jobs[job].frames_offset = plan.groups[job_group[job]].frames_offset;
+        if (plan.jobs[job].length != 0u) plan.jobs[job].frames_offset = plan.groups[plan.job_groups[job]].frames_offset;
     if (st::failed(plan.contexts.resize(plan.groups.size())))
         return result_t::fail(status_code_t::out_of_memory_k,
                               "video decode context table allocation failed ({} groups)", plan.groups.size());
     return result_t {std::move(plan)};
 }
 
-/** Stage 2's device side — upload the per-segment geometry (offsets/lengths/modality) and the
+/** Report the batch's @p clip dropped at @p stage for @p reason , on one line of standard error. */
+static void warn_dropped_clip_(std::size_t clip, sz::string_view_t stage, sz::string_view_t reason) noexcept {
+    sz::string_t warning;
+    if (!format_into(warning, "uform: video clip {} dropped at {}: {}\n", clip, stage, reason)) return;
+    [[maybe_unused]] ssize_t const written = ::write(STDERR_FILENO, warning.data(), warning.size());
+}
+
+/** Zero the length of every segment whose clip decoded no frame, like the 10-bit ones the sequence
+ *  callback refuses, or faulted short of its frame budget, so the losses skip it instead of
+ *  training on black frames. A clip that merely runs short pads. */
+static void drop_undecoded_segments_(cursor_plan_t& plan) noexcept {
+    for (std::size_t job = 0; job != plan.jobs.size(); ++job) {
+        if (plan.jobs[job].length == 0u) continue;
+        std::size_t const group = plan.job_groups[job];
+        video_decode_context_t const& context = plan.contexts[group];
+        if (context.frames_decoded == context.frames_requested) continue;
+        if (context.frames_decoded != 0 && !context.status.failed()) continue;
+        plan.jobs[job].length = plan.lengths[job] = 0u;
+        warn_dropped_clip_(plan.groups[group].clip, "decode",
+                           context.status.failed() ? to_string(context.status) : "no frame displayed");
+    }
+}
+
+/** Upload the per-segment geometry (offsets/lengths/modality) the decode left standing and the
  *  per-job (tg,pr,pc) descriptor to the batch's device spans, then zero the whole tube grid so PAD
- *  cells and every failed/short clip stay PAD-zero. The tile and NV12 → RGB kernels write on the
+ *  cells and every dropped/short clip stay PAD-zero. The tile and NV12 → RGB kernels write on the
  *  same stream, so this memset is their fence — no event. */
 [[nodiscard]] static expected_t upload_geometry_(cursor_plan_t const& plan, pixel_tubes_span_t videos,
                                                  video_shape_span_t video_shapes, u32r1_span_t segment_offsets,
@@ -969,26 +999,26 @@ struct decode_jobs_t {
     executor_stream_t* stream = nullptr;
 };
 
-/** The outcome of opening one group on an engine: a chunk-fed clip is @c opened (its Annex-B tail
+/** The outcome of opening one group on an engine: a packet-fed clip is @c opened (its Annex-B tail
  *  follows), an AV1 clip is @c av1_done (its OBU temporal units were fed inline, so the engine
  *  advances), and a spent stripe is @c drained . Replaces the old empty-span return that conflated
  *  @c av1_done with @c drained . */
 enum class feed_state_ : u8_t { opened, av1_done, drained };
 
 /** @ref open_clip_ 's return — the feed outcome plus, when @c opened , the Annex-B
- *  tail to chunk-feed. */
+ *  tail to feed by packet. */
 struct clip_feed_t {
 
     /** Which of the three feed outcomes @ref open_clip_ reached. */
     feed_state_ state = feed_state_::drained;
 
-    /** The opened group's Annex-B tail to chunk-feed; nonempty only when @c state==opened . */
+    /** The opened group's Annex-B tail to feed by packet; nonempty only when @c state==opened . */
     bytes_view_t pending {};
 };
 
 /** One engine's live position in the interleaved feed: the decode group it is on and that group's
- *  still-unsubmitted Annex-B tail. The tail empties once the group's final chunk is fed, cueing the
- *  engine to its next group. */
+ *  still-unsubmitted Annex-B tail. The tail empties once the group's final packet is fed, cueing
+ *  the engine to its next group. */
 struct engine_cursor_t {
 
     /** The group index this engine is on — its @c {e,e+N,…} stripe of the decode groups. */
@@ -1000,10 +1030,10 @@ struct engine_cursor_t {
 
 /** Advance engine @p e to its next feedable group at/after @p group (skipping demux-failed, empty,
  *  and parser-build-failed groups), publish that group's decode context on the engine, and report
- *  the feed outcome. A non-AV1 clip returns @c opened with its Annex-B tail for the caller to
- *  chunk-feed; an AV1 clip is fed inline here (its OBU temporal units must not be split) and
- *  returns @c av1_done ; a spent stripe returns @c drained . @p group is left pointing at the group
- *  that was opened or fed inline. */
+ *  the feed outcome. A non-AV1 clip returns @c opened with its Annex-B tail for the caller to feed
+ *  by packet; an AV1 clip is fed inline here (its OBU temporal units must not be split) and returns
+ *  @c av1_done ; a spent stripe returns @c drained . @p group is left pointing at the group that
+ *  was opened or fed inline. */
 [[nodiscard]] static clip_feed_t open_clip_(decode_jobs_t& drive, std::size_t e, std::size_t& group) noexcept {
     nvdec_state_t* const state = drive.state;
     std::size_t const engine_count = state->engines.size();
@@ -1032,18 +1062,23 @@ struct engine_cursor_t {
         context.stream = drive.stream;
         engine.current = &context;
         bytes_view_t const bytes = decoded.annex_b;
-        if (decoded.codec != video_codec_t::av1_k) return clip_feed_t {feed_state_::opened, bytes}; // chunk-fed
+        if (decoded.codec != video_codec_t::av1_k) return clip_feed_t {feed_state_::opened, bytes}; // packet-fed
         CUvideoparser const parser = engine.entries[static_cast<std::size_t>(decoded.codec)].parser;
-        if (feed_av1_temporal_units(engine.cuvid, parser, bytes) != CUDA_SUCCESS &&
-            context.status == status_code_t::success_k)
-            context.status = status_code_t::device_k;
+        CUresult const fed = feed_av1_temporal_units(engine.cuvid, parser, bytes);
         engine.current = nullptr; // retire the AV1 group — the caller advances and re-opens this engine
+        if (fed != CUDA_SUCCESS) {
+            if (!context.status.failed()) context.status = status_code_t::device_k;
+            // The parser still holds this clip's pictures, discarded before the next one opens.
+            CUVIDSOURCEDATAPACKET end {};
+            end.flags = CUVID_PKT_ENDOFSTREAM;
+            engine.cuvid->cuvidParseVideoData(parser, &end);
+        }
         return clip_feed_t {feed_state_::av1_done, {}};
     }
     return clip_feed_t {feed_state_::drained, {}};
 }
 
-/** Drive engine @p e forward until it opens a chunk-fed group or drains, retrying past every AV1
+/** Drive engine @p e forward until it opens a packet-fed group or drains, retrying past every AV1
  *  group it decodes inline. Returns the Annex-B tail to feed — empty exactly once the engine's
  *  @c {e,e+N,…} stripe is spent. */
 [[nodiscard]] static bytes_view_t advance_engine_(decode_jobs_t& drive, std::size_t e, std::size_t& group) noexcept {
@@ -1066,15 +1101,14 @@ struct engine_cursor_t {
 }
 
 /**
- *  @brief Stage 3 — decode from this single host thread, chunk-interleaved across the engines: the
- *      GPU is the master, not a thread pool.
+ *  @brief Stage 3 — decode from this single host thread, packet-interleaved across the engines:
+ *      the GPU is the master, not a thread pool.
  *
  *  Engine @c e owns groups @c {e,e+N,…} (a group is one clip decoded once for a distinct grid and
- *  sampling) and works them in order; each round feeds one @ref nvdec_feed_chunk_bytes_k chunk of
- *  every live engine's current group so decode work stays submitted across every physical NVDEC
- *  unit at once (a whole-clip-per-call feed uses only one). The decode is hardware-async and every
- *  NV12 → RGB conversion enqueues on the caller's one stream, so there are no per-engine streams,
- *  events, or workers.
+ *  sampling) and works them in order; each round feeds one container packet of every live engine's
+ *  current group so decode work stays submitted across every physical NVDEC unit at once (a
+ *  whole-clip-per-call feed uses only one). The decode is hardware-async and every NV12 → RGB
+ *  conversion enqueues on the caller's one stream, with no per-engine streams, events or workers.
  */
 [[nodiscard]] static expected_t drive_decode_(decode_jobs_t& drive, executor_stream_t& stream) noexcept {
     nvdec_state_t* const state = drive.state;
@@ -1085,7 +1119,7 @@ struct engine_cursor_t {
                                 engine_count);
 
     // Prime each engine on its stripe's first feedable group, then count the live engines once.
-    // `live` only ever decrements from here — when an engine feeds its final chunk and its next
+    // `live` only ever decrements from here — when an engine feeds its final packet and its next
     // advance drains its stripe.
     u32_t live = 0;
     for (std::size_t e = 0; e != engine_count; ++e) {
@@ -1098,16 +1132,20 @@ struct engine_cursor_t {
             engine_cursor_t& cursor = cursors[e];
             if (cursor.pending.empty()) continue; // this engine drained its queue
             nvdec_engine_t& engine = state->engines[e];
-            std::size_t const take = fu::min_of(nvdec_feed_chunk_bytes_k, cursor.pending.size());
+            demuxed_t const& clip = drive.demuxed[drive.groups[cursor.group_index].clip];
+            std::size_t const fed = clip.annex_b.size() - cursor.pending.size();
+            std::size_t const take = *std::upper_bound(clip.packet_offsets.begin(), clip.packet_offsets.end(), fed) -
+                                     fed;
             CUVIDSOURCEDATAPACKET packet {};
             packet.payload = cuvid_payload_(cursor.pending.data());
             packet.payload_size = static_cast<unsigned long>(take);
-            packet.flags = take == cursor.pending.size() ? CUVID_PKT_ENDOFSTREAM : 0u; // EOS on the final chunk
+            packet.flags = take == cursor.pending.size() ? CUVID_PKT_ENDOFSTREAM : 0u; // EOS on the final packet
             CUvideoparser const parser = engine.entries[static_cast<std::size_t>(engine.current->codec)].parser;
             engine.cuvid->cuvidParseVideoData(parser, &packet);
             cursor.pending = cursor.pending.subspan(take);
-            // A clip with every requested frame ends here; the rest would decode to be dropped.
-            if (!cursor.pending.empty() && engine.current->frames_decoded >= engine.current->frames_requested) {
+            // A failed or fully sampled clip ends here; the rest would decode to be dropped.
+            if (!cursor.pending.empty() && (engine.current->status.failed() ||
+                                            engine.current->frames_decoded >= engine.current->frames_requested)) {
                 CUVIDSOURCEDATAPACKET end {};
                 end.flags = CUVID_PKT_ENDOFSTREAM;
                 engine.cuvid->cuvidParseVideoData(parser, &end);
@@ -1119,25 +1157,13 @@ struct engine_cursor_t {
     return {};
 }
 
-/** A wholly black batch is a systematic failure (unsupported codec, driver fault), not graceful
- *  degradation, so fail loud when every decodable group produced no frames; a lone bad clip stays
- *  PAD-zero and the drive mark-and-continues past it. */
-[[nodiscard]] static expected_t audit_black_batch_(std::span<demuxed_t const> demuxed,
-                                                   std::span<decode_group_t const> groups,
-                                                   std::span<video_decode_context_t const> contexts) noexcept {
-    std::size_t const group_count = groups.size();
-    std::size_t attempted = 0, produced = 0, hard_failures = 0;
-    for (std::size_t group = 0; group != group_count; ++group)
-        if (!demuxed[groups[group].clip].annex_b.empty() && groups[group].frames_to_decode != 0u) {
-            ++attempted;
-            if (contexts[group].frames_decoded != 0) ++produced;
-            if (contexts[group].status != status_code_t::success_k) ++hard_failures;
-        }
-    if (attempted != 0 && produced == 0)
-        return expected_t::fail(status_code_t::device_k,
-                                "every one of {} decodable clips produced no frames ({} hard decode errors)", attempted,
-                                hard_failures);
-    return {};
+/** A batch no clip survives is a systematic failure (unsupported codec, driver fault), not graceful
+ *  degradation, so fail loud; a lone bad clip is dropped by @ref drop_undecoded_segments_ and the
+ *  drive mark-and-continues past it. */
+[[nodiscard]] static expected_t audit_black_batch_(cursor_plan_t const& plan) noexcept {
+    for (tile_job_t const& job : plan.jobs)
+        if (job.length != 0u) return {};
+    return expected_t::fail(status_code_t::device_k, "none of the batch's {} video segments decoded", plan.jobs.size());
 }
 
 /**
@@ -1214,21 +1240,30 @@ expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clips,
                                 max_segments);
 
     // Stage 1: parallel host demux over the run's pool — the one host-bound, embarrassingly
-    // parallel step. A clip that fails to demux keeps an empty stream, contributes nothing,
-    // and stays PAD-zero.
+    // parallel step. An unreadable clip keeps an empty stream and holds no cells; any other
+    // failure, like missing FFmpeg libraries, fails the fill.
     st::basic_vector<demuxed_t> demuxed;
-    if (st::failed(demuxed.resize(clip_count)))
+    st::basic_vector<status_t> demux_statuses;
+    if (st::failed(demuxed.resize(clip_count)) || st::failed(demux_statuses.resize(clip_count)))
         return expected_t::fail(status_code_t::out_of_memory_k, "demux result table allocation failed ({} clips)",
                                 clip_count);
     demuxed_t* const demuxed_data = demuxed.data();
+    status_t* const statuses_data = demux_statuses.data();
     column_view_t const clips_tape = clips;
-    fu::status_t const dispatched = for_n(pool, clip_count,
-                                          [demuxed_data, clips_tape](std::size_t clip_index, std::size_t) noexcept {
-                                              auto [clip, status] = um::demux_video(clips_tape[clip_index]);
-                                              if (status) demuxed_data[clip_index] = std::move(clip);
-                                          });
+    fu::status_t const dispatched = for_n(
+        pool, clip_count, [demuxed_data, statuses_data, clips_tape](std::size_t clip_index, std::size_t) noexcept {
+            auto [clip, status] = um::demux_video(clips_tape[clip_index]);
+            if (status) demuxed_data[clip_index] = std::move(clip);
+            statuses_data[clip_index] = status;
+        });
     if (fu::failed(dispatched))
         return expected_t::fail(status_from_(dispatched), "the decode pool refused {} clip demuxes", clip_count);
+    for (std::size_t clip = 0; clip != clip_count; ++clip) {
+        status_t const status = demux_statuses[clip];
+        if (status == status_code_t::invalid_argument_k) warn_dropped_clip_(clip, "demux", to_string(status));
+        else if (status.failed())
+            return expected_t::fail(status, "clip {} failed to demux: {}", clip, to_string(status));
+    }
     std::span<demuxed_t const> const demuxed_view = std::span<demuxed_t const> {demuxed}.first(clip_count);
 
     // Stage 2: the token cursor — the serial repack scan writing the segment geometry plus the
@@ -1240,11 +1275,6 @@ expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clips,
     if (gpu_scope.failed())
         return expected_t::fail(status_code_t::device_k, "Context entry failed for the loader stream");
 
-    if (expected_t staged = upload_geometry_(plan, videos, video_shapes, segment_offsets, segment_lengths,
-                                             segment_modality, job_count, max_segments, stream);
-        !staged)
-        return staged;
-
     // Shared frame scratch: one contiguous [frames_to_decode,pr·P,pc·P,C] block per decode
     // group, at `plan.groups[g].frames_offset`. Zeroed so a short clip's missing frames stay
     // PAD-zero once tiled.
@@ -1255,7 +1285,7 @@ expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clips,
                                 frames_bytes);
     if (expected_t cleared = zero_async<u8_t, 1>(std::span<u8_t> {frames}, stream); !cleared) return cleared;
 
-    // Stage 3: decode from this single host thread, chunk-interleaved across the engines — one
+    // Stage 3: decode from this single host thread, packet-interleaved across the engines — one
     // decode per group.
     std::size_t const group_count = plan.groups.size();
     decode_jobs_t drive;
@@ -1268,7 +1298,13 @@ expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clips,
     drive.stream = &stream;
     if (expected_t decoded = drive_decode_(drive, stream); !decoded) return decoded;
 
-    if (expected_t audited = audit_black_batch_(demuxed_view, drive.groups, drive.contexts); !audited) return audited;
+    drop_undecoded_segments_(plan);
+    if (expected_t audited = audit_black_batch_(plan); !audited) return audited;
+
+    if (expected_t staged = upload_geometry_(plan, videos, video_shapes, segment_offsets, segment_lengths,
+                                             segment_modality, job_count, max_segments, stream);
+        !staged)
+        return staged;
 
     // Stage 4: scatter every job's frames into the grid at its segment placement, then synchronize.
     return tile_and_sync_(geometry, videos, frames.data(), std::span<tile_job_t const> {plan.jobs}.first(job_count),
@@ -1333,12 +1369,12 @@ expected<video_loader_parquet_t> video_loader_parquet_t::make(gpu_direct_storage
     // Footer only, host-side: every shard's row groups, the weighted draw's table.
     std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
-        auto [metadata, read_status] = parquet_file_t::table_metadata(session, path);
+        auto [footer, read_status] = parquet_file_t::read_footer(session, path);
         if (!read_status) return result_t::fail(std::move(read_status));
-        if (metadata.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, metadata); !appended)
+        if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
+        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += metadata.group_rows.size();
+        groups += footer.row_groups.size();
     }
     if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
@@ -1375,9 +1411,9 @@ expected_t video_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_ses
     if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, total_clips, 2); !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
-    auto [reservoir, status] = parquet_file_t::make(*storage_, groups_.picked_paths(),
-                                                    std::span<sz::string_view_t const> {&config.clip_column, 1},
-                                                    groups_.picked_groups(), gpu_stream);
+    auto [reservoir, status] = parquet_file_t::make(
+        *storage_, groups_.picked_paths(), std::span<sz::string_view_t const> {&config.clip_column, 1},
+        groups_.picked_groups(), gpu_stream, every_column_k, groups_.media_place());
     if (!status) return expected_t::fail(std::move(status));
     std::size_t const pooled_rows = reservoir.rows();
     if (pooled_rows < total_clips)

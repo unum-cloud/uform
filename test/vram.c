@@ -1190,6 +1190,67 @@ static void test_deferred_encode_returns_while_the_stream_waits(loaded_model_t g
     free(expected), free(read);
 }
 
+/** The contrastive loss under @p form of a step whose GPU holds repel edges and no attract: two
+ *  texts repel each other, and the one attract edge names an empty text, which no GPU holds. */
+static float repels_loss_of(uform_executor_t executor, uform_pair_loss_form_t form, uform_outcome_t* outcome) {
+    char const texts[] = "The quick brown fox jumps over the lazy dogPack my box with five dozen liquor jugs";
+    size_t const offsets[] = {0, 43, sizeof(texts) - 1, sizeof(texts) - 1};
+    uform_modality_t const modalities[] = {uform_modality_text_k, uform_modality_text_k, uform_modality_text_k};
+    size_t const attract_offsets[] = {0, 1, 1, 1}, repel_offsets[] = {0, 1, 2, 2};
+    uint32_t const attract_ids[] = {2}, repel_ids[] = {1, 0};
+    uform_trainer_step_stats_t stats = {0};
+    uform_trainer_t trainer = NULL;
+    uform_trainer_init_vram_t init = {
+        .trainer = &trainer,
+        .executor = executor,
+        .outcome = outcome,
+        .depth = 2,
+        .hidden = 128,
+        .batch = {.max_rows_per_device = 2, .max_segments_per_device = 4, .max_columns_per_row = 64},
+        .objective = uform_objective_contrastive_k};
+    uform_contrastive_defaults(form, &init.contrastive);
+    init.contrastive.negatives = uform_negatives_named_k;
+    uform_schedule_defaults(&init.schedule);
+    init.schedule.steps = 1;
+    uform_trainer_init_vram(&init);
+    if (outcome->status != uform_status_success_k) return NAN;
+    uform_trainer_step(&(uform_trainer_step_t) {
+        .trainer = trainer,
+        .executor = executor,
+        .outcome = outcome,
+        .count = 3,
+        .modalities = modalities,
+        .contents = {texts, offsets, uform_scalar_u8_k},
+        .relations = {.attract = {attract_offsets, attract_ids}, .repel = {repel_offsets, repel_ids}},
+        .stats = &stats});
+    uform_trainer_free(trainer);
+    return stats.contrastive_loss;
+}
+
+/** A GPU left with repel edges alone pushes them apart under the balanced form, trains nothing
+ *  under the others, and pulls no text to its own copy under any. */
+static char const* test_repels_hold_without_an_attract(void) {
+    if (!uform_training_compiled()) return "built without UFORM_BUILD_TRAIN";
+    int32_t const device = 0;
+    uform_outcome_t outcome = {0};
+    uform_executor_t executor = NULL;
+    uform_executor_for_vram(
+        &(uform_executor_for_vram_t) {.executor = &executor, .outcome = &outcome, .vram = {&device, 1}});
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return NULL;
+    // A text pulled to its own copy costs log(1 + 1/e) = 0.313, the least a repelled pair can cost
+    float const balanced = repels_loss_of(executor, uform_pair_loss_form_balanced_k, &outcome);
+    expect_success_at(&outcome, __FILE__, __LINE__);
+    expect_(balanced > 0.32f);
+    uform_pair_loss_form_t const relative[] = {uform_pair_loss_form_ranked_k, uform_pair_loss_form_sigmoid_k};
+    for (size_t index = 0; index != 2; ++index) {
+        float const loss = repels_loss_of(executor, relative[index], &outcome);
+        expect_success_at(&outcome, __FILE__, __LINE__);
+        expect_(loss == 0.0f);
+    }
+    uform_executor_free(executor);
+    return NULL;
+}
+
 int main(int argc, char* argv[]) {
     printf("UForm %s\n- Compiled for: %s\n- This machine: %s\n", uform_version_name(), uform_capabilities_compiled(),
            uform_capabilities_available());
@@ -1225,6 +1286,7 @@ int main(int argc, char* argv[]) {
     start_test_case("test_deferred_step_returns_before_its_gpu"),
         finish_test_case(test_deferred_step_returns_before_its_gpu());
     start_test_case("test_zero_brier_weight_drops_its_term"), finish_test_case(test_zero_brier_weight_drops_its_term());
+    start_test_case("test_repels_hold_without_an_attract"), finish_test_case(test_repels_hold_without_an_attract());
 
     // A build without BFloat16 blocks refuses the BFloat16 model, and the cases needing it skip
     int const is_bf16_compiled = (int)((uform_encoder_dtypes_compiled() >> uform_scalar_bf16_k) & 1u);

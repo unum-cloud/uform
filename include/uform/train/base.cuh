@@ -78,8 +78,8 @@ struct contrastive_config_t {
     /** Learnable (inverse temperature, bias) entries a step's items select by group. */
     u32_t temperature_groups = 1;
 
-    /** The group of every row of a bag whose positive has the modality indexing it, dense over the
-     *  positive modalities of the training mixture, as a mixture source assigns them. */
+    /** The group of every row of a clique whose positive has the modality indexing it, dense over
+     *  the positive modalities of the training mixture, as a mixture source assigns them. */
     u32_t temperature_group_of_modality[4] = {};
 
     /** The starting inverse temperature of every group, SigLIP's for the default sigmoid form. */
@@ -448,8 +448,8 @@ struct base_replica_t {
 };
 
 /** @p shape at @p rows rows, with @p segments_per_row rounded up to whole segments per row, at
- *  least one and at most one per cell, and its bags keeping their share of the segments. The only
- *  writer of the row and segment budgets. */
+ *  least one and at most one per cell, and its cliques keeping their share of the segments. The
+ *  only writer of the row and segment budgets. */
 [[nodiscard]] multimodal_batch_shape_t batch_capacity(multimodal_batch_shape_t shape, std::size_t rows,
                                                       f64_t segments_per_row) noexcept;
 

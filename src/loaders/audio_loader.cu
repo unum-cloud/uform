@@ -196,12 +196,12 @@ expected<audio_loader_parquet_t> audio_loader_parquet_t::make(gpu_direct_storage
     // Footer only, host-side: every shard's row groups, the weighted draw's table.
     std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
-        auto [metadata, read_status] = parquet_file_t::table_metadata(session, path);
+        auto [footer, read_status] = parquet_file_t::read_footer(session, path);
         if (!read_status) return result_t::fail(std::move(read_status));
-        if (metadata.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, metadata); !appended)
+        if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
+        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += metadata.group_rows.size();
+        groups += footer.row_groups.size();
     }
     if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
@@ -234,9 +234,9 @@ expected_t audio_loader_parquet_t::fill(executor_stream_t& gpu_stream, audio_loa
     if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, total_clips, 2); !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
-    auto [reservoir, status] = parquet_file_t::make(*storage_, groups_.picked_paths(),
-                                                    std::span<sz::string_view_t const> {&config.column, 1},
-                                                    groups_.picked_groups(), gpu_stream);
+    auto [reservoir, status] = parquet_file_t::make(
+        *storage_, groups_.picked_paths(), std::span<sz::string_view_t const> {&config.column, 1},
+        groups_.picked_groups(), gpu_stream, every_column_k, groups_.media_place());
     if (!status) return expected_t::fail(std::move(status));
     std::size_t const pooled_rows = reservoir.rows();
     if (pooled_rows < total_clips)

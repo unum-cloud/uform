@@ -62,6 +62,7 @@ import pyarrow.parquet as pq
 import xxhash
 from acquire_shared import cap_shards, data_root
 from huggingface_hub import snapshot_download
+from sharding import name_rows
 
 #: Default host data root — overridable via `UFORM_DATA_ROOT`; the symlink target `data/didemo`.
 DEFAULT_DATA_ROOT = str(data_root())
@@ -242,6 +243,7 @@ def repack_shard(tar_path: str, captions_json: str, *, keep_raw: bool, overwrite
         os.unlink(pending)
         print(f"[FAIL] {tar_path}: verify row-count mismatch", file=sys.stderr)
         return 1
+    name_rows(pending)
     os.replace(pending, out_path)
     if not keep_raw:
         os.unlink(tar_path)

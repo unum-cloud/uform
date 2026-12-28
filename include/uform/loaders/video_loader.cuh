@@ -28,9 +28,9 @@
  *  @c engine_count independent decode @b engines — each with its own per-codec NVDEC parser plus a
  *  decoder reconfigured to every clip's sequence header — and
  *  @ref unum::uform::loaders::nvdec_session_t::decode_into feeds the drawn clips across them in
- *  small @b interleaved chunks from a @b single host thread, so decode work stays submitted to
- *  every engine at once. The GPU is the master: decode is hardware-asynchronous, so the parallelism
- *  is in the silicon, not in CPU threads — measured at ~6x on a 7-engine H100, beating a
+ *  @b interleaved packets from a @b single host thread, so decode work stays submitted to every
+ *  engine at once. The GPU is the master: decode is hardware-asynchronous, so the parallelism is in
+ *  the silicon, not in CPU threads — measured at ~6x on a 7-engine H100, beating a
  *  thread-per-engine pool. (A whole-clip-per-call feed, by contrast, uses only one engine.) The
  *  engines own no streams — the whole GPU tail rides the caller's one stream. The CPU pool stays a
  *  @b slave: it does only the host-bound demux, never the GPU.

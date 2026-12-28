@@ -41,14 +41,18 @@ enum class storage_read_path_t : u8_t {
     return path == storage_read_path_t::gpu_direct_k ? "gpu_direct" : "compatibility";
 }
 
+/** Give every GPU of this process a stream-ordered pool for cuDF's buffers, whose frees never
+ *  synchronize the device. A program calls it once, before its first storage session, as a second
+ *  call would replace pools whose buffers still live. */
+[[nodiscard]] expected_t install_device_pools() noexcept;
+
 /**
  *  @brief Move-only RAII token proving cuDF's KvikIO storage layer was configured — construct one
  *      at the composition root, thread it by reference into every reader.
  *
  *  Owns nothing: KvikIO's state is process-global, so construction is a one-shot
  *  @c set_up_kvikio call behind the exception firewall of this cell's @c .cpp . That call also
- *  gives KvikIO a thread per core the root's pools leave idle and every device a stream-ordered RMM
- *  pool, so cuDF's frees never synchronize the device.
+ *  gives KvikIO a thread per core the root's pools leave idle.
  */
 struct gpu_direct_storage_session_t {
 

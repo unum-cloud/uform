@@ -695,8 +695,8 @@ struct probe_view_t {
 """))
 
 check("budget_writers", paths = LIBRARY_UNITS, exclude = ["src/train/base.cu", "src/train/datasets.cu", "src/train.cpp"], view = "raw",
-      patterns = {"writer": r"\.max_(segments|bags)_per_gpu\s*=[^=]"},
-      message = "{path} writes a segment or bag budget - derive it through `batch_capacity` in src/train/base.cu:")
+      patterns = {"writer": r"\.max_(segments|cliques)_per_gpu\s*=[^=]"},
+      message = "{path} writes a segment or clique budget - derive it through `batch_capacity` in src/train/base.cu:")
 example(rejects = "budget_writers", path = "src/probe.cu", text = source_file("src/probe.cu", r"""void probe(config_t &config) noexcept { config.max_segments_per_gpu = 4; }
 """))
 example(accepts = "budget_writers", path = "src/probe.cu", text = source_file("src/probe.cu", r"""bool probe(config_t const &config) noexcept { return config.max_segments_per_gpu == 4; }

@@ -655,8 +655,8 @@ expected_t contrastive_tokens_t::relax(f32r4_span_t scores, contrastive_relation
                                        contrastive_recipe_t recipe, u32r1_view_t world_document_lengths,
                                        f32r1_view_t live_queries, f32r1_span_t loss_out, executor_stream_t& stream,
                                        f32r1_span_t log_inverse_temperature_grad, f32r1_span_t bias_grad) noexcept {
-    relations.from_vertex_effective_length = query_lengths_.view();
-    relations.to_vertex_effective_length = world_document_lengths;
+    relations.from_vertices.effective_length = query_lengths_.view();
+    relations.to_vertices.effective_length = world_document_lengths;
     f32r3_span_t const planes = scores[0, nk::slice];
     dim3 const grid {grid_size_for(planes.numel()), 1u, 1u};
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};

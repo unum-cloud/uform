@@ -151,11 +151,11 @@ let mesh = try Mesh.bootstrap(executor: deviceStreams, options: MeshOptions(
 let trainer = try Trainer.initVram(
     executor: deviceStreams, depth: 12, hidden: 512,
     batch: BatchShape(maxRowsPerDevice: 64, maxSegmentsPerDevice: 256, maxColumnsPerRow: 1024,
-                      maxBagsPerDevice: 128, image: ImageShape(patchSide: 16)),
+                      maxCliquesPerDevice: 128, image: ImageShape(patchSide: 16)),
     objective: .joint, schedule: Schedule(steps: 100_000), mesh: mesh, seed: 42)
 let stats = TrainerStepStats()
 try trainer.step(
-    modalities: [.text, .image, .text, .image], contents: items, bags: [0, 0, 1, 1],
+    modalities: [.text, .image, .text, .image], contents: items, cliques: [0, 0, 1, 1],
     relations: Relations(attract: Edges(offsets: [0, 1, 2, 3, 4], ids: [1, 0, 3, 2])), stats: stats)
 print(stats.step, stats.loss, stats.contrastiveLoss)
 try trainer.save(path: "checkpoint.safetensors")

@@ -2,7 +2,7 @@
 
 A mixture JSON is the language-neutral recipe both Python acquisition and C++ training read: a weighted
 list of datasets, each carrying its shard `glob` and the parquet column names it exposes (`text` for the
-MLM blends; `anchor` / `positive` / `negative` / `media` for the paired blends). It describes the data
+MLM blends; `positive_anchor` / `positive_target` / `negative_target` / `media` for the paired blends). It describes the data
 only — objective, sequence length, and other trainer knobs live in the training config, not here. A
 mixture file is told apart from a plain catalog `<name>.json` by the presence of a top-level `"mixture"`
 key; everything without it is skipped.
@@ -34,10 +34,10 @@ from pathlib import Path
 project_root = Path(__file__).resolve().parents[2]
 mixtures_dir = project_root / "scripts" / "mixtures"
 
-#: The dataset-entry keys whose VALUES are actual parquet column names; their union is a
-#: dataset's column contract. `text` is the MLM document column; the other four are the
-#: contrastive relation columns.
-column_fields = ("text", "anchor", "positive", "negative", "media")
+column_fields = ("text", "positive_anchor", "positive_target", "negative_target", "media")
+"""The dataset-entry keys whose VALUES are actual parquet column names; their union is a dataset's
+column contract. `text` is the MLM document column; the other four are the contrastive relation
+columns."""
 
 #: Per-mixture (not per-dataset) keys, excluded from the cross-mixture agreement check in
 #: `dataset_spec`: the draw share, and the optional `epochs` cap, the most passes over the
@@ -65,7 +65,7 @@ def mixtures() -> dict[str, dict]:
 def resolve_mixture(name: str) -> list[tuple[str, float, str | None]]:
     """Map one mixture's datasets to `[(resolved_glob, weight, text_field)]`, the mask/loader tuple shape.
 
-    `text_field` is the dataset's MLM `text` column, or its `positive` column when the mixture is
+    `text_field` is the dataset's MLM `text` column, or its `positive_target` column when the mixture is
     contrastive; `None` only if a dataset declares neither. This exact three-tuple is a hard contract with
     `data_unigram_floor.py` and the C++ loader — do not add or reorder fields.
     """
@@ -73,7 +73,7 @@ def resolve_mixture(name: str) -> list[tuple[str, float, str | None]]:
         raise KeyError(f"unknown mixture {name!r}; known: {sorted(mixtures())}")
     resolved: list[tuple[str, float, str | None]] = []
     for dataset in mixtures()[name]["datasets"]:
-        text_field = dataset.get("text") or dataset.get("positive")
+        text_field = dataset.get("text") or dataset.get("positive_target")
         resolved.append((_resolve_glob(dataset["glob"]), float(dataset["weight"]), text_field))
     return resolved
 
@@ -90,7 +90,7 @@ def dataset_spec(name: str) -> dict:
 
     A dataset may appear in several mixtures (with different `weight`s); every other field must agree, so
     this unions the per-mixture entries and raises on any conflicting non-`weight` value. The returned dict
-    carries `name`, `glob`, and whichever column fields (`text` / `anchor` / `positive` / `negative` /
+    carries `name`, `glob`, and whichever column fields (`text` / `positive_anchor` / `positive_target` / `negative_target` /
     `media`) and prefixes the entries declared — `weight` is dropped, being per-mixture.
     """
     entries = [dataset for mixture in mixtures().values() for dataset in mixture["datasets"] if dataset["name"] == name]
@@ -118,7 +118,7 @@ def dataset_glob(name: str) -> str:
 def dataset_columns(name: str) -> set[str]:
     """The set of parquet column names a dataset's mixtures declare — its column contract.
 
-    The union of the `text` / `anchor` / `positive` / `negative` / `media` VALUES. A dataset referenced by
+    The union of the `text` / `positive_anchor` / `positive_target` / `negative_target` / `media` VALUES. A dataset referenced by
     no mixture (e.g. an eval-only probe) returns the empty set rather than raising, so the `acquire` column
     assert over it is vacuous.
     """

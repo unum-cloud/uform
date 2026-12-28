@@ -1,12 +1,4 @@
-# /// script
-# requires-python = ">=3.12"
-# dependencies = [
-#     "orjson>=3.10.0",
-#     "pyarrow>=21.0.0",
-#     "xxhash",
-# ]
-# ///
-r"""Repack one WebDataset tar shard to a Parquet sibling with full annotation preservation.
+"""Repack one WebDataset tar shard to a Parquet sibling with full annotation preservation.
 
 Modality: image+text (cc12m, laion_cc3m) and video+text (panda70m, webvid_10m). The unit of work for
 the GNU `parallel` repack model: one process per shard, so many shards convert concurrently at full
@@ -31,13 +23,26 @@ dataset (no rollback).
 
 Run one process per shard under GNU parallel at full core saturation:
 
-    ls $UFORM_DATA_ROOT/cc12m/cc12m-train-*.tar | \
+    ls $UFORM_DATA_ROOT/cc12m/cc12m-train-*.tar |
         parallel -j$(nproc) uv run scripts/data/repack_webdataset_to_parquet.py {}
 
 Pass `--keep-tar` to skip the delete step (useful for the validation run on panda70m before
 launching the multi-hour cc12m sweep). Pass `--overwrite` to re-repack a shard whose `.parquet`
 sibling already exists.
+
+File: scripts/data/repack_webdataset_to_parquet.py
+Author: Ash Vardanian
+Date: July 5, 2026
 """
+
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#     "orjson>=3.10.0",
+#     "pyarrow>=21.0.0",
+#     "xxhash",
+# ]
+# ///
 
 import argparse
 import os
@@ -49,6 +54,7 @@ import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
 import xxhash
+from sharding import name_rows
 
 #: Media file extensions we recognise as the "payload" column. The first extension found in a
 #: tar drives the schema; mixing payload types within one shard raises (shouldn't happen with
@@ -201,6 +207,7 @@ def write_parquet(table: pa.Table, out_path: str) -> None:
     """
     tmp_path = out_path + ".tmp"
     pq.write_table(table, tmp_path, compression="zstd", row_group_size=ROW_GROUP_SIZE)
+    name_rows(tmp_path)
     os.replace(tmp_path, out_path)
 
 

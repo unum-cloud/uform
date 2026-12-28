@@ -10,7 +10,7 @@
  *  pool, then one NPP batch crops each to its factor-pair aspect and resizes it into the batch's
  *  shared patch grid.
  */
-#include <unistd.h> // `::write`, `STDERR_FILENO` — the triage-drop diagnostic
+#include <unistd.h> // `::write`, `STDERR_FILENO` — the dropped-image diagnostic
 
 #include <nvjpeg.h>                   // vendor-boundary: device-native batched JPEG decode
 #include <nppi_geometry_transforms.h> // vendor-boundary: batched crop+resize
@@ -136,8 +136,8 @@ enum class route_t : u8_t {
     cpu_fallback_k = 1,
 
     /** Unprobeable at triage (unrecognized magic, a header prefix swallowed by oversized
-     *  metadata, a truncated blob) — decodes nothing and PADs its segment through the zero grid,
-     *  the same containment the overflow drop has. */
+     *  metadata, a truncated blob) or corrupt past its header, which only the CPU decode finds —
+     *  PADs its segment through the zero grid, the same containment the overflow drop has. */
     dropped_k = 2,
 };
 
@@ -253,6 +253,13 @@ expected_t nvjpeg_session_t::decode_jpeg_batch(std::span<jpeg_entry_t const> ent
     return result_t {context};
 }
 
+/** Report tape row @p row dropped at @p stage for @p reason , on one line of standard error. */
+static void warn_dropped_image_(u64_t row, sz::string_view_t stage, sz::string_view_t reason) noexcept {
+    sz::string_t warning;
+    if (!format_into(warning, "uform: image row {} dropped at {}: {}\n", row, stage, reason)) return;
+    [[maybe_unused]] ssize_t const written = ::write(STDERR_FILENO, warning.data(), warning.size());
+}
+
 /** Triage every drawn blob on the host: sniff its format and native size off a header prefix,
  *  derive its column budget (from native resolution, clamped so many images share a row) and its
  *  factor pair (left in @c plan.grid , landed device-side later by @ref image_segments_kernel_ ),
@@ -284,14 +291,6 @@ expected_t nvjpeg_session_t::decode_jpeg_batch(std::span<jpeg_entry_t const> ent
     for (std::size_t index = 0; index != images; ++index) pending[index] = index;
     // Web-scale shards have the occasional unprobeable blob — one bad row PADs its segment loudly
     // instead of failing the whole fill, the same containment the overflow drop has.
-    auto const warn_dropped = [&](std::size_t index, sz::string_view_t reason) noexcept {
-        sz::string_t warning;
-        if (format_into(warning, "uform: image row {} dropped at triage: {}\n", drawn_rows[index], reason)) {
-            sz::string_view_t const text = warning.view();
-            ssize_t const written = ::write(STDERR_FILENO, text.data(), text.size());
-            (void)written;
-        }
-    };
     for (std::size_t count = images; count != 0;) {
         for (std::size_t entry = 0; entry != count; ++entry) {
             std::size_t const index = pending[entry], window_offset = probes[index].resume_offset;
@@ -324,7 +323,10 @@ expected_t nvjpeg_session_t::decode_jpeg_batch(std::span<jpeg_entry_t const> ent
                                                                      host_entries[entry].length);
             auto [image_probe, status] = um::probe_image(window, window_offset);
             if (!status) {
-                warn_dropped(index, status.description_.view());
+                if (status.status_ != status_code_t::invalid_argument_k) return result_t::fail(std::move(status));
+                warn_dropped_image_(
+                    drawn_rows[index], "triage",
+                    status.description_.empty() ? sz::string_view_t {to_string(status)} : status.description_.view());
                 probes[index] = um::image_probe_t {};
                 continue;
             }
@@ -333,7 +335,7 @@ expected_t nvjpeg_session_t::decode_jpeg_batch(std::span<jpeg_entry_t const> ent
             // A walk that cannot advance past its window, or runs off the blob, finds no frame.
             if (image_probe.resume_offset <= window_offset ||
                 image_probe.resume_offset >= tape[drawn_rows[index]].size()) {
-                warn_dropped(index, "no JPEG start-of-frame in the blob");
+                warn_dropped_image_(drawn_rows[index], "triage", "no JPEG start-of-frame in the blob");
                 probes[index] = um::image_probe_t {};
                 continue;
             }
@@ -467,7 +469,8 @@ static __global__ void rgb_to_rgba_kernel_(rgba_expand_entry_t const* entries, u
 
 /** Decode the plan's @c cpu_fallback_k rows (PNG, WebP, and any rejected JPEG) on @p pool : one
  *  pinned blob hop in, an RGBA decode per worker at the plan's @c native extent, then one bulk
- *  host-to-device copy into each scratch region. */
+ *  host-to-device copy into each scratch region. A corrupt blob drops its plan, so the segment
+ *  geometry is laid out after this, while a missing codec library fails the fill. */
 [[nodiscard]] static expected_t decode_cpu_plans_(fu_pool_t pool, std::span<image_plan_t> plans, u8_t* scratch,
                                                   column_view_t tape, u64r1_view_t drawn_rows,
                                                   executor_stream_t& stream) noexcept {
@@ -504,7 +507,7 @@ static __global__ void rgb_to_rgba_kernel_(rgba_expand_entry_t const* entries, u
 
     st::basic_vector<b8_t, pinned_alloc<b8_t>> blobs;
     st::basic_vector<pixel_t, pinned_alloc<pixel_t>> decoded;
-    st::basic_vector<u8_t> results;
+    st::basic_vector<status_t> results;
     if (st::failed(blobs.resize(st::assume_uninitialized, blob_bytes)) ||
         st::failed(decoded.resize(st::assume_uninitialized, pixel_bytes)) || st::failed(results.resize(tasks.size())))
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the CPU staging");
@@ -523,22 +526,28 @@ static __global__ void rgb_to_rgba_kernel_(rgba_expand_entry_t const* entries, u
     image_plan_t const* const plan_base = plans.data();
     b8_t const* const blob_base = blobs.data();
     pixel_t* const pixel_base = decoded.data();
-    u8_t* const result_base = results.data();
+    status_t* const result_base = results.data();
     fu::status_t const dispatched = for_n(pool, tasks.size(), [=](std::size_t index, std::size_t) noexcept {
         cpu_task_t const& task = task_base[index];
         image_plan_t const& plan = plan_base[task.plan_index];
         bytes_view_t const encoded {blob_base + task.blob_offset, task.blob_length};
         um::pixel_image_span_t const destination {pixel_base + task.pixel_offset,
                                                   {plan.native.height, plan.native.width, image_channels_k}};
-        result_base[index] = um::decode_image_rgba(encoded, plan.format, destination) ? 1u : 0u;
+        result_base[index] = um::decode_image_rgba(encoded, plan.format, destination);
     });
     if (fu::failed(dispatched))
         return expected_t::fail(status_from_(dispatched), "the decode pool refused {} CPU images", tasks.size());
     for (std::size_t index = 0; index != tasks.size(); ++index) {
         cpu_task_t const& task = tasks[index];
-        if (!results[index])
-            return expected_t::fail(status_code_t::invalid_argument_k, "CPU decode failed at image {}",
-                                    task.plan_index);
+        if (results[index] == status_code_t::invalid_argument_k) {
+            warn_dropped_image_(drawn_rows[task.plan_index], "decode", "corrupt bitstream");
+            plans[task.plan_index].route = route_t::dropped_k;
+            plans[task.plan_index].grid = {};
+            continue;
+        }
+        if (results[index].failed())
+            return expected_t::fail(results[index], "CPU decode failed at image {}: {}", task.plan_index,
+                                    to_string(results[index]));
         if (expected_t uploaded = copy_host_to_device(
                 nk::tensor_view<pixel_t, 1> {pixel_base + task.pixel_offset, task.pixel_length},
                 nk::tensor_span<pixel_t, 1> {scratch + plans[task.plan_index].scratch_offset, task.pixel_length},
@@ -646,7 +655,7 @@ static __global__ void tile_patches_kernel_(pixel_patches_span_t images, pixel_t
     // tables, and the calls serialize on the one stream exactly like a batched launch would.
     for (std::size_t index = 0; index != images; ++index) {
         image_plan_t const& plan = plans[index];
-        if (plan.route == route_t::dropped_k) continue; // a triage-dropped blob PADs — nothing to resize
+        if (plan.route == route_t::dropped_k) continue; // a dropped blob PADs — nothing to resize
         image_extent_t const source = plan.native;
         image_extent_t const target {u32_t(plan.grid.columns) * patch_size, u32_t(plan.grid.rows) * patch_size};
         NppiSize const source_size {static_cast<int>(source.width), static_cast<int>(source.height)};
@@ -720,6 +729,17 @@ expected_t ul::decode_images(nvjpeg_session_t& jpeg, fu_pool_t pool, column_view
     auto [scratch_bytes, status] = triage_images_(tape, drawn_rows, patch_size, columns_per_row, plan_span, stream);
     if (!status) return expected_t::fail(std::move(status));
 
+    // One native-sized RGBA device scratch holds every image's decoded pixels, laid out by drawn
+    // order — owning, so it frees itself after the resize's sync.
+    st::basic_vector<u8_t, gpu_alloc<u8_t>> scratch {gpu_alloc<u8_t> {native_stream(stream)}};
+    if (st::failed(scratch.resize(st::assume_uninitialized, scratch_bytes)))
+        return expected_t::fail(status_code_t::out_of_memory_k, "decoded pixel scratch allocation failed ({} bytes)",
+                                scratch_bytes);
+    u8_t* const scratch_base = scratch.data();
+
+    if (expected_t r = decode_jpeg_plans_(jpeg, plan_span, scratch_base, tape, drawn_rows, stream); !r) return r;
+    if (expected_t r = decode_cpu_plans_(pool, plan_span, scratch_base, tape, drawn_rows, stream); !r) return r;
+
     // Land the host-computed factor pairs device-side and walk the token cursor: it writes
     // image_shapes , segment_offsets / lengths , and segment_modality , so the resize/tile then
     // read placement off the device.
@@ -739,17 +759,6 @@ expected_t ul::decode_images(nvjpeg_session_t& jpeg, fu_pool_t pool, column_view
                                              segment_modality, dropped);
         !segmented)
         return segmented;
-
-    // One native-sized RGBA device scratch holds every image's decoded pixels, laid out by drawn
-    // order — owning, so it frees itself after the resize's sync.
-    st::basic_vector<u8_t, gpu_alloc<u8_t>> scratch {gpu_alloc<u8_t> {native_stream(stream)}};
-    if (st::failed(scratch.resize(st::assume_uninitialized, scratch_bytes)))
-        return expected_t::fail(status_code_t::out_of_memory_k, "decoded pixel scratch allocation failed ({} bytes)",
-                                scratch_bytes);
-    u8_t* const scratch_base = scratch.data();
-
-    if (expected_t r = decode_jpeg_plans_(jpeg, plan_span, scratch_base, tape, drawn_rows, stream); !r) return r;
-    if (expected_t r = decode_cpu_plans_(pool, plan_span, scratch_base, tape, drawn_rows, stream); !r) return r;
     return resize_plans_(plan_span, scratch_base, pixels, shapes, segment_offsets, segment_lengths, stream);
 }
 
@@ -772,12 +781,12 @@ expected<image_loader_parquet_t> image_loader_parquet_t::make(gpu_direct_storage
     // Footer only, host-side: every shard's row groups, the weighted draw's table.
     std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
-        auto [metadata, read_status] = parquet_file_t::table_metadata(session, path);
+        auto [footer, read_status] = parquet_file_t::read_footer(session, path);
         if (!read_status) return result_t::fail(std::move(read_status));
-        if (metadata.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, metadata); !appended)
+        if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
+        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += metadata.group_rows.size();
+        groups += footer.row_groups.size();
     }
     if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
@@ -801,9 +810,9 @@ expected_t image_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvjpeg_se
     if (expected_t picked = groups_.draw(seed_, training_step, gpu_rank, file_draw_salt_k, total_images, 2); !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
-    auto [reservoir, status] = parquet_file_t::make(*storage_, groups_.picked_paths(),
-                                                    std::span<sz::string_view_t const> {&config.column, 1},
-                                                    groups_.picked_groups(), gpu_stream);
+    auto [reservoir, status] = parquet_file_t::make(
+        *storage_, groups_.picked_paths(), std::span<sz::string_view_t const> {&config.column, 1},
+        groups_.picked_groups(), gpu_stream, every_column_k, groups_.media_place());
     if (!status) return expected_t::fail(std::move(status));
     std::size_t const pooled_rows = reservoir.rows();
     if (pooled_rows < total_images)

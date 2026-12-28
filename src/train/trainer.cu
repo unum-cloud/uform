@@ -8,8 +8,8 @@
  *  @section trainer_impl_items How caller items reach the mixer
  *
  *  An items step plans every item on the host through the same decoders the encode verbs use,
- *  groups items by bag, and deals the bags round-robin over the devices, each bag whole on one
- *  device and each item one row-aligned segment. The pinned host batches upload to the loaded
+ *  groups items by clique, and deals the cliques round-robin over the devices, each clique whole on
+ *  one device and each item one row-aligned segment. The pinned host batches upload to the loaded
  *  batches, and the mixer routes them into the replicas' batches. Under a contrastive objective the
  *  mixer's routes are read back, every item's mesh-wide vertex is resolved, and each device's
  *  relations are rebuilt over the vertices it holds, their ids rebased onto the vertices the
@@ -712,12 +712,10 @@ struct device_budget_t {
 
     if (config.contrasts()) {
         per_gpu_array<bf16r2_view_t> towers;
-        per_gpu_array<contrastive_relations_view_t> relations;
         per_gpu_array<bf16r2_span_t> forces;
         for (std::size_t member = 0; member != gpus; ++member) {
             base_replica_t& replica = placed.replicas[member];
             if (towers.push_back(replica.vertices.view()) != status_code_t::success_k ||
-                relations.push_back(replica.relations.view()) != status_code_t::success_k ||
                 forces.push_back(replica.vertices_grad.span()) != status_code_t::success_k)
                 return expected_t::fail(status_code_t::out_of_memory_k, "Contrastive view table full");
         }
@@ -727,8 +725,8 @@ struct device_budget_t {
                                                           config.contrastive.matryoshka_count}
                                           : u32r1_view_t {full_width, 1};
         auto [contrastive, make_contrastive_status] = distributed_contrastive_segments_t::make(
-            placed.domain, mesh.colocated, placed.arenas, *placed.streams, towers.view(), relations.view(),
-            forces.view(), contrastive_config, prefixes, placed.numerics, mesh.timeout_seconds);
+            placed.domain, mesh.colocated, placed.arenas, *placed.streams, towers.view(), forces.view(),
+            contrastive_config, prefixes, placed.numerics, mesh.timeout_seconds);
         if (!make_contrastive_status) return expected_t::fail(std::move(make_contrastive_status));
         placed.contrastive = std::move(contrastive);
         for (std::size_t member = 0; member != gpus; ++member) {
@@ -905,7 +903,8 @@ expected_t trainer_t::step(batch_source_t source, optimizer_step_t optimizer_ste
     }
     if (config.contrasts())
         for (std::size_t member = 0; member != gpus; ++member)
-            if (expected_t contrasted = contrastive(member, replicas[member].recipe(config), streams->stream(member));
+            if (expected_t contrasted = contrastive(member, replicas[member].relations.view(),
+                                                    replicas[member].recipe(config), streams->stream(member));
                 !contrasted)
                 return contrasted;
     if (config.late_interacts()) {
@@ -974,7 +973,8 @@ expected<retrieval_t> trainer_t::evaluate(batch_source_t source, data_epoch_t da
         if (!encoded) return result_t::fail(std::move(encoded));
     }
     for (std::size_t member = 0; member != gpus; ++member)
-        if (expected_t scored = contrastive.evaluate(member, replicas[member].recipe(config), streams->stream(member));
+        if (expected_t scored = contrastive.evaluate(member, replicas[member].relations.view(),
+                                                     replicas[member].recipe(config), streams->stream(member));
             !scored)
             return result_t::fail(std::move(scored));
     std::size_t const rows = config.batch.max_segments_per_gpu;
@@ -1220,7 +1220,6 @@ expected_t synthetic_source_t::fill(trainer_t& trainer, data_epoch_t data_epoch,
                 config.contrastive.ambient_repulsion_weight, trainer.streams->stream(member));
             !related)
             return related;
-        trainer.contrastive.rebind_relations(member, replica.relations.view());
     }
     return {};
 }
@@ -1344,7 +1343,7 @@ expected_t items_source_t::make(items_source_t& placed, trainer_t& trainer) noex
     std::size_t const total_segments = gpus * segments;
     std::size_t const edges = config.contrastive.max_edges_per_gpu
                                   ? config.contrastive.max_edges_per_gpu
-                                  : relation_edges_capacity(static_cast<u32_t>(segments), shape.max_bag_segments);
+                                  : relation_edges_capacity(static_cast<u32_t>(segments), shape.max_clique_segments);
     bool allocated = !st::failed(placed.tokens_.resize(total_segments)) &&
                      !st::failed(placed.destinations_.resize(total_segments)) &&
                      !st::failed(placed.order_.resize(total_segments));
@@ -1382,7 +1381,7 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
     multimodal_batch_shape_t const& shape = trainer.config.batch;
     std::size_t const gpus = trainer.replicas.size(), count = items.modalities.size();
     u32_t const segments = shape.max_segments_per_gpu, columns = shape.max_columns_per_row;
-    u32_t const capacity = shape.max_rows_per_gpu * columns, bags_per_gpu = shape.max_bags_per_gpu;
+    u32_t const capacity = shape.max_rows_per_gpu * columns, cliques_per_gpu = shape.max_cliques_per_gpu;
     if (count > gpus * segments)
         return expected_t::fail(status_code_t::invalid_argument_k, "{} items exceed the {} segments of the devices",
                                 count, gpus * segments);
@@ -1439,18 +1438,20 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
         report.truncated += spanned > kept;
         order_[item] = static_cast<u32_t>(item);
     }
-    if (!items.bags.empty())
+    if (!items.cliques.empty())
         std::sort(order_.begin(), order_.begin() + count, [&](u32_t left, u32_t right) noexcept {
-            return items.bags[left] != items.bags[right] ? items.bags[left] < items.bags[right] : left < right;
+            return items.cliques[left] != items.cliques[right] ? items.cliques[left] < items.cliques[right]
+                                                               : left < right;
         });
 
     u32_t cursors[max_gpus_per_host_k] = {}, used_segments[max_gpus_per_host_k] = {},
-          used_bags[max_gpus_per_host_k] = {};
+          used_cliques[max_gpus_per_host_k] = {};
     for (std::size_t index = 0; index != packed_items_.numel(); ++index) packed_items_[index] = absent_k;
     std::size_t group = 0;
     for (std::size_t begin = 0, end = 0; begin != count; begin = end, ++group) {
         end = begin + 1;
-        while (!items.bags.empty() && end != count && items.bags[order_[end]] == items.bags[order_[begin]]) ++end;
+        while (!items.cliques.empty() && end != count && items.cliques[order_[end]] == items.cliques[order_[begin]])
+            ++end;
         u32_t live = 0;
         for (std::size_t position = begin; position != end; ++position) live += tokens_[order_[position]] != 0;
         if (live == 0) continue;
@@ -1464,7 +1465,7 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
                 cursor = placed_cursor_(cursor, kept, items.modalities[order_[position]], columns) + kept;
             }
             bool const fits = cursor <= capacity && used_segments[candidate] + live <= segments &&
-                              (!bags_per_gpu || used_bags[candidate] < bags_per_gpu);
+                              (!cliques_per_gpu || used_cliques[candidate] < cliques_per_gpu);
             if (fits) device = candidate;
         }
         if (device == gpus)
@@ -1481,10 +1482,10 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
             staged.segment_offsets[segment] = offset;
             staged.segment_lengths[segment] = kept;
             staged.segment_modality[segment] = items.modalities[item];
-            staged.segment_bag[segment] = used_bags[device];
-            staged.segment_role[segment] = segment_role_t::anchor_k;
+            staged.segment_clique[segment] = used_cliques[device];
+            staged.segment_role[segment] = segment_role_t::positive_anchor_k;
             staged.segment_prefix_length[segment] = 0u;
-            staged.segment_key[segment] = 0u;
+            staged.segment_identity[segment] = {};
             staged.segment_side[segment] = items.sides.empty() ? late_interaction_side_t::none_k : items.sides[item];
             if (expected_t staged_choices = stage_choices_(items, item, staged, segment); !staged_choices)
                 return staged_choices;
@@ -1493,7 +1494,7 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
                 !staged_contents)
                 return staged_contents;
         }
-        ++used_bags[device];
+        ++used_cliques[device];
     }
 
     for (std::size_t device = 0; device != gpus; ++device) {
@@ -1503,10 +1504,10 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
             staged.segment_offsets[segment] = cursors[device];
             staged.segment_lengths[segment] = 0u;
             staged.segment_modality[segment] = modality_t::text_k;
-            staged.segment_bag[segment] = bags_per_gpu;
-            staged.segment_role[segment] = segment_role_t::anchor_k;
+            staged.segment_clique[segment] = cliques_per_gpu;
+            staged.segment_role[segment] = segment_role_t::positive_anchor_k;
             staged.segment_prefix_length[segment] = 0u;
-            staged.segment_key[segment] = 0u;
+            staged.segment_identity[segment] = {};
             staged.segment_side[segment] = late_interaction_side_t::none_k;
             for (std::size_t choice = 0; choice != choices_width; ++choice) {
                 staged.segment_choices[segment, choice] = byte_pad_k;
@@ -1521,12 +1522,13 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
         if (copied) copied = copy_host_to_device(staged.segment_lengths.view(), loaded.segment_lengths.span(), stream);
         if (copied)
             copied = copy_host_to_device(staged.segment_modality.view(), loaded.segment_modality.span(), stream);
-        if (copied) copied = copy_host_to_device(staged.segment_bag.view(), loaded.segment_bag.span(), stream);
+        if (copied) copied = copy_host_to_device(staged.segment_clique.view(), loaded.segment_clique.span(), stream);
         if (copied) copied = copy_host_to_device(staged.segment_role.view(), loaded.segment_role.span(), stream);
         if (copied)
             copied = copy_host_to_device(staged.segment_prefix_length.view(), loaded.segment_prefix_length.span(),
                                          stream);
-        if (copied) copied = copy_host_to_device(staged.segment_key.view(), loaded.segment_key.span(), stream);
+        if (copied)
+            copied = copy_host_to_device(staged.segment_identity.view(), loaded.segment_identity.span(), stream);
         if (copied) copied = copy_host_to_device(staged.segment_side.view(), loaded.segment_side.span(), stream);
         if (copied && choices_width != 0)
             copied = copy_host_to_device(staged.segment_choices.view().flatten<1>(),
@@ -1670,16 +1672,14 @@ expected_t items_source_t::relate_(trainer_t& trainer) noexcept {
             staged = copy_host_to_device(std::span<temperature_group_t const> {groups_},
                                          replica.temperature_groups.span(), stream);
         if (staged)
-            staged = replica.relations.upload(edges_.attract(), edges_.repel(),
-                                              ignores ? edges_.ignore() : contrastive_edges_view_t {},
-                                              replica.batch.segment_lengths.view(), replica.to_vertex_lengths.view(),
-                                              u64r1_view_t {}, u64r1_view_t {}, total_segments, member * segments,
-                                              config.contrastive.ambient_repulsion_weight, stream);
+            staged = replica.relations.upload(
+                edges_.attract(), edges_.repel(), ignores ? edges_.ignore() : contrastive_edges_view_t {},
+                {replica.batch.segment_lengths.view()}, {replica.to_vertex_lengths.view()}, total_segments,
+                member * segments, config.contrastive.ambient_repulsion_weight, stream);
         if (staged) // the host columns are reused for the next device, so their copies land first
             if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
                 staged = cuda_failure(result, "relation staging drain failed (member={})", member);
         if (!staged) return staged;
-        trainer.contrastive.rebind_relations(member, replica.relations.view());
     }
     return {};
 }

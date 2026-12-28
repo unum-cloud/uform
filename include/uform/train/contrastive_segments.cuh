@@ -42,7 +42,7 @@
  *  @b [to_vertices_per_gpu,hidden] — the shape is baked at construction and ragged reality is PAD
  *  in the relation view, never a shape change. A subgraph's @c to_vertices view may point at:
  *
- *      - this rank's own vertices — the single-GPU case, or several local tiles of one bag;
+ *      - this rank's own vertices — the single-GPU case, or several local tiles of one clique;
  *      - a peer GPU's vertices inside this host_domain, reachable over NVLink peer mappings;
  *      - a @b landed copy of a remote multimem_domain's vertices, delivered into a gather handle's
  *        symmetric heap by @ref infiniband_all_gather — the cross-cluster case. The math is
@@ -50,10 +50,10 @@
  *
  *  @section labels Edges come from the relation graph
  *
- *  Every pair's target and weight resolve through @c contrastive_pair_relation against the
+ *  Every pair's edge set and weight resolve through @c contrastive_pair_relation against the
  *  @ref unum::uform::train::contrastive_relations_view_t taken by value at launch: PAD > ignore >
- *  self > key > attract > repel > ambient repulsion, with the self-edge default when no explicit
- *  edges or keys are staged.
+ *  self > attract > item > repel > source, content or no entry > ambient repulsion, with the
+ *  self-edge default when no explicit edges or identities are staged.
  *
  *  @section balanced Score, loss and force passes
  *
@@ -127,11 +127,9 @@ inline constexpr u32_t max_matryoshka_prefixes_k = 8u;
 /**
  *  @brief Denominator floor for cosine normalisation @c ‖q‖ · ‖c‖ .
  *
- *  This is the @b stability floor of the contrastive backward, not a mere divide-by-zero guard.
- *  The cosine gradient has a @c 1/(‖q‖ · ‖c‖) factor and the self-fold a @c 1/‖ · ‖² factor;
- *  when pooled embeddings collapse to a small norm, those factors amplify the gradient without
- *  bound. Flooring caps the backward gain at @c β/floor while healthy unit-ish embeddings sit
- *  far above it.
+ *  A pair whose norm product is at or below the floor scores a cosine of zero and takes no
+ *  gradient, like any constant. A pair above it keeps its exact gradient, whose gain on an
+ *  embedding stays under @c β · ‖partner‖/floor .
  */
 inline constexpr f32_t cosine_denominator_floor_k = 1.0e-2f;
 
@@ -145,7 +143,7 @@ enum class contrastive_pair_loss_form_t : u32_t {
     ranked_k = 1,
 
     /** SigLIP's sigmoid BCE of every cell, each repel weighed like an attract, so the negatives sum
-     *  instead of sharing one half of the row's loss. */
+     *  instead of sharing one half of the row's loss. A row without an attract trains nothing. */
     sigmoid_k = 2,
 };
 
@@ -506,8 +504,6 @@ struct distributed_contrastive_segments_t {
      *  @param[in] streams @b [gpus] per-rank streams; their contexts scope every per-device setup.
      *  @param[in] towers @b [gpus] per-rank pooled towers — capture-stable device views, baked here
      *      so the per-step slices have no host arguments.
-     *  @param[in] relations @b [gpus] per-rank relation views — addresses baked, contents restaged
-     *      by the caller per step.
      *  @param[in] from_vertices_grads @b [gpus] per-rank from-vertex-force outputs — baked
      *      like the towers.
      *  @param[in] config The per-rank geometry; @c gpu_subgraphs_per_step must equal the @b world
@@ -518,8 +514,8 @@ struct distributed_contrastive_segments_t {
     [[nodiscard]] static expected<distributed_contrastive_segments_t> make(
         multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas,
         cuda_executor_t& streams, std::span<bf16r2_view_t const> towers,
-        std::span<contrastive_relations_view_t const> relations, std::span<bf16r2_span_t const> from_vertices_grads,
-        contrastive_segments_config_t config, u32r1_view_t prefix_dims, gpu_numerics_t const& numerics,
+        std::span<bf16r2_span_t const> from_vertices_grads, contrastive_segments_config_t config,
+        u32r1_view_t prefix_dims, gpu_numerics_t const& numerics,
         f64_t timeout_seconds = peer_timeout_seconds_k) noexcept;
 
     /** The @b [gpus] rank-local loss summands of the last call — sum for the global mean. */
@@ -549,28 +545,25 @@ struct distributed_contrastive_segments_t {
      *
      *  When no process holds the whole world, every member first stages its tower into member 0's
      *  window and barriers; across domains member 0 then gathers the remote towers into that window
-     *  and a second barrier releases the readers. All views were baked at @ref make ; the only
-     *  per-call argument is the recipe. Ranks must be enqueued in order @c 0..gpus-1 within a step.
+     *  and a second barrier releases the readers. The towers and forces were baked at @ref make ,
+     *  and each call takes the rank's staged @p relations and its recipe. Ranks must be enqueued in
+     *  order @c 0..gpus-1 within a step.
      */
-    [[nodiscard]] expected_t operator()(std::size_t rank, contrastive_recipe_t recipe,
-                                        executor_stream_t& stream) noexcept;
+    [[nodiscard]] expected_t operator()(std::size_t rank, contrastive_relations_view_t relations,
+                                        contrastive_recipe_t recipe, executor_stream_t& stream) noexcept;
 
     /** Local rank @p rank 's evaluation of the world tower, staged as a call stages it, without the
      *  loss and its forces; ranks are enqueued in order within one evaluation. */
-    [[nodiscard]] expected_t evaluate(std::size_t rank, contrastive_recipe_t recipe,
-                                      executor_stream_t& stream) noexcept;
+    [[nodiscard]] expected_t evaluate(std::size_t rank, contrastive_relations_view_t relations,
+                                      contrastive_recipe_t recipe, executor_stream_t& stream) noexcept;
 
     /** Local rank @p rank 's retrieval table of the last evaluation, on its device. */
     [[nodiscard]] f32r2_view_t retrieval(std::size_t rank) const noexcept { return losses_[rank].retrieval(); }
 
-    /** The eager convenience: every rank's slice in order over the per-rank streams. */
-    [[nodiscard]] expected_t operator()(contrastive_recipe_t recipe, cuda_executor_t& streams) noexcept;
-
-    /** Rebind rank @p rank 's relation view after its owner restaged edge sets of new extents —
-     *  outside any capture, before the next call. */
-    void rebind_relations(std::size_t rank, contrastive_relations_view_t relations) noexcept {
-        relations_[rank] = relations;
-    }
+    /** The eager convenience: every rank's slice in order over the per-rank streams, with
+     *  @b [gpus] per-rank @p relations . */
+    [[nodiscard]] expected_t operator()(std::span<contrastive_relations_view_t const> relations,
+                                        contrastive_recipe_t recipe, cuda_executor_t& streams) noexcept;
 
   private:
 
@@ -667,9 +660,6 @@ struct distributed_contrastive_segments_t {
     /** @b [gpus] tower views each rank stages into the world tower — populated only with
      *  @ref world_tower_window_ ; otherwise the tables read the same views in place. */
     per_gpu_array<bf16r2_view_t> gather_sources_ {};
-
-    /** @b [gpus] per-local-GPU relation views — addresses baked, contents restaged per step. */
-    per_gpu_array<contrastive_relations_view_t> relations_ {};
 
     /** @b [gpus] per-local-GPU from-vertex-force outputs, baked at @ref make . */
     per_gpu_array<bf16r2_span_t> from_vertices_grads_ {};

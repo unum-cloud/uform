@@ -7,8 +7,8 @@
  *      the losses relax.
  *
  *  Both contrastive losses (segments and tokens) score a
- *  @b [from_vertices_per_gpu,to_vertices_per_mesh] cell grid and need one answer per cell: the
- *  target sign and the weight. This file is that answer's single source of truth — a
+ *  @b [from_vertices_per_gpu,to_vertices_per_mesh] cell grid and need one answer per cell: whether
+ *  it attracts, repels or is ignored, and its weight. This file alone gives that answer — a
  *  device-readable view, the per-cell resolver, and the host owner that stages it capture-safely.
  *
  *  @section relations_semantics Per-cell contract
@@ -16,21 +16,20 @@
  *  For local vertex @c i and @b global vertex @c j , resolved by @c contrastive_pair_relation in
  *  this exact precedence order (first match wins):
  *
- *      1. Either side is PAD (effective length 0) — weight 0, the cell does not exist.
- *      2. @c j is in @c ignore_ids[i] — weight 0: a known false negative to skip.
- *      3. @c j is @c i 's own copy while explicit attract edges or keys exist — weight 0.
- *      4. @c j 's key names @c i 's sample — target +1, weight 1.
- *      5. @c j is in @c attract_ids[i] — target +1, weight from @c attract_scores (default 1).
- *      6. @c j is in @c repel_ids[i] — target −1, weight from @c repel_scores (default 1).
- *      7. @c j 's key names @c i 's source or anchor text — weight 0, as
- *         @c contrastive_key_relation details.
- *      8. Every other cell — target −1, weight @c ambient_repulsion_weight .
+ *      1. Either side is PAD (effective length 0) — ignored, the cell does not exist.
+ *      2. @c j is in row @c i of the ignore set — ignored, a known false negative.
+ *      3. @c j is @c i 's own copy while edges and identities name the positives — ignored.
+ *      4. @c j is in row @c i of the attract set — attracts at the edge's weight.
+ *      5. @c j and @c i name one item — attracts at weight 1.
+ *      6. @c j is in row @c i of the repel set — repels at the edge's weight.
+ *      7. @c j and @c i name one source or hold one content, or either names no entry — ignored,
+ *         as @c relate_identities details.
+ *      8. Every other cell — repels at @c ambient_repulsion_weight .
  *
- *  The explicit-vs-ambient balance is @b weights-only — there is no policy flag, and
- *  @c ambient_repulsion_weight==0 removes the background repulsion through the same code path. When
- *  no explicit attract edges exist the graph degenerates to the @b self-edge default: vertex @c i
- *  attracts its own global copy at @c self_edge_base+i with unit weight, and every other pair
- *  repels with @c ambient_repulsion_weight — the classic in-batch contract, bit-for-bit.
+ *  A cell that would act at no weight is ignored too, so @c ambient_repulsion_weight==0 removes the
+ *  background repulsion. Where @ref contrastive_positives_t says a vertex's positive is its own
+ *  copy, vertex @c i attracts its global copy at @c self_edge_base+i with unit weight and every
+ *  other pair repels with @c ambient_repulsion_weight — the classic in-batch contract, bit-for-bit.
  *
  *  Padding is @b state of the graph, not a parameter threaded through kernels: the view holds
  *  optional effective-length columns for the local vertices and the global axis, and the resolver
@@ -48,15 +47,16 @@
  *  The device columns are NumKong rank-1 tensors owning memory through @c gpu_arena_alloc —
  *  allocated @b once at fixed capacity, so device addresses never change; only per-step
  *  @b contents are re-uploaded, and a captured graph replays against fresh edges. One loud
- *  exception: the view a kernel took @b by value at capture bakes in the explicit-vs-self-edge
- *  mode — flipping between them requires a @b recapture; contents-only changes never do.
+ *  exception: the view a kernel took @b by value at capture bakes in where the positives come
+ *  from — flipping between them requires a @b recapture; contents-only changes never do.
  */
 #pragma once
 
 #include <cstdint> // `std::uint32_t`
 
-#include <algorithm> // `std::lower_bound`, a bag's run in the other band
+#include <algorithm> // `std::lower_bound`, a clique's run in the other band
 #include <memory>    // `std::allocator_traits`, the edge owner's per-type rebinding
+#include <utility>   // `std::to_underlying`, a role's row of the table
 
 #include <cuda.h> // `cuMemcpyHtoDAsync`, `cuMemsetD8Async`
 #if defined(__CUDACC__)
@@ -66,13 +66,14 @@
 #include <numkong/tensor.hpp> // `nk::tensor`, `nk::tensor_view` — owning columns and views into memory owned elsewhere
 
 #include "uform/utilities/vram_nvidia_memory.hpp"   // `gpu_arena_t`, `gpu_arena_alloc` backing the owning tensors
-#include "uform/encoder/multimodal_batch.hpp"       // `segment_role_t`, the bag roles the builder reads
+#include "uform/encoder/multimodal_batch.hpp"       // `segment_role_t`, the roles the builder reads
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t` ordering the uploads
 #include "uform/utilities/types.hpp"                // `expected`, `expected_t`, `status_t`
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;
 using encoder::modality_view_t;
+using encoder::segment_identity_t;
 using encoder::segment_role_t;
 
 namespace nk = ashvardanian::numkong;
@@ -127,15 +128,24 @@ struct contrastive_recipe_t {
     }
 };
 
-/** One resolved cell: the loss-sign multiplier and the weight; @c weight==0 means the cell is
- *  skipped and the multiplier has no meaning. */
+/** The three edge sets of a relation graph, in their storage order, and how a pair of
+ *  vertices acts. */
+enum class contrastive_edge_set_t : u32_t {
+    attract_k = 0,
+    repel_k = 1,
+    ignore_k = 2,
+};
+
+/** One resolved cell: the set it acts as and its weight, zero for an ignored cell alone. */
 struct contrastive_pair_relation_t {
+    contrastive_edge_set_t set = contrastive_edge_set_t::ignore_k;
+    f32_t weight = 0.0f;
 
-    /** Loss-sign multiplier (+1 attract / −1 repel) — multiplies the logit as @c target · logit . */
-    f32_t target;
-
-    /** Per-cell weight; 0 skips the cell entirely. */
-    f32_t weight;
+    /** A cell of @p set at @p weight , which no weight makes an ignored one. */
+    [[nodiscard]] static constexpr contrastive_pair_relation_t weighed(contrastive_edge_set_t set,
+                                                                       f32_t weight) noexcept {
+        return weight != 0.0f ? contrastive_pair_relation_t {set, weight} : contrastive_pair_relation_t {};
+    }
 };
 
 /** One CSR edge set over a GPU's vertex rows, as views into columns owned elsewhere: @b [rows+1]
@@ -147,63 +157,51 @@ struct contrastive_edges_view_t {
     f32r1_view_t weights {};
 };
 
+/** The per-vertex columns of one side of the graph, device views the batch pipeline owns; each is
+ *  optional and spans the side's vertices. */
+struct contrastive_vertices_view_t {
+
+    /** Token counts, 0 marking PAD, which no pair resolves against; empty means all are live. */
+    u32r1_view_t effective_length {};
+
+    /** What each vertex is, PAD naming nothing; empty relates none. */
+    nk::tensor_view<segment_identity_t, 1> identity {};
+
+    /** The modality the retrieval ranks a row's best positive among; empty ranks every vertex. */
+    modality_view_t modality {};
+};
+
+/** Where a row's positives come from. */
+enum class contrastive_positives_t : u32_t {
+
+    /** Every vertex attracts its own copy on the global axis, and no edge or identity is read. */
+    own_copy_k = 0,
+
+    /** Attract edges and shared items name them, and a row or a whole GPU may have none. */
+    named_k = 1,
+};
+
 /**
  *  @brief The device-readable relation graph — NumKong views into the staged columns, passed
  *      to kernels @b by value.
  *
- *  Three CSR edge sets over the local vertex rows: attract and repel with per-edge scores, ignore
- *  without. Every extent comes from its view: @ref from_vertices_per_gpu derives from the offsets
- *  row, and empty @ref ignore_offsets means no ignores. All IDs are @b global vertex IDs, sorted
- *  ascending within each row's run.
+ *  Three edge sets over the local vertex rows and the columns of both sides. All IDs are @b global
+ *  vertex IDs, sorted ascending within each row's run.
  */
 struct contrastive_relations_view_t {
 
-    /** Attract @b [from_vertices_per_gpu+1] row pointers — always present; all-zero on the
-     *  self-edge default path. */
-    u32r1_view_t attract_offsets {};
+    /** The edge sets over the rows. Attract offsets are always present; the other two sets may
+     *  be empty. */
+    contrastive_edges_view_t attract {}, repel {}, ignore {};
 
-    /** Attract @b [attract_edge_count] global ids, sorted ascending per run; empty selects the
-     *  self-edge default parity path. */
-    u32r1_view_t attract_ids {};
+    /** The @b [from_vertices_per_gpu] rows, and the @b [to_vertices_per_mesh] candidates by
+     *  global ID. */
+    contrastive_vertices_view_t from_vertices {}, to_vertices {};
 
-    /** Attract @b [attract_edge_count] per-edge weights. */
-    f32r1_view_t attract_scores {};
+    /** Where the rows' positives come from. */
+    contrastive_positives_t positives = contrastive_positives_t::own_copy_k;
 
-    /** Repel @b [from_vertices_per_gpu+1] row pointers. */
-    u32r1_view_t repel_offsets {};
-
-    /** Repel global ids, sorted ascending per run. */
-    u32r1_view_t repel_ids {};
-
-    /** Repel per-edge weights. */
-    f32r1_view_t repel_scores {};
-
-    /** Ignore @b [from_vertices_per_gpu+1] row pointers; empty when there are no ignores. */
-    u32r1_view_t ignore_offsets {};
-
-    /** Ignore global ids, sorted ascending per run. */
-    u32r1_view_t ignore_ids {};
-
-    /** Optional @b [from_vertices_per_gpu] UInt32 device column of from-vertex token counts; 0 ==
-     *  PAD (magnitude unused), a row no pair resolves against. Empty means every vertex is live. */
-    u32r1_view_t from_vertex_effective_length {};
-
-    /** Optional @b [to_vertices_per_mesh] UInt32 device column of to-vertex token counts over the
-     *  whole global vertex axis, indexed by @b global id; 0 == PAD (magnitude unused). Empty
-     *  means all live. */
-    u32r1_view_t to_vertex_effective_length {};
-
-    /** Optional @b [from_vertices_per_gpu] keys of the from-vertices; empty relates no key. */
-    u64r1_view_t from_vertex_key {};
-
-    /** Optional @b [to_vertices_per_mesh] keys of every vertex by global ID, zero for PAD. */
-    u64r1_view_t to_vertex_key {};
-
-    /** Optional @b [to_vertices_per_mesh] modality of every vertex by global ID, which the
-     *  retrieval ranks a row's best positive among; empty ranks it among every vertex. */
-    modality_view_t to_vertex_modality {};
-
-    /** Global id of local vertex 0's own copy — the base of the implicit self-edges. */
+    /** Global ID of local vertex 0's own copy. */
     std::size_t self_edge_base = 0;
 
     /** Weight of every unnamed cell; 0 removes in-batch negatives. */
@@ -212,36 +210,32 @@ struct contrastive_relations_view_t {
     /** Number of from-vertex rows the graph describes — one less than the offsets row. Like the
      *  views' own accessors, @c constexpr and therefore device-callable. */
     [[nodiscard]] constexpr u32_t from_vertices_per_gpu() const noexcept {
-        return attract_offsets.empty() ? 0u : static_cast<u32_t>(attract_offsets.extent(0) - 1u);
-    }
-
-    /** Whether explicit attract edges or keys drive the labels (vs the self-edge default). */
-    [[nodiscard]] constexpr bool has_explicit_attract_edges() const noexcept {
-        return attract_ids.extent(0) != 0u || !from_vertex_key.empty();
+        return attract.offsets.empty() ? 0u : static_cast<u32_t>(attract.offsets.extent(0) - 1u);
     }
 };
 
-/** What two vertices' keys alone say about the pair. */
-enum class contrastive_key_relation_t : u32_t {
+/** What two segments' identities alone say about the pair. */
+enum class segment_relation_t : u32_t {
     unrelated_k = 0,
     attract_k = 1,
     ignore_k = 2,
 };
 
 /**
- *  @brief Relate two keys, each packing two names where zero names none: the low half names the
- *      sample and the high half the anchor text it was paired with.
+ *  @brief Relate two segments of different cliques by what each one is.
  *
- *  Equal odd sample names are one item and attract. Equal even ones are clips of one source video,
- *  and equal anchor names are items one text describes alike, neither a pair nor a negative.
+ *  Two segments of one item attract. Clips of one video, sections of one article and two equal
+ *  captions are neither pairs nor negatives. A label names no entry, so other cliques ignore it.
  */
-[[nodiscard]] constexpr contrastive_key_relation_t contrastive_key_relation(u64_t key, u64_t other_key) noexcept {
-    u64_t const shared = key ^ other_key;
-    u32_t const sample = static_cast<u32_t>(key), anchor = static_cast<u32_t>(key >> 32);
-    bool const same_sample = sample != 0u && static_cast<u32_t>(shared) == 0u;
-    if (same_sample && (sample & 1u) != 0u) return contrastive_key_relation_t::attract_k;
-    if (same_sample || (anchor != 0u && shared >> 32 == 0u)) return contrastive_key_relation_t::ignore_k;
-    return contrastive_key_relation_t::unrelated_k;
+[[nodiscard]] constexpr segment_relation_t relate_identities(segment_identity_t const& one,
+                                                             segment_identity_t const& other) noexcept {
+    if (!one.item.is_nil() && one.item == other.item) return segment_relation_t::attract_k;
+    bool const same_source = !one.source.is_nil() && one.source == other.source;
+    bool const same_content = one.content != 0u && one.content == other.content;
+    if (same_source || same_content) return segment_relation_t::ignore_k;
+    // What names no entry cannot be the negative of another clique's entry
+    if (!one.names_an_entry() || !other.names_an_entry()) return segment_relation_t::ignore_k;
+    return segment_relation_t::unrelated_k;
 }
 
 #if defined(__CUDACC__)
@@ -256,9 +250,9 @@ enum class contrastive_key_relation_t : u32_t {
 }
 
 /**
- *  @brief Resolve one cell of the @b [from_vertices_per_gpu,to_vertices_per_mesh] grid to its
- *      target and weight, in the file-header precedence: PAD > ignore > self > key attract >
- *      attract > repel > key ignore > implicit negative.
+ *  @brief Resolve one cell of the @b [from_vertices_per_gpu,to_vertices_per_mesh] grid to how it
+ *      acts and its weight, in the file-header precedence: PAD > ignore > self > attract > one
+ *      item > repel > one source, one content or no entry > implicit negative.
  *
  *  Padding is read from the view's own effective-length columns — the label grid holds
  *  its whole state.
@@ -269,53 +263,50 @@ enum class contrastive_key_relation_t : u32_t {
  */
 [[nodiscard]] __device__ inline contrastive_pair_relation_t contrastive_pair_relation(
     contrastive_relations_view_t const& relations, u32_t vertex_index, u32_t neighbor_global) noexcept {
+    using relation_t = contrastive_pair_relation_t;
+    using set_t = contrastive_edge_set_t;
 
-    if (!relations.from_vertex_effective_length.empty() && relations.from_vertex_effective_length[vertex_index] == 0u)
-        return {0.0f, 0.0f};
-    if (!relations.to_vertex_effective_length.empty() && relations.to_vertex_effective_length[neighbor_global] == 0u)
-        return {0.0f, 0.0f};
-    if (!relations.ignore_offsets.empty()) {
-        u32_t const begin = relations.ignore_offsets[vertex_index];
-        u32_t const end = relations.ignore_offsets[vertex_index + 1];
-        if (contrastive_run_find_(relations.ignore_ids, begin, end, neighbor_global) != end) return {0.0f, 0.0f};
+    if (!relations.from_vertices.effective_length.empty() &&
+        relations.from_vertices.effective_length[vertex_index] == 0u)
+        return {};
+    if (!relations.to_vertices.effective_length.empty() &&
+        relations.to_vertices.effective_length[neighbor_global] == 0u)
+        return {};
+    if (!relations.ignore.offsets.empty()) {
+        u32_t const begin = relations.ignore.offsets[vertex_index];
+        u32_t const end = relations.ignore.offsets[vertex_index + 1];
+        if (contrastive_run_find_(relations.ignore.ids, begin, end, neighbor_global) != end) return {};
     }
-    bool const is_self_edge = static_cast<std::size_t>(neighbor_global) ==
-                              relations.self_edge_base + static_cast<std::size_t>(vertex_index);
-    if (!relations.has_explicit_attract_edges())
-        return is_self_edge ? contrastive_pair_relation_t {1.0f, 1.0f}
-                            : contrastive_pair_relation_t {-1.0f, relations.ambient_repulsion_weight};
-    if (is_self_edge) return {0.0f, 0.0f}; // a vertex is never its own negative once bags name positives
-    contrastive_key_relation_t const by_key = relations.from_vertex_key.empty()
-                                                  ? contrastive_key_relation_t::unrelated_k
-                                                  : contrastive_key_relation(relations.from_vertex_key[vertex_index],
-                                                                             relations.to_vertex_key[neighbor_global]);
-    if (by_key == contrastive_key_relation_t::attract_k) return {1.0f, 1.0f};
-    // Attract lookup: an explicit positive edge carrying its own weight.
+    bool const is_own_copy = static_cast<std::size_t>(neighbor_global) ==
+                             relations.self_edge_base + static_cast<std::size_t>(vertex_index);
+    if (relations.positives == contrastive_positives_t::own_copy_k)
+        return is_own_copy ? relation_t {set_t::attract_k, 1.0f}
+                           : relation_t::weighed(set_t::repel_k, relations.ambient_repulsion_weight);
+    if (is_own_copy) return {}; // a vertex is never its own negative once cliques name positives
+    // Attract lookup: an explicit positive edge, whose own weight a shared item would hide.
     {
-        u32_t const begin = relations.attract_offsets[vertex_index];
-        u32_t const end = relations.attract_offsets[vertex_index + 1];
-        u32_t const position = contrastive_run_find_(relations.attract_ids, begin, end, neighbor_global);
-        if (position != end) return {1.0f, relations.attract_scores[position]};
+        u32_t const begin = relations.attract.offsets[vertex_index];
+        u32_t const end = relations.attract.offsets[vertex_index + 1];
+        u32_t const position = contrastive_run_find_(relations.attract.ids, begin, end, neighbor_global);
+        if (position != end) return relation_t::weighed(set_t::attract_k, relations.attract.weights[position]);
     }
+    segment_relation_t const by_identity = relations.from_vertices.identity.empty()
+                                               ? segment_relation_t::unrelated_k
+                                               : relate_identities(relations.from_vertices.identity[vertex_index],
+                                                                   relations.to_vertices.identity[neighbor_global]);
+    if (by_identity == segment_relation_t::attract_k) return {set_t::attract_k, 1.0f};
     // Repel lookup: an explicit hard negative carrying its own weight.
     {
-        u32_t const begin = relations.repel_offsets[vertex_index];
-        u32_t const end = relations.repel_offsets[vertex_index + 1];
-        u32_t const position = contrastive_run_find_(relations.repel_ids, begin, end, neighbor_global);
-        if (position != end) return {-1.0f, relations.repel_scores[position]};
+        u32_t const begin = relations.repel.offsets[vertex_index];
+        u32_t const end = relations.repel.offsets[vertex_index + 1];
+        u32_t const position = contrastive_run_find_(relations.repel.ids, begin, end, neighbor_global);
+        if (position != end) return relation_t::weighed(set_t::repel_k, relations.repel.weights[position]);
     }
-    if (by_key == contrastive_key_relation_t::ignore_k) return {0.0f, 0.0f};
-    return {-1.0f, relations.ambient_repulsion_weight};
+    if (by_identity == segment_relation_t::ignore_k) return {};
+    return relation_t::weighed(set_t::repel_k, relations.ambient_repulsion_weight);
 }
 
 #endif // defined(__CUDACC__)
-
-/** The three edge sets of a relation graph, in their storage order. */
-enum class contrastive_edge_set_t : u32_t {
-    attract_k = 0,
-    repel_k = 1,
-    ignore_k = 2,
-};
 
 /** The live edges of @p set over @b [3,rows+1] offsets, @b [3,capacity] IDs and @b [2,capacity]
  *  weights. A plain function, as nvcc's front end miscompiles a multidimensional subscript inside
@@ -343,7 +334,7 @@ enum class contrastive_edge_set_t : u32_t {
  *  @tparam alloc_type_ A byte-typed host allocator handle, @c pinned_alloc_t for staging and
  *      @c nk::aligned_allocator for host-only use, rebound per element type inside.
  */
-template <typename alloc_type_>
+template <st::an_allocator<b8_t> alloc_type_>
 struct contrastive_edges {
 
     /** @p alloc_type_ rebound to @p value_type_ , every column's allocator spelling. */
@@ -413,55 +404,78 @@ struct contrastive_edges {
 /** The pinned owner the trainer stages from. */
 using contrastive_edges_pinned_t = contrastive_edges<pinned_alloc_t>;
 
-/** Edges one GPU's relations hold per set: inside a bag a row names at most one partner per other
- *  segment of the bag, and a row may have one explicit edge when no loader groups role bags. */
-[[nodiscard]] constexpr u32_t relation_edges_capacity(u32_t segments, u32_t max_bag_segments) noexcept {
-    return segments * (max_bag_segments > 2u ? max_bag_segments - 1u : 1u);
+/** Edges one GPU's relations hold per set: inside a clique a row names at most one partner
+ *  per other segment of the clique, and a row may have one explicit edge when no loader
+ *  groups role cliques. */
+[[nodiscard]] constexpr u32_t relation_edges_capacity(u32_t segments, u32_t max_clique_segments) noexcept {
+    return segments * (max_clique_segments > 2u ? max_clique_segments - 1u : 1u);
 }
 
+/** What two segments of one clique do, by the role of the row and then of its partner. */
+inline constexpr contrastive_edge_set_t edge_set_of_roles_k[4][4] = {
+    // partner: positive_anchor_k, negative_anchor_k, positive_target_k, negative_target_k
+    {contrastive_edge_set_t::attract_k, contrastive_edge_set_t::ignore_k, // positive_anchor_k
+     contrastive_edge_set_t::attract_k, contrastive_edge_set_t::repel_k},
+    {contrastive_edge_set_t::ignore_k, contrastive_edge_set_t::ignore_k, // negative_anchor_k
+     contrastive_edge_set_t::repel_k, contrastive_edge_set_t::ignore_k},
+    {contrastive_edge_set_t::attract_k, contrastive_edge_set_t::repel_k, // positive_target_k
+     contrastive_edge_set_t::attract_k, contrastive_edge_set_t::ignore_k},
+    {contrastive_edge_set_t::repel_k, contrastive_edge_set_t::ignore_k, // negative_target_k
+     contrastive_edge_set_t::ignore_k, contrastive_edge_set_t::ignore_k},
+};
+static_assert(
+    [] {
+        for (u32_t row = 0; row != 4u; ++row)
+            for (u32_t partner = 0; partner != row; ++partner)
+                if (edge_set_of_roles_k[row][partner] != edge_set_of_roles_k[partner][row]) return false;
+        return true;
+    }(),
+    "two segments of one clique see one relation from either side");
+
 /**
- *  @brief One GPU's relation graph from its bags, a pure host function over the mixed columns,
+ *  @brief One GPU's relation graph from its cliques, a pure host function over the mixed columns,
  *      which the mixer lands whole on one GPU, as at most one run per band.
  *
- *  The mixer lays the media out first and the texts after them, each band ascending by bag, so the
- *  columns descend at most once, where the text band starts, and a bag's partners are its run in
- *  each band, named in ascending position as each set keeps a row's IDs sorted.
+ *  The mixer lays the media out first and the texts after them, each band ascending by clique, so
+ *  the columns descend at most once, where the text band starts, and a clique's partners are its
+ *  run in each band, named in ascending position as each set keeps a row's IDs sorted.
  *
- *  Inside a bag, the anchor and its positives attract each other at unit weight, the anchor and a
- *  negative repel each other at the negative's weight, and a positive and a negative, or two
- *  negatives, ignore each other. Keys relate across bags through the resolver, never as edges, so a
- *  row names at most one partner per other segment of its bag. Every other pair stays ambient, and
- *  no vertex names itself.
+ *  Inside a clique, positive anchors and positive targets attract each other, a negative of one
+ *  side repels the positives of the other at its own weight, and every other pair is ignored. An
+ *  anchor whose positive siblings outnumber the positive targets splits its attract total evenly
+ *  between the two, and every other attract weighs one. Identities relate across cliques through
+ *  the resolver, never as edges, so a row names at most one partner per other segment of its
+ *  clique. Every other pair stays ambient, and no vertex names itself.
  *
- *  @param[in] bags The GPU's @b [segments] mixed bag column.
+ *  @param[in] cliques The GPU's @b [segments] mixed clique column.
  *  @param[in] roles The GPU's @b [segments] mixed role column.
  *  @param[in] lengths The GPU's @b [segments] mixed length column; a zero length is PAD.
- *  @param[in] weights The GPU's @b [segments] repel weight of every negative; empty
- *      means unit weights.
+ *  @param[in] weights The GPU's @b [segments] column of repel weights, read for negatives alone;
+ *      empty means unit weights.
  *  @param[in] vertex_base The global vertex of the GPU's segment 0, its world coordinate
  *      times the segments.
  *  @param[out] edges The three sets, refilled over the @b [segments] rows.
  *
  *  @par Statuses:
- *  - @c status_code_t::invalid_argument_k Columns of other extents, bags descending more than once,
- *    or more edges than a set holds.
+ *  - @c status_code_t::invalid_argument_k Columns of other extents, cliques descending more than
+ *    once, or more edges than a set holds.
  */
-template <typename alloc_type_>
-[[nodiscard]] expected_t relate_roles(u32r1_view_t bags, nk::tensor_view<segment_role_t, 1> roles, u32r1_view_t lengths,
-                                      f32r1_view_t weights, u32_t vertex_base,
+template <st::an_allocator<b8_t> alloc_type_>
+[[nodiscard]] expected_t relate_roles(u32r1_view_t cliques, nk::tensor_view<segment_role_t, 1> roles,
+                                      u32r1_view_t lengths, f32r1_view_t weights, u32_t vertex_base,
                                       contrastive_edges<alloc_type_>& edges) noexcept {
     using set_t = contrastive_edge_set_t;
     u32_t const segments = static_cast<u32_t>(lengths.extent(0));
-    if (bags.extent(0) != segments || roles.extent(0) != segments || edges.rows() != segments ||
+    if (cliques.extent(0) != segments || roles.extent(0) != segments || edges.rows() != segments ||
         (!weights.empty() && weights.extent(0) != segments))
         return expected_t::fail(status_code_t::invalid_argument_k,
-                                "{} bags, {} roles, {} lengths, {} weights and {} rows disagree", bags.extent(0),
+                                "{} cliques, {} roles, {} lengths, {} weights and {} rows disagree", cliques.extent(0),
                                 roles.extent(0), segments, weights.extent(0), edges.rows());
     u32_t band = segments;
     for (u32_t segment = 1; segment < segments; ++segment) {
-        if (bags[segment] >= bags[segment - 1u]) continue;
+        if (cliques[segment] >= cliques[segment - 1u]) continue;
         if (band != segments)
-            return expected_t::fail(status_code_t::invalid_argument_k, "a GPU's bags descend at {} and again at {}",
+            return expected_t::fail(status_code_t::invalid_argument_k, "a GPU's cliques descend at {} and again at {}",
                                     band, segment);
         band = segment;
     }
@@ -474,40 +488,58 @@ template <typename alloc_type_>
         bool const live = lengths[segment] != 0u;
         u32_t begin = segment, end = segment + 1u, other_begin = 0, other_end = 0;
         if (live) {
-            while (begin != 0u && bags[begin - 1u] == bags[segment] && lengths[begin - 1u] != 0u) --begin;
-            while (end != segments && bags[end] == bags[segment] && lengths[end] != 0u) ++end;
+            while (begin != 0u && cliques[begin - 1u] == cliques[segment] && lengths[begin - 1u] != 0u) --begin;
+            while (end != segments && cliques[end] == cliques[segment] && lengths[end] != 0u) ++end;
         }
         if (live && band != segments) {
             u32_t const first = segment < band ? band : 0u, last = segment < band ? segments : band;
-            other_begin = static_cast<u32_t>(std::lower_bound(bags.data() + first, bags.data() + last, bags[segment]) -
-                                             bags.data());
-            for (other_end = other_begin; other_end != last && bags[other_end] == bags[segment];) ++other_end;
+            other_begin = static_cast<u32_t>(
+                std::lower_bound(cliques.data() + first, cliques.data() + last, cliques[segment]) - cliques.data());
+            for (other_end = other_begin; other_end != last && cliques[other_end] == cliques[segment];) ++other_end;
         }
         bool const other_first = other_begin != other_end && other_begin < begin;
         u32_t const runs[2][2] = {{other_first ? other_begin : begin, other_first ? other_end : end},
                                   {other_first ? begin : other_begin, other_first ? end : other_end}};
         u32_t const first_run = runs[0][1] - runs[0][0], partners = live ? first_run + runs[1][1] - runs[1][0] : 0u;
         segment_role_t const role = roles[segment];
+        auto const nth_partner = [&](u32_t step) noexcept {
+            return step < first_run ? runs[0][0] + step : runs[1][0] + (step - first_run);
+        };
+        u32_t anchors = 0, targets = 0; // the positives of either side
         for (u32_t step = 0; step != partners; ++step) {
-            u32_t const partner_segment = step < first_run ? runs[0][0] + step : runs[1][0] + (step - first_run);
+            u32_t const member = nth_partner(step);
+            anchors += lengths[member] != 0u && roles[member] == segment_role_t::positive_anchor_k;
+            targets += lengths[member] != 0u && roles[member] == segment_role_t::positive_target_k;
+        }
+        // Captions of one item read alike, so each keeps at least half its pull on the targets.
+        bool const splits = role == segment_role_t::positive_anchor_k && targets != 0u && anchors > targets + 1u;
+        f32_t const half = splits ? 0.5f * static_cast<f32_t>(anchors + targets - 1u) : 0.0f;
+        f32_t const target_weight = splits ? half / static_cast<f32_t>(targets) : 1.0f;
+        f32_t const sibling_weight = splits ? half / static_cast<f32_t>(anchors - 1u) : 1.0f;
+        for (u32_t step = 0; step != partners; ++step) {
+            u32_t const partner_segment = nth_partner(step);
             if (partner_segment == segment || lengths[partner_segment] == 0u) continue;
-            set_t set = set_t::attract_k;
-            f32_t weight = 1.0f;
             u32_t const partner = vertex_base + partner_segment;
             segment_role_t const partner_role = roles[partner_segment];
-            bool const negative = role == segment_role_t::negative_k;
-            bool const partner_negative = partner_role == segment_role_t::negative_k;
-            if (negative != partner_negative &&
-                (role == segment_role_t::anchor_k || partner_role == segment_role_t::anchor_k)) {
-                set = set_t::repel_k;
-                u32_t const negative_segment = negative ? segment : partner_segment;
-                weight = weights.empty() ? 1.0f : weights[negative_segment];
+            set_t const set = edge_set_of_roles_k[std::to_underlying(role)][std::to_underlying(partner_role)];
+            f32_t weight = 1.0f;
+            switch (set) {
+            case set_t::attract_k:
+                weight = partner_role == segment_role_t::positive_anchor_k ? sibling_weight : target_weight;
+                break;
+            case set_t::repel_k: {
+                // One of the two is negative, and the weight is that segment's.
+                bool const row_is_negative = role == segment_role_t::negative_target_k ||
+                                             role == segment_role_t::negative_anchor_k;
+                weight = weights.empty() ? 1.0f : weights[row_is_negative ? segment : partner_segment];
+                break;
             }
-            else if (negative || partner_negative) set = set_t::ignore_k;
+            case set_t::ignore_k: break;
+            }
             u32_t& count = written[static_cast<u32_t>(set)];
             if (count == edges.capacity())
-                return expected_t::fail(status_code_t::invalid_argument_k, "a GPU's bags name over {} edges in one set",
-                                        edges.capacity());
+                return expected_t::fail(status_code_t::invalid_argument_k,
+                                        "a GPU's cliques name over {} edges in one set", edges.capacity());
             u32r1_span_t const ids = edges.ids(set);
             ids[count] = partner;
             if (set != set_t::ignore_k) {
@@ -529,20 +561,21 @@ template <typename alloc_type_>
  *      allocated through @c gpu_arena_alloc at fixed capacity, re-uploaded per step, and viewed
  *      by kernels through @ref contrastive_relations_view_t windows over the live extents.
  *
- *  Eight columns: three offset rows @b [max_vertices+1] , three id runs @b [max_edges] , two score
- *  runs @b [max_edges] . Addresses never change after @ref make — the capture-stability contract —
- *  so a replayed graph reads whatever @ref upload staged last. Uploads run @b outside any capture.
+ *  Each edge set owns an offsets row @b [max_vertices+1] and an ID run @b [max_edges] , and all but
+ *  the ignore set a weight run @b [max_edges] . Addresses never change after @ref make — the
+ *  capture-stability contract — so a replayed graph reads whatever @ref upload staged last. Uploads
+ *  run @b outside any capture.
  *
  *  Ownership is deliberately split: the CSR columns are @b owned (they are staged copies of host
- *  data with no other home), while the effective-length columns are device @b views — the batch
- *  pipeline owns those lengths and re-fills them per step at capture-stable addresses; copying them
- *  here would duplicate per-step state. Both arrive through @ref upload / @ref upload_self_edges ,
- *  the single staging entry points.
+ *  data with no other home), while the per-vertex columns are device @b views — the batch pipeline
+ *  owns them and re-fills them per step at capture-stable addresses; copying them here would
+ *  duplicate per-step state. Both arrive through @ref upload / @ref upload_self_edges , the single
+ *  staging entry points.
  */
 struct contrastive_relations_t {
 
     /**
-     *  @brief Allocate the eight columns off @p arena at their worst-case capacity; every upload
+     *  @brief Allocate the edge columns off @p arena at their worst-case capacity; every upload
      *      @c resize s them to the step's live extents without moving an address — the columns' own
      *      shapes are the single source of the live counts.
      *  @param[in,out] arena The arena the columns are allocated from.
@@ -556,20 +589,15 @@ struct contrastive_relations_t {
                                                            "Relations need at least one vertex row");
         contrastive_relations_t relations;
         gpu_arena_alloc<u32_t> index_alloc {arena};
-        gpu_arena_alloc<f32_t> score_alloc {arena};
+        gpu_arena_alloc<f32_t> weight_alloc {arena};
         std::size_t const offsets_count = max_vertices + 1u;
-        relations.attract_offsets_ = u32r1_tensor_arena_t::uninitialized({offsets_count}, index_alloc).value;
-        relations.repel_offsets_ = u32r1_tensor_arena_t::uninitialized({offsets_count}, index_alloc).value;
-        relations.ignore_offsets_ = u32r1_tensor_arena_t::uninitialized({offsets_count}, index_alloc).value;
-        bool allocated = relations.attract_offsets_ && relations.repel_offsets_ && relations.ignore_offsets_;
-        if (max_edges != 0) {
-            relations.attract_ids_ = u32r1_tensor_arena_t::uninitialized({max_edges}, index_alloc).value;
-            relations.repel_ids_ = u32r1_tensor_arena_t::uninitialized({max_edges}, index_alloc).value;
-            relations.ignore_ids_ = u32r1_tensor_arena_t::uninitialized({max_edges}, index_alloc).value;
-            relations.attract_scores_ = f32r1_tensor_arena_t::uninitialized({max_edges}, score_alloc).value;
-            relations.repel_scores_ = f32r1_tensor_arena_t::uninitialized({max_edges}, score_alloc).value;
-            allocated = allocated && relations.attract_ids_ && relations.repel_ids_ && relations.ignore_ids_ &&
-                        relations.attract_scores_ && relations.repel_scores_;
+        bool allocated = true;
+        for (edges_t* set : {&relations.attract_, &relations.repel_, &relations.ignore_}) {
+            allocated = allocated && allocate_uninitialized(set->offsets, {offsets_count}, index_alloc);
+            if (max_edges == 0) continue;
+            allocated = allocated && allocate_uninitialized(set->ids, {max_edges}, index_alloc);
+            if (set == &relations.ignore_) continue;
+            allocated = allocated && allocate_uninitialized(set->weights, {max_edges}, weight_alloc);
         }
         if (!allocated)
             return expected<contrastive_relations_t>::fail(
@@ -585,22 +613,17 @@ struct contrastive_relations_t {
      *
      *  Every invariant is checked here, where the data is still host-resident, and every violation
      *  is a named failure: capacity overflow, offset rows of the wrong length, non-monotone or
-     *  non-zero-based offsets, id/score length mismatches, unsorted or duplicate ids within a run,
-     *  ids outside @c [0,to_vertices_per_mesh) , negative scores. There is no silent fallback.
+     *  non-zero-based offsets, edges without a weight each, unsorted or duplicate IDs within a run,
+     *  IDs outside @c [0,to_vertices_per_mesh) , negative weights. There is no silent fallback.
      *
      *  @param[in] attract The attract set; its offsets span @c from_vertices_per_gpu+1 .
      *  @param[in] repel The repel set over the same rows.
      *  @param[in] ignore The ignore set over the same rows, its weights unread; empty offsets
      *      mean no ignores.
-     *  @param[in] from_vertex_effective_length / @p to_vertex_effective_length The per-step PAD
-     *      columns, device views the batch pipeline owns, 0 marking PAD, empty meaning all-live.
-     *  @param[in] to_vertex_effective_length The to-side PAD column over global vertex IDs,
-     *      viewed like @p from_vertex_effective_length .
-     *  @param[in] from_vertex_key / @p to_vertex_key The per-step key columns,
-     *      @b [from_vertices_per_gpu] and @b [to_vertices_per_mesh] device views like the
-     *      lengths, zero naming no key; both empty attract no key.
-     *  @param[in] to_vertex_key The to-side key column over global vertex IDs, viewed like
-     *      @p from_vertex_key .
+     *  @param[in] from_vertices The rows' per-step columns, each empty or
+     *      @b [from_vertices_per_gpu] .
+     *  @param[in] to_vertices The candidates' per-step columns by global vertex ID, each empty or
+     *      @b [to_vertices_per_mesh] ; identities and modalities come on both sides or neither.
      *  @param[in] to_vertices_per_mesh How many global vertices the to-side columns span.
      *  @param[in] self_edge_base Global ID of local vertex 0's own copy, the base of
      *      the implicit self-edges.
@@ -609,9 +632,8 @@ struct contrastive_relations_t {
      *  @param[in] stream The stream the host CSR is staged on.
      */
     [[nodiscard]] expected_t upload(contrastive_edges_view_t attract, contrastive_edges_view_t repel,
-                                    contrastive_edges_view_t ignore, u32r1_view_t from_vertex_effective_length,
-                                    u32r1_view_t to_vertex_effective_length, u64r1_view_t from_vertex_key,
-                                    u64r1_view_t to_vertex_key, std::size_t to_vertices_per_mesh,
+                                    contrastive_edges_view_t ignore, contrastive_vertices_view_t from_vertices,
+                                    contrastive_vertices_view_t to_vertices, std::size_t to_vertices_per_mesh,
                                     std::size_t self_edge_base, f32_t ambient_repulsion_weight,
                                     executor_stream_t& stream) noexcept {
 
@@ -621,127 +643,91 @@ struct contrastive_relations_t {
                 "attract and repel offset rows must both span from_vertices_per_gpu+1 (got {} and {})",
                 attract.offsets.extent(0), repel.offsets.extent(0));
         u32_t const from_vertices_per_gpu = static_cast<u32_t>(attract.offsets.extent(0) - 1u);
-        if (from_vertex_key.empty() != to_vertex_key.empty() ||
-            (!from_vertex_key.empty() &&
-             (from_vertex_key.extent(0) != from_vertices_per_gpu || to_vertex_key.extent(0) != to_vertices_per_mesh)))
+        if (from_vertices.identity.empty() != to_vertices.identity.empty() ||
+            (!from_vertices.identity.empty() && (from_vertices.identity.extent(0) != from_vertices_per_gpu ||
+                                                 to_vertices.identity.extent(0) != to_vertices_per_mesh)))
             return expected_t::fail(status_code_t::invalid_argument_k,
-                                    "keys span {} rows and {} vertices, expected both empty or {} and {}",
-                                    from_vertex_key.extent(0), to_vertex_key.extent(0), from_vertices_per_gpu,
-                                    to_vertices_per_mesh);
+                                    "identities span {} rows and {} vertices, expected both empty or {} and {}",
+                                    from_vertices.identity.extent(0), to_vertices.identity.extent(0),
+                                    from_vertices_per_gpu, to_vertices_per_mesh);
+        if (from_vertices.modality.empty() != to_vertices.modality.empty() ||
+            (!from_vertices.modality.empty() && (from_vertices.modality.extent(0) != from_vertices_per_gpu ||
+                                                 to_vertices.modality.extent(0) != to_vertices_per_mesh)))
+            return expected_t::fail(status_code_t::invalid_argument_k,
+                                    "modalities span {} rows and {} vertices, expected both empty or {} and {}",
+                                    from_vertices.modality.extent(0), to_vertices.modality.extent(0),
+                                    from_vertices_per_gpu, to_vertices_per_mesh);
         bool const has_ignores = !ignore.offsets.empty();
         if (has_ignores && ignore.offsets.extent(0) != attract.offsets.extent(0))
             return expected_t::fail( //
                 status_code_t::invalid_argument_k,
                 "ignore offsets must span from_vertices_per_gpu+1 like the others (got {}, expected {})",
                 ignore.offsets.extent(0), attract.offsets.extent(0));
+        if (attract.weights.extent(0) != attract.ids.extent(0) || repel.weights.extent(0) != repel.ids.extent(0))
+            return expected_t::fail(status_code_t::invalid_argument_k,
+                                    "{} attract and {} repel edges have {} and {} weights, and each needs its own",
+                                    attract.ids.extent(0), repel.ids.extent(0), attract.weights.extent(0),
+                                    repel.weights.extent(0));
+        ignore.weights = {};
 
-        if (expected_t checked = validate_edges_("attract", attract.offsets, attract.ids, attract.weights,
-                                                 to_vertices_per_mesh);
-            !checked)
-            return checked;
-        if (expected_t checked = validate_edges_("repel", repel.offsets, repel.ids, repel.weights,
-                                                 to_vertices_per_mesh);
-            !checked)
-            return checked;
-        if (has_ignores)
-            if (expected_t checked = validate_edges_("ignore", ignore.offsets, ignore.ids, {}, to_vertices_per_mesh);
-                !checked)
-                return checked;
+        expected_t checked = validate_edges_("attract", attract, to_vertices_per_mesh);
+        if (checked) checked = validate_edges_("repel", repel, to_vertices_per_mesh);
+        if (checked && has_ignores) checked = validate_edges_("ignore", ignore, to_vertices_per_mesh);
+        if (!checked) return checked;
 
-        bool resized = nk::succeeded(attract_offsets_.resize({from_vertices_per_gpu + 1u}));
-        resized = resized && nk::succeeded(repel_offsets_.resize({from_vertices_per_gpu + 1u}));
-        resized = resized && nk::succeeded(attract_ids_.resize({attract.ids.extent(0)}));
-        resized = resized && nk::succeeded(attract_scores_.resize({attract.weights.extent(0)}));
-        resized = resized && nk::succeeded(repel_ids_.resize({repel.ids.extent(0)}));
-        resized = resized && nk::succeeded(repel_scores_.resize({repel.weights.extent(0)}));
-        resized = resized && nk::succeeded(ignore_offsets_.resize({has_ignores ? from_vertices_per_gpu + 1u : 0u}));
-        resized = resized && nk::succeeded(ignore_ids_.resize({has_ignores ? ignore.ids.extent(0) : 0u}));
-        if (!resized)
+        if (!attract_.resize(attract) || !repel_.resize(repel) || !ignore_.resize(ignore))
             return expected_t::fail( //
                 status_code_t::unsupported_k,
                 "relations exceed the reserved capacities (vertices={}/{} attract={}/{} repel={}/{} ignore={}/{})",
-                from_vertices_per_gpu + 1u, attract_offsets_.capacity(), attract.ids.extent(0), attract_ids_.capacity(),
-                repel.ids.extent(0), repel_ids_.capacity(), has_ignores ? ignore.ids.extent(0) : 0u,
-                ignore_ids_.capacity());
+                from_vertices_per_gpu + 1u, attract_.offsets.capacity(), attract.ids.extent(0), attract_.ids.capacity(),
+                repel.ids.extent(0), repel_.ids.capacity(), ignore.ids.extent(0), ignore_.ids.capacity());
 
-        expected_t copied = copy_host_to_device(attract.offsets, attract_offsets_.span(), stream);
-        if (copied) copied = copy_host_to_device(attract.ids, attract_ids_.span(), stream);
-        if (copied) copied = copy_host_to_device(attract.weights, attract_scores_.span(), stream);
-        if (copied) copied = copy_host_to_device(repel.offsets, repel_offsets_.span(), stream);
-        if (copied) copied = copy_host_to_device(repel.ids, repel_ids_.span(), stream);
-        if (copied) copied = copy_host_to_device(repel.weights, repel_scores_.span(), stream);
-        if (copied && has_ignores) copied = copy_host_to_device(ignore.offsets, ignore_offsets_.span(), stream);
-        if (copied && has_ignores) copied = copy_host_to_device(ignore.ids, ignore_ids_.span(), stream);
+        expected_t copied = attract_.copy(attract, stream);
+        if (copied) copied = repel_.copy(repel, stream);
+        if (copied) copied = ignore_.copy(ignore, stream);
         if (!copied) return copied;
-
-        from_vertex_effective_length_ = from_vertex_effective_length;
-        to_vertex_effective_length_ = to_vertex_effective_length;
-        from_vertex_key_ = from_vertex_key;
-        to_vertex_key_ = to_vertex_key;
-        self_edge_base_ = self_edge_base;
-        ambient_repulsion_weight_ = ambient_repulsion_weight;
+        view_ = {.attract = attract_.view(),
+                 .repel = repel_.view(),
+                 .ignore = ignore_.view(),
+                 .from_vertices = from_vertices,
+                 .to_vertices = to_vertices,
+                 .positives = contrastive_positives_t::named_k,
+                 .self_edge_base = self_edge_base,
+                 .ambient_repulsion_weight = ambient_repulsion_weight};
         return {};
     }
 
-    /** Stage the zero-edge self-edge default: the offsets row is zeroed (every run empty), both
-     *  edge sets collapse to empty extents, no key attracts, and the effective-length column
-     *  views are adopted as in @ref upload . */
+    /** Stage the zero-edge self-edge default: every vertex attracts its own copy, over a zeroed
+     *  offsets row that names no edge, and the length columns are adopted as in @ref upload . */
     [[nodiscard]] expected_t upload_self_edges(u32_t from_vertices_per_gpu, u32r1_view_t from_vertex_effective_length,
                                                u32r1_view_t to_vertex_effective_length, std::size_t self_edge_base,
                                                f32_t ambient_repulsion_weight, executor_stream_t& stream) noexcept {
-        bool resized = from_vertices_per_gpu != 0 &&
-                       nk::succeeded(attract_offsets_.resize({from_vertices_per_gpu + 1u}));
-        resized = resized && nk::succeeded(repel_offsets_.resize({from_vertices_per_gpu + 1u}));
-        resized = resized && nk::succeeded(attract_ids_.resize({0})) && nk::succeeded(attract_scores_.resize({0}));
-        resized = resized && nk::succeeded(repel_ids_.resize({0})) && nk::succeeded(repel_scores_.resize({0}));
-        resized = resized && nk::succeeded(ignore_offsets_.resize({0})) && nk::succeeded(ignore_ids_.resize({0}));
-        if (!resized)
+        if (from_vertices_per_gpu == 0 || !nk::succeeded(attract_.offsets.resize({from_vertices_per_gpu + 1u})))
             return expected_t::fail(status_code_t::unsupported_k,
                                     "self-edge relations for {} vertices exceed the column capacity of {}",
-                                    from_vertices_per_gpu, attract_offsets_.capacity());
-        if (expected_t reset = zero_async(attract_offsets_.span(), stream); !reset) return reset;
-        from_vertex_effective_length_ = from_vertex_effective_length;
-        to_vertex_effective_length_ = to_vertex_effective_length;
-        from_vertex_key_ = {};
-        to_vertex_key_ = {};
-        self_edge_base_ = self_edge_base;
-        ambient_repulsion_weight_ = ambient_repulsion_weight;
+                                    from_vertices_per_gpu, attract_.offsets.capacity());
+        if (expected_t reset = zero_async(attract_.offsets.span(), stream); !reset) return reset;
+        view_ = {.attract = {.offsets = attract_.offsets.view()},
+                 .from_vertices = {.effective_length = from_vertex_effective_length},
+                 .to_vertices = {.effective_length = to_vertex_effective_length},
+                 .positives = contrastive_positives_t::own_copy_k,
+                 .self_edge_base = self_edge_base,
+                 .ambient_repulsion_weight = ambient_repulsion_weight};
         return {};
     }
 
-    /** Views over the owned columns' live extents — the shapes the last successful upload resized
-     *  them to; kernels take this by value. An ignore set staged with zero edges is
-     *  indistinguishable from no ignores, so its views collapse to empty. */
-    [[nodiscard]] contrastive_relations_view_t view() const noexcept {
-        contrastive_relations_view_t view;
-        view.attract_offsets = attract_offsets_.view();
-        view.attract_ids = attract_ids_.view();
-        view.attract_scores = attract_scores_.view();
-        view.repel_offsets = repel_offsets_.view();
-        view.repel_ids = repel_ids_.view();
-        view.repel_scores = repel_scores_.view();
-        view.ignore_offsets = ignore_offsets_.view();
-        view.ignore_ids = ignore_ids_.view();
-        view.from_vertex_effective_length = from_vertex_effective_length_;
-        view.to_vertex_effective_length = to_vertex_effective_length_;
-        view.from_vertex_key = from_vertex_key_;
-        view.to_vertex_key = to_vertex_key_;
-        view.self_edge_base = self_edge_base_;
-        view.ambient_repulsion_weight = ambient_repulsion_weight_;
-        return view;
-    }
+    /** The graph the last successful upload staged; kernels take it by value. */
+    [[nodiscard]] contrastive_relations_view_t view() const noexcept { return view_; }
 
   private:
 
     /** All host-side invariants of one edge set (attract / repel / ignore); every violation names
      *  the @p edge_kind and the row. */
-    [[nodiscard]] expected_t validate_edges_(sz::string_view_t edge_kind, u32r1_view_t offsets, u32r1_view_t ids,
-                                             f32r1_view_t scores, std::size_t to_vertices_per_mesh) const noexcept {
+    [[nodiscard]] expected_t validate_edges_(sz::string_view_t edge_kind, contrastive_edges_view_t edges,
+                                             std::size_t to_vertices_per_mesh) const noexcept {
+        auto const [offsets, ids, weights] = edges;
         std::size_t const rows = offsets.extent(0) - 1u;
         std::size_t const edge_count = ids.extent(0);
-        if (!scores.empty() && scores.extent(0) != edge_count)
-            return expected_t::fail(status_code_t::invalid_argument_k, "{} scores ({}) must match the ids ({})",
-                                    edge_kind, scores.extent(0), edge_count);
         if (offsets[0] != 0u)
             return expected_t::fail(status_code_t::invalid_argument_k, "{} offsets must start at 0 (got {})", edge_kind,
                                     offsets[0]);
@@ -765,34 +751,44 @@ struct contrastive_relations_t {
                         "{} run of row {} is not strictly ascending ({} then {}) — the kernel's binary search " //
                         "would silently mis-score",
                         edge_kind, row, ids[edge - 1], id);
-                if (!scores.empty() && scores[edge] < 0.0f)
-                    return expected_t::fail(status_code_t::invalid_argument_k, "{} score {} at row {} is negative",
-                                            edge_kind, scores[edge], row);
+                if (!weights.empty() && weights[edge] < 0.0f)
+                    return expected_t::fail(status_code_t::invalid_argument_k, "{} weight {} at row {} is negative",
+                                            edge_kind, weights[edge], row);
             }
         }
         return {};
     }
 
-    /** The owned CSR columns, allocated once at their worst-case capacity and resized per upload:
-     *  each tensor's own shape IS the live extent, and its <tt>capacity()</tt> the staging ceiling
-     *  — no shadow counts. */
-    u32r1_tensor_arena_t attract_offsets_ {}, repel_offsets_ {}, ignore_offsets_ {};
-    u32r1_tensor_arena_t attract_ids_ {}, repel_ids_ {}, ignore_ids_ {};
-    f32r1_tensor_arena_t attract_scores_ {}, repel_scores_ {};
+    /** One owned edge set, allocated once at its worst-case capacity and resized per upload: each
+     *  column's own shape IS the live extent, and its <tt>capacity()</tt> the staging ceiling. */
+    struct edges_t {
+        u32r1_tensor_arena_t offsets {}, ids {};
+        f32r1_tensor_arena_t weights {};
 
-    /** Per-step PAD state, views into memory the batch pipeline owns at capture-stable
-     *  addresses. */
-    u32r1_view_t from_vertex_effective_length_ {};
-    u32r1_view_t to_vertex_effective_length_ {};
+        /** Whether the capacity holds @p edges , now the columns' extents. */
+        [[nodiscard]] bool resize(contrastive_edges_view_t edges) noexcept {
+            return nk::succeeded(offsets.resize({edges.offsets.extent(0)})) &&
+                   nk::succeeded(ids.resize({edges.ids.extent(0)})) &&
+                   nk::succeeded(weights.resize({edges.weights.extent(0)}));
+        }
 
-    /** Per-step key columns as views, owned by the batch and the mixer like the lengths. */
-    u64r1_view_t from_vertex_key_ {};
-    u64r1_view_t to_vertex_key_ {};
+        /** Stage @p edges , host columns of the extents @ref resize took, on @p stream . */
+        [[nodiscard]] expected_t copy(contrastive_edges_view_t edges, executor_stream_t& stream) noexcept {
+            expected_t copied = copy_host_to_device(edges.offsets, offsets.span(), stream);
+            if (copied) copied = copy_host_to_device(edges.ids, ids.span(), stream);
+            if (copied) copied = copy_host_to_device(edges.weights, weights.span(), stream);
+            return copied;
+        }
 
-    /** The self-edge default's anchor base and the ambient repulsion — plain label
-     *  scalars, not extents. */
-    std::size_t self_edge_base_ = 0;
-    f32_t ambient_repulsion_weight_ = 1.0f;
+        [[nodiscard]] contrastive_edges_view_t view() const noexcept {
+            return {offsets.view(), ids.view(), weights.view()};
+        }
+    };
+
+    edges_t attract_ {}, repel_ {}, ignore_ {};
+
+    /** The graph over the columns above and the batch's, whole as the last upload left it. */
+    contrastive_relations_view_t view_ {};
 };
 
 } // namespace unum::uform::train

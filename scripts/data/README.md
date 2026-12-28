@@ -49,6 +49,36 @@ The data root is typically a large scratch volume; keep headroom.
 Over-pulls are trimmed by deleting the unwanted split or shards (`snapshot_download` only adds, never removes) — e.g. AudioSet's `unbal_train` (2.2 TB) is dropped so audio stays curated.
 Audio is intentionally the thinnest modality (`MODALITY_WEIGHTS` gives it the smallest share); growing it into AudioSet's `unbal_train` (2.2 TB) is available via a larger `--fraction`, but deliberately down-weighted.
 
+## Row Identity
+
+Every training shard names its rows in two `fixed_size_binary[16]` columns, `item` and `source`, and neither is ever null.
+Rows with the same `item` show the same thing, and rows with the same `source` come from one original.
+Training relates rows by these two columns alone.
+
+A name is a UUID of version 8, made from the first 16 bytes of the SHA-256 of a kind, a zero byte and some bytes:
+
+| Row                          | `item`                                   | `source`                     |
+| ---------------------------- | ---------------------------------------- | ---------------------------- |
+| Picture                      | `file`, the file's hash                  | The same as `item`           |
+| Video clip                   | `clip`, the film's hash and the start    | `file`, the film's hash      |
+| Whole film                   | `clip`, the film's hash and a start of 0 | `file`, the film's hash      |
+| Whole film, named in `film`  | `clip`, the film's hash and a start of 0 | `film`, the text in `film`   |
+| Recording                    | `file`, the recording's bytes            | The same as `item`           |
+| Question and passage, code   | `text`, the passage or function          | The same as `item`           |
+| Sentence pair                | `text`, the English sentence             | The same as `item`           |
+| Translated passage           | `text`, its own text                     | `text`, the original passage |
+
+A hash is the xxh64 of the original file as 16 hexadecimal digits, which is what `key` holds once a picture is in a `.tar` or a film is cut.
+A start is in whole milliseconds, rounded to the nearest with halves up, printed in decimal after a zero byte.
+The columns of a shard decide its form, never its path, so a shard that a builder has just written and its copy in a bucket give a row the same names.
+
+Wikipedia rows are the exception, since `wikipedia-pairs` names them from the article's own identifiers: a section by its article and place, a lead or a set of link words by the article's subject.
+
+The builders name a shard before they commit it, so they need `cargo`, CMake and a C++ compiler: the `webdataset` source kind, which stages CC-12M, LAION-CC3M and Panda-70M, the downloaders of Kinetics-400, DiDeMo and MSR-VTT, `repack_webdataset_to_parquet.py` and `repack_video_clips.py`.
+Panda-70M ships no hash of the films its clips were cut from, so its builder writes their names, the part of `key` before the last dot, into a column `film`.
+The tool takes `source` from `film` where a shard has it, and reads no `video_id`.
+In the video sets, the text column with the corpus name is `corpus`; it was called `source` before these columns existed.
+
 ## Corpus Tools
 
 The Rust tools in this folder build training shards, check them against the frozen tests and name their rows.
@@ -67,6 +97,7 @@ cargo run --release --bin pair-sets -- stackexchange s2orc --sources downloads -
 The first build needs CMake, a C++ compiler and `cargo`.
 
 `identities` adds the columns `item` and `source` to finished shards and leaves their other bytes as they are.
+With `--shard` it names one new shard where it is, which is how the builders call it.
 It can also withhold the rows that a list names, which go to a shard of excluded rows beside the dataset's tests.
 It refuses a listed row that has changed since the list was made.
 It also refuses to cut a shard whose rows list others by their position, in `partner_rows` or `negative_indices`, since a cut would shift them.
@@ -163,7 +194,7 @@ Query and passage pairs train the contrastive retrieval objectives, some with mi
 ### Personal Search
 
 The on-device local fuzzy-search use case — a short, typo-laden query against a user's own email / messages / notes — has no single public corpus, so the mixture pairs the few public email + chat sets with synthetic surface robustness from the augmentation family (date / number / casing / spelling variants; see `### Denoising & Normalization`).
-Each entry slots into the mixture JSONs' `(anchor / positive / negative)` field contract; hard negatives are BM25- or ANN-mined at pack time where the source ships none.
+Each entry slots into the mixture JSONs' `(positive_anchor / positive_target / negative_target)` field contract; hard negatives are BM25- or ANN-mined at pack time where the source ships none.
 The augmentation family supplies the _multi-positive_ side by construction: each query variant (reformatted date, regrouped digits, mixed case, injected typo) is an additional positive of the same target, which is also what satisfies the multi-positive/multi-negative CSR guard.
 
 - ✔ [Enron Email][enron]: pairs; tar → parquet; subject → body, the only large real email corpus ¹
@@ -234,7 +265,7 @@ ComPile-IR is staged as a capped shard count via `uv run scripts/data/download_c
 ### Denoising & Normalization
 
 Paired `(corrupted → canonical)` transductions that pressure the uniform byte encoder toward surface-invariant semantics (the denoising-autoencoder regularizer in `NORMALIZATION_TASKS.md`).
-These now parse through the mixture JSONs' `(anchor, positive)` contract on the standard `paired_loader_parquet_t` path, supplying the multi-positive surface-robustness side of the personal-search mixture; in-place corruption-MLM over the web corpora above remains a complementary cheap vehicle.
+These now parse through the mixture JSONs' `(positive_anchor, positive_target)` contract on the standard `paired_loader_parquet_t` path, supplying the multi-positive surface-robustness side of the personal-search mixture; in-place corruption-MLM over the web corpora above remains a complementary cheap vehicle.
 
 - ✔ [C4\_200M][c4200m]: denoise pair; zip → parquet; 185M synthetic GEC pairs; permissive training bulk ¹
 - ✔ [Google Text Normalization][googletn]: denoise pair; CSV → parquet; written ↔ spoken hard classes; best non-AR fit ²
@@ -270,7 +301,7 @@ CSAM is entirely out of scope.
 - ✔ [XD-Violence][xdv]: safety; mp4 → parquet; weakly-labeled violence, listed under Video ⁴
 - ✔ [UCF-Crime][ucfc]: safety; zip → parquet; 13 real-crime surveillance classes, listed under Video ⁵
 
-> ¹ `toxigen`, acquired via `uv run scripts/data/download_toxigen.py` (the `hf_snapshot` source kind; configs annotated+train → flat text/label/toxicity_score/target_group/source).
+> ¹ `toxigen`, acquired via `uv run scripts/data/download_toxigen.py` (the `hf_snapshot` source kind; configs annotated+train → flat text/label/toxicity_score/target_group/corpus).
 > RESEARCH-USE: no SPDX license on HF — vet before commercial.
 > `label==1/0` is the unsafe/safe contrastive split.
 > ² `civil_comments`, acquired via `uv run scripts/data/download_civil_comments.py` (the `hf_snapshot` source kind; same flat schema; label from toxicity ≥ 0.5).
@@ -472,6 +503,7 @@ Captioned clips train the video-text contrastive objective.
 > ⁷ Cut by `scripts/data/repack_video_clips.py` into keyframe-aligned clips of about 10 s.
 
 `repack_video_clips.py` stream-copies each clip, or first transcodes it to 8-bit H.264 when the codec is outside `video_codec_t` or deeper than 8 bits.
+It needs `cargo` beside `ffmpeg`, to name the rows of each shard.
 Clips some description overlaps go to `clips-*` shards and the rest to `uncaptioned-*`, with labels in a `grounding` column.
 Sources are cut, uploaded and retired in batches of at most 30 GB with `--bucket` and `--retire-with`.
 > An official test or validation split, where the release has one, is held out of training and packed apart into `<set>-heldout` shards by the same downloader with `--held-out`.

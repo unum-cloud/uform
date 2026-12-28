@@ -82,13 +82,19 @@ using namespace unum::uform::train;
             fmt::println("uform_base: checkpoint written to {} at step {}", config.checkpoint, trainer.completed_steps);
         return saved;
     };
+    // A step or an evaluation whose rows could not be read changed nothing, so the run is saved.
+    auto fail_saved = [&](expected_t const& failed) noexcept {
+        if (failed.status_ == status_code_t::io_k && !config.checkpoint.empty())
+            if (expected_t saved = checkpoint(); !saved) fmt::println(stderr, "uform_base: {}", saved.description_);
+        return fail_out_(failed.description_.view());
+    };
     step_report_t report;
     tools::verb_phase_t phase {.name = "train", .unit = "steps"};
     for (u32_t ordinal = trainer.completed_steps; ordinal < config.steps; ++ordinal) {
         if (tools::stop_requested) break;
         if (expected_t stepped = trainer.step(source, optimizer_step_t {ordinal}, report); !stepped) {
-            fmt::println(stderr, "uform_base: step {} failed: {}", ordinal, stepped.description_);
-            return 1;
+            fmt::println(stderr, "uform_base: step {} failed", ordinal);
+            return fail_saved(stepped);
         }
         u32_t const completed = ordinal + 1u;
         // The loop polls the flag itself, so the answer the handler gives the library goes unread.
@@ -96,10 +102,9 @@ using namespace unum::uform::train;
         if (config.report_every && completed % config.report_every == 0u)
             trainer.telemetry(optimizer_step_t {ordinal}).report();
         if (config.eval_every && completed % config.eval_every == 0u) {
-            // Held-out draws key past the training steps, so a synthetic source never repeats
-            // a step's batch.
-            auto [evaluation, status] = trainer.evaluate(held_out, data_epoch_t {config.steps + ordinal});
-            if (!status) return fail_out_(status.description_.view());
+            // One key past the training steps, so every evaluation scores the same rows.
+            auto [evaluation, status] = trainer.evaluate(held_out, data_epoch_t {config.steps});
+            if (!status) return fail_saved(status);
             evaluation.report();
         }
         if (!config.checkpoint.empty() && config.checkpoint_every && completed % config.checkpoint_every == 0u &&
@@ -146,6 +151,10 @@ struct base_gpu_t {
     base_gpu_t gpu;
     auto [executor, spawn_status] = cuda_executor_t::spawn(gpu.cuda, devices, {}, gpu, gpu.scratch_limit);
     if (!spawn_status) return fail_out_(spawn_status.description_.view());
+    // Refills queue on streams of their own, beside the steps.
+    base_gpu_t load_gpu;
+    auto [loads, loads_status] = cuda_executor_t::spawn(load_gpu.cuda, devices, {}, load_gpu, load_gpu.scratch_limit);
+    if (!loads_status) return fail_out_(loads_status.description_.view());
     mesh_t mesh;
     if (expected_t joined = mesh_t::make(mesh, options, devices); !joined) return fail_out_(joined.description_.view());
     fmt::println("uform_base: tokens{}{}{} mixture, {} GPU(s), host_domain {} of {}",
@@ -176,6 +185,7 @@ struct base_gpu_t {
     std::size_t const spawned_threads = decoders.threads_count();
 
     // The loaders open before the trainer, so the envelope leaves room for their reservoirs.
+    if (expected_t installed = ul::install_device_pools(); !installed) return fail_out_(installed.description_.view());
     auto [storage, make_status] = ul::gpu_direct_storage_session_t::make(
         allowed_cores > spawned_threads ? allowed_cores - spawned_threads : 1);
     if (!make_status) return fail_out_(make_status.description_.view());
@@ -199,7 +209,7 @@ struct base_gpu_t {
     if (config.eval_every && !config.eval_mixture.empty()) {
         // Each source charges its own reservoir, so the envelope makes room for both.
         std::size_t const training_fixed = config.reservoir_fixed_bytes, training_row = config.reservoir_row_bytes;
-        // Every evaluation refills, so each scores fresh entries rather than a fill 16 evals old.
+        // An evaluation scores one batch per GPU, so its fill packs no more than that.
         std::size_t const world_gpus = mesh.topology.shape.gpus_per_colocated_domain;
         if (expected_t opened = dataset_source_t::open(held_out, config, storage, std::move(held_out_mixture),
                                                        decoders.get(), 1, world_gpus);
@@ -235,13 +245,13 @@ struct base_gpu_t {
     }
     int stepped = 0;
     if (!config.eval_mixture.empty() && config.eval_every)
-        if (expected_t made = dataset_source_t::make(held_out, trainer, 1); !made)
+        if (expected_t made = dataset_source_t::make(held_out, trainer, loads, 1); !made)
             return fail_out_(made.description_.view());
     synthetic_source_t synthetic;
     batch_source_t const evaluated = config.eval_mixture.empty() ? batch_source_of(synthetic)
                                                                  : batch_source_of(held_out);
     if (config.mixture.empty()) stepped = step_(trainer, config, batch_source_of(synthetic), evaluated);
-    else if (expected_t made = dataset_source_t::make(datasets, trainer, config.batches_per_fill); !made)
+    else if (expected_t made = dataset_source_t::make(datasets, trainer, loads, config.batches_per_fill); !made)
         return fail_out_(made.description_.view());
     else stepped = step_(trainer, config, batch_source_of(datasets), evaluated);
     // No host tears its queue pairs down while a peer still awaits its last acknowledgement; a
@@ -431,7 +441,8 @@ int main(int argc, char** argv) {
         mixture = std::move(training_mixture);
         bool queried = false;
         for (mixture_entry_t const& entry : mixture.datasets)
-            for (late_interaction_side_t const side : {entry.sides.anchor, entry.sides.positive, entry.sides.negative})
+            for (late_interaction_side_t const side :
+                 {entry.sides.anchor, entry.sides.positive_target, entry.sides.negative_target})
                 queried |= side == late_interaction_side_t::query_k ||
                            side == late_interaction_side_t::query_and_document_k;
         if (config.late_interacts() && !queried) {

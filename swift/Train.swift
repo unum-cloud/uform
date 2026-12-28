@@ -340,8 +340,8 @@ public struct BatchShape: Sendable {
     public var maxSegmentsPerDevice: Int
     /// Positions one row spans, the sequence length.
     public var maxColumnsPerRow: Int
-    /// Bags one device's step holds; zero keeps every item its own routing unit.
-    public var maxBagsPerDevice: Int
+    /// Cliques one device's step holds; zero keeps every item its own routing unit.
+    public var maxCliquesPerDevice: Int
     /// Legal bytes one item offers to choose from at most; zero makes no choices.
     public var maxChoicesPerItem: Int
     /// The image geometry.
@@ -356,7 +356,7 @@ public struct BatchShape: Sendable {
         maxRowsPerDevice: Int = 0,
         maxSegmentsPerDevice: Int = 0,
         maxColumnsPerRow: Int = 0,
-        maxBagsPerDevice: Int = 0,
+        maxCliquesPerDevice: Int = 0,
         maxChoicesPerItem: Int = 0,
         image: ImageShape = ImageShape(),
         video: VideoShape = VideoShape(),
@@ -365,7 +365,7 @@ public struct BatchShape: Sendable {
         self.maxRowsPerDevice = maxRowsPerDevice
         self.maxSegmentsPerDevice = maxSegmentsPerDevice
         self.maxColumnsPerRow = maxColumnsPerRow
-        self.maxBagsPerDevice = maxBagsPerDevice
+        self.maxCliquesPerDevice = maxCliquesPerDevice
         self.maxChoicesPerItem = maxChoicesPerItem
         self.image = image
         self.video = video
@@ -377,7 +377,7 @@ public struct BatchShape: Sendable {
             max_rows_per_device: maxRowsPerDevice,
             max_segments_per_device: maxSegmentsPerDevice,
             max_columns_per_row: maxColumnsPerRow,
-            max_bags_per_device: maxBagsPerDevice,
+            max_cliques_per_device: maxCliquesPerDevice,
             max_choices_per_item: maxChoicesPerItem,
             image: uform_image_shape_t(patch_side: image.patchSide, channels: image.channels),
             video: uform_video_shape_t(
@@ -475,7 +475,7 @@ public struct Contrastive: Sendable {
     /// there, as `.named` says it.
     public var ambientRepulsionWeight: Float
     /// Edges one device's step names per edge set at most; zero derives it from the segments and
-    /// the largest bag.
+    /// the largest clique.
     public var maxEdgesPerDevice: Int = 0
     /// The pair loss over each anchor's row; `.derived` takes sigmoid. Fixed at
     /// creation, as the starting temperature and bias depend on it.
@@ -610,7 +610,8 @@ public struct Edges: Sendable {
 
 /// The contrastive targets of one step; a pair `ignore` names is skipped, one `attract` names
 /// pulls together, one `repel` names pushes apart, and every other pair follows the run's
-/// negatives. Mirrors `uform_relations_view_t`.
+/// negatives. An item with no attract edge pushes its repels apart under `PairLossForm.balanced`
+/// alone, as the other forms weigh them against its attracts. Mirrors `uform_relations_view_t`.
 public struct Relations: Sendable {
     /// Pairs pulled together.
     public var attract: Edges?
@@ -799,7 +800,7 @@ public final class Trainer: @unchecked Sendable {
     public func step(
         modalities: [Modality],
         contents: [[UInt8]],
-        bags: [UInt32]? = nil,
+        cliques: [UInt32]? = nil,
         temperatureGroups: [UInt32]? = nil,
         sides: [LateInteractionSide]? = nil,
         relations: Relations = Relations(),
@@ -812,7 +813,7 @@ public final class Trainer: @unchecked Sendable {
         try here.step(
             modalities: modalities,
             contents: contents,
-            bags: bags,
+            cliques: cliques,
             temperatureGroups: temperatureGroups,
             sides: sides,
             relations: relations,
@@ -831,7 +832,7 @@ public final class Trainer: @unchecked Sendable {
     public func step(
         modalities: [Modality],
         contents: (data: [UInt8], offsets: [Int]),
-        bags: [UInt32]? = nil,
+        cliques: [UInt32]? = nil,
         temperatureGroups: [UInt32]? = nil,
         sides: [LateInteractionSide]? = nil,
         relations: Relations = Relations(),
@@ -844,7 +845,7 @@ public final class Trainer: @unchecked Sendable {
         try here.step(
             modalities: modalities,
             contents: contents,
-            bags: bags,
+            cliques: cliques,
             temperatureGroups: temperatureGroups,
             sides: sides,
             relations: relations,
@@ -880,7 +881,7 @@ public struct TrainerOn: Sendable {
     public func step(
         modalities: [Modality],
         contents: [[UInt8]],
-        bags: [UInt32]? = nil,
+        cliques: [UInt32]? = nil,
         temperatureGroups: [UInt32]? = nil,
         sides: [LateInteractionSide]? = nil,
         relations: Relations = Relations(),
@@ -893,7 +894,7 @@ public struct TrainerOn: Sendable {
         try step(
             modalities: modalities,
             contents: packed(contents),
-            bags: bags,
+            cliques: cliques,
             temperatureGroups: temperatureGroups,
             sides: sides,
             relations: relations,
@@ -910,7 +911,7 @@ public struct TrainerOn: Sendable {
     public func step(
         modalities: [Modality],
         contents: (data: [UInt8], offsets: [Int]),
-        bags: [UInt32]? = nil,
+        cliques: [UInt32]? = nil,
         temperatureGroups: [UInt32]? = nil,
         sides: [LateInteractionSide]? = nil,
         relations: Relations = Relations(),
@@ -920,7 +921,7 @@ public struct TrainerOn: Sendable {
         outputsScalar: Scalar = .f32,
         stats: TrainerStepStats? = nil
     ) throws(UFormError) -> TrainerStep {
-        try checkStep(modalities.count, contents, bags, temperatureGroups, sides, relations, choices, choiceTargets)
+        try checkStep(modalities.count, contents, cliques, temperatureGroups, sides, relations, choices, choiceTargets)
         let call = TrainerCall(trainer: trainer, executor: executor, landing: Landing())
         // The step blocks, so the tapes' own storage outlives the call that reads it.
         var submission: Submission<TrainerStep>?
@@ -932,7 +933,7 @@ public struct TrainerOn: Sendable {
                         submission = try call.step(
                             modalities: modalities,
                             tapes: (contents, choices, choiceTargets),
-                            bags: bags,
+                            cliques: cliques,
                             temperatureGroups: temperatureGroups,
                             sides: sides,
                             relations: relations,
@@ -974,7 +975,7 @@ public struct TrainerDeferredOn: Sendable {
     public func step(
         modalities: [Modality],
         contents: [[UInt8]],
-        bags: [UInt32]? = nil,
+        cliques: [UInt32]? = nil,
         temperatureGroups: [UInt32]? = nil,
         sides: [LateInteractionSide]? = nil,
         relations: Relations = Relations(),
@@ -987,7 +988,7 @@ public struct TrainerDeferredOn: Sendable {
         try step(
             modalities: modalities,
             contents: packed(contents),
-            bags: bags,
+            cliques: cliques,
             temperatureGroups: temperatureGroups,
             sides: sides,
             relations: relations,
@@ -1003,7 +1004,7 @@ public struct TrainerDeferredOn: Sendable {
     public func step(
         modalities: [Modality],
         contents: (data: [UInt8], offsets: [Int]),
-        bags: [UInt32]? = nil,
+        cliques: [UInt32]? = nil,
         temperatureGroups: [UInt32]? = nil,
         sides: [LateInteractionSide]? = nil,
         relations: Relations = Relations(),
@@ -1013,7 +1014,7 @@ public struct TrainerDeferredOn: Sendable {
         outputsScalar: Scalar = .f32,
         stats: TrainerStepStats? = nil
     ) throws(UFormError) -> Deferred<TrainerStep> {
-        try checkStep(modalities.count, contents, bags, temperatureGroups, sides, relations, choices, choiceTargets)
+        try checkStep(modalities.count, contents, cliques, temperatureGroups, sides, relations, choices, choiceTargets)
         let landing = Landing(uform_completion_deferred_k)
         let call = TrainerCall(trainer: trainer, executor: executor, landing: landing)
         let tapes = (landing.copy(contents, .u8), landing.copy(choices, .u8), landing.copy(choiceTargets, .f32))
@@ -1021,7 +1022,7 @@ public struct TrainerDeferredOn: Sendable {
             try call.step(
                 modalities: modalities,
                 tapes: tapes,
-                bags: bags,
+                cliques: cliques,
                 temperatureGroups: temperatureGroups,
                 sides: sides,
                 relations: relations,
@@ -1064,7 +1065,7 @@ struct TrainerCall {
     func step(
         modalities: [Modality],
         tapes: (uform_tape_view_t, uform_tape_view_t, uform_tape_view_t),
-        bags: [UInt32]?,
+        cliques: [UInt32]?,
         temperatureGroups: [UInt32]?,
         sides: [LateInteractionSide]?,
         relations: Relations,
@@ -1094,7 +1095,7 @@ struct TrainerCall {
         arguments.count = count
         arguments.modalities = landing.copy(modalities.map(\.raw))
         arguments.contents = tapes.0
-        arguments.bags = bags.flatMap { landing.copy($0) }
+        arguments.cliques = cliques.flatMap { landing.copy($0) }
         arguments.temperature_groups = temperatureGroups.flatMap { landing.copy($0) }
         arguments.sides = sides.flatMap { landing.copy($0.map(\.raw)) }
         arguments.choices = tapes.1
@@ -1135,7 +1136,7 @@ struct TrainerCall {
 private func checkStep(
     _ count: Int,
     _ contents: (data: [UInt8], offsets: [Int]),
-    _ bags: [UInt32]?,
+    _ cliques: [UInt32]?,
     _ temperatureGroups: [UInt32]?,
     _ sides: [LateInteractionSide]?,
     _ relations: Relations,
@@ -1143,7 +1144,7 @@ private func checkStep(
     _ choiceTargets: (data: [Float], offsets: [Int])?
 ) throws(UFormError) {
     let edges = [relations.attract, relations.repel, relations.ignore].compactMap { $0 }
-    guard bounds(contents.offsets, count, contents.data.count), bags.map({ $0.count == count }) ?? true,
+    guard bounds(contents.offsets, count, contents.data.count), cliques.map({ $0.count == count }) ?? true,
         temperatureGroups.map({ $0.count == count }) ?? true, sides.map({ $0.count == count }) ?? true,
         edges.allSatisfy({ $0.offsets.count == count + 1 && ($0.weights?.count ?? $0.ids.count) == $0.ids.count }),
         (choices == nil) == (choiceTargets == nil),

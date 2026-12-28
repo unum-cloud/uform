@@ -21,19 +21,27 @@
 namespace ul = unum::uform::loaders;
 using namespace ul;
 
+expected_t ul::install_device_pools() noexcept {
+    try {
+        for (int device = 0; device != rmm::get_num_cuda_devices(); ++device) { // vendor-boundary
+            rmm::cuda_set_device_raii const current {rmm::cuda_device_id {device}};
+            rmm::mr::set_per_device_resource(rmm::cuda_device_id {device}, rmm::mr::cuda_async_memory_resource {});
+        }
+        return {};
+    }
+    catch (std::exception const& error) {
+        return expected_t::fail(status_code_t::device_k, "Device pools failed at the firewall: {}", error.what());
+    }
+    catch (...) {
+        return expected_t::fail(status_code_t::device_k, "Device pools raised a non-standard exception");
+    }
+}
+
 expected<gpu_direct_storage_session_t> gpu_direct_storage_session_t::make(std::size_t idle_cores) noexcept {
     using result_t = expected<gpu_direct_storage_session_t>;
     if (idle_cores == 0) return result_t::fail(status_code_t::io_k, "No logical core to run KvikIO's threads on");
     try {
         cudf::io::kvikio_integration::set_up_kvikio(static_cast<u32_t>(idle_cores));
-        // Pools outlive every buffer they serve, so only the first session installs them.
-        [[maybe_unused]] static bool const pooled = [] { // vendor-boundary: RMM's resource map is process-global
-            for (int device = 0; device != rmm::get_num_cuda_devices(); ++device) {
-                rmm::cuda_set_device_raii const current {rmm::cuda_device_id {device}};
-                rmm::mr::set_per_device_resource(rmm::cuda_device_id {device}, rmm::mr::cuda_async_memory_resource {});
-            }
-            return true;
-        }();
     }
     catch (std::exception const& error) {
         return result_t::fail(status_code_t::io_k, "KvikIO setup failed at the firewall: {}", error.what());

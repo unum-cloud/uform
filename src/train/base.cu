@@ -214,9 +214,9 @@ multimodal_batch_shape_t ut::batch_capacity(multimodal_batch_shape_t shape, std:
     // probes see the segments² curvature instead of a rounding step.
     f64_t const per_row = std::clamp(std::ceil(segments_per_row), 1.0, static_cast<f64_t>(shape.max_columns_per_row));
     u32_t const segments = static_cast<u32_t>(static_cast<f64_t>(rows) * per_row);
-    if (shape.max_segments_per_gpu) // the bags keep their share of the segments, as each needs one
-        shape.max_bags_per_gpu = static_cast<u32_t>(
-            divide_round_up(std::size_t {shape.max_bags_per_gpu} * segments, std::size_t {shape.max_segments_per_gpu}));
+    if (shape.max_segments_per_gpu) // the cliques keep their share of the segments, as each needs one
+        shape.max_cliques_per_gpu = static_cast<u32_t>(divide_round_up(
+            std::size_t {shape.max_cliques_per_gpu} * segments, std::size_t {shape.max_segments_per_gpu}));
     shape.max_rows_per_gpu = static_cast<u32_t>(rows);
     shape.max_segments_per_gpu = segments;
     return shape;
@@ -604,7 +604,7 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         u32_t const groups = fu::max_of(config.contrastive.temperature_groups, 1u);
         u32_t const edges = config.contrastive.max_edges_per_gpu
                                 ? config.contrastive.max_edges_per_gpu
-                                : relation_edges_capacity(segments, shape.max_bag_segments);
+                                : relation_edges_capacity(segments, shape.max_clique_segments);
         bool const allocated = allocate_uninitialized(replica.vertices, {segments, config.hidden}, bf16_alloc) &&
                                allocate_uninitialized(replica.vertices_grad, {segments, config.hidden}, bf16_alloc) &&
                                allocate_uninitialized(replica.inverse_temperatures, {groups}, f32_alloc) &&

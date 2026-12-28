@@ -44,7 +44,7 @@ def _transform(frame):
 
     prompts: list[str] = []
     responses: list[str] = []
-    sources: list[str | None] = []
+    corpora: list[str | None] = []
     categories: list[str | None] = []
     for row in frame.to_pandas().to_dict("records"):
         pair = _flatten_conversation(row.get("conversations") or [])
@@ -53,9 +53,9 @@ def _transform(frame):
         prompt, response = pair
         prompts.append(prompt)
         responses.append(response)
-        sources.append(row.get("source"))
+        corpora.append(row.get("source"))
         categories.append(row.get("category"))
-    return cudf.DataFrame({"prompt": prompts, "response": responses, "source": sources, "category": categories})
+    return cudf.DataFrame({"prompt": prompts, "response": responses, "corpus": corpora, "category": categories})
 
 
 if __name__ == "__main__":

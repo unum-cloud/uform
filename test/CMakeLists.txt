@@ -47,8 +47,15 @@ if (UFORM_BUILD_TRAIN)
     target_link_libraries(uform_test_mixer PRIVATE uform::train)
     add_executable(uform_test_contrastive contrastive.cu)
     target_link_libraries(uform_test_contrastive PRIVATE uform::train)
-    add_executable(uform_test_loaders loaders.cu)
-    target_link_libraries(uform_test_loaders PRIVATE uform::datasets)
+    add_executable(uform_test_loaders loaders.cu parquet_fixture.cpp)
+    target_link_libraries(uform_test_loaders PRIVATE uform::datasets uform_cudf)
+    # `parquet_fixture.cpp` needs the wheels' own CCCL ahead of the toolkit's, as `uform_loaders` does.
+    target_include_directories(
+        uform_test_loaders SYSTEM BEFORE
+        PRIVATE "${uform_cudf_prefix_}/libcudf/include/rapids" "${uform_cudf_prefix_}/libcudf/include"
+                "${uform_cudf_prefix_}/librmm/include" "${uform_cudf_prefix_}/libkvikio/include"
+                "${uform_cudf_prefix_}/rapids_logger/include"
+    )
     add_executable(uform_test_base base.cu)
     target_link_libraries(uform_test_base PRIVATE uform::train)
     # The preflight probe every multi-node sbatch runs first: links the full training stack so merely starting on a

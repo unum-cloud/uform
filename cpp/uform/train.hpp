@@ -71,8 +71,9 @@ class mesh_t {
  *  is left out of the call. */
 struct trainer_step_config_t {
 
-    /** The bag of each item, whose items land on one device; empty keeps every item its own bag. */
-    std::span<std::uint32_t const> bags {};
+    /** The clique of each item, whose items land on one device; empty keeps every item
+     *  its own clique. */
+    std::span<std::uint32_t const> cliques {};
 
     /** The temperature group of each item; empty puts every item in group zero. */
     std::span<std::uint32_t const> temperature_groups {};
@@ -169,11 +170,11 @@ class trainer {
         if (modalities.size() != count)
             return answered_<deferrable<written_rows_t>>(
                 {status_code_t::shape_mismatch_k, "Every item needs one modality"});
-        if ((!config.bags.empty() && config.bags.size() != count) ||
+        if ((!config.cliques.empty() && config.cliques.size() != count) ||
             (!config.temperature_groups.empty() && config.temperature_groups.size() != count) ||
             (!config.sides.empty() && config.sides.size() != count))
             return answered_<deferrable<written_rows_t>>(
-                {status_code_t::shape_mismatch_k, "Pass no bags, groups or sides, or one per item"});
+                {status_code_t::shape_mismatch_k, "Pass no cliques, groups or sides, or one per item"});
         if (!config.choices.offsets.empty()) {
             if (status_t const refusal = config.choices.check(); refusal.failed())
                 return answered_<deferrable<written_rows_t>>(refusal);
@@ -193,7 +194,7 @@ class trainer {
                     .count = count,
                     .modalities = modalities.data(),
                     .contents = contents.view(),
-                    .bags = config.bags.data(),
+                    .cliques = config.cliques.data(),
                     .temperature_groups = config.temperature_groups.data(),
                     .sides = config.sides.data(),
                     .choices = config.choices.view(),

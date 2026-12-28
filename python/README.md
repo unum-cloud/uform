@@ -143,14 +143,14 @@ trainer = uform.Trainer.init_vram(
         max_rows_per_device=64,
         max_segments_per_device=256,
         max_columns_per_row=1024,
-        max_bags_per_device=128,
+        max_cliques_per_device=128,
         image=uform.ImageShape(patch_side=16),
     ),
     schedule=uform.Schedule(steps=100_000),
     seed=42,
 )
 stats = uform.TrainerStepStats()
-trainer.step(modalities, contents, bags=bags, relations=uform.Relations(attract=(offsets, ids)), stats=stats)
+trainer.step(modalities, contents, cliques=cliques, relations=uform.Relations(attract=(offsets, partners)), stats=stats)
 trainer.save("checkpoint.safetensors")
 ```
 

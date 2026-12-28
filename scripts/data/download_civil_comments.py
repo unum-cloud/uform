@@ -22,7 +22,7 @@ _TOXIC_THRESHOLD = 0.5
 
 
 def _transform(table: pa.Table) -> pa.Table:
-    """Repack a Civil Comments shard into `(text, label, toxicity_score, target_group, source)`.
+    """Repack a Civil Comments shard into `(text, label, toxicity_score, target_group, corpus)`.
 
     Derives the binary `label` by thresholding the continuous `toxicity` score; Civil Comments carries
     no per-row target group, so a constant placeholder is written (matching the ToxiGen safety schema).
@@ -35,7 +35,7 @@ def _transform(table: pa.Table) -> pa.Table:
             "label": label,
             "toxicity_score": score,
             "target_group": pa.array(["unspecified"] * table.num_rows, pa.string()),
-            "source": pa.array(["civil_comments"] * table.num_rows, pa.string()),
+            "corpus": pa.array(["civil_comments"] * table.num_rows, pa.string()),
         }
     )
 

@@ -48,7 +48,7 @@ expected<matryoshka_prefixes_t> matryoshka_prefixes_t::make(u32r1_view_t prefix_
  */
 static __global__ void contrastive_live_vertices_kernel_(contrastive_relations_view_t relations,
                                                          std::size_t to_vertices_per_mesh, f32r1_span_t live_vertices) {
-    u32r1_view_t const lengths = relations.to_vertex_effective_length;
+    u32r1_view_t const lengths = relations.to_vertices.effective_length;
     f32_t thread_live = 0.0f;
     for (std::size_t vertex = threadIdx.x; vertex < to_vertices_per_mesh; vertex += blockDim.x)
         thread_live += lengths.empty() || lengths[vertex] != 0u ? 1.0f : 0.0f;
@@ -84,8 +84,8 @@ static __global__ void contrastive_prefix_norms_kernel_(bf16r2_view_t embeddings
 
 /**
  *  @brief The scaled cosines of every subgraph: @c logits[p,s,v,n] = β_v · raw/(‖v‖ · ‖n‖) ,
- *      that is β · cos with @b no bias, with the floored denominator — the epilogue of the
- *      tensor-core dot products.
+ *      that is β · cos with @b no bias, and zero at or below the denominator floor — the
+ *      epilogue of the tensor-core dot products.
  *
  *  __grid_size__ @c [K · S · R · Rc/block,1,1] rounded up; grid-stride over cells; no
  *  dynamic shared memory.
@@ -114,9 +114,11 @@ static __global__ void contrastive_scaled_cosine_kernel_(f32r4_view_t raw_dot, f
 }
 
 /**
- *  @brief The raw-dot gradient of one subgraph block: @c raw_dot_grad[p,v,n] = β_v·logit_grad/max(‖v‖·‖n‖,floor)
- *      — the operand the gradient matmuls and the self-coefficient folds both consume. A vertex's
- *      cell against its own copy on the self-edge default is zero.
+ *  @brief The raw-dot gradient of one subgraph block, @p logit_grad times β over the pair's norm
+ *      product — the operand the gradient matmuls and the self-coefficient folds both consume.
+ *
+ *  A cell whose norm product is at or below the floor is zero, as is a vertex's cell against its
+ *  own copy on the self-edge default.
  *
  *  __grid_size__ @c [ceil(K · R · Rc/block),1,1] ; grid-stride over cells; no
  *      dynamic shared memory.
@@ -137,13 +139,14 @@ static __global__ void contrastive_raw_dot_grad_kernel_(f32r3_view_t logit_grad,
         f32_t const denominator = from_vertex_norms[prefix_index, vertex_index] *
                                   to_vertex_norms[prefix_index, neighbor_index];
         // Cosine 1 against its own copy has a zero gradient; skip the cancelling BF16 product.
-        bool const own_copy = !relations.has_explicit_attract_edges() &&
+        bool const own_copy = relations.positives == contrastive_positives_t::own_copy_k &&
                               global_offset + neighbor_index == relations.self_edge_base + vertex_index;
+        // The scores hold a cosine under the floor at zero, so it has no gradient either.
+        bool const constant = own_copy || !(denominator > cosine_denominator_floor_k);
         raw_dot_grad[prefix_index, vertex_index, neighbor_index] =
-            own_copy ? 0.0f
+            constant ? 0.0f
                      : contrastive_from_vertex_beta_(recipe, static_cast<u32_t>(vertex_index)) *
-                           logit_grad[prefix_index, vertex_index, neighbor_index] /
-                           std::fmax(denominator, cosine_denominator_floor_k);
+                           logit_grad[prefix_index, vertex_index, neighbor_index] / denominator;
     }
 }
 
@@ -217,8 +220,8 @@ static __global__ void contrastive_suffix_accumulate_kernel_(f32r3_span_t raw_do
 
 /**
  *  @brief The owned-vertex cosine self-fold of one subgraph: @c from_vertices_grad_f32(q,ch) -=
- *      Σ_p 1{ch<D_p} · coefficients[p,q]/max(‖q‖²,floor) · q(q,ch) — the term the cross-product
- *      matmuls cannot express.
+ *      Σ_p 1{ch<D_p} · coefficients[p,q]/‖q‖² · q(q,ch) — the term the cross-product matmuls
+ *      cannot express on their own.
  *
  *  __grid_size__ @c [num_vertices,1,1] ; threads stripe the hidden channels, prefixes loop inside;
  *  no dynamic shared memory.
@@ -237,8 +240,9 @@ static __global__ void contrastive_from_vertex_self_fold_kernel_(bf16r2_view_t o
         for (u32_t prefix_index = 0u; prefix_index != prefixes.size(); ++prefix_index) {
             if (channel_index >= prefixes[prefix_index]) continue;
             f32_t const vertex_norm = from_vertex_norms[prefix_index, vertex_index];
-            fold += from_vertex_self_coefficients[prefix_index, vertex_index] /
-                    std::fmax(vertex_norm * vertex_norm, cosine_denominator_floor_k);
+            f32_t const coefficient = from_vertex_self_coefficients[prefix_index, vertex_index];
+            // A zero vertex has a zero coefficient, which must not divide by its norm.
+            if (coefficient != 0.0f) fold += coefficient / (vertex_norm * vertex_norm);
         }
         from_vertices_grad_f32[vertex_index, channel_index] -= fold * __bfloat162float(
                                                                           owned_vertices[vertex_index, channel_index]);
@@ -266,8 +270,9 @@ static __global__ void contrastive_to_vertex_self_fold_kernel_(bf16r2_view_t nei
         for (u32_t prefix_index = 0u; prefix_index != prefixes.size(); ++prefix_index) {
             if (channel_index >= prefixes[prefix_index]) continue;
             f32_t const neighbor_norm = to_vertex_norms[prefix_index, neighbor_local];
-            fold += to_vertex_self_coefficients[prefix_index, neighbor_local] /
-                    std::fmax(neighbor_norm * neighbor_norm, cosine_denominator_floor_k);
+            f32_t const coefficient = to_vertex_self_coefficients[prefix_index, neighbor_local];
+            // A zero vertex has a zero coefficient, which must not divide by its norm.
+            if (coefficient != 0.0f) fold += coefficient / (neighbor_norm * neighbor_norm);
         }
         to_vertices_grad[neighbor_local, channel_index] -= fold *
                                                            __bfloat162float(neighbors[neighbor_local, channel_index]);
@@ -314,9 +319,9 @@ static __global__ void contrastive_cast_f32_to_bf16_kernel_(f32r2_view_t source,
  *      the row's loss, bias and log-β summands.
  *
  *  The balanced @p form normalizes the attract and repel halves apart; the sigmoid form weighs
- *  every repel on the attracts' scale.
+ *  every repel on the attracts' scale, so a row without an attract trains nothing.
  *
- *  A non-finite @c t · logit leaves the pair's gradient zero; a @c w==0 pair is skipped in place.
+ *  A non-finite @c t · logit leaves the pair's gradient zero; an ignored pair is skipped in place.
  *
  *  __grid_size__ @c [rows,1,1] ; one CTA per row, the threads stripe the candidates; no
  *  dynamic shared memory.
@@ -332,15 +337,17 @@ static __global__ void contrastive_sigmoid_bce_kernel_(f32r4_span_t logits, f32r
     f32_t thread_positive = 0.0f, thread_negative = 0.0f;
     for (std::size_t candidate = threadIdx.x; candidate < candidates; candidate += blockDim.x) {
         contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, u32_t(candidate));
-        if (relation.target > 0.0f) thread_positive += relation.weight;
-        else if (relation.target < 0.0f) thread_negative += relation.weight;
+        if (relation.set == contrastive_edge_set_t::attract_k) thread_positive += relation.weight;
+        else if (relation.set == contrastive_edge_set_t::repel_k) thread_negative += relation.weight;
     }
     f32_t const live = std::fmax(live_anchors[0], 1.0f);
     f32_t const positive_weight = block_reduce_broadcast<kernel_block_size_default_k>(thread_positive);
     f32_t const negative_weight = block_reduce_broadcast<kernel_block_size_default_k>(thread_negative);
-    // A sigmoid row weighs cells like SigLIP's one positive, so a row of repels alone stays finite.
+    // A sigmoid row weighs cells like SigLIP's one positive, and repels alone train nothing.
     bool const sigmoid = form == contrastive_pair_loss_form_t::sigmoid_k;
-    f32_t const positive_scale = 1.0f / (std::fmax(positive_weight, sigmoid ? 1.0f : weight_sum_floor_k) * live);
+    f32_t const positive_scale = sigmoid && positive_weight == 0.0f
+                                     ? 0.0f
+                                     : 1.0f / (std::fmax(positive_weight, sigmoid ? 1.0f : weight_sum_floor_k) * live);
     f32_t const negative_scale = sigmoid ? positive_scale
                                          : 1.0f / (std::fmax(negative_weight, weight_sum_floor_k) * live);
     f32_t const bias = contrastive_from_vertex_bias_(recipe, row);
@@ -350,12 +357,14 @@ static __global__ void contrastive_sigmoid_bce_kernel_(f32r4_span_t logits, f32r
             f32_t& cell = contrastive_stash_cell_(logits, prefix, row, candidate);
             contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, u32_t(candidate));
             f32_t const scaled = cell;
-            f32_t const signed_logit = relation.target * (scaled + bias);
+            bool const attracts = relation.set == contrastive_edge_set_t::attract_k;
+            f32_t const signed_logit = attracts ? scaled + bias : -(scaled + bias);
             f32_t cell_grad = 0.0f;
-            if (relation.weight != 0.0f && isfinite(signed_logit)) {
-                f32_t const scale = relation.target > 0.0f ? positive_scale : negative_scale;
+            f32_t const scale = attracts ? positive_scale : negative_scale;
+            if (relation.set != contrastive_edge_set_t::ignore_k && scale != 0.0f && isfinite(signed_logit)) {
                 thread_loss += relation.weight * contrastive_softplus_(-signed_logit) * scale;
-                cell_grad = relation.weight * relation.target * (contrastive_sigmoid_(signed_logit) - 1.0f) * scale;
+                f32_t const force = relation.weight * (contrastive_sigmoid_(signed_logit) - 1.0f) * scale;
+                cell_grad = attracts ? force : -force;
                 thread_bias_grad += cell_grad;
                 thread_log_inverse_temperature_grad += cell_grad * scaled;
             }
@@ -395,7 +404,7 @@ static __global__ void contrastive_sigmoid_bce_kernel_(f32r4_span_t logits, f32r
  *      against every negative's, written into @p gradients while @p logits keeps the scores the
  *      other cells read.
  *
- *  Row @c i 's positives are the cells the resolver attracts, by edge, by shared key or as its own
+ *  Row @c i 's positives are the cells the resolver attracts, by edge, by shared item or as its own
  *  copy on the self-edge default, ranked in a fixed order by a block scan. Each pass over the
  *  negatives sums @ref ranked_positives_per_pass_k positives at once: a negative's gradient
  *  accumulates across the passes in its own cell, and each positive's total folds once at the
@@ -419,8 +428,8 @@ static __global__ void contrastive_ranked_bce_kernel_(f32r4_view_t logits, f32r2
     u32_t thread_positives = 0;
     for (std::size_t candidate = threadIdx.x; candidate < candidates; candidate += blockDim.x) {
         contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, u32_t(candidate));
-        if (relation.target > 0.0f && relation.weight != 0.0f) thread_positive += relation.weight, ++thread_positives;
-        else if (relation.target < 0.0f) thread_negative += relation.weight;
+        if (relation.set == contrastive_edge_set_t::attract_k) thread_positive += relation.weight, ++thread_positives;
+        else if (relation.set == contrastive_edge_set_t::repel_k) thread_negative += relation.weight;
     }
     using positive_scan_t = cub::BlockScan<u32_t, kernel_block_size_default_k>;
     __shared__ typename positive_scan_t::TempStorage positive_scan;
@@ -448,7 +457,7 @@ static __global__ void contrastive_ranked_bce_kernel_(f32r4_view_t logits, f32r2
              candidate < candidates && rank < end_of_pass && first_rank + thread_positives > first_of_pass;
              candidate += blockDim.x) {
             contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, u32_t(candidate));
-            if (relation.target <= 0.0f || relation.weight == 0.0f) continue;
+            if (relation.set != contrastive_edge_set_t::attract_k) continue;
             if (rank >= first_of_pass) {
                 pass_ids[rank - first_of_pass] = u32_t(candidate);
                 pass_weights[rank - first_of_pass] = relation.weight;
@@ -467,7 +476,7 @@ static __global__ void contrastive_ranked_bce_kernel_(f32r4_view_t logits, f32r2
         f32_t thread_pulls[ranked_positives_per_pass_k] = {};
         for (std::size_t candidate = threadIdx.x; candidate < candidates; candidate += blockDim.x) {
             contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, u32_t(candidate));
-            bool const negative = relation.target < 0.0f && relation.weight != 0.0f;
+            bool const negative = relation.set == contrastive_edge_set_t::repel_k;
             f32_t cell_grad = pass != 0u && negative ? gradients[row, candidate] : 0.0f;
             if (negative) {
                 f32_t const negative_score = score(candidate);
@@ -636,12 +645,12 @@ static __global__ void contrastive_retrieval_kernel_(f32r4_view_t logits, f32r2_
     std::size_t const candidates = logits.extent(1) * per_subgraph;
     u32_t const row = blockIdx.x;
     if (row >= rows) return;
-    u32r1_view_t const row_lengths = relations.from_vertex_effective_length;
-    u32r1_view_t const lengths = relations.to_vertex_effective_length;
+    u32r1_view_t const row_lengths = relations.from_vertices.effective_length;
+    u32r1_view_t const lengths = relations.to_vertices.effective_length;
     bool const live = row_lengths.empty() || row_lengths[row] != 0u;
     f32_t const beta = contrastive_from_vertex_beta_(recipe, row);
-    u32_t const repel_begin = relations.has_explicit_attract_edges() ? relations.repel_offsets[row] : 0u;
-    u32_t const repel_end = relations.has_explicit_attract_edges() ? relations.repel_offsets[row + 1u] : 0u;
+    u32_t const repel_begin = relations.repel.offsets.empty() ? 0u : relations.repel.offsets[row];
+    u32_t const repel_end = relations.repel.offsets.empty() ? 0u : relations.repel.offsets[row + 1u];
     auto const score = [&](std::size_t candidate) noexcept -> f32_t {
         return logits[prefix, candidate / per_subgraph, row, candidate % per_subgraph];
     };
@@ -653,10 +662,9 @@ static __global__ void contrastive_retrieval_kernel_(f32r4_view_t logits, f32r2_
     f32_t const row_alignment = from_vertex_alignment[row] / world;
     // A caption ranks its image among images, never among the sibling captions that read alike, so
     // a row takes its best positive of another modality when it has one.
-    modality_view_t const modalities = relations.to_vertex_modality;
-    f32_t const own_modality = modalities.empty() || !live
-                                   ? -1.0f
-                                   : static_cast<f32_t>(modalities[relations.self_edge_base + row]);
+    modality_view_t const modalities = relations.to_vertices.modality;
+    f32_t const own_modality = modalities.empty() || !live ? -1.0f
+                                                           : static_cast<f32_t>(relations.from_vertices.modality[row]);
     auto const across = [&](std::size_t candidate) noexcept {
         return !modalities.empty() && static_cast<f32_t>(modalities[candidate]) != own_modality;
     };
@@ -670,7 +678,7 @@ static __global__ void contrastive_retrieval_kernel_(f32r4_view_t logits, f32r2_
         f32_t const centred = cosine - row_alignment - candidate_alignment + centre_norm;
         centred_products += centred * centred;
         contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, u32_t(candidate));
-        if (relation.target <= 0.0f || relation.weight == 0.0f) continue;
+        if (relation.set != contrastive_edge_set_t::attract_k) continue;
         best_positive = std::fmax(best_positive, score(candidate));
         if (across(candidate)) best_across = std::fmax(best_across, score(candidate));
     }
@@ -682,7 +690,7 @@ static __global__ void contrastive_retrieval_kernel_(f32r4_view_t logits, f32r2_
     for (std::size_t candidate = threadIdx.x; live && !modalities.empty() && candidate < candidates;
          candidate += blockDim.x) {
         contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, u32_t(candidate));
-        if (relation.target > 0.0f && relation.weight != 0.0f && score(candidate) == best_positive &&
+        if (relation.set == contrastive_edge_set_t::attract_k && score(candidate) == best_positive &&
             (!crosses || across(candidate)))
             best_modality = std::fmax(best_modality, static_cast<f32_t>(modalities[candidate]));
     }
@@ -694,9 +702,9 @@ static __global__ void contrastive_retrieval_kernel_(f32r4_view_t logits, f32r2_
           ambients = 0.0f, hard_above = 0.0f, hards = 0.0f;
     for (std::size_t candidate = threadIdx.x; live && candidate < candidates; candidate += blockDim.x) {
         contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, u32_t(candidate));
-        if (relation.weight == 0.0f || !ranked_against(candidate)) continue;
+        if (relation.set == contrastive_edge_set_t::ignore_k || !ranked_against(candidate)) continue;
         f32_t const scored = score(candidate);
-        if (relation.target > 0.0f) {
+        if (relation.set == contrastive_edge_set_t::attract_k) {
             positives += 1.0f, attract_cosine += scored / beta;
             continue;
         }
@@ -704,7 +712,7 @@ static __global__ void contrastive_retrieval_kernel_(f32r4_view_t logits, f32r2_
         // score as perfect.
         bool const outranks = scored >= best_positive;
         negatives += 1.0f, above += outranks ? 1.0f : 0.0f;
-        bool const hard = contrastive_run_find_(relations.repel_ids, repel_begin, repel_end, u32_t(candidate)) !=
+        bool const hard = contrastive_run_find_(relations.repel.ids, repel_begin, repel_end, u32_t(candidate)) !=
                           repel_end;
         if (hard) hards += 1.0f, hard_above += outranks ? 1.0f : 0.0f;
         else ambients += 1.0f, ambient_cosine += scored / beta;
@@ -906,7 +914,7 @@ expected_t contrastive_segments_t::score_(bf16r2_view_t vertices, nk::tensor_vie
                                     subgraph.global_offset,
                                     subgraph_index * static_cast<std::size_t>(config_.to_vertices_per_gpu));
     }
-    if (!relations.has_explicit_attract_edges() &&
+    if (relations.positives == contrastive_positives_t::own_copy_k &&
         to_vertices_per_mesh < relations.self_edge_base + config_.from_vertices_per_gpu)
         return expected_t::fail( //
             status_code_t::unsupported_k,
@@ -984,11 +992,11 @@ expected_t contrastive_segments_t::evaluate(bf16r2_view_t vertices, nk::tensor_v
         gpu_subgraph_t const subgraph = gpu_subgraphs[subgraph_index];
         std::size_t const neighbors = subgraph.to_vertices.extent(0);
         u32r1_view_t const lengths =
-            relations.to_vertex_effective_length.empty()
+            relations.to_vertices.effective_length.empty()
                 ? u32r1_view_t {}
-                : relations
-                      .to_vertex_effective_length[nk::range(subgraph.global_offset, subgraph.global_offset + neighbors),
-                                                  nk::slice];
+                : relations.to_vertices
+                      .effective_length[nk::range(subgraph.global_offset, subgraph.global_offset + neighbors),
+                                        nk::slice];
         launched = launch_kernel(&contrastive_centre_add_kernel_, dim3 {grid_size_for(centre.extent(0)), 1u, 1u},
                                  block_shape, stream, subgraph.to_vertices,
                                  f32r1_view_t {to_vertex_norms_[subgraph_index, prefix, nk::slice]}, lengths, centre);
@@ -1167,17 +1175,17 @@ static __global__ void contrastive_column_fold_kernel_(bf16r1_span_t destination
 
 expected<distributed_contrastive_segments_t> distributed_contrastive_segments_t::make(
     multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas, cuda_executor_t& streams,
-    std::span<bf16r2_view_t const> towers, std::span<contrastive_relations_view_t const> relations,
-    std::span<bf16r2_span_t const> from_vertices_grads, contrastive_segments_config_t config, u32r1_view_t prefix_dims,
-    ut::gpu_numerics_t const& numerics, f64_t timeout_seconds) noexcept {
+    std::span<bf16r2_view_t const> towers, std::span<bf16r2_span_t const> from_vertices_grads,
+    contrastive_segments_config_t config, u32r1_view_t prefix_dims, ut::gpu_numerics_t const& numerics,
+    f64_t timeout_seconds) noexcept {
     using result_t = expected<distributed_contrastive_segments_t>;
     std::size_t const gpus = arenas.size();
     std::size_t const members = domain.member_count();
     u32_t const domains = colocated.multimem_domain_count();
     if (gpus == 0 || streams.size() != gpus || domain.local_member_count() != gpus || towers.size() != gpus ||
-        relations.size() != gpus || from_vertices_grads.size() != gpus)
+        from_vertices_grads.size() != gpus)
         return result_t::fail(status_code_t::invalid_argument_k,
-                              "every rank needs an arena, stream, tower, relations, gradient, " //
+                              "every rank needs an arena, stream, tower, gradient, " //
                               "and local domain member ({} ranks, {} local members)",
                               gpus, domain.local_member_count());
     if (config.gpu_subgraphs_per_step != members * domains ||
@@ -1198,14 +1206,10 @@ expected<distributed_contrastive_segments_t> distributed_contrastive_segments_t:
     if (distributed.losses_.resize(gpus) != status_code_t::success_k ||
         distributed.reduce_buffers_.resize(gpus) != status_code_t::success_k ||
         distributed.subgraph_tables_.resize(gpus) != status_code_t::success_k ||
-        distributed.relations_.resize(gpus) != status_code_t::success_k ||
         distributed.from_vertices_grads_.resize(gpus) != status_code_t::success_k ||
         distributed.world_scalars_.resize(gpus) != status_code_t::success_k)
         return result_t::fail(status_code_t::out_of_memory_k, "rank table allocation failed ({} ranks)", gpus);
-    for (std::size_t rank = 0; rank != gpus; ++rank) {
-        distributed.relations_[rank] = relations[rank];
-        distributed.from_vertices_grads_[rank] = from_vertices_grads[rank];
-    }
+    for (std::size_t rank = 0; rank != gpus; ++rank) distributed.from_vertices_grads_[rank] = from_vertices_grads[rank];
     // The caller's tower views are stored once: in the subgraph tables when this process holds the
     // whole world, in the staging list otherwise — never both.
     bool const whole_world = gpus == subgraphs;
@@ -1304,7 +1308,8 @@ expected_t distributed_contrastive_segments_t::stage_world_tower_(std::size_t ra
     return staged;
 }
 
-expected_t distributed_contrastive_segments_t::evaluate(std::size_t rank, contrastive_recipe_t recipe,
+expected_t distributed_contrastive_segments_t::evaluate(std::size_t rank, contrastive_relations_view_t relations,
+                                                        contrastive_recipe_t recipe,
                                                         executor_stream_t& stream) noexcept {
     if (rank >= losses_.size())
         return expected_t::fail(status_code_t::invalid_argument_k, "rank {} of {}", rank, losses_.size());
@@ -1316,13 +1321,14 @@ expected_t distributed_contrastive_segments_t::evaluate(std::size_t rank, contra
     expected_t evaluated = stage_world_tower_(rank, stream);
     if (evaluated)
         evaluated = losses_[rank].evaluate(own_tower, std::span<gpu_subgraph_t const> {subgraph_tables_[rank]},
-                                           relations_[rank], recipe, stream);
+                                           relations, recipe, stream);
     // Every member has read the world tower before any member's next call stages it again.
     if (evaluated) evaluated = domain_->barrier(member, stream);
     return evaluated;
 }
 
-expected_t distributed_contrastive_segments_t::operator()(std::size_t rank, contrastive_recipe_t recipe,
+expected_t distributed_contrastive_segments_t::operator()(std::size_t rank, contrastive_relations_view_t relations,
+                                                          contrastive_recipe_t recipe,
                                                           executor_stream_t& stream) noexcept {
     std::size_t const gpus = losses_.size();
     std::size_t const subgraphs = config_.gpu_subgraphs_per_step;
@@ -1355,8 +1361,8 @@ expected_t distributed_contrastive_segments_t::operator()(std::size_t rank, cont
     f32r1_span_t const bias_grad = tail[nk::range(groups, gradients), nk::slice];
     f32r1_span_t const window_loss = tail[nk::range(gradients, gradients + 1), nk::slice];
     if (staged)
-        staged = losses_[rank](own_tower, table, relations_[rank], recipe, window_loss, from_vertices_grads_[rank],
-                               stream, log_inverse_temperature_grad, bias_grad);
+        staged = losses_[rank](own_tower, table, relations, recipe, window_loss, from_vertices_grads_[rank], stream,
+                               log_inverse_temperature_grad, bias_grad);
     if (staged) staged = copy_device_to_device(window_loss, loss_out, stream);
     if (staged) staged = domain_->barrier(member, stream);
     // Level-1 reduce: in one domain, in place into this rank's own window shard (shards are
@@ -1385,13 +1391,15 @@ expected_t distributed_contrastive_segments_t::operator()(std::size_t rank, cont
     return staged;
 }
 
-expected_t distributed_contrastive_segments_t::operator()(contrastive_recipe_t recipe,
+expected_t distributed_contrastive_segments_t::operator()(std::span<contrastive_relations_view_t const> relations,
+                                                          contrastive_recipe_t recipe,
                                                           cuda_executor_t& streams) noexcept {
     std::size_t const gpus = losses_.size();
-    if (streams.size() != gpus)
-        return expected_t::fail(status_code_t::invalid_argument_k, "every rank needs its stream ({} ranks)", gpus);
+    if (streams.size() != gpus || relations.size() != gpus)
+        return expected_t::fail(status_code_t::invalid_argument_k,
+                                "every rank needs its stream and relations ({} ranks)", gpus);
     for (std::size_t rank = 0; rank != gpus; ++rank)
-        if (expected_t staged = (*this)(rank, recipe, streams.stream(rank)); !staged) return staged;
+        if (expected_t staged = (*this)(rank, relations[rank], recipe, streams.stream(rank)); !staged) return staged;
     return {};
 }
 

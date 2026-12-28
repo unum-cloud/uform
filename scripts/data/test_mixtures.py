@@ -47,9 +47,8 @@ expected_mixtures = (
     "omni_multilingual",
 )
 
-#: The dataset-entry keys whose values are actual parquet column
-#: names (mirrors `mixtures.column_fields`).
-column_fields = ("text", "anchor", "positive", "negative", "media")
+column_fields = ("text", "positive_anchor", "positive_target", "negative_target", "media")
+"""The dataset-entry keys whose values are actual parquet column names (mirrors `mixtures.column_fields`)."""
 
 #: A mixture dataset name -> its `download_<stem>.py` stem, where the two differ. Every
 #: other name is its own stem. These are the acquisition-script renames (config suffix
@@ -153,7 +152,7 @@ def test_dataset_entry_fields() -> None:
             assert 0.0 < float(weight) <= 1.0, f"{label}: 'weight' {weight} not in (0, 1]"
             assert isinstance(entry.get("glob"), str), f"{label}: missing 'glob'"
             assert entry["glob"], f"{label}: empty 'glob'"
-            has_column = "text" in entry or "anchor" in entry or "positive" in entry
+            has_column = "text" in entry or "positive_anchor" in entry or "positive_target" in entry
             assert has_column, f"{label}: no column field (need 'text' or 'anchor'/'positive')"
             epochs = entry.get("epochs", 1)
             assert isinstance(epochs, int), f"{label}: 'epochs' {epochs!r} not an integer"

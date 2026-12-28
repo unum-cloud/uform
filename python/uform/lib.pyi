@@ -805,7 +805,7 @@ class BatchShape(_Fields):
     max_rows_per_device: Final[int]
     max_segments_per_device: Final[int]
     max_columns_per_row: Final[int]
-    max_bags_per_device: Final[int]
+    max_cliques_per_device: Final[int]
     max_choices_per_item: Final[int]
     image: Final[ImageShape | None]
     video: Final[VideoShape | None]
@@ -816,7 +816,7 @@ class BatchShape(_Fields):
         max_rows_per_device: int = 0,
         max_segments_per_device: int = 0,
         max_columns_per_row: int = 0,
-        max_bags_per_device: int = 0,
+        max_cliques_per_device: int = 0,
         max_choices_per_item: int = 0,
         image: ImageShape | tuple[int, ...] | None = None,
         video: VideoShape | tuple[int, ...] | None = None,
@@ -1145,7 +1145,7 @@ class Trainer:
         contents: _Texts,
         /,
         *,
-        bags: _Words | None = None,
+        cliques: _Words | None = None,
         temperature_groups: _Words | None = None,
         sides: Sequence[LateInteractionSide] | None = None,
         choices: _Texts | None = None,
@@ -1271,7 +1271,7 @@ class On[TargetT]:
         contents: _Texts,
         /,
         *,
-        bags: _Words | None = None,
+        cliques: _Words | None = None,
         temperature_groups: _Words | None = None,
         sides: Sequence[LateInteractionSide] | None = None,
         choices: _Texts | None = None,
@@ -1390,7 +1390,7 @@ class DeferredOn[TargetT]:
         contents: _Texts,
         /,
         *,
-        bags: _Words | None = None,
+        cliques: _Words | None = None,
         temperature_groups: _Words | None = None,
         sides: Sequence[LateInteractionSide] | None = None,
         choices: _Texts | None = None,

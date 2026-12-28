@@ -163,7 +163,7 @@ Every process bootstraps with the same count, multicast extent, directory, job a
 
 `uform_trainer_init_vram` makes a trainer on a VRAM executor, owning one replica of the tower per device, its gradients, the Adafactor moments, the reconstruction heads and the learnable temperatures.
 One `uform_trainer_step` is one optimizer step over this process's share of the global batch: forward, the losses, backward, the world gradient reduction, and the update.
-Items arrive tagged with a `uform_modality_t`, grouped into bags that travel together, with attract, repel and ignore relations indexing the step's own items.
+Items arrive tagged with a `uform_modality_t`, grouped into cliques that travel together, with attract, repel and ignore relations indexing the step's own items.
 Beside the masked and pooled contrastive losses, a trainer relaxes two optional terms, each read when its weight is positive:
 
 - `late_interaction` trains the token head with hard MaxSim scores between the items each step's `sides` names a query, a document or both.
@@ -184,7 +184,7 @@ uform_trainer_t trainer = NULL;
 uform_trainer_init_vram_t init = {
     .trainer = &trainer, .executor = executor, .outcome = &outcome, .mesh = mesh, .depth = 12, .hidden = 512,
     .batch = {.max_rows_per_device = 64, .max_segments_per_device = 256, .max_columns_per_row = 1024,
-              .max_bags_per_device = 128, .image = {.patch_side = 16}},
+              .max_cliques_per_device = 128, .image = {.patch_side = 16}},
     .objective = uform_objective_joint_k, .seed = 42};
 uform_masking_defaults(&init.masking);
 uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);

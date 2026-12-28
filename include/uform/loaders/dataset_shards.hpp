@@ -26,6 +26,7 @@
 
 #include <cstddef> // `std::size_t`
 
+#include <limits> // `std::numeric_limits` — every column required
 #include <memory> // `std::unique_ptr` — the pimpl owning the cuDF table
 #include <span>   // `std::span`
 
@@ -61,23 +62,54 @@ struct column_view_t {
     }
 };
 
-/** One shard's footer facts — the row count and a summed uncompressed byte size (the whole
- *  table, or one column) — read without decoding, to size the loader's file pool. */
-struct parquet_length_metadata_t {
+/** Where a shard keeps its media: in a column of its own, or as members of the tar beside it. */
+enum class media_place_t : u8_t { column_k, tar_k };
+
+/** One row group as its shard's footer describes it. */
+struct row_group_footer_t {
     std::size_t rows = 0;
+
+    /** The rows that no null leaf of the required columns leaves incomplete, at least; every row
+     *  when no column is named. */
+    std::size_t complete_rows = 0;
+
+    /** The uncompressed bytes a read of the group stages, its members of a sibling tar included. */
     std::size_t bytes = 0;
-
-    /** @b [groups] each row group's rows and summed uncompressed bytes, for partial reads. */
-    st::basic_vector<std::size_t> group_rows {}, group_bytes {};
-
-    /** @b [groups] each row group's rows that no null leaf of the named columns leaves incomplete,
-     *  at least; every row when no column is named. */
-    st::basic_vector<std::size_t> group_complete_rows {};
-
-    /** @b [named columns] each named column's leaf values across the groups, such as the captions
-     *  of a list column. */
-    st::basic_vector<std::size_t> column_values {};
 };
+
+/** How a shard names its rows. */
+enum class row_naming_t : bool {
+    by_place_k,   // no item and source: a row is its shard and its position
+    by_columns_k, // both columns, 16 bytes each
+};
+
+/** One column asked about, as its shard's footer counts it across the groups. */
+struct column_footer_t {
+
+    /** The leaf values, such as the captions of a list column, the @c nulls among them. */
+    std::size_t values = 0;
+
+    /** The leaves holding no value, for a null or an empty list. */
+    std::size_t nulls = 0;
+
+    /** The summed uncompressed bytes. */
+    std::size_t bytes = 0;
+};
+
+/** What a shard's footer tells a loader before any page is read. */
+struct shard_footer_t {
+    std::size_t rows = 0;
+    media_place_t media_place = media_place_t::column_k;
+    st::basic_vector<row_group_footer_t> row_groups {};
+
+    /** @b [named columns] each named column's counts. */
+    st::basic_vector<column_footer_t> columns {};
+
+    row_naming_t row_naming = row_naming_t::by_place_k;
+};
+
+/** The count that makes every named column a required one. */
+inline constexpr std::size_t every_column_k = (std::numeric_limits<std::size_t>::max)();
 
 /** The device bytes a fill's reservoir can take outside the arena, @c fixed_bytes+rows · row_bytes
  *  for a fill of @c rows rows. A fill draws row groups while its rows fall short, then at most one
@@ -89,17 +121,16 @@ struct reservoir_bound_t {
     static constexpr std::size_t copies_k = 3;
 
     /** Widen the bound to cover reads of @p shard 's row groups: the largest group times the two a
-     *  fill draws past its rows, and the densest group's bytes per row. A footer without groups, as
-     *  the footerless formats weigh a file, counts its @c bytes whole. */
-    void charge(parquet_length_metadata_t const& shard) noexcept {
-        if (shard.group_rows.empty()) fixed_bytes = fu::max_of(fixed_bytes, 2 * copies_k * shard.bytes);
-        for (std::size_t group = 0; group != shard.group_rows.size(); ++group) {
-            fixed_bytes = fu::max_of(fixed_bytes, 2 * copies_k * shard.group_bytes[group]);
-            if (shard.group_rows[group] != 0)
-                row_bytes = fu::max_of(row_bytes,
-                                       copies_k * divide_round_up(shard.group_bytes[group], shard.group_rows[group]));
+     *  fill draws past its rows, and the densest group's bytes per row. */
+    void charge(shard_footer_t const& shard) noexcept {
+        for (row_group_footer_t const& group : shard.row_groups) {
+            charge_read(group.bytes);
+            if (group.rows != 0) row_bytes = fu::max_of(row_bytes, copies_k * divide_round_up(group.bytes, group.rows));
         }
     }
+
+    /** Widen the bound to cover reads of @p bytes each: a row group, or a file without a footer. */
+    void charge_read(std::size_t bytes) noexcept { fixed_bytes = fu::max_of(fixed_bytes, 2 * copies_k * bytes); }
 
     /** Widen the bound to cover @p other as well. */
     void charge(reservoir_bound_t other) noexcept {
@@ -118,8 +149,8 @@ inline constexpr u64_t row_draw_salt_k = 0xD1B54A32D192ED03ull;
 struct row_group_draw_t {
 
     /** Append @p path 's @p footer : its row groups with a complete row become drawable, and a
-     *  shard without one is left out. */
-    [[nodiscard]] expected_t append_shard(sz::string_view_t path, parquet_length_metadata_t const& footer) noexcept;
+     *  shard without one is left out. Every other shard keeps its media where the first does. */
+    [[nodiscard]] expected_t append_shard(sz::string_view_t path, shard_footer_t const& footer) noexcept;
 
     /** Reserve every fill's pick storage for at most @p groups row groups, after the last shard. */
     [[nodiscard]] expected_t reserve(std::size_t groups) noexcept;
@@ -142,10 +173,15 @@ struct row_group_draw_t {
     /** Complete rows across every drawable group, the draw's position range. */
     [[nodiscard]] std::size_t rows() const noexcept;
 
+    /** Where every drawable shard keeps its media. */
+    [[nodiscard]] media_place_t media_place() const noexcept;
+
   private:
 
     /** Every drawable shard's path, in glob order. */
     st::basic_vector<sz::string_t> paths_ {};
+
+    media_place_t media_place_ = media_place_t::column_k;
 
     /** @b [shards+1] offsets into @c drawable_groups_ , one entry per shard. */
     st::basic_vector<std::size_t> shard_offsets_ {};
@@ -195,23 +231,30 @@ struct parquet_file_t {
 
     /** Decode @p columns of @b several shards at once into @b one concatenated file, the row draw's
      *  reservoir, whose rows follow the paths, then their groups, back to back. @p row_groups holds
-     *  one ascending entry of row-group indices per path, and an empty tape reads every group. */
+     *  one ascending entry of row-group indices per path, and an empty tape reads every group. A
+     *  shard may lack a column past the first @p required , a @c list<string> one, whose rows then
+     *  hold no element of it. With @p media_place in the tar, the first column is each row's member
+     *  of the tar beside its shard. */
     [[nodiscard]] static expected<parquet_file_t> make(gpu_direct_storage_session_t const& storage,
                                                        sz::strings_view_t paths, sz::strings_view_t columns,
-                                                       tape_view<u32_t const> row_groups,
-                                                       executor_stream_t& stream) noexcept;
+                                                       tape_view<u32_t const> row_groups, executor_stream_t& stream,
+                                                       std::size_t required = every_column_k,
+                                                       media_place_t media_place = media_place_t::column_k) noexcept;
 
-    /** Read only the shard's Parquet footer at @p path — @c num_rows , the @b whole table's summed
-     *  column-chunk byte size, and each row group's rows, bytes and rows @p complete_columns all
-     *  fill — never touching the row groups' pages or the GPU. */
-    [[nodiscard]] static expected<parquet_length_metadata_t> table_metadata(
+    /** Read only the shard's Parquet footer at @p path — its rows, and each row group's rows, bytes
+     *  and complete rows — never touching the row groups' pages or the GPU. The first @p required
+     *  of @p columns and any one of the next @p alternatives fill a complete row, and the rest are
+     *  only counted. A shard holds all of @p uuid_columns or none: one that lacks some is refused,
+     *  as is a column that is there as anything but @c fixed_size_binary[16] , both by name. */
+    [[nodiscard]] static expected<shard_footer_t> read_footer(
         gpu_direct_storage_session_t const& storage, sz::string_view_t path,
-        sz::strings_view_t complete_columns = std::span<sz::string_view_t const> {}) noexcept;
+        sz::strings_view_t columns = std::span<sz::string_view_t const> {}, std::size_t required = every_column_k,
+        std::size_t alternatives = 0, sz::strings_view_t uuid_columns = std::span<sz::string_view_t const> {}) noexcept;
 
-    /** Read only the shard's Parquet footer at @p path — @c num_rows and @p column 's summed
-     *  column-chunk byte size — never touching the row groups or the GPU. */
-    [[nodiscard]] static expected<parquet_length_metadata_t> column_metadata(
-        gpu_direct_storage_session_t const& storage, sz::string_view_t path, sz::string_view_t column) noexcept;
+    /** Whether the shard at @p path holds @p column , a dotted path to a leaf; fails when its
+     *  footer cannot be read. */
+    [[nodiscard]] static expected<bool> holds_column(gpu_direct_storage_session_t const& storage,
+                                                     sz::string_view_t path, sz::string_view_t column) noexcept;
 
     /** Rows decoded — the same across every column. */
     [[nodiscard]] std::size_t rows() const noexcept;

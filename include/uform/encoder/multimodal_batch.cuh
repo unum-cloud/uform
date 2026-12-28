@@ -62,25 +62,30 @@ using multimodal_batch_on_cpu_t = multimodal_batch<pinned_alloc_t>;
  *  zero targets, for a source that names none; a batch without choice columns stays as it is. */
 [[nodiscard]] expected_t pad_choices(multimodal_batch_on_gpu_t& batch, executor_stream_t& stream) noexcept;
 
+/** Clear the columns of @p batch that a loader may leave unwritten: clique, role, identity, prefix
+ *  length, side, choices and the dropped count. The device of @p stream is bound first. */
+[[nodiscard]] expected_t clear_optional_columns(multimodal_batch_on_gpu_t& batch, executor_stream_t& stream) noexcept;
+
 /**
- *  @brief Route bags of one GPU's @p filled batches into @p mixed , destination @p destination of
- *      the mixer's keyed bijection over all their bags, so a call per destination trains each bag
- *      once and every mixed batch draws from every filled one.
+ *  @brief Route cliques of one GPU's @p filled batches into @p mixed , destination @p destination
+ *      of the mixer's keyed bijection over all their cliques, so a call per destination trains each
+ *      clique once and every mixed batch draws from every filled one.
  *  @param[in] filled The batches one fill packed, at most @ref max_gpus_per_host_k .
  *  @param[in] destination Which of the @c filled.size() destinations @p mixed is.
- *  @param[in] shape The batches' shape, whose bag budget the bijection spans.
+ *  @param[in] shape The batches' shape, whose clique budget the bijection spans.
  *  @param[in] data_epoch The fill's data epoch the bijection folds with @p seed .
  *  @param[in] seed The run's routing seed.
  *  @param[out] routes @b [max_segments_per_gpu] scratch of each mixed segment's source.
- *  @param[out] bag_cells At least @b [filled.size(),max_bags_per_gpu] scratch of every filled
- *      bag's cells, which the routing shares out.
- *  @param[out] bag_first Scratch shaped as @p bag_cells of every filled bag's first segment.
+ *  @param[out] clique_cells At least @b [filled.size(),max_cliques_per_gpu] scratch of every filled
+ *      clique's cells, which the routing shares out.
+ *  @param[out] clique_first Scratch shaped as @p clique_cells of every filled
+ *      clique's first segment.
  *  @param[out] mixed The destination batch, distinct storage from every @p filled .
  *  @param[in] stream The GPU's stream.
  */
 [[nodiscard]] expected_t mix_batches(std::span<multimodal_batch_on_gpu_t const> filled, std::size_t destination,
                                      multimodal_batch_shape_t const& shape, data_epoch_t data_epoch, u64_t seed,
-                                     u32r1_span_t routes, u32r2_span_t bag_cells, u32r2_span_t bag_first,
+                                     u32r1_span_t routes, u32r2_span_t clique_cells, u32r2_span_t clique_first,
                                      multimodal_batch_on_gpu_t& mixed, executor_stream_t& stream) noexcept;
 
 /**
@@ -164,14 +169,16 @@ struct multimodal_batch_mixer_t {
      *  GPU's last mix, each @c source_gpu · max_segments_per_gpu+source_segment , @c ~0u for PAD. */
     [[nodiscard]] u32r2_view_t world_sources(std::size_t local) const noexcept { return world_sources_[local].view(); }
 
-    /** Local member @p local 's @b [world_gpus,max_segments_per_gpu] keys of every world GPU's last
-     *  mix, read from each segment's source and zero for PAD; flattened, the global vertex indexes
-     *  them as the contrastive relations read them. */
-    [[nodiscard]] u64r2_view_t world_keys(std::size_t local) const noexcept { return world_keys_[local].view(); }
+    /** Local member @p local 's @b [world_gpus,max_segments_per_gpu] identities of every world
+     *  GPU's last mix, read from each segment's source and naming nothing for PAD; flattened, the
+     *  global vertex indexes them as the contrastive relations read them. */
+    [[nodiscard]] nk::tensor_view<segment_identity_t, 2> world_identities(std::size_t local) const noexcept {
+        return world_identities_[local].view();
+    }
 
     /** Local member @p local 's @b [world_gpus,max_segments_per_gpu] modalities of every world
-     *  GPU's last mix, indexed like @ref world_keys and read from each segment's source, with text
-     *  standing in for PAD. */
+     *  GPU's last mix, indexed like @ref world_identities and read from each segment's source,
+     *  with text standing in for PAD. */
     [[nodiscard]] nk::tensor_view<modality_t, 2> world_modalities(std::size_t local) const noexcept {
         return world_modalities_[local].view();
     }
@@ -200,17 +207,17 @@ struct multimodal_batch_mixer_t {
     /** Per-member @b [world_gpus,max_segments_per_gpu] routing tables of every world GPU's mix,
      *  which each member derives alone from the same loaded batches. The geometry pass records the
      *  member's own slice of the sources and the gather pass reads it back, since variable-degree
-     *  bags make a destination's source un-derivable per segment. On the member's own arena; never
-     *  exchanged, never part of a batch. */
+     *  cliques make a destination's source un-derivable per segment. On the member's own arena;
+     *  never exchanged, never part of a batch. */
     per_gpu_array<u32r2_tensor_arena_t> world_lengths_ {}, world_sources_ {};
 
-    /** Per-member @b [world_gpus,max_bags_per_gpu] cells and first segment of every source bag,
-     *  which the routing shares out by cells. */
-    per_gpu_array<u32r2_tensor_arena_t> bag_cells_ {}, bag_first_ {};
+    /** Per-member @b [world_gpus,max_cliques_per_gpu] cells and first segment of every source
+     *  clique, which the routing shares out by cells. */
+    per_gpu_array<u32r2_tensor_arena_t> clique_cells_ {}, clique_first_ {};
 
-    /** Per-member @b [world_gpus,max_segments_per_gpu] keys and modalities of every world GPU's
-     *  mix, read through the sources once the world pass completes them. */
-    per_gpu_array<u64r2_tensor_arena_t> world_keys_ {};
+    /** Per-member @b [world_gpus,max_segments_per_gpu] identities and modalities of every world
+     *  GPU's mix, read through the sources once the world pass completes them. */
+    per_gpu_array<nk::tensor<segment_identity_t, gpu_arena_alloc<segment_identity_t>, 2>> world_identities_ {};
     per_gpu_array<nk::tensor<modality_t, gpu_arena_alloc<modality_t>, 2>> world_modalities_ {};
 
     /** How many multimem_domains the world spans; 1 is the single-NVLink-domain fast path. */

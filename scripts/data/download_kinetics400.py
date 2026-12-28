@@ -49,6 +49,7 @@ import pyarrow.parquet as pq
 import xxhash
 from acquire_shared import cap_shards, data_root
 from huggingface_hub import list_repo_files, snapshot_download
+from sharding import name_rows
 
 _PRIMARY_REPO_ID = "kiyoonkim/kinetics-400-targz"
 _DEFAULT_OUT_DIR = data_root() / "kinetics400"
@@ -203,6 +204,7 @@ def repack_shard(
 
     tmp_path = parquet_path + ".tmp"
     pq.write_table(table, tmp_path, compression="zstd", row_group_size=ROW_GROUP_SIZE)
+    name_rows(tmp_path)
     os.replace(tmp_path, parquet_path)
 
     # Verify round-trip: re-read the parquet, hash every mp4 payload, compare to the hashes recorded

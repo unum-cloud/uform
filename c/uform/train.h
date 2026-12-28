@@ -40,7 +40,7 @@
  *
  *  A step takes this process's share of the global batch as items: one encoded file or UTF-8 text
  *  each, tagged with its modality, packed into fixed-width rows on the executor's devices and
- *  shuffled across the mesh before the forward. Items sharing a bag travel together. Relations
+ *  shuffled across the mesh before the forward. Items sharing a clique travel together. Relations
  *  index the step's own items; the library rebases them onto the global axis after the shuffle.
  *
  *  @section train_paths Paths
@@ -59,7 +59,7 @@
  *  uform_trainer_init_vram_t init = {
  *      .trainer = &trainer, .executor = executor, .outcome = &outcome, .mesh = mesh, .depth = 12, .hidden = 512,
  *      .batch = {.max_rows_per_device = 64, .max_segments_per_device = 256, .max_columns_per_row = 1024,
- *                .max_bags_per_device = 128, .image = {.patch_side = 16}},
+ *                .max_cliques_per_device = 128, .image = {.patch_side = 16}},
  *      .objective = uform_objective_joint_k, .seed = 42};
  *  uform_masking_defaults(&init.masking);
  *  uform_contrastive_defaults(uform_pair_loss_form_derived_k, &init.contrastive);
@@ -67,13 +67,13 @@
  *  init.schedule.steps = 100000;
  *  uform_trainer_init_vram(&init);
  *
- *  // A caption and its image per bag, each attracting the other.
+ *  // A caption and its image per clique, each attracting the other.
  *  size_t const attract_offsets[] = {0, 1, 2, 3, 4};
  *  uint32_t const attract_ids[] = {1, 0, 3, 2};
  *  uform_trainer_step_stats_t stats = {0};
  *  uform_trainer_step(&(uform_trainer_step_t){
  *      .trainer = trainer, .executor = executor, .outcome = &outcome, .count = 4,
- *      .modalities = modalities, .contents = {bytes, offsets, uform_scalar_u8_k}, .bags = (uint32_t[]){0, 0, 1, 1},
+ *      .modalities = modalities, .contents = {bytes, offsets, uform_scalar_u8_k}, .cliques = (uint32_t[]){0, 0, 1, 1},
  *      .relations = {.attract = {attract_offsets, attract_ids, NULL}}, .stats = &stats});
  *
  *  uform_trainer_save(&(uform_trainer_save_t){
@@ -169,8 +169,8 @@ typedef struct uform_batch_shape_t {
     /** Positions one row spans, the sequence length. */
     size_t max_columns_per_row;
 
-    /** Bags one device's step holds; zero keeps every item its own routing unit. */
-    size_t max_bags_per_device;
+    /** Cliques one device's step holds; zero keeps every item its own routing unit. */
+    size_t max_cliques_per_device;
 
     /** Legal bytes one item offers to choose from at most; zero makes no choices. */
     size_t max_choices_per_item;
@@ -317,7 +317,7 @@ typedef struct uform_contrastive_t {
     float ambient_repulsion_weight;
 
     /** Edges one device's step names per edge set at most; zero derives it from the segments and
-     *  the largest bag. */
+     *  the largest clique. */
     size_t max_edges_per_device;
 
     /** The pair loss over each anchor's row; sigmoid. */
@@ -667,7 +667,8 @@ typedef struct uform_edges_view_t {
 
 /** The contrastive targets of one step, resolved per pair in this order: a pair @c ignore names is
  *  skipped, one @c attract names pulls together, one @c repel names pushes apart, and every other
- *  pair follows the run's @c negatives. */
+ *  pair follows the run's @c negatives. An item with no attract edge pushes its repels apart under
+ *  @c uform_pair_loss_form_balanced_k alone, as the other forms weigh them against its attracts. */
 typedef struct uform_relations_view_t {
 
     /** Pairs pulled together. */
@@ -749,9 +750,9 @@ typedef struct uform_trainer_step_t {
      *  verbs' @c texts. */
     uform_tape_view_t contents;
 
-    /** The @b optional bag of each item, @c count of them in host memory; items sharing a bag land
-     *  on one device. @c NULL keeps every item its own bag. */
-    uint32_t const* bags;
+    /** The @b optional clique of each item, @c count of them in host memory; items sharing a clique
+     *  land on one device. @c NULL keeps every item its own clique. */
+    uint32_t const* cliques;
 
     /** The @b optional temperature group of each item, @c count of them in host memory, each below
      *  the run's @c temperature_groups; @c NULL puts every item in group zero. */

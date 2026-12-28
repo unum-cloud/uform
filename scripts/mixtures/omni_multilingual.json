@@ -6,8 +6,8 @@
       "weight": 0.041484,
       "epochs": 4,
       "glob": "data/uform-data/standard/cc12m/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -15,8 +15,8 @@
       "weight": 0.035146,
       "epochs": 4,
       "glob": "data/uform-data/standard/redcaps/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -24,8 +24,8 @@
       "weight": 0.031972,
       "epochs": 4,
       "glob": "data/uform-data/standard/redcaps/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -33,8 +33,8 @@
       "weight": 0.027199,
       "epochs": 4,
       "glob": "data/uform-data/standard/marqo-gs/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -42,8 +42,8 @@
       "weight": 0.027199,
       "epochs": 4,
       "glob": "data/uform-data/standard/marqo-gs/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -51,8 +51,8 @@
       "weight": 0.026669,
       "epochs": 4,
       "glob": "data/uform-data/standard/cc12m/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -60,8 +60,8 @@
       "weight": 0.018429,
       "epochs": 4,
       "glob": "data/uform-data/standard/wit/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -69,8 +69,8 @@
       "weight": 0.01217,
       "epochs": 4,
       "glob": "data/uform-data/standard/open-images/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -78,8 +78,8 @@
       "weight": 0.01217,
       "epochs": 4,
       "glob": "data/uform-data/standard/open-images/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -87,8 +87,8 @@
       "weight": 0.011767,
       "epochs": 4,
       "glob": "data/uform-data/standard/datacomp-small/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -96,8 +96,8 @@
       "weight": 0.01036,
       "epochs": 4,
       "glob": "data/uform-data/standard/laion-cc3m/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -105,8 +105,8 @@
       "weight": 0.01036,
       "epochs": 4,
       "glob": "data/uform-data/standard/laion-cc3m/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -114,8 +114,8 @@
       "weight": 0.009951,
       "epochs": 4,
       "glob": "data/uform-data/standard/wit/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -123,8 +123,8 @@
       "weight": 0.009945,
       "epochs": 4,
       "glob": "data/uform-data/standard/pop_memoire/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -132,8 +132,8 @@
       "weight": 0.009945,
       "epochs": 4,
       "glob": "data/uform-data/standard/pop_memoire/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -141,8 +141,8 @@
       "weight": 0.0085,
       "epochs": 4,
       "glob": "data/uform-data/standard/wit/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -150,8 +150,8 @@
       "weight": 0.0085,
       "epochs": 4,
       "glob": "data/uform-data/standard/wit/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -159,8 +159,8 @@
       "weight": 0.007051,
       "epochs": 4,
       "glob": "data/uform-data/standard/abo/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -168,8 +168,8 @@
       "weight": 0.007051,
       "epochs": 4,
       "glob": "data/uform-data/standard/abo/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -177,8 +177,8 @@
       "weight": 0.006699,
       "epochs": 4,
       "glob": "data/uform-data/standard/foodi_ml/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -186,8 +186,8 @@
       "weight": 0.006699,
       "epochs": 4,
       "glob": "data/uform-data/standard/foodi_ml/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -195,8 +195,8 @@
       "weight": 0.006636,
       "epochs": 4,
       "glob": "data/uform-data/standard/inat21/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -204,8 +204,8 @@
       "weight": 0.006636,
       "epochs": 4,
       "glob": "data/uform-data/standard/inat21/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -213,8 +213,8 @@
       "weight": 0.006291,
       "epochs": 4,
       "glob": "data/uform-data/standard/openfoodfacts/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -222,8 +222,8 @@
       "weight": 0.006291,
       "epochs": 4,
       "glob": "data/uform-data/standard/openfoodfacts/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -231,8 +231,8 @@
       "weight": 0.004696,
       "epochs": 4,
       "glob": "data/uform-data/standard/paris_musees/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -240,8 +240,8 @@
       "weight": 0.004696,
       "epochs": 4,
       "glob": "data/uform-data/standard/paris_musees/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -249,8 +249,8 @@
       "weight": 0.00469,
       "epochs": 4,
       "glob": "data/uform-data/standard/deepfashion/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -258,8 +258,8 @@
       "weight": 0.00469,
       "epochs": 4,
       "glob": "data/uform-data/standard/deepfashion/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -267,8 +267,8 @@
       "weight": 0.004181,
       "epochs": 4,
       "glob": "data/uform-data/standard/marqo-gs/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -276,8 +276,8 @@
       "weight": 0.003717,
       "epochs": 4,
       "glob": "data/uform-data/standard/laion-cc3m/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -285,8 +285,8 @@
       "weight": 0.003717,
       "epochs": 4,
       "glob": "data/uform-data/standard/laion-cc3m/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -294,8 +294,8 @@
       "weight": 0.003305,
       "epochs": 4,
       "glob": "data/uform-data/standard/flickr30k/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -303,8 +303,8 @@
       "weight": 0.003295,
       "epochs": 4,
       "glob": "data/uform-data/standard/stair_captions/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -312,8 +312,8 @@
       "weight": 0.003295,
       "epochs": 4,
       "glob": "data/uform-data/standard/stair_captions/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -321,8 +321,8 @@
       "weight": 0.003285,
       "epochs": 4,
       "glob": "data/uform-data/standard/datacomp-small/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -330,8 +330,8 @@
       "weight": 0.003251,
       "epochs": 4,
       "glob": "data/uform-data/standard/inaturalist/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -339,8 +339,8 @@
       "weight": 0.003251,
       "epochs": 4,
       "glob": "data/uform-data/standard/inaturalist/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -348,8 +348,8 @@
       "weight": 0.002968,
       "epochs": 4,
       "glob": "data/uform-data/standard/facesynthetics/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -357,8 +357,8 @@
       "weight": 0.002968,
       "epochs": 4,
       "glob": "data/uform-data/standard/facesynthetics/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -366,8 +366,8 @@
       "weight": 0.002968,
       "epochs": 4,
       "glob": "data/uform-data/standard/pa100k/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -375,8 +375,8 @@
       "weight": 0.002968,
       "epochs": 4,
       "glob": "data/uform-data/standard/pa100k/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -384,8 +384,8 @@
       "weight": 0.002934,
       "epochs": 4,
       "glob": "data/uform-data/standard/fairface/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -393,8 +393,8 @@
       "weight": 0.002934,
       "epochs": 4,
       "glob": "data/uform-data/standard/fairface/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -402,8 +402,8 @@
       "weight": 0.002737,
       "epochs": 4,
       "glob": "data/uform-data/standard/minc/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -411,8 +411,8 @@
       "weight": 0.002737,
       "epochs": 4,
       "glob": "data/uform-data/standard/minc/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -420,8 +420,8 @@
       "weight": 0.002355,
       "epochs": 4,
       "glob": "data/uform-data/standard/dota/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -429,8 +429,8 @@
       "weight": 0.002355,
       "epochs": 4,
       "glob": "data/uform-data/standard/dota/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -438,8 +438,8 @@
       "weight": 0.002141,
       "epochs": 4,
       "glob": "data/uform-data/standard/foodi_ml/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -447,8 +447,8 @@
       "weight": 0.002087,
       "epochs": 4,
       "glob": "data/uform-data/standard/sardet/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -456,8 +456,8 @@
       "weight": 0.002087,
       "epochs": 4,
       "glob": "data/uform-data/standard/sardet/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -465,8 +465,8 @@
       "weight": 0.00203,
       "epochs": 4,
       "glob": "data/uform-data/standard/fashionpedia/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -474,8 +474,8 @@
       "weight": 0.00203,
       "epochs": 4,
       "glob": "data/uform-data/standard/fashionpedia/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -483,8 +483,8 @@
       "weight": 0.002028,
       "epochs": 4,
       "glob": "data/uform-data/standard/museum_furniture/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -492,8 +492,8 @@
       "weight": 0.002028,
       "epochs": 4,
       "glob": "data/uform-data/standard/museum_furniture/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -501,8 +501,8 @@
       "weight": 0.001923,
       "epochs": 4,
       "glob": "data/uform-data/standard/bundesarchiv/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -510,8 +510,8 @@
       "weight": 0.001923,
       "epochs": 4,
       "glob": "data/uform-data/standard/bundesarchiv/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -519,8 +519,8 @@
       "weight": 0.001734,
       "epochs": 4,
       "glob": "data/uform-data/standard/detectiumfire/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -528,8 +528,8 @@
       "weight": 0.001734,
       "epochs": 4,
       "glob": "data/uform-data/standard/detectiumfire/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -537,8 +537,8 @@
       "weight": 0.001666,
       "epochs": 4,
       "glob": "data/uform-data/standard/resisc45/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -546,8 +546,8 @@
       "weight": 0.001666,
       "epochs": 4,
       "glob": "data/uform-data/standard/resisc45/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -555,8 +555,8 @@
       "weight": 0.001631,
       "epochs": 4,
       "glob": "data/uform-data/standard/opensurfaces/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -564,8 +564,8 @@
       "weight": 0.001631,
       "epochs": 4,
       "glob": "data/uform-data/standard/opensurfaces/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -573,8 +573,8 @@
       "weight": 0.001625,
       "epochs": 4,
       "glob": "data/uform-data/standard/celebamask/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -582,8 +582,8 @@
       "weight": 0.001625,
       "epochs": 4,
       "glob": "data/uform-data/standard/celebamask/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -591,8 +591,8 @@
       "weight": 0.001614,
       "epochs": 4,
       "glob": "data/uform-data/standard/firearm_cctv/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -600,8 +600,8 @@
       "weight": 0.001614,
       "epochs": 4,
       "glob": "data/uform-data/standard/firearm_cctv/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -609,8 +609,8 @@
       "weight": 0.001598,
       "epochs": 4,
       "glob": "data/uform-data/standard/fitrs/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -618,8 +618,8 @@
       "weight": 0.001598,
       "epochs": 4,
       "glob": "data/uform-data/standard/fitrs/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -627,8 +627,8 @@
       "weight": 0.001598,
       "epochs": 4,
       "glob": "data/uform-data/standard/fitrs/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -636,8 +636,8 @@
       "weight": 0.001567,
       "epochs": 4,
       "glob": "data/uform-data/standard/visual_genome/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -645,8 +645,8 @@
       "weight": 0.001567,
       "epochs": 4,
       "glob": "data/uform-data/standard/visual_genome/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -654,8 +654,8 @@
       "weight": 0.001567,
       "epochs": 4,
       "glob": "data/uform-data/standard/visual_genome/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -663,8 +663,8 @@
       "weight": 0.001567,
       "epochs": 4,
       "glob": "data/uform-data/standard/visual_genome/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -672,8 +672,8 @@
       "weight": 0.001398,
       "epochs": 4,
       "glob": "data/uform-data/standard/ade20k/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -681,8 +681,8 @@
       "weight": 0.001398,
       "epochs": 4,
       "glob": "data/uform-data/standard/ade20k/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -690,8 +690,8 @@
       "weight": 0.001372,
       "epochs": 4,
       "glob": "data/uform-data/standard/semart/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -699,8 +699,8 @@
       "weight": 0.001372,
       "epochs": 4,
       "glob": "data/uform-data/standard/semart/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -708,8 +708,8 @@
       "weight": 0.001329,
       "epochs": 4,
       "glob": "data/uform-data/standard/deepfashion_multimodal/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -717,8 +717,8 @@
       "weight": 0.001329,
       "epochs": 4,
       "glob": "data/uform-data/standard/deepfashion_multimodal/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -726,8 +726,8 @@
       "weight": 0.001293,
       "epochs": 4,
       "glob": "data/uform-data/standard/peta/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -735,8 +735,8 @@
       "weight": 0.001293,
       "epochs": 4,
       "glob": "data/uform-data/standard/peta/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -744,8 +744,8 @@
       "weight": 0.001283,
       "epochs": 4,
       "glob": "data/uform-data/standard/deepfashion_multimodal/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -753,8 +753,8 @@
       "weight": 0.001115,
       "epochs": 4,
       "glob": "data/uform-data/standard/magicbrush/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -762,8 +762,8 @@
       "weight": 0.001115,
       "epochs": 4,
       "glob": "data/uform-data/standard/magicbrush/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -771,8 +771,8 @@
       "weight": 0.001083,
       "epochs": 4,
       "glob": "data/uform-data/standard/spot_the_diff/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -780,8 +780,8 @@
       "weight": 0.001083,
       "epochs": 4,
       "glob": "data/uform-data/standard/spot_the_diff/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -789,8 +789,8 @@
       "weight": 0.001076,
       "epochs": 4,
       "glob": "data/uform-data/standard/vrsbench/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -798,8 +798,8 @@
       "weight": 0.001076,
       "epochs": 4,
       "glob": "data/uform-data/standard/vrsbench/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -807,8 +807,8 @@
       "weight": 0.001076,
       "epochs": 4,
       "glob": "data/uform-data/standard/vrsbench/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -816,8 +816,8 @@
       "weight": 0.001048,
       "epochs": 4,
       "glob": "data/uform-data/standard/abo_native/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -825,8 +825,8 @@
       "weight": 0.001048,
       "epochs": 4,
       "glob": "data/uform-data/standard/abo_native/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -834,8 +834,8 @@
       "weight": 0.000962,
       "epochs": 4,
       "glob": "data/uform-data/standard/hod/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -843,8 +843,8 @@
       "weight": 0.000962,
       "epochs": 4,
       "glob": "data/uform-data/standard/hod/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -852,8 +852,8 @@
       "weight": 0.000938,
       "epochs": 4,
       "glob": "data/uform-data/standard/easyportrait/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -861,8 +861,8 @@
       "weight": 0.000938,
       "epochs": 4,
       "glob": "data/uform-data/standard/easyportrait/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -870,8 +870,8 @@
       "weight": 0.000938,
       "epochs": 4,
       "glob": "data/uform-data/standard/codrone/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -879,8 +879,8 @@
       "weight": 0.000938,
       "epochs": 4,
       "glob": "data/uform-data/standard/codrone/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -888,8 +888,8 @@
       "weight": 0.000914,
       "epochs": 4,
       "glob": "data/uform-data/standard/pidray/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -897,8 +897,8 @@
       "weight": 0.000914,
       "epochs": 4,
       "glob": "data/uform-data/standard/pidray/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -906,8 +906,8 @@
       "weight": 0.000896,
       "epochs": 4,
       "glob": "data/uform-data/standard/cuhk_avenue/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -915,8 +915,8 @@
       "weight": 0.000896,
       "epochs": 4,
       "glob": "data/uform-data/standard/cuhk_avenue/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -924,8 +924,8 @@
       "weight": 0.000839,
       "epochs": 4,
       "glob": "data/uform-data/standard/cmingre/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -933,8 +933,8 @@
       "weight": 0.000839,
       "epochs": 4,
       "glob": "data/uform-data/standard/cmingre/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -942,8 +942,8 @@
       "weight": 0.000838,
       "epochs": 4,
       "glob": "data/uform-data/standard/military_objects/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -951,8 +951,8 @@
       "weight": 0.000838,
       "epochs": 4,
       "glob": "data/uform-data/standard/military_objects/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -960,8 +960,8 @@
       "weight": 0.000797,
       "epochs": 4,
       "glob": "data/uform-data/standard/vulca/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -969,8 +969,8 @@
       "weight": 0.000797,
       "epochs": 4,
       "glob": "data/uform-data/standard/vulca/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -978,8 +978,8 @@
       "weight": 0.000751,
       "epochs": 4,
       "glob": "data/uform-data/standard/cctv_accident/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -987,8 +987,8 @@
       "weight": 0.000751,
       "epochs": 4,
       "glob": "data/uform-data/standard/cctv_accident/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -996,8 +996,8 @@
       "weight": 0.000727,
       "epochs": 4,
       "glob": "data/uform-data/standard/doclaynet/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1005,8 +1005,8 @@
       "weight": 0.000727,
       "epochs": 4,
       "glob": "data/uform-data/standard/doclaynet/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1014,8 +1014,8 @@
       "weight": 0.000727,
       "epochs": 4,
       "glob": "data/uform-data/standard/doclaynet/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1023,8 +1023,8 @@
       "weight": 0.000727,
       "epochs": 4,
       "glob": "data/uform-data/standard/doclaynet/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1032,8 +1032,8 @@
       "weight": 0.000704,
       "epochs": 4,
       "glob": "data/uform-data/standard/dtd/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1041,8 +1041,8 @@
       "weight": 0.000704,
       "epochs": 4,
       "glob": "data/uform-data/standard/dtd/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1050,8 +1050,8 @@
       "weight": 0.000664,
       "epochs": 4,
       "glob": "data/uform-data/standard/sohas/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1059,8 +1059,8 @@
       "weight": 0.000664,
       "epochs": 4,
       "glob": "data/uform-data/standard/sohas/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1068,8 +1068,8 @@
       "weight": 0.000615,
       "epochs": 4,
       "glob": "data/uform-data/standard/aro/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1077,8 +1077,8 @@
       "weight": 0.000615,
       "epochs": 4,
       "glob": "data/uform-data/standard/aro/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1086,8 +1086,8 @@
       "weight": 0.000615,
       "epochs": 4,
       "glob": "data/uform-data/standard/aro/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1095,8 +1095,8 @@
       "weight": 0.000585,
       "epochs": 4,
       "glob": "data/uform-data/standard/docci/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1104,8 +1104,8 @@
       "weight": 0.000585,
       "epochs": 4,
       "glob": "data/uform-data/standard/docci/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1113,8 +1113,8 @@
       "weight": 0.000585,
       "epochs": 4,
       "glob": "data/uform-data/standard/docci/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1122,8 +1122,8 @@
       "weight": 0.000585,
       "epochs": 4,
       "glob": "data/uform-data/standard/docci/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1131,8 +1131,8 @@
       "weight": 0.000554,
       "epochs": 4,
       "glob": "data/uform-data/standard/nutrition5k/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1140,8 +1140,8 @@
       "weight": 0.000554,
       "epochs": 4,
       "glob": "data/uform-data/standard/nutrition5k/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1149,8 +1149,8 @@
       "weight": 0.000514,
       "epochs": 4,
       "glob": "data/uform-data/standard/rsicd/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1158,8 +1158,8 @@
       "weight": 0.000514,
       "epochs": 4,
       "glob": "data/uform-data/standard/rsicd/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1167,8 +1167,8 @@
       "weight": 0.000514,
       "epochs": 4,
       "glob": "data/uform-data/standard/rsicd/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1176,8 +1176,8 @@
       "weight": 0.000514,
       "epochs": 4,
       "glob": "data/uform-data/standard/rsicd/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1185,8 +1185,8 @@
       "weight": 0.000514,
       "epochs": 4,
       "glob": "data/uform-data/standard/dashcam_collision/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1194,8 +1194,8 @@
       "weight": 0.000514,
       "epochs": 4,
       "glob": "data/uform-data/standard/dashcam_collision/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1203,8 +1203,8 @@
       "weight": 0.000513,
       "epochs": 4,
       "glob": "data/uform-data/standard/fashion_iq/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1212,8 +1212,8 @@
       "weight": 0.000513,
       "epochs": 4,
       "glob": "data/uform-data/standard/fashion_iq/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1221,8 +1221,8 @@
       "weight": 0.000513,
       "epochs": 4,
       "glob": "data/uform-data/standard/fashion_iq/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1230,8 +1230,8 @@
       "weight": 0.000513,
       "epochs": 4,
       "glob": "data/uform-data/standard/fashion_iq/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1239,8 +1239,8 @@
       "weight": 0.000443,
       "epochs": 4,
       "glob": "data/uform-data/standard/open-images/*.parquet",
-      "anchor": "qwen3vl8b_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen3vl8b_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1248,8 +1248,8 @@
       "weight": 0.000416,
       "epochs": 4,
       "glob": "data/uform-data/standard/ambientcg/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1257,8 +1257,8 @@
       "weight": 0.000416,
       "epochs": 4,
       "glob": "data/uform-data/standard/ambientcg/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1266,8 +1266,8 @@
       "weight": 0.000413,
       "epochs": 4,
       "glob": "data/uform-data/standard/tattoos/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1275,8 +1275,8 @@
       "weight": 0.000413,
       "epochs": 4,
       "glob": "data/uform-data/standard/tattoos/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1284,8 +1284,8 @@
       "weight": 0.000387,
       "epochs": 4,
       "glob": "data/uform-data/standard/chvg/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1293,8 +1293,8 @@
       "weight": 0.000387,
       "epochs": 4,
       "glob": "data/uform-data/standard/chvg/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1302,8 +1302,8 @@
       "weight": 0.000381,
       "epochs": 4,
       "glob": "data/uform-data/standard/sugarcrepe/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1311,8 +1311,8 @@
       "weight": 0.000381,
       "epochs": 4,
       "glob": "data/uform-data/standard/sugarcrepe/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1320,8 +1320,8 @@
       "weight": 0.000381,
       "epochs": 4,
       "glob": "data/uform-data/standard/sugarcrepe/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1329,8 +1329,8 @@
       "weight": 0.000304,
       "epochs": 4,
       "glob": "data/uform-data/standard/figaro/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1338,8 +1338,8 @@
       "weight": 0.000304,
       "epochs": 4,
       "glob": "data/uform-data/standard/figaro/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1347,8 +1347,8 @@
       "weight": 0.000273,
       "epochs": 4,
       "glob": "data/uform-data/standard/sardet_rec/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1356,8 +1356,8 @@
       "weight": 0.000273,
       "epochs": 4,
       "glob": "data/uform-data/standard/sardet_rec/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1365,8 +1365,8 @@
       "weight": 0.000255,
       "epochs": 4,
       "glob": "data/uform-data/standard/wildfire_smoke/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1374,8 +1374,8 @@
       "weight": 0.000255,
       "epochs": 4,
       "glob": "data/uform-data/standard/wildfire_smoke/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1383,8 +1383,8 @@
       "weight": 0.000252,
       "epochs": 4,
       "glob": "data/uform-data/standard/cov_ctr/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1392,8 +1392,8 @@
       "weight": 0.000252,
       "epochs": 4,
       "glob": "data/uform-data/standard/cov_ctr/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1401,8 +1401,8 @@
       "weight": 0.000212,
       "epochs": 4,
       "glob": "data/uform-data/standard/slake/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1410,8 +1410,8 @@
       "weight": 0.000212,
       "epochs": 4,
       "glob": "data/uform-data/standard/slake/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1419,8 +1419,8 @@
       "weight": 0.000186,
       "epochs": 4,
       "glob": "data/uform-data/standard/construction_safety/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1428,8 +1428,8 @@
       "weight": 0.000186,
       "epochs": 4,
       "glob": "data/uform-data/standard/construction_safety/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1437,8 +1437,8 @@
       "weight": 0.00014,
       "epochs": 4,
       "glob": "data/uform-data/standard/whoops/*.parquet",
-      "anchor": "original_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "original_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1446,8 +1446,8 @@
       "weight": 0.00014,
       "epochs": 4,
       "glob": "data/uform-data/standard/whoops/*.parquet",
-      "anchor": "qwen35_caption_english",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_english",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1455,8 +1455,8 @@
       "weight": 0.00014,
       "epochs": 4,
       "glob": "data/uform-data/standard/whoops/*.parquet",
-      "anchor": "qwen35_caption_chinese",
-      "positive": "jpg",
+      "positive_anchor": "qwen35_caption_chinese",
+      "positive_target": "jpg",
       "media": "jpg"
     },
     {
@@ -1464,144 +1464,144 @@
       "weight": 0.066667,
       "epochs": 4,
       "glob": "data/parallel-sent-wikimatrix/en-*/train-*.parquet",
-      "anchor": "english",
-      "positive": "non_english"
+      "positive_anchor": "english",
+      "positive_target": "non_english"
     },
     {
       "name": "parallel_sent_tatoeba",
       "weight": 0.042424,
       "epochs": 4,
       "glob": "data/parallel-sent-tatoeba/en-*/train-*.parquet",
-      "anchor": "english",
-      "positive": "non_english"
+      "positive_anchor": "english",
+      "positive_target": "non_english"
     },
     {
       "name": "paws_x",
       "weight": 0.030303,
       "epochs": 4,
       "glob": "data/paws-x/*/train-*.parquet",
-      "anchor": "sentence1",
-      "positive": "sentence2"
+      "positive_anchor": "sentence1",
+      "positive_target": "sentence2"
     },
     {
       "name": "mr_tydi_multipos",
       "weight": 0.030303,
       "epochs": 4,
       "glob": "data/mr-tydi/mrtydi-v1.1-*/train.parquet",
-      "anchor": "query",
-      "positive": "positive",
-      "negative": "negative",
+      "positive_anchor": "query",
+      "positive_target": "positive",
+      "negative_target": "negative",
       "anchor_prefix": "query: ",
-      "positive_prefix": "passage: "
+      "target_prefix": "passage: "
     },
     {
       "name": "mmarco",
       "weight": 0.030303,
       "epochs": 4,
       "glob": "data/mmarco/pairs/*/train.parquet",
-      "anchor": "query",
-      "positive": "positive",
-      "negative": "negative",
+      "positive_anchor": "query",
+      "positive_target": "positive",
+      "negative_target": "negative",
       "anchor_prefix": "query: ",
-      "positive_prefix": "passage: "
+      "target_prefix": "passage: "
     },
     {
       "name": "allnli_multipos",
       "weight": 0.035871,
       "epochs": 4,
       "glob": "data/all-nli/pair/train-*.parquet",
-      "anchor": "anchor",
-      "positive": "positive"
+      "positive_anchor": "anchor",
+      "positive_target": "positive"
     },
     {
       "name": "quora_multipos",
       "weight": 0.016304,
       "epochs": 4,
       "glob": "data/quora-duplicates/pair/train-*.parquet",
-      "anchor": "anchor",
-      "positive": "positive"
+      "positive_anchor": "anchor",
+      "positive_target": "positive"
     },
     {
       "name": "natural_questions",
       "weight": 0.019565,
       "epochs": 4,
       "glob": "data/natural-questions/**/*.parquet",
-      "anchor": "query",
-      "positive": "answer",
+      "positive_anchor": "query",
+      "positive_target": "answer",
       "anchor_prefix": "query: ",
-      "positive_prefix": "passage: "
+      "target_prefix": "passage: "
     },
     {
       "name": "gooaq",
       "weight": 0.013043,
       "epochs": 4,
       "glob": "data/gooaq/pair/train-*.parquet",
-      "anchor": "question",
-      "positive": "answer",
+      "positive_anchor": "question",
+      "positive_target": "answer",
       "anchor_prefix": "query: ",
-      "positive_prefix": "passage: "
+      "target_prefix": "passage: "
     },
     {
       "name": "hotpotqa",
       "weight": 0.009783,
       "epochs": 4,
       "glob": "data/hotpotqa/distractor/train-*.parquet",
-      "anchor": "question",
-      "positive": "answer",
+      "positive_anchor": "question",
+      "positive_target": "answer",
       "anchor_prefix": "query: ",
-      "positive_prefix": "passage: "
+      "target_prefix": "passage: "
     },
     {
       "name": "pubmedqa",
       "weight": 0.019565,
       "epochs": 4,
       "glob": "data/pubmedqa/pqa_artificial/train-*.parquet",
-      "anchor": "question",
-      "positive": "long_answer",
+      "positive_anchor": "question",
+      "positive_target": "long_answer",
       "anchor_prefix": "query: ",
-      "positive_prefix": "passage: "
+      "target_prefix": "passage: "
     },
     {
       "name": "paq",
       "weight": 0.013043,
       "epochs": 4,
       "glob": "data/paq/pair/train-*.parquet",
-      "anchor": "query",
-      "positive": "answer",
+      "positive_anchor": "query",
+      "positive_target": "answer",
       "anchor_prefix": "query: ",
-      "positive_prefix": "passage: "
+      "target_prefix": "passage: "
     },
     {
       "name": "wikianswers",
       "weight": 0.013043,
       "epochs": 4,
       "glob": "data/wikianswers-duplicates/pair/train-*.parquet",
-      "anchor": "anchor",
-      "positive": "positive"
+      "positive_anchor": "anchor",
+      "positive_target": "positive"
     },
     {
       "name": "reddit_title_body",
       "weight": 0.009783,
       "epochs": 4,
       "glob": "data/reddit-title-body/parquet/reddit_*.parquet",
-      "anchor": "title",
-      "positive": "body"
+      "positive_anchor": "title",
+      "positive_target": "body"
     },
     {
       "name": "audiocaps",
       "weight": 0.1,
       "epochs": 4,
       "glob": "data/audiocaps/data/train-*.parquet",
-      "anchor": "caption",
-      "positive": "audio",
+      "positive_anchor": "caption",
+      "positive_target": "audio",
       "media": "audio"
     },
     {
       "name": "clotho_train",
       "weight": 0.1,
       "glob": "data/clotho/clotho-data-train-*.parquet",
-      "anchor": "captions",
-      "positive": "audio",
+      "positive_anchor": "captions",
+      "positive_target": "audio",
       "media": "audio"
     }
   ]

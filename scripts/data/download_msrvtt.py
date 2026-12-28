@@ -8,10 +8,11 @@ The snapshot ships `msrvtt_train_9k.json` (per-video caption arrays + metadata) 
 `MSRVTT_Videos.zip` (10K mp4 files) at the repo root. This single file does both halves: it snapshots
 the raw mirror, then materialises the registry-facing parquet
 (`<out-dir>/train_9k.parquet`) — a binary `mp4` column plus a `captions: list<string>` column and
-every JSON sidecar field (`video_id` / `source` / `category` / `url` / `start_time` / `end_time` /
-`id`). The repack reads a whole zip, so the download orchestrates it via GNU `parallel`, self-invoking
-this file's hidden `--repack-shard <json>` worker mode — one file is both orchestrator and worker, no
-separate repack script.
+every JSON sidecar field (`video_id` / `source` renamed to `corpus` / `category` / `url` /
+`start_time` / `end_time` / `id`), beside the `item` and `source` that name each row. The repack
+reads a whole zip, so the download orchestrates it via GNU `parallel`, self-invoking this file's
+hidden `--repack-shard <json>` worker mode — one file is both orchestrator and worker, no separate
+repack script.
 
 CLI usage:
     uv run scripts/data/download_msrvtt.py
@@ -43,6 +44,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from download_smokes import smoke_cache_root
 from huggingface_hub import snapshot_download
+from sharding import name_rows
 
 _PRIMARY_REPO_ID = "friedrichor/MSR-VTT"
 #: The train JSON sidecar and the videos zip the snapshot ships at its root.
@@ -96,7 +98,7 @@ def repack(json_path: Path, zip_path: Path, out_path: Path, *, force: bool = Fal
         "captions": [],
         "mp4": [],
         "video_id": [],
-        "source": [],
+        "corpus": [],
         "category": [],
         "url": [],
         "start_time": [],
@@ -122,7 +124,7 @@ def repack(json_path: Path, zip_path: Path, out_path: Path, *, force: bool = Fal
             columns["captions"].append(list(captions))
             columns["mp4"].append(mp4_bytes)
             columns["video_id"].append(entry.get("video_id"))
-            columns["source"].append(entry.get("source"))
+            columns["corpus"].append(entry.get("source"))
             columns["category"].append(entry.get("category"))
             columns["url"].append(entry.get("url"))
             columns["start_time"].append(entry.get("start time"))
@@ -140,7 +142,7 @@ def repack(json_path: Path, zip_path: Path, out_path: Path, *, force: bool = Fal
             "captions": pa.array(columns["captions"], type=pa.list_(pa.string())),
             "mp4": pa.array(columns["mp4"], type=pa.binary()),
             "video_id": pa.array(columns["video_id"], type=pa.string()),
-            "source": pa.array(columns["source"], type=pa.string()),
+            "corpus": pa.array(columns["corpus"], type=pa.string()),
             "category": pa.array(columns["category"], type=pa.int64()),
             "url": pa.array(columns["url"], type=pa.string()),
             "start_time": pa.array(columns["start_time"], type=pa.float64()),
@@ -152,6 +154,7 @@ def repack(json_path: Path, zip_path: Path, out_path: Path, *, force: bool = Fal
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = str(out_path) + ".tmp"
     pq.write_table(table, tmp_path, compression="zstd", row_group_size=1024)
+    name_rows(tmp_path)
     os.replace(tmp_path, out_path)
     size_mb = out_path.stat().st_size / (1 << 20)
     print(

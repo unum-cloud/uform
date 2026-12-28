@@ -115,8 +115,8 @@ static uform_py_field_t const BatchShape_fields[] = {
      "Items one device's step holds across all its rows."},
     {"max_columns_per_row", uform_py_field_size_k, offsetof(uform_batch_shape_t, max_columns_per_row), NULL,
      "Positions one row spans, the sequence length."},
-    {"max_bags_per_device", uform_py_field_size_k, offsetof(uform_batch_shape_t, max_bags_per_device), NULL,
-     "Bags one device's step holds; 0 keeps every item its own routing unit."},
+    {"max_cliques_per_device", uform_py_field_size_k, offsetof(uform_batch_shape_t, max_cliques_per_device), NULL,
+     "Cliques one device's step holds; 0 keeps every item its own routing unit."},
     {"max_choices_per_item", uform_py_field_size_k, offsetof(uform_batch_shape_t, max_choices_per_item), NULL,
      "Legal bytes one item offers to choose from at most; 0 makes no choices."},
     {"image", uform_py_field_struct_k, offsetof(uform_batch_shape_t, image), &ImageShapeType,
@@ -129,9 +129,9 @@ static uform_py_field_t const BatchShape_fields[] = {
 
 uform_py_fields_t BatchShapeType = {
     .name = "uform.BatchShape",
-    .doc = "BatchShape(*, max_rows_per_device=0, max_segments_per_device=0, max_columns_per_row=0, " //
-           "max_bags_per_device=0, max_choices_per_item=0, image=None, video=None, audio=None)\n\n"  //
-           "What one device's step holds at most, whatever the modality mix, fixed at creation.\n"   //
+    .doc = "BatchShape(*, max_rows_per_device=0, max_segments_per_device=0, max_columns_per_row=0, "   //
+           "max_cliques_per_device=0, max_choices_per_item=0, image=None, video=None, audio=None)\n\n" //
+           "What one device's step holds at most, whatever the modality mix, fixed at creation.\n"     //
            "A nested shape takes its own structure or a tuple of its fields in order.",
     .fields = BatchShape_fields,
     .count = sizeof(BatchShape_fields) / sizeof(*BatchShape_fields),
@@ -365,10 +365,11 @@ static uform_py_field_t const Relations_fields[] = {
 
 uform_py_fields_t RelationsType = {
     .name = "uform.Relations",
-    .doc = "Relations(*, attract=None, repel=None, ignore=None)\n\n"                                      //
-           "The contrastive targets of one step: a pair `ignore` names is skipped, one `attract` names\n" //
-           "pulls together, one `repel` names pushes apart, and every other pair follows the run's\n"     //
-           "`negatives`.",
+    .doc = "Relations(*, attract=None, repel=None, ignore=None)\n\n"                                         //
+           "The contrastive targets of one step: a pair `ignore` names is skipped, one `attract` names\n"    //
+           "pulls together, one `repel` names pushes apart, and every other pair follows the run's\n"        //
+           "`negatives`. An item with no attract edge pushes its repels apart under the \"balanced\" pair\n" //
+           "loss alone, as the other forms weigh them against its attracts.",
     .fields = Relations_fields,
     .count = sizeof(Relations_fields) / sizeof(*Relations_fields),
 };
@@ -976,7 +977,7 @@ typedef struct step_call_t {
     uform_py_tape_t contents, choices, choice_targets;
     uform_modality_t* modalities;
     uform_late_interaction_side_t* sides;
-    uform_py_words_t bags, temperature_groups;
+    uform_py_words_t cliques, temperature_groups;
     edges_t attract, repel, ignore;
     uform_rows_view_t embeddings;
 
@@ -999,7 +1000,7 @@ static void step_release(void* erased) {
     call->modalities = NULL;
     PyMem_Free(call->sides);
     call->sides = NULL;
-    uform_py_words_release(&call->bags);
+    uform_py_words_release(&call->cliques);
     uform_py_words_release(&call->temperature_groups);
     edges_release(&call->attract);
     edges_release(&call->repel);
@@ -1065,7 +1066,7 @@ static int sides_from_object(PyObject* object, size_t count, uform_late_interact
 }
 
 static char const doc_Trainer_step[] =                                                            //
-    "step(modalities, contents, /, *, bags=None, temperature_groups=None, sides=None, "           //
+    "step(modalities, contents, /, *, cliques=None, temperature_groups=None, sides=None, "        //
     "choices=None, choice_targets=None, relations=None, arena=None, "                             //
     "outputs_scalar=Scalar.F32, stats=None) -> Rows | None\n"                                     //
     "\n"                                                                                          //
@@ -1079,8 +1080,8 @@ static char const doc_Trainer_step[] =                                          
     "  contents (Sequence[str | bytes] | tuple[buffer, buffer]): UTF-8 text or an encoded file\n" //
     "    per item, gathered into one tape, or a (data, offsets) pair or an Arrow array read in\n" //
     "    place.\n"                                                                                //
-    "  bags (buffer | Sequence[int], optional): The bag of each item; items sharing one land\n"   //
-    "    on one device. None keeps every item its own bag.\n"                                     //
+    "  cliques (buffer | Sequence[int], optional): The clique of each item; items sharing one\n"  //
+    "    land on one device. None keeps every item its own clique.\n"                             //
     "  temperature_groups (buffer | Sequence[int], optional): The temperature group of each\n"    //
     "    item; None puts every item in group zero.\n"                                             //
     "  sides (Sequence[LateInteractionSide], optional): The late-interaction side of each\n"      //
@@ -1102,13 +1103,13 @@ static char const doc_Trainer_step[] =                                          
 
 static PyObject* Trainer_step(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
                               PyObject* args_names_tuple) {
-    PyObject *modalities_object, *contents_object, *bags_object, *temperature_groups_object, *sides_object,
+    PyObject *modalities_object, *contents_object, *cliques_object, *temperature_groups_object, *sides_object,
         *choices_object, *choice_targets_object, *relations_object, *arena_object, *outputs_scalar_object,
         *stats_object;
     uform_py_argument_t const arguments[] = {
         {"modalities", &modalities_object},
         {"contents", &contents_object},
-        {"bags", &bags_object},
+        {"cliques", &cliques_object},
         {"temperature_groups", &temperature_groups_object},
         {"sides", &sides_object},
         {"choices", &choices_object},
@@ -1148,7 +1149,7 @@ static PyObject* Trainer_step(PyObject* self, PyObject* const* args, Py_ssize_t 
         sides_from_object(sides_object, count, &call->sides) != 0 ||
         choices_from_objects(choices_object, choice_targets_object, count, &call->choices, &call->choice_targets) !=
             0 ||
-        uform_py_words_from_object(bags_object, "bags", count, &call->bags) != 0 ||
+        uform_py_words_from_object(cliques_object, "cliques", count, &call->cliques) != 0 ||
         uform_py_words_from_object(temperature_groups_object, "temperature_groups", count, &call->temperature_groups) !=
             0 ||
         (has_relations && (edges_from_object(uform_py_fields_value(relations_object, relations_attract_k), "attract",
@@ -1169,7 +1170,7 @@ static PyObject* Trainer_step(PyObject* self, PyObject* const* args, Py_ssize_t 
         .count = count,
         .modalities = call->modalities,
         .contents = call->contents.view,
-        .bags = call->bags.data,
+        .cliques = call->cliques.data,
         .temperature_groups = call->temperature_groups.data,
         .sides = call->sides,
         .choices = call->choices.view,

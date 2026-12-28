@@ -181,6 +181,20 @@ constexpr bool past_last_enumerator(enum_type_ const& value, enum_type_ last) no
 /** One raw byte, as the Shared VRAM region spells it in every engine. */
 using byte_t = std::byte;
 
+/** The UUID of a dataset entry, its sixteen bytes in stored order; the nil one names none. */
+struct alignas(16) uuid128_t {
+    u64_t words[2] {};
+
+    [[nodiscard]] constexpr bool is_nil() const noexcept { return (words[0] | words[1]) == 0u; }
+
+    /** Its sixteen bytes in stored order, as StringZilla reads them. */
+    [[nodiscard]] sz::string_view_t bytes() const noexcept {
+        return {reinterpret_cast<char const*>(words), sizeof(words)};
+    }
+
+    [[nodiscard]] friend constexpr bool operator==(uuid128_t const&, uuid128_t const&) noexcept = default;
+};
+
 /** One vocabulary entry's index — the byte-level vocabulary (256 bytes + the special tokens) fits
  *  16 bits, and every token tape, staging cell, and embedding lookup trades in this width. */
 using token_id_t = u16_t;

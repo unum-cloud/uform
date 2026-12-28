@@ -13,14 +13,17 @@
  *
  *  A text entry names its document column in @c text ; its shards are Parquet, JSONL, CSV with a
  *  header row, or @c .txt files of one document per line, whose only column is @c 0 . A paired
- *  entry names its anchor text column in @c anchor and its positive in @c positive : another text,
- *  or media also named in @c media , the column's name telling the modality. A paired entry may
- *  name hard negatives in @c negative , and text prefixes in @c anchor_prefix and
- *  @c positive_prefix . Each GPU draws one entry by weight per batch and packs its next
+ *  entry names its anchor text column in @c positive_anchor and its positive in
+ *  @c positive_target : another text, or media also named in @c media , the column's name telling
+ *  the modality. A paired entry may name hard negatives in @c negative_target , wrong captions in
+ *  @c negative_anchor , and text prefixes in @c anchor_prefix and @c target_prefix . Both caption
+ *  keys take one column or a list of them, and @c "captions[0]" takes one element of a list
+ *  column; the ones @c shared repeats hold labels many items share, which act inside their own
+ *  cliques alone. Each GPU draws one entry by weight per batch and packs its next
  *  @c batches_per_fill batches in one fill, refilling on its own phase of that period, so the
  *  mixer's world-wide shuffle sees datasets rotate a few GPUs at a time. An entry over Parquet
  *  shards may cap its draws at @c epochs passes over its rows, after which
- *  @ref unum::uform::train::mixture_sampler_t retires it. Pairs route as bags, so one mixture
+ *  @ref unum::uform::train::mixture_sampler_t retires it. Pairs route as cliques, so one mixture
  *  never mixes them with plain text, whose segments route alone.
  *
  *  A choices entry names its columns in a @c choices object: the text @c state an answer
@@ -69,17 +72,22 @@ struct mixture_entry_t {
     /** A choices entry's state, choices, targets and group columns; empty for any other entry. */
     sz::string_t state {}, choices {}, targets {}, group {};
 
-    /** A pair's caption column, its positive column and the media column among them. */
-    sz::string_t anchor {}, positive {}, media {};
+    /** A pair's caption columns and its wrong-caption columns, a name ending in @c [k] to take
+     *  element @c k alone, and the ones among both whose texts are labels many items share. */
+    st::basic_vector<sz::string_t> positive_anchor {}, negative_anchor {}, shared {};
+
+    /** A pair's positive column and the media column, the same one for a media pair. */
+    sz::string_t positive_target {}, media {};
 
     /** A pair's hard-negative column. */
-    sz::string_t negative {};
+    sz::string_t negative_target {};
 
     /** The bytes every anchor starts with, and every positive and negative text. */
-    sz::string_t anchor_prefix {}, positive_prefix {};
+    sz::string_t anchor_prefix {}, target_prefix {};
 
-    /** The late-interaction side of each role, from the @c query key: @c "anchor" , @c "positives"
-     *  or @c "both" queries and the bag's other roles are documents; none without the key. */
+    /** The late-interaction side of each role, from the @c query key: @c "anchor" ,
+     *  @c "positive_target" or @c "both" queries and the clique's other roles are documents; none
+     *  without the key. */
     loaders::role_sides_t sides {};
 
     /** The modality of @c media , told by its name; @c text_k for a text entry or a text pair. */
@@ -155,6 +163,9 @@ struct mixture_sampler_t {
     [[nodiscard]] std::size_t draw(u64_t seed, data_epoch_t data_epoch, u32_t gpu_index, u32_t batch,
                                    void (*report)(sz::string_view_t) noexcept) noexcept;
 
+    /** The pairs or documents one batch draws from @p entry . */
+    [[nodiscard]] std::size_t batch_pairs(std::size_t entry) const noexcept { return batch_pairs_[entry]; }
+
   private:
 
     /** Whether @p entry is uncapped or has passes left. */
@@ -205,8 +216,9 @@ struct dataset_source_t {
                                          fu_pool_t pool, std::size_t batches_per_fill, std::size_t ranks) noexcept;
 
     /** Make the loaded batches, the decoder sessions and the mixer of an @ref open source from
-     *  @p trainer 's arenas, packing @p batches_per_fill batches per GPU per fill. */
-    [[nodiscard]] static expected_t make(dataset_source_t& placed, trainer_t& trainer,
+     *  @p trainer 's arenas, packing @p batches_per_fill batches per GPU per fill on @p loads ,
+     *  whose streams run a refill beside the steps queued on the trainer's own. */
+    [[nodiscard]] static expected_t make(dataset_source_t& placed, trainer_t& trainer, cuda_executor_t& loads,
                                          std::size_t batches_per_fill) noexcept;
 
     /** Take every GPU's batch of this step, refilling a GPU whose period starts here; the mixer
@@ -225,8 +237,13 @@ struct dataset_source_t {
                                          std::span<multimodal_batch_on_gpu_t> batches,
                                          data_epoch_t data_epoch) noexcept;
 
+    /** Report the cliques that landed in the last fill of GPU @p member per paired entry: their
+     *  captions, negatives and cells, and the cliques drawn that found no room or no positive to
+     *  decode. Waits for the fill. */
+    [[nodiscard]] expected_t report_cliques_(trainer_t& trainer, std::size_t member) noexcept;
+
     /** Rebuild every replica's relations over the world's vertices, PAD read off the mixer's world
-     *  lengths: the segments of a bag attract each other, and text alone keeps self-edges. */
+     *  lengths: the segments of a clique attract each other, and text alone keeps self-edges. */
     [[nodiscard]] expected_t relate_(trainer_t& trainer) noexcept;
 
     using loader_t =
@@ -242,6 +259,11 @@ struct dataset_source_t {
     /** The entry draw over the entries live under their @c epochs caps. */
     mixture_sampler_t sampler_ {};
 
+    /** One stream per GPU for its fills, and the decode pool, null for none; both outlive the
+     *  source. */
+    cuda_executor_t* load_streams_ = nullptr;
+    fu_pool_t pool_ = nullptr;
+
     /** Every GPU's decoder sessions, present when an entry's media need them. */
     per_gpu_array<loaders::nvjpeg_session_t> jpeg_ {};
     per_gpu_array<loaders::nvdec_session_t> nvdec_ {};
@@ -249,20 +271,23 @@ struct dataset_source_t {
     /** Every GPU's @c batches_per_fill filled batches, one read per entry they drew. */
     per_gpu_array<st::basic_vector<multimodal_batch_on_gpu_t>> filled_ {};
 
+    /** Every GPU's entry per filled batch, ascending. */
+    per_gpu_array<st::basic_vector<std::size_t>> filled_entries_ {};
+
     /** Every GPU's batch of this step, swapped in from @c filled_ or @c mixed_ for the mixer and
      *  out after. */
     per_gpu_array<multimodal_batch_on_gpu_t> loaded_ {};
 
     /** Every GPU's step batch mixed from all its filled ones, its @b [segments] routes, its
-     *  @b [batches_per_fill,max_bags] bag tables, whether its last fill drew several entries, and
-     *  that fill's data epoch; empty for one batch per fill. */
+     *  @b [batches_per_fill,max_cliques] clique tables, whether its last fill drew several entries,
+     *  and that fill's data epoch; empty for one batch per fill. */
     per_gpu_array<multimodal_batch_on_gpu_t> mixed_ {};
     per_gpu_array<u32r1_tensor_arena_t> routes_ {};
-    per_gpu_array<u32r2_tensor_arena_t> bag_cells_ {}, bag_first_ {};
+    per_gpu_array<u32r2_tensor_arena_t> clique_cells_ {}, clique_first_ {};
     per_gpu_array<bool> mixes_ {};
     per_gpu_array<data_epoch_t> fill_epochs_ {};
 
-    /** The shape of every filled batch, whose bag budget a fill's mix spans. */
+    /** The shape of every filled batch, whose clique budget a fill's mix spans. */
     multimodal_batch_shape_t shape_ {};
 
     /** Every GPU's phase in the fill period, its world coordinate's share of it, so the GPUs refill
@@ -277,15 +302,15 @@ struct dataset_source_t {
     std::size_t ranks_ = 1;
     multimodal_batch_mixer_t mixer_ {};
 
-    /** @b [gpus,segments] every mixed segment's bag, length, role and modality across this
+    /** @b [gpus,segments] every mixed segment's clique, length, role and modality across this
      *  process's GPUs, landed for the relations, and the temperature group each row takes. */
-    u32r2_tensor_pinned_t bags_ {}, lengths_ {};
+    u32r2_tensor_pinned_t cliques_ {}, lengths_ {};
     nk::tensor<segment_role_t, pinned_alloc<segment_role_t>, 2> roles_ {};
     nk::tensor<modality_t, pinned_alloc<modality_t>, 2> modalities_ {};
     nk::tensor<temperature_group_t, pinned_alloc<temperature_group_t>, 2> groups_ {};
 
-    /** @b [segments] the temperature group of every bag tag, the relations' host scratch. */
-    st::basic_vector<temperature_group_t> bag_groups_ {};
+    /** @b [segments] the temperature group of every clique tag, the relations' host scratch. */
+    st::basic_vector<temperature_group_t> clique_groups_ {};
 
     /** One GPU's attract, repel and ignore sets. */
     contrastive_edges_pinned_t edges_ {};

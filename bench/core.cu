@@ -302,7 +302,7 @@ static void contrastive_tokens(loop_t& loop, bench_gpu_t& gpu, u64_t seed) {
     if (expected_t staged = relations.upload(
             {std::span<u32_t const> {attract_offsets}, std::span<u32_t const> {attract_ids},
              std::span<f32_t const> {attract_scores}},
-            {std::span<u32_t const> {repel_offsets}, {}, {}}, {}, {}, {}, {}, {}, segments, 0, 1.0f, stream);
+            {std::span<u32_t const> {repel_offsets}, {}, {}}, {}, {}, {}, segments, 0, 1.0f, stream);
         !staged)
         return loop.fail(staged.description_.view());
     multimodal_batch_view_t batch;

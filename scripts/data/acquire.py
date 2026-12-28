@@ -57,7 +57,7 @@ import pyarrow.compute as compute
 import pyarrow.parquet as parquet
 from acquire_shared import artifact_path, cap_shards
 from huggingface_hub import list_repo_files, snapshot_download
-from sharding import already_done, atomic_write, partition, resolve_rank_world
+from sharding import already_done, atomic_write, name_rows, partition, resolve_rank_world
 
 # The repack cores (`repack_one` pulls cuDF at import; `repack_webdataset` pulls orjson/xxhash) are
 # imported lazily inside the source-kind branch that needs them, so a passthrough hf_snapshot
@@ -141,7 +141,7 @@ def _cap_per_group(shards: list[str], per_group: int) -> list[str]:
 _CRAWL_IMAGE_COLUMN = "jpg"
 """img2dataset writes the fetched image bytes under `jpg` and the passed-through caption under `caption`, the
 same pair the WebDataset image sets (cc12m / laion_cc3m) commit — so a crawled shard is schema-identical to
-a muxed one and drops straight into the `image_contrastive` mixture (`anchor=caption`, `positive=media=jpg`)."""
+a muxed one and drops straight into the `image_contrastive` mixture (`positive_anchor=caption`, `positive_target=media=jpg`)."""
 _CRAWL_CAPTION_COLUMN = "caption"
 
 
@@ -262,6 +262,7 @@ def _fetch_one_shard(
             table = transform(table) if transform is not None else table
             with atomic_write(final, rank=rank) as temporary:
                 parquet.write_table(table, temporary, compression="zstd", row_group_size=ROW_GROUP_SIZE)
+                name_rows(temporary)
             verify_round_trip(str(shard), str(final))  # xxhash media-size parity before we drop the tar
             return set(table.column_names)
 

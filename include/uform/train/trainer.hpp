@@ -244,7 +244,7 @@ struct item_choices_t {
 };
 
 /** This process's share of one step: every item's modality and bytes, and its optional
- *  bag, temperature group, late-interaction side, choices and relations, all read only
+ *  clique, temperature group, late-interaction side, choices and relations, all read only
  *  during the step. */
 struct training_items_t {
     std::span<modality_t const> modalities {};
@@ -252,8 +252,8 @@ struct training_items_t {
     /** The items' bytes, one entry each. */
     tape_view<b8_t const> contents {};
 
-    /** Empty keeps every item its own bag. */
-    std::span<u32_t const> bags {};
+    /** Empty keeps every item its own clique. */
+    std::span<u32_t const> cliques {};
 
     /** Empty puts every item in group zero. */
     std::span<u32_t const> temperature_groups {};

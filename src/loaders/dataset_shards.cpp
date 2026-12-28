@@ -12,14 +12,16 @@
 #include <dirent.h>   // vendor-boundary: POSIX `opendir` / `readdir` — the raw directory scan, no glob to link
 #include <sys/stat.h> // vendor-boundary: POSIX `stat` — the footerless formats' byte-size file weight
 
-#include <algorithm> // `std::sort`, `std::upper_bound` — the shard order and the row-group draw, `std::find_if`
-#include <limits>    // `std::numeric_limits` — a statistic-less group's unbounded span
-#include <span>      // `std::span` — the payload / offsets views into cuDF columns
+#include <algorithm> // `std::sort`, `std::upper_bound` — the shard order and the row-group draw, `std::find_if`, `std::all_of`
+#include <limits> // `std::numeric_limits` — a statistic-less group's unbounded span
+#include <span>   // `std::span` — the payload / offsets views into cuDF columns
 #include <string>
+#include <system_error> // `std::system_error` — a shard that does not open
 #include <vector>
 
 #include <fnmatch.h> // vendor-boundary: POSIX `fnmatch` — the shard filename pattern match
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp> // `cudf::make_lists_column`, `make_column_from_scalar`
 #include <cudf/column/column_view.hpp>
 #include <cudf/concatenate.hpp>         // `cudf::concatenate` — merge decoded shards into one table
 #include <cudf/io/csv.hpp>              // `cudf::io::read_csv`, `csv_reader_options`
@@ -28,10 +30,12 @@
 #include <cudf/io/parquet_metadata.hpp> // `read_parquet_metadata`, `read_parquet_footers`
 #include <cudf/io/types.hpp>            // `cudf::io::source_info`
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/scalar/scalar.hpp> // `cudf::numeric_scalar`, the zero of an absent column's offsets
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/unary.hpp>         // `cudf::cast` — the one offset widening
 #include <cudf/io/datasource.hpp> // `cudf::io::datasource` — a sidecar's tar, read to the device whole
+#include <kvikio/error.hpp>       // `kvikio::CUfileException` — a read that failed or ended early
 #include <cuda/stream_ref>        // `cuda::stream_ref` — the stream every cuDF and RMM call takes
 #include <rmm/device_buffer.hpp>  // `rmm::device_buffer` — the gathered tar members
 
@@ -153,6 +157,12 @@ struct flat_column_t {
         // are the leaf payload, its offsets the element → bytes level, and the list offsets the row
         // → element groups.
         if (child.type().id() == cudf::type_id::STRING) {
+            // Without one string, the child has no offsets, and the lists' first one is their zero.
+            if (child.size() == 0)
+                return result_t {
+                    flat_column_t {{},
+                                   cudf::column_view {list.offsets().type(), 1, list.offsets().head(), nullptr, 0},
+                                   list.offsets()}};
             cudf::strings_column_view const strings {child};
             return result_t {flat_column_t {chars_of_(strings, stream), strings.offsets(), list.offsets()}};
         }
@@ -163,6 +173,55 @@ struct flat_column_t {
         return flatten_column_(decoded.child(0), name, stream);
     return result_t::fail(status_code_t::unsupported_k,
                           "column {} is not string, list<uint8>, list<int32>, or list<string>", name);
+}
+
+/** The failure @p error stands for over the shards at @p paths : a file that did not open or a read
+ *  that failed is @c io_k , which a caller may ask again, and the rest is a bug. */
+[[nodiscard]] static expected_t raised_(std::exception const& error, sz::strings_view_t paths) noexcept {
+    bool const storage = dynamic_cast<kvikio::CUfileException const*>(&error) != nullptr ||
+                         dynamic_cast<std::system_error const*>(&error) != nullptr;
+    return expected_t::fail(storage ? status_code_t::io_k : status_code_t::internal_k,
+                            "Reading {} shards from {} failed: {}", paths.size(), paths[0], error.what());
+}
+
+/** Make @p rows empty lists of strings, what a shard without an optional column holds of it. */
+[[nodiscard]] static std::unique_ptr<cudf::column> empty_text_lists_(
+    std::size_t rows, cuda::stream_ref stream) { // vendor-boundary: cuDF throws into the caller's try
+    cudf::numeric_scalar<cudf::size_type> const zero {0, true, stream};
+    return cudf::make_lists_column(static_cast<cudf::size_type>(rows),
+                                   cudf::make_column_from_scalar(zero, static_cast<cudf::size_type>(rows + 1), stream),
+                                   cudf::make_empty_column(cudf::type_id::STRING), 0, rmm::device_buffer {});
+}
+
+/** Append the view of @p loaded , the shard at @p path , to @p views with one column per name of
+ *  @p names . cuDF passes over a column the shard lacks, so the optional ones, the names from
+ *  @p required up to @p optional_end , are laid as empty lists that @p absent owns. */
+[[nodiscard]] static expected_t append_shard_view_(
+    cudf::io::table_with_metadata const& loaded, sz::string_view_t path,
+    std::vector<std::string> const& names, // vendor-boundary
+    std::size_t required, std::size_t optional_end, cuda::stream_ref stream,
+    std::vector<std::unique_ptr<cudf::column>>& absent, // vendor-boundary
+    std::vector<cudf::table_view>& views) {             // vendor-boundary: cuDF throws into the caller's try
+    auto const& fields = loaded.metadata.schema_info;
+    std::vector<cudf::column_view> columns; // vendor-boundary
+    std::size_t found = 0;
+    for (std::size_t column = 0; column != names.size(); ++column) {
+        std::string_view const name {names[column]};
+        if (found != fields.size() && fields[found].name == name.substr(0, name.find('.'))) {
+            columns.push_back(loaded.tbl->view().column(static_cast<cudf::size_type>(found++)));
+            continue;
+        }
+        if (column < required || column >= optional_end)
+            return expected_t::fail(status_code_t::invalid_argument_k, "read of {} returned no column {}", path,
+                                    names[column]);
+        absent.push_back(empty_text_lists_(static_cast<std::size_t>(loaded.tbl->num_rows()), stream));
+        columns.push_back(absent.back()->view());
+    }
+    if (found != fields.size())
+        return expected_t::fail(status_code_t::invalid_argument_k,
+                                "read of {} returned columns out of the requested order", path);
+    views.push_back(cudf::table_view {columns});
+    return {};
 }
 
 /** Own a @c u64_t copy of @p offsets — cuDF decodes 32- or 64-bit @b signed offsets, and byte
@@ -320,19 +379,24 @@ inline constexpr char tar_length_column_k[] = "tar_byte_length";
     return result_t {std::move(column)};
 }
 
-expected_t row_group_draw_t::append_shard(sz::string_view_t path, parquet_length_metadata_t const& footer) noexcept {
+expected_t row_group_draw_t::append_shard(sz::string_view_t path, shard_footer_t const& footer) noexcept {
     if ((shard_offsets_.empty() && st::failed(shard_offsets_.push_back(0))) ||
         (group_prefix_.empty() && st::failed(group_prefix_.push_back(0))))
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the row-group table");
-    std::size_t const groups_before = drawable_groups_.size();
-    for (std::size_t group = 0; group != footer.group_complete_rows.size(); ++group) {
-        std::size_t const complete_rows = footer.group_complete_rows[group];
+    if (std::all_of(footer.row_groups.begin(), footer.row_groups.end(),
+                    [](row_group_footer_t const& group) noexcept { return group.complete_rows == 0; }))
+        return {};
+    if (paths_.empty()) media_place_ = footer.media_place;
+    else if (footer.media_place != media_place_)
+        return expected_t::fail(status_code_t::invalid_argument_k, "{} keeps its media apart from the shards before it",
+                                path);
+    for (std::size_t group = 0; group != footer.row_groups.size(); ++group) {
+        std::size_t const complete_rows = footer.row_groups[group].complete_rows;
         if (complete_rows == 0) continue;
         if (st::failed(drawable_groups_.push_back(static_cast<u32_t>(group))) ||
             st::failed(group_prefix_.push_back(group_prefix_.back() + complete_rows)))
             return expected_t::fail(status_code_t::out_of_memory_k, "row-group table append failed for {}", path);
     }
-    if (drawable_groups_.size() == groups_before) return {};
     sz::string_t owned;
     if (sz::failed(owned.assign(path)) || st::failed(paths_.push_back(std::move(owned))) ||
         st::failed(shard_offsets_.push_back(drawable_groups_.size())))
@@ -413,6 +477,8 @@ std::span<u32_t const> row_group_draw_t::picked_shards() const noexcept { return
 
 tape_view<u32_t const> row_group_draw_t::picked_groups() const noexcept { return {picked_groups_, picked_offsets_}; }
 
+media_place_t row_group_draw_t::media_place() const noexcept { return media_place_; }
+
 std::size_t row_group_draw_t::rows() const noexcept { return group_prefix_.empty() ? 0 : group_prefix_.back(); }
 
 expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const& storage, sz::string_view_t path,
@@ -423,7 +489,8 @@ expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const
 
 expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const&, sz::strings_view_t paths,
                                               sz::strings_view_t columns, tape_view<u32_t const> row_groups,
-                                              executor_stream_t& stream) noexcept {
+                                              executor_stream_t& stream, std::size_t required,
+                                              media_place_t media_place) noexcept {
     using result_t = expected<parquet_file_t>;
     if (paths.empty() || columns.empty())
         return result_t::fail(status_code_t::invalid_argument_k, "A read needs a shard path and column");
@@ -448,28 +515,19 @@ expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const
             return result_t::fail(status_code_t::device_k, "Stream drain before the read failed");
         cuda::stream_ref const cudf_stream {native_stream(stream)};
 
-        // A column the sidecar lacks is each row's member of its sibling tar, read through the byte
-        // index, whose two columns take its place and the end of the read.
-        auto const footer = cudf::io::read_parquet_metadata(cudf::io::source_info {path_texts.front()});
-        auto const& fields = footer.schema().root().children();
-        auto const has_field = [&](std::string_view name) {
-            std::string_view const top = name.substr(0, name.find('.')); // a dotted name selects a struct's leaf
-            return std::any_of(fields.begin(), fields.end(), [&](auto const& field) { return field.name() == top; });
-        };
-        auto const missing = std::find_if(names.begin(), names.end(),
-                                          [&](auto const& name) { return !has_field(name); });
-        std::size_t const tar_column = static_cast<std::size_t>(missing - names.begin());
-        if (missing != names.end() && has_field(tar_offset_column_k)) {
-            *missing = tar_offset_column_k;
+        // The tar's byte index takes the media column's place and the end of the read.
+        if (media_place == media_place_t::tar_k) {
+            names.front() = tar_offset_column_k;
             names.emplace_back(tar_length_column_k);
         }
 
         // KvikIO / GDS reads only the named columns' chunks straight to device, and decode is on
         // the GPU. Each shard reads alone, since cuDF reads several only when every column matches,
         // and the shards' tables concatenate.
-        std::vector<std::unique_ptr<cudf::table>> parts; // vendor-boundary
-        std::vector<cudf::table_view> part_views;        // vendor-boundary
-        std::vector<std::size_t> rows_per_shard;         // vendor-boundary
+        std::vector<std::unique_ptr<cudf::table>> parts;   // vendor-boundary
+        std::vector<cudf::table_view> part_views;          // vendor-boundary
+        std::vector<std::unique_ptr<cudf::column>> absent; // vendor-boundary
+        std::vector<std::size_t> rows_per_shard;           // vendor-boundary
         for (std::size_t path = 0; path != path_texts.size(); ++path) {
             auto options = cudf::io::parquet_reader_options::builder(cudf::io::source_info {path_texts[path]})
                                .column_names(names)
@@ -480,16 +538,18 @@ expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const
                 options.set_row_groups({std::move(groups)});
             }
             auto loaded = cudf::io::read_parquet(options, cudf_stream);
-            if (loaded.tbl == nullptr || static_cast<std::size_t>(loaded.tbl->num_columns()) != names.size())
-                return result_t::fail(status_code_t::invalid_argument_k,
-                                      "read of {} returned {} of {} requested columns", paths[path],
-                                      loaded.tbl == nullptr ? 0 : loaded.tbl->num_columns(), names.size());
+            if (loaded.tbl == nullptr)
+                return result_t::fail(status_code_t::invalid_argument_k, "read of {} returned no table", paths[path]);
+            if (expected_t viewed = append_shard_view_(loaded, paths[path], names, required, columns.size(),
+                                                       cudf_stream, absent, part_views);
+                !viewed)
+                return result_t::fail(std::move(viewed));
             rows_per_shard.push_back(static_cast<std::size_t>(loaded.tbl->num_rows()));
-            part_views.push_back(loaded.tbl->view());
             parts.push_back(std::move(loaded.tbl));
         }
-        std::unique_ptr<cudf::table> whole = parts.size() == 1 ? std::move(parts.front())
-                                                               : cudf::concatenate(part_views, cudf_stream);
+        std::unique_ptr<cudf::table> whole = parts.size() == 1 && absent.empty()
+                                                 ? std::move(parts.front())
+                                                 : cudf::concatenate(part_views, cudf_stream);
         parts.clear();
 
         auto state = std::make_unique<state_t>();
@@ -497,11 +557,10 @@ expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const
             return result_t::fail(status_code_t::out_of_memory_k, "column table allocation failed ({} columns)",
                                   columns.size());
         cudf::table_view const table = whole->view();
-        bool const tar_backed = names.size() != columns.size();
         for (std::size_t index = 0; index != columns.size(); ++index) {
             cudf::column_view const read = table.column(static_cast<cudf::size_type>(index));
             auto [column, read_status] =
-                tar_backed && index == tar_column
+                media_place == media_place_t::tar_k && index == 0
                     ? read_tar_members_(read, table.column(static_cast<cudf::size_type>(columns.size())),
                                         columns[index], paths, rows_per_shard, cudf_stream, state->tar_payload)
                     : adopt_flat_(flatten_column_(read, columns[index], cudf_stream), cudf_stream);
@@ -514,17 +573,31 @@ expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const
         return result_t {parquet_file_t {std::move(state)}};
     }
     catch (std::exception const& error) {
-        return result_t::fail(status_code_t::internal_k, "cuDF raised at the firewall: {}", error.what());
+        return result_t::fail(raised_(error, paths));
     }
     catch (...) {
         return result_t::fail(status_code_t::internal_k, "cuDF raised a non-standard exception at the firewall");
     }
 }
 
-expected<parquet_length_metadata_t> parquet_file_t::table_metadata(gpu_direct_storage_session_t const&,
-                                                                   sz::string_view_t path,
-                                                                   sz::strings_view_t complete_columns) noexcept {
-    using result_t = expected<parquet_length_metadata_t>;
+/** The top-level field of the preorder @p schema that @p name names, or null when none does; the
+ *  element of a list is often called @c item , so nested names must not match. */
+[[nodiscard]] static cudf::io::parquet::SchemaElement const* top_level_field_(
+    std::span<cudf::io::parquet::SchemaElement const> schema, sz::string_view_t name) noexcept {
+    for (std::size_t field = 1; field < schema.size();) {
+        if (std::string_view {name} == schema[field].name) return &schema[field];
+        for (std::size_t unread = 1; unread != 0 && field < schema.size(); ++field)
+            unread += static_cast<std::size_t>(schema[field].num_children), --unread;
+    }
+    return nullptr;
+}
+
+expected<shard_footer_t> parquet_file_t::read_footer(gpu_direct_storage_session_t const&, sz::string_view_t path,
+                                                     sz::strings_view_t columns, std::size_t required,
+                                                     std::size_t alternatives,
+                                                     sz::strings_view_t uuid_columns) noexcept {
+    using result_t = expected<shard_footer_t>;
+    required = fu::min_of(required, columns.size());
     try {
         // Footer only — no page decode: every row group's rows and uncompressed bytes.
         std::unique_ptr<cudf::io::datasource> const sources[1] = {
@@ -533,101 +606,114 @@ expected<parquet_length_metadata_t> parquet_file_t::table_metadata(gpu_direct_st
         footers = cudf::io::read_parquet_footers(sources);
         cudf::io::parquet::FileMetaData const& footer = footers.front();
         std::size_t const groups = footer.row_groups.size();
-        parquet_length_metadata_t length {static_cast<std::size_t>(footer.num_rows), 0, {}, {}};
+        shard_footer_t shard;
+        shard.rows = static_cast<std::size_t>(footer.num_rows);
+        sz::string_view_t held, lacking;
+        for (sz::string_view_t const column : uuid_columns) {
+            cudf::io::parquet::SchemaElement const* const field = top_level_field_(footer.schema, column);
+            if (field == nullptr) {
+                lacking = column;
+                continue;
+            }
+            held = column;
+            if (field->type != cudf::io::parquet::Type::FIXED_LEN_BYTE_ARRAY ||
+                field->type_length != static_cast<i32_t>(sizeof(uuid128_t)))
+                return result_t::fail(status_code_t::invalid_argument_k,
+                                      "the {} column of {} is not fixed_size_binary[16]", column, path);
+        }
+        if (!held.empty() && !lacking.empty())
+            return result_t::fail(status_code_t::invalid_argument_k,
+                                  "shard {} holds the column {} without {}: every shard needs both or neither", path,
+                                  held, lacking);
+        if (!held.empty()) shard.row_naming = row_naming_t::by_columns_k;
         st::basic_vector<std::size_t> spans;
-        if (st::failed(length.group_rows.resize(groups)) || st::failed(length.group_bytes.resize(groups)) ||
-            st::failed(length.group_complete_rows.resize(groups)) || st::failed(spans.resize(groups)) ||
-            st::failed(length.column_values.resize(complete_columns.size())))
+        if (st::failed(shard.row_groups.resize(groups)) || st::failed(spans.resize(groups)) ||
+            st::failed(shard.columns.resize(columns.size())))
             return result_t::fail(status_code_t::out_of_memory_k, "row-group table allocation failed for {}", path);
-        bool tar_backed = false;
-        // A named column the shard lacks leaves every row incomplete.
-        bool const complete = std::all_of(
-            complete_columns.begin(), complete_columns.end(), [&](sz::string_view_t column) {
-                return column.empty() ||
-                       std::any_of(footer.schema.begin(), footer.schema.end(),
-                                   [&](auto const& element) { return std::string_view {column} == element.name; });
-            });
-        // Adds a chunk's values to every complete column it names, answering whether it named any.
-        auto const count_named = [&](std::string_view name, std::size_t values) {
-            bool named = false;
-            for (std::size_t column = 0; column != complete_columns.size(); ++column)
-                if (std::string_view {complete_columns[column]} == name)
-                    named = true, length.column_values[column] += values;
-            return named;
+        // A required column the shard lacks leaves every row incomplete.
+        bool complete = true;
+        for (std::size_t column = 0; column != required; ++column)
+            complete = complete && (columns[column].empty() ||
+                                    std::any_of(footer.schema.begin(), footer.schema.end(), [&](auto const& element) {
+                                        return std::string_view {columns[column]} == element.name;
+                                    }));
+        // Adds a chunk to every column it names, answering whether one of them is required.
+        auto const count_named = [&](std::string_view name, cudf::io::parquet::ColumnChunkMetaData const& chunk,
+                                     std::size_t nulls, std::size_t& alternative_nulls) {
+            bool needed = false;
+            for (std::size_t column = 0; column != columns.size(); ++column) {
+                if (std::string_view {columns[column]} != name) continue;
+                shard.columns[column].values += static_cast<std::size_t>(chunk.num_values);
+                shard.columns[column].nulls += nulls;
+                shard.columns[column].bytes += static_cast<std::size_t>(chunk.total_uncompressed_size);
+                needed = needed || column < required;
+                if (column >= required && column < required + alternatives)
+                    alternative_nulls = fu::min_of(alternative_nulls, nulls);
+            }
+            return needed;
         };
         for (std::size_t group = 0; group != groups; ++group) {
             cudf::io::parquet::RowGroup const& row_group = footer.row_groups[group];
-            length.group_rows[group] = static_cast<std::size_t>(row_group.num_rows);
-            length.group_bytes[group] = 0;
-            std::size_t incomplete_rows = 0;
+            row_group_footer_t& facts = shard.row_groups[group];
+            facts.rows = static_cast<std::size_t>(row_group.num_rows);
+            // Every alternative is missing from at most as many rows as the fullest one is.
+            std::size_t incomplete_rows = 0, alternative_nulls = alternatives == 0 ? 0 : facts.rows;
             // A sidecar group's members span from its least offset to its greatest plus its longest
             // member, or the whole tar when the writer kept no statistics.
             i64_t first_member = 0, last_member = 0, longest_member = 0;
             std::size_t statistics = 0;
             for (cudf::io::parquet::ColumnChunk const& chunk : row_group.columns) {
                 cudf::io::parquet::ColumnChunkMetaData const& chunk_metadata = chunk.meta_data;
-                length.group_bytes[group] += static_cast<std::size_t>(chunk_metadata.total_uncompressed_size);
+                facts.bytes += static_cast<std::size_t>(chunk_metadata.total_uncompressed_size);
                 if (chunk_metadata.path_in_schema.empty()) continue;
                 std::string const& name = chunk_metadata.path_in_schema.front(); // vendor-boundary
-                bool const named = count_named(name, static_cast<std::size_t>(chunk_metadata.num_values));
-                if (named && chunk_metadata.statistics.null_count)
-                    incomplete_rows += static_cast<std::size_t>(*chunk_metadata.statistics.null_count);
+                std::size_t const nulls = chunk_metadata.statistics.null_count
+                                              ? static_cast<std::size_t>(*chunk_metadata.statistics.null_count)
+                                              : 0;
+                incomplete_rows += count_named(name, chunk_metadata, nulls, alternative_nulls) ? nulls : 0;
                 if (chunk_metadata.path_in_schema.size() != 1) continue;
-                if (name == tar_offset_column_k) {
-                    tar_backed = true;
-                    statistics += statistic_(chunk_metadata.statistics.min_value, first_member);
-                    statistics += statistic_(chunk_metadata.statistics.max_value, last_member);
-                }
-                else if (name == tar_length_column_k)
+                if (name == tar_length_column_k)
                     statistics += statistic_(chunk_metadata.statistics.max_value, longest_member);
+                if (name != tar_offset_column_k) continue;
+                shard.media_place = media_place_t::tar_k;
+                statistics += statistic_(chunk_metadata.statistics.min_value, first_member);
+                statistics += statistic_(chunk_metadata.statistics.max_value, last_member);
             }
-            length.group_complete_rows[group] =
-                complete ? length.group_rows[group] - fu::min_of(incomplete_rows, length.group_rows[group]) : 0;
+            facts.complete_rows = complete ? facts.rows - fu::min_of(incomplete_rows + alternative_nulls, facts.rows)
+                                           : 0;
             spans[group] = statistics == 3 ? static_cast<std::size_t>(last_member + longest_member - first_member)
                                            : (std::numeric_limits<std::size_t>::max)();
-            length.bytes += length.group_bytes[group];
         }
-        if (!tar_backed) return result_t {std::move(length)};
+        if (shard.media_place == media_place_t::column_k) return result_t {std::move(shard)};
 
-        // A whole-shard read stages the whole tar, and a group's read at most its span.
+        // A group's read stages at most its span of the tar.
         sz::string_t tar;
         if (!tar_path_of_(path, tar))
             return result_t::fail(status_code_t::out_of_memory_k, "tar path allocation failed for {}", path);
         auto [tar_bytes, measure_status] = file_size_bytes(tar.view());
         if (!measure_status) return result_t::fail(std::move(measure_status));
-        length.bytes += tar_bytes;
         for (std::size_t group = 0; group != groups; ++group)
-            length.group_bytes[group] += fu::min_of(spans[group], tar_bytes);
-        return result_t {std::move(length)};
+            shard.row_groups[group].bytes += fu::min_of(spans[group], tar_bytes);
+        return result_t {std::move(shard)};
     }
     catch (std::exception const& error) {
-        return result_t::fail(status_code_t::internal_k, "cuDF raised at the firewall: {}", error.what());
+        return result_t::fail(raised_(error, std::span<sz::string_view_t const> {&path, 1}));
     }
     catch (...) {
         return result_t::fail(status_code_t::internal_k, "cuDF raised a non-standard exception at the firewall");
     }
 }
 
-expected<parquet_length_metadata_t> parquet_file_t::column_metadata(gpu_direct_storage_session_t const&,
-                                                                    sz::string_view_t path,
-                                                                    sz::string_view_t column) noexcept {
-    using result_t = expected<parquet_length_metadata_t>;
+expected<bool> parquet_file_t::holds_column(gpu_direct_storage_session_t const&, sz::string_view_t path,
+                                            sz::string_view_t column) noexcept {
+    using result_t = expected<bool>;
     try {
-        // Footer only — no row-group decode: the row count and the column's total
-        // uncompressed byte size.
         cudf::io::parquet_metadata const meta = cudf::io::read_parquet_metadata(
-            cudf::io::source_info {std::string {path}}); // vendor-boundary
-        std::string const name {column};                 // vendor-boundary
-        auto const& sizes = meta.columnchunk_metadata();
-        auto const found = sizes.find(name);
-        if (found == sizes.end())
-            return result_t::fail(status_code_t::invalid_argument_k, "no column named {} in {}", column, path);
-        std::size_t bytes = 0;
-        for (auto const chunk_bytes : found->second) bytes += static_cast<std::size_t>(chunk_bytes);
-        return result_t {parquet_length_metadata_t {static_cast<std::size_t>(meta.num_rows()), bytes}};
+            cudf::io::source_info {std::string {path}});                              // vendor-boundary
+        return result_t {meta.columnchunk_metadata().contains(std::string {column})}; // vendor-boundary
     }
     catch (std::exception const& error) {
-        return result_t::fail(status_code_t::internal_k, "cuDF raised at the firewall: {}", error.what());
+        return result_t::fail(raised_(error, std::span<sz::string_view_t const> {&path, 1}));
     }
     catch (...) {
         return result_t::fail(status_code_t::internal_k, "cuDF raised a non-standard exception at the firewall");
@@ -698,7 +784,7 @@ expected<jsonl_file_t> jsonl_file_t::make(gpu_direct_storage_session_t const&, s
         return result_t {jsonl_file_t {std::move(state)}};
     }
     catch (std::exception const& error) {
-        return result_t::fail(status_code_t::internal_k, "cuDF raised at the firewall: {}", error.what());
+        return result_t::fail(raised_(error, std::span<sz::string_view_t const> {&path, 1}));
     }
     catch (...) {
         return result_t::fail(status_code_t::internal_k, "cuDF raised a non-standard exception at the firewall");
@@ -790,7 +876,7 @@ expected<csv_file_t> csv_file_t::make(gpu_direct_storage_session_t const&, sz::s
         return result_t {csv_file_t {std::move(state)}};
     }
     catch (std::exception const& error) {
-        return result_t::fail(status_code_t::internal_k, "cuDF raised at the firewall: {}", error.what());
+        return result_t::fail(raised_(error, std::span<sz::string_view_t const> {&path, 1}));
     }
     catch (...) {
         return result_t::fail(status_code_t::internal_k, "cuDF raised a non-standard exception at the firewall");

@@ -22,13 +22,13 @@
 namespace ue = unum::uform::encoder;
 using ue::audio_batch_shape_t;
 using ue::byte_pad_k;
+using ue::clear_optional_columns;
 using ue::image_batch_shape_t;
 using ue::late_interaction_side_t;
 using ue::modality_t;
 using ue::multimodal_batch_mixer_t;
 using ue::multimodal_batch_on_gpu_t;
 using ue::multimodal_batch_shape_t;
-using ue::pad_choices;
 using ue::segment_role_t;
 using ue::video_batch_shape_t;
 using namespace unum::uform::utilities;
@@ -56,17 +56,32 @@ using namespace unum::uform::train;
     return {};
 }
 
-/** Read a @c query key into @p sides : the named role queries; the bag's others are documents. */
+/** Copy the string or the array of strings @p value into @p into , or fail naming @p key . */
+[[nodiscard]] static expected_t read_strings_(yyjson_val* value, char const* key,
+                                              st::basic_vector<sz::string_t>& into) noexcept {
+    std::size_t const count = yyjson_is_arr(value) ? yyjson_arr_size(value) : 1u;
+    for (std::size_t index = 0; index != count; ++index) {
+        sz::string_t column;
+        yyjson_val* const named = yyjson_is_arr(value) ? yyjson_arr_get(value, index) : value;
+        if (expected_t read = read_string_(named, key, column); !read) return read;
+        if (st::failed(into.push_back(std::move(column))))
+            return expected_t::fail(status_code_t::out_of_memory_k, "\"{}\" staging failed", key);
+    }
+    return {};
+}
+
+/** Read a @c query key into @p sides : the named role queries; the clique's
+ *  others are documents. */
 [[nodiscard]] static expected_t read_query_sides_(yyjson_val* value, role_sides_t& sides) noexcept {
     if (!yyjson_is_str(value)) return expected_t::fail(status_code_t::invalid_argument_k, "\"query\" is not a string");
     sz::string_view_t const query {yyjson_get_str(value), yyjson_get_len(value)};
     using side_t = late_interaction_side_t;
     if (query == "anchor") sides = {side_t::query_k, side_t::document_k, side_t::document_k};
-    else if (query == "positives") sides = {side_t::document_k, side_t::query_k, side_t::document_k};
+    else if (query == "positive_target") sides = {side_t::document_k, side_t::query_k, side_t::document_k};
     else if (query == "both") sides = {side_t::query_and_document_k, side_t::query_and_document_k, side_t::document_k};
     else
-        return expected_t::fail(status_code_t::invalid_argument_k, "\"query\" is {}, not anchor, positives or both",
-                                query);
+        return expected_t::fail(status_code_t::invalid_argument_k,
+                                "\"query\" is {}, not anchor, positive_target or both", query);
     return {};
 }
 
@@ -104,12 +119,14 @@ using namespace unum::uform::train;
         if (name == "name") read = read_string_(value, "name", entry.name);
         else if (name == "glob") read = read_string_(value, "glob", entry.glob);
         else if (name == "text") read = read_string_(value, "text", entry.text);
-        else if (name == "anchor") read = read_string_(value, "anchor", entry.anchor);
-        else if (name == "positive") read = read_string_(value, "positive", entry.positive);
+        else if (name == "positive_anchor") read = read_strings_(value, "positive_anchor", entry.positive_anchor);
+        else if (name == "negative_anchor") read = read_strings_(value, "negative_anchor", entry.negative_anchor);
+        else if (name == "shared") read = read_strings_(value, "shared", entry.shared);
+        else if (name == "positive_target") read = read_string_(value, "positive_target", entry.positive_target);
         else if (name == "media") read = read_string_(value, "media", entry.media);
-        else if (name == "negative") read = read_string_(value, "negative", entry.negative);
+        else if (name == "negative_target") read = read_string_(value, "negative_target", entry.negative_target);
         else if (name == "anchor_prefix") read = read_string_(value, "anchor_prefix", entry.anchor_prefix);
-        else if (name == "positive_prefix") read = read_string_(value, "positive_prefix", entry.positive_prefix);
+        else if (name == "target_prefix") read = read_string_(value, "target_prefix", entry.target_prefix);
         else if (name == "query") read = read_query_sides_(value, entry.sides);
         else if (name == "choices") read = read_choices_(value, entry);
         else if (name == "weight") {
@@ -129,16 +146,20 @@ using namespace unum::uform::train;
     }
     if (entry.name.empty() || entry.glob.empty() || !(entry.weight > 0.0))
         return expected_t::fail(status_code_t::invalid_argument_k, "A dataset needs name, glob, positive weight");
-    if (!entry.text.empty() + !entry.anchor.empty() + !entry.state.empty() != 1)
+    if (!entry.text.empty() + !entry.positive_anchor.empty() + !entry.state.empty() != 1)
         return expected_t::fail(status_code_t::invalid_argument_k,
-                                "{} needs one of \"text\", \"anchor\" or \"choices\"", entry.name.view());
-    if (!entry.anchor.empty() && entry.positive.empty())
-        return expected_t::fail(status_code_t::invalid_argument_k, "{} pairs its anchor with no \"positive\"",
+                                "{} needs one of \"text\", \"positive_anchor\" or \"choices\"", entry.name.view());
+    if (!entry.positive_anchor.empty() && entry.positive_target.empty())
+        return expected_t::fail(status_code_t::invalid_argument_k, "{} pairs its anchor with no \"positive_target\"",
+                                entry.name.view());
+    if (entry.positive_anchor.empty() && (!entry.negative_anchor.empty() || !entry.shared.empty()))
+        return expected_t::fail(status_code_t::invalid_argument_k,
+                                "{} names \"negative_anchor\" or \"shared\" without a \"positive_anchor\"",
                                 entry.name.view());
     if (entry.media.empty()) return {};
-    if (entry.media != entry.positive)
+    if (entry.media != entry.positive_target)
         return expected_t::fail(status_code_t::invalid_argument_k, "{} names media {} other than its positive {}",
-                                entry.name.view(), entry.media.view(), entry.positive.view());
+                                entry.name.view(), entry.media.view(), entry.positive_target.view());
     entry.modality = modality_of_(entry.media.view());
     if (entry.modality == modality_t::text_k)
         return expected_t::fail(status_code_t::invalid_argument_k, "{} names media {}, which tells no modality",
@@ -178,7 +199,7 @@ expected<mixture_t> mixture_t::read(sz::string_view_t path) noexcept {
                 return expected_t::fail(status_code_t::out_of_memory_k, "No room for the dataset table");
         }
         u32_t pairs = 0;
-        for (mixture_entry_t const& entry : mixture.datasets) pairs += !entry.anchor.empty();
+        for (mixture_entry_t const& entry : mixture.datasets) pairs += !entry.positive_anchor.empty();
         if (pairs != 0 && pairs != mixture.datasets.size())
             return expected_t::fail(status_code_t::invalid_argument_k, "Paired and unpaired datasets cannot mix");
         return {};
@@ -203,16 +224,18 @@ bool mixture_t::chooses() const noexcept {
     return false;
 }
 
-bool mixture_t::pairs() const noexcept { return !datasets.empty() && !datasets[0].anchor.empty(); }
+bool mixture_t::pairs() const noexcept { return !datasets.empty() && !datasets[0].positive_anchor.empty(); }
 
 multimodal_batch_shape_t mixture_t::shape(multimodal_batch_shape_t shape) const noexcept {
-    // The paired loader's bag holds an anchor, a positive, and a negative when the entry names one.
+    // The paired loader's clique holds an anchor, a positive, and a negative when the
+    // entry names one.
     std::span<mixture_entry_t const> const entries = datasets;
-    if (!entries.empty() && !entries[0].anchor.empty())
-        shape.max_bag_segments = std::any_of(entries.begin(), entries.end(),
-                                             [](mixture_entry_t const& entry) { return !entry.negative.empty(); })
-                                     ? 3u
-                                     : 2u;
+    if (!entries.empty() && !entries[0].positive_anchor.empty())
+        shape.max_clique_segments = std::any_of(
+                                        entries.begin(), entries.end(),
+                                        [](mixture_entry_t const& entry) { return !entry.negative_target.empty(); })
+                                        ? 3u
+                                        : 2u;
     if (names(modality_t::image_k)) shape.image = image_batch_shape_t {16u};
     if (names(modality_t::video_k)) shape.video = video_batch_shape_t {16u, 3u, 2u};
     if (names(modality_t::audio_k)) shape.audio = audio_batch_shape_t {320u, 16000u};
@@ -322,6 +345,7 @@ expected_t dataset_source_t::open(dataset_source_t& placed, trainer_config_t& co
     multimodal_batch_shape_t const& shape = config.batch;
     placed.mixture_ = std::move(mixture);
     placed.ranks_ = ranks;
+    placed.pool_ = pool;
     std::span<mixture_entry_t const> const entries = placed.mixture_.datasets;
     bool const pairs = placed.mixture_.pairs();
 
@@ -355,11 +379,11 @@ expected_t dataset_source_t::open(dataset_source_t& placed, trainer_config_t& co
                                     "{} holds video: --nvdec-engines names the GPU's NVDEC engine count",
                                     entry.name.view());
         else
-            made = adopt(
-                paired_loader_parquet_t::make(session, glob, seed, pool,
-                                              {entry.anchor.view(), entry.positive.view(), entry.negative.view(),
-                                               entry.anchor_prefix.view(), entry.positive_prefix.view(), entry.sides},
-                                              entry.modality, shape));
+            made = adopt(paired_loader_parquet_t::make(
+                session, glob, seed, pool,
+                {entry.positive_anchor, entry.negative_anchor, entry.shared, entry.positive_target.view(),
+                 entry.negative_target.view(), entry.anchor_prefix.view(), entry.target_prefix.view(), entry.sides},
+                entry.modality, shape));
         if (!made)
             return expected_t::fail(
                 made.status_, "{}: {}", entry.name.view(),
@@ -379,10 +403,10 @@ expected_t dataset_source_t::open(dataset_source_t& placed, trainer_config_t& co
         f64_t const columns = static_cast<f64_t>(shape.max_columns_per_row);
         f64_t density = 1.0, roles = 1.0;
         if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader)) {
-            roles = static_cast<f64_t>(paired->bag_segments());
+            roles = static_cast<f64_t>(paired->clique_segments());
             density = roles * paired->pairs_per_row(shape.max_columns_per_row);
-            config.batch.max_bag_segments = fu::max_of(config.batch.max_bag_segments,
-                                                       static_cast<u32_t>(paired->bag_segments()));
+            config.batch.max_clique_segments = fu::max_of(config.batch.max_clique_segments,
+                                                          static_cast<u32_t>(paired->clique_segments()));
         }
         else if ((std::holds_alternative<tokens_loader_parquet_t>(loader) ||
                   std::holds_alternative<choices_loader_parquet_t>(loader)) &&
@@ -401,14 +425,17 @@ expected_t dataset_source_t::open(dataset_source_t& placed, trainer_config_t& co
     return {};
 }
 
-expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& trainer, std::size_t batches_per_fill) noexcept {
+expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& trainer, cuda_executor_t& loads,
+                                  std::size_t batches_per_fill) noexcept {
     trainer_config_t const& config = trainer.config;
+    placed.load_streams_ = &loads;
     multimodal_batch_shape_t shape = config.batch;
     std::size_t const gpus = trainer.replicas.size(), segments = shape.max_segments_per_gpu;
     std::span<mixture_entry_t const> const entries = placed.mixture_.datasets;
-    // A pair spends two segments and a triplet three, each in one bag, so pairs bound the bags.
-    if (!entries.empty() && !entries[0].anchor.empty())
-        shape.max_bags_per_gpu = static_cast<u32_t>(shape.max_segments_per_gpu / 2u);
+    // A pair spends two segments and a triplet three, each in one clique, so pairs
+    // bound the cliques.
+    if (!entries.empty() && !entries[0].positive_anchor.empty())
+        shape.max_cliques_per_gpu = static_cast<u32_t>(shape.max_segments_per_gpu / 2u);
 
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(member)).bind();
@@ -420,27 +447,29 @@ expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& trainer, 
             if (st::failed(filled.push_back(std::move(batch))))
                 return expected_t::fail(status_code_t::out_of_memory_k, "No room for the batch table");
         }
-        // Several batches per fill mix into one more, with route scratch and per-batch bag tables.
+        // Several batches per fill mix into one more, with route scratch and
+        // per-batch clique tables.
         multimodal_batch_on_gpu_t mixed;
         u32r1_tensor_arena_t routes;
-        u32r2_tensor_arena_t bag_cells, bag_first;
+        u32r2_tensor_arena_t clique_cells, clique_first;
         if (batches_per_fill > 1) {
             auto [made, status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {trainer.arenas[member]}, shape);
             if (!status) return expected_t::fail(std::move(status));
             mixed = std::move(made);
             gpu_arena_alloc<u32_t> const alloc {trainer.arenas[member]};
-            std::size_t const bags = shape.max_bags_per_gpu != 0u ? shape.max_bags_per_gpu : 1u;
+            std::size_t const cliques = shape.max_cliques_per_gpu != 0u ? shape.max_cliques_per_gpu : 1u;
             if (!allocate_uninitialized(routes, {segments}, alloc) ||
-                !allocate_uninitialized(bag_cells, {batches_per_fill, bags}, alloc) ||
-                !allocate_uninitialized(bag_first, {batches_per_fill, bags}, alloc))
+                !allocate_uninitialized(clique_cells, {batches_per_fill, cliques}, alloc) ||
+                !allocate_uninitialized(clique_first, {batches_per_fill, cliques}, alloc))
                 return expected_t::fail(status_code_t::out_of_memory_k, "No room for the mix routes");
         }
         if (placed.mixed_.push_back(std::move(mixed)) != status_code_t::success_k ||
             placed.routes_.push_back(std::move(routes)) != status_code_t::success_k ||
-            placed.bag_cells_.push_back(std::move(bag_cells)) != status_code_t::success_k ||
-            placed.bag_first_.push_back(std::move(bag_first)) != status_code_t::success_k ||
+            placed.clique_cells_.push_back(std::move(clique_cells)) != status_code_t::success_k ||
+            placed.clique_first_.push_back(std::move(clique_first)) != status_code_t::success_k ||
             placed.mixes_.push_back(false) != status_code_t::success_k ||
-            placed.fill_epochs_.push_back(data_epoch_t {}) != status_code_t::success_k)
+            placed.fill_epochs_.push_back(data_epoch_t {}) != status_code_t::success_k ||
+            placed.filled_entries_.push_back(st::basic_vector<std::size_t> {}) != status_code_t::success_k)
             return expected_t::fail(status_code_t::out_of_memory_k, "Mix table full");
         if (placed.filled_.push_back(std::move(filled)) != status_code_t::success_k ||
             placed.loaded_.push_back(multimodal_batch_on_gpu_t {}) != status_code_t::success_k)
@@ -478,7 +507,7 @@ expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& trainer, 
         if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader)) {
             counted = paired->rows();
             pairs = fu::min_of<std::size_t>(
-                segments / paired->bag_segments(),
+                segments / paired->clique_segments(),
                 static_cast<std::size_t>(std::ceil(static_cast<f64_t>(shape.max_rows_per_gpu) *
                                                    paired->pairs_per_row(shape.max_columns_per_row))));
         }
@@ -495,19 +524,27 @@ expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& trainer, 
     if (!config.contrasts()) return {};
     u32_t const edges = config.contrastive.max_edges_per_gpu
                             ? config.contrastive.max_edges_per_gpu
-                            : relation_edges_capacity(static_cast<u32_t>(segments), shape.max_bag_segments);
-    bool const allocated = allocate_uninitialized(placed.bags_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
+                            : relation_edges_capacity(static_cast<u32_t>(segments), shape.max_clique_segments);
+    bool const allocated = allocate_uninitialized(placed.cliques_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
                            allocate_uninitialized(placed.lengths_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
                            allocate_uninitialized(placed.roles_, {gpus, segments}, pinned_alloc<segment_role_t> {}) &&
                            allocate_uninitialized(placed.modalities_, {gpus, segments}, pinned_alloc<modality_t> {}) &&
                            allocate_uninitialized(placed.groups_, {gpus, segments},
                                                   pinned_alloc<temperature_group_t> {}) &&
-                           !st::failed(placed.bag_groups_.resize(segments));
+                           !st::failed(placed.clique_groups_.resize(segments));
     if (!allocated) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the relation scratch");
     auto [edge_sets, make_edge_sets_status] = contrastive_edges_pinned_t::make(static_cast<u32_t>(segments), edges);
     if (!make_edge_sets_status) return expected_t::fail(std::move(make_edge_sets_status));
     placed.edges_ = std::move(edge_sets);
     return {};
+}
+
+/** How often a fill asks for its rows before a failed read ends the run. */
+static constexpr std::size_t read_attempts_k = 3;
+
+/** Whether @p filled stopped at a read or an open that the storage failed, and at no bug. */
+[[nodiscard]] static bool failed_to_read_(expected_t const& filled) noexcept {
+    return filled.status_ == status_code_t::io_k;
 }
 
 expected_t dataset_source_t::fill(trainer_t& trainer, data_epoch_t data_epoch, step_report_t&) noexcept {
@@ -518,15 +555,29 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_epoch_t data_epoch, s
     auto const batch_of = [&](std::size_t member) noexcept {
         return (served_steps_ + phases_[member]) % batches_per_fill;
     };
+    auto const refills = [&](std::size_t member) noexcept { return batch_of(member) == 0 || served_steps_ == 0; };
+    for (std::size_t member = 0; member != gpus; ++member) {
+        if (!refills(member)) continue;
+        expected_t filled = fill_member_(trainer, member, data_epoch);
+        // The same key draws the same rows, so a read the storage refused is asked again.
+        for (std::size_t attempt = 1; attempt != read_attempts_k && failed_to_read_(filled); ++attempt)
+            filled = fill_member_(trainer, member, data_epoch);
+        if (!filled) return filled;
+        if (trainer.streams->stream(member).follow(load_streams_->stream(member)).failed())
+            return expected_t::fail(status_code_t::device_k, "The step cannot follow its fill");
+    }
+    if (pool_) fu_pool_sleep(pool_, 0); // idle until the next refill, whose first dispatch wakes it
+    // The report waits for a fill to land, so every GPU's is queued first.
+    bool const reports = trainer.config.contrasts() && trainer.mesh->topology.is_lead();
     for (std::size_t member = 0; member != gpus; ++member)
-        if (batch_of(member) == 0 || served_steps_ == 0)
-            if (expected_t filled = fill_member_(trainer, member, data_epoch); !filled) return filled;
+        if (reports && refills(member))
+            if (expected_t reported = report_cliques_(trainer, member); !reported) return reported;
     // A multi-entry fill mixes its batches into each step, so every update sees every entry drawn.
     expected_t mixed;
     for (std::size_t member = 0; member != gpus && mixed; ++member)
         if (mixes_[member])
             mixed = mix_batches(filled_[member], batch_of(member), shape_, fill_epochs_[member], trainer.config.seed,
-                                routes_[member].span(), bag_cells_[member].span(), bag_first_[member].span(),
+                                routes_[member].span(), clique_cells_[member].span(), clique_first_[member].span(),
                                 mixed_[member], trainer.streams->stream(member));
     // The mixer reads one batch per GPU side by side, so this step's batches swap in and back out.
     auto const batch_at = [&](std::size_t member) noexcept -> multimodal_batch_on_gpu_t& {
@@ -539,6 +590,11 @@ expected_t dataset_source_t::fill(trainer_t& trainer, data_epoch_t data_epoch, s
     for (std::size_t member = 0; member != gpus; ++member) std::swap(loaded_[member], batch_at(member));
     ++served_steps_;
     if (!mixed) return mixed;
+    // Peers read a GPU's batches in place, so its next refill follows every GPU's mix.
+    for (std::size_t member = 0; member != gpus; ++member)
+        for (std::size_t peer = 0; peer != gpus; ++peer)
+            if (load_streams_->stream(member).follow(trainer.streams->stream(peer)).failed())
+                return expected_t::fail(status_code_t::device_k, "The refill cannot follow the mix");
     if (!trainer.config.contrasts()) return {};
     return relate_(trainer);
 }
@@ -547,21 +603,23 @@ expected_t dataset_source_t::fill_member_(trainer_t& trainer, std::size_t member
     trainer_config_t const& config = trainer.config;
     u32_t const gpu_index = trainer.mesh->topology.first_gpu_index() + static_cast<u32_t>(member);
     std::span<multimodal_batch_on_gpu_t> const batches = filled_[member];
-    executor_stream_t& stream = trainer.streams->stream(member);
+    executor_stream_t& stream = load_streams_->stream(member);
     // The zero fills below queue on the member's stream, so its device is current first
     if (status_t const bound = stream.bind(); bound.failed())
         return expected_t::fail(status_code_t::device_k, "Context entry failed");
     expected_t filled;
     for (multimodal_batch_on_gpu_t& batch : batches)
-        if (filled) filled = zero_async(batch.dropped.span(), stream);
+        if (filled) filled = clear_optional_columns(batch, stream);
     if (!filled) return filled;
     // Each batch draws its own entry; batches drawing one entry pack side by side from one read.
-    st::basic_vector<std::size_t> entries;
+    st::basic_vector<std::size_t>& entries = filled_entries_[member];
     if (st::failed(entries.resize(st::assume_uninitialized, batches.size())))
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the batch entries");
+    // A held-out source draws none, so that every evaluation scores the same entries.
     for (std::size_t batch = 0; batch != batches.size(); ++batch)
-        entries[batch] = sampler_.draw(config.seed, data_epoch, gpu_index, static_cast<u32_t>(batch),
-                                       trainer.mesh->topology.is_lead() ? &report_line : nullptr);
+        entries[batch] = ranks_ > 1 ? gpu_index % mixture_.datasets.size()
+                                    : sampler_.draw(config.seed, data_epoch, gpu_index, static_cast<u32_t>(batch),
+                                                    trainer.mesh->topology.is_lead() ? &report_line : nullptr);
     std::sort(entries.begin(), entries.end());
     mixes_[member] = entries.front() != entries.back();
     fill_epochs_[member] = data_epoch;
@@ -580,7 +638,7 @@ expected_t dataset_source_t::fill_entry_(trainer_t& trainer, std::size_t member,
                                          data_epoch_t data_epoch) noexcept {
     u32_t const gpu_index = trainer.mesh->topology.first_gpu_index() + static_cast<u32_t>(member);
     mixture_entry_t const& dataset = mixture_.datasets[entry];
-    executor_stream_t& stream = trainer.streams->stream(member);
+    executor_stream_t& stream = load_streams_->stream(member);
     u32_t const step = data_epoch.ordinal;
     expected_t filled;
     if (auto* parquet = std::get_if<tokens_loader_parquet_t>(&loaders_[entry]))
@@ -608,10 +666,55 @@ expected_t dataset_source_t::fill_entry_(trainer_t& trainer, std::size_t member,
         return expected_t::fail(
             filled.status_, "{} on GPU {}: {}", dataset.name.view(), gpu_index,
             (filled.description_.empty() ? sz::string_view_t {to_string(filled.status_)} : filled.description_.view()));
-    // Every other loader names no choice, and a batch reused from a choices fill keeps its rows.
-    if (dataset.state.empty())
-        for (multimodal_batch_on_gpu_t& batch : batches)
-            if (expected_t padded = pad_choices(batch, stream); !padded) return padded;
+    return {};
+}
+
+expected_t dataset_source_t::report_cliques_(trainer_t& trainer, std::size_t member) noexcept {
+    std::span<multimodal_batch_on_gpu_t const> const batches = filled_[member];
+    std::span<std::size_t const> const entries = filled_entries_[member];
+    executor_stream_t& stream = load_streams_->stream(member);
+    if (status_t const bound = stream.bind(); bound.failed())
+        return expected_t::fail(status_code_t::device_k, "Context entry failed");
+    std::size_t const segments = batches[0].segment_lengths.extent(0);
+    st::basic_vector<u32_t> lengths;
+    st::basic_vector<segment_role_t> roles;
+    if (st::failed(lengths.resize(st::assume_uninitialized, batches.size() * segments)) ||
+        st::failed(roles.resize(st::assume_uninitialized, batches.size() * segments)))
+        return expected_t::fail(status_code_t::out_of_memory_k, "No room for the clique counts");
+    expected_t copied;
+    for (std::size_t batch = 0; batch != batches.size() && copied; ++batch) {
+        copied = copy_device_to_host(batches[batch].segment_lengths.view(),
+                                     u32r1_span_t {lengths.data() + batch * segments, segments}, stream);
+        if (copied)
+            copied = copy_device_to_host(batches[batch].segment_role.view(),
+                                         nk::tensor_span<segment_role_t, 1> {roles.data() + batch * segments, segments},
+                                         stream);
+    }
+    if (!copied) return copied;
+    if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
+        return cuda_failure(result, "clique count readback failed");
+    for (std::size_t begin = 0, end = 0; begin != batches.size(); begin = end) {
+        std::size_t const entry = entries[begin];
+        while (end != batches.size() && entries[end] == entry) ++end;
+        if (mixture_.datasets[entry].positive_anchor.empty()) continue;
+        std::size_t landed[std::size_t(segment_role_t::negative_target_k) + 1] = {}, cells = 0;
+        for (std::size_t segment = begin * segments; segment != end * segments; ++segment) {
+            if (lengths[segment] == 0u) continue;
+            ++landed[std::size_t(roles[segment])], cells += lengths[segment];
+        }
+        auto const count = [&](segment_role_t role) noexcept { return landed[std::size_t(role)]; };
+        std::size_t const cliques = count(segment_role_t::positive_target_k);
+        sz::string_t line;
+        if (format_into(line,
+                        "uform: {} filled {} batches of GPU {} at step {} with {} cliques: {} positive " //
+                        "and {} negative anchors, {} negative targets, {} of {} cells, {} cliques left out",
+                        mixture_.datasets[entry].name.view(), end - begin,
+                        trainer.mesh->topology.first_gpu_index() + member, fill_epochs_[member].ordinal, cliques,
+                        count(segment_role_t::positive_anchor_k), count(segment_role_t::negative_anchor_k),
+                        count(segment_role_t::negative_target_k), cells, (end - begin) * batches[0].tokens.size(),
+                        (end - begin) * sampler_.batch_pairs(entry) - cliques))
+            report_line(line.view());
+    }
     return {};
 }
 
@@ -621,7 +724,7 @@ expected_t dataset_source_t::relate_(trainer_t& trainer) noexcept {
     u32_t const segments = config.batch.max_segments_per_gpu;
     std::size_t const world_segments = std::size_t {segments} * trainer.mesh->topology.shape.gpus_per_colocated_domain;
     u32_t const first = trainer.mesh->topology.first_gpu_index();
-    bool const pairs = !mixture_.datasets[0].anchor.empty();
+    bool const pairs = !mixture_.datasets[0].positive_anchor.empty();
     if (!pairs) {
         for (std::size_t member = 0; member != gpus; ++member) {
             [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(member)).bind();
@@ -633,7 +736,6 @@ expected_t dataset_source_t::relate_(trainer_t& trainer) noexcept {
                     trainer.streams->stream(member));
                 !related)
                 return related;
-            trainer.contrastive.rebind_relations(member, replica.relations.view());
         }
         return {};
     }
@@ -642,7 +744,7 @@ expected_t dataset_source_t::relate_(trainer_t& trainer) noexcept {
         [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
         multimodal_batch_on_gpu_t const& mixed = trainer.replicas[member].batch;
-        expected_t copied = copy_device_to_host(mixed.segment_bag.view(), bags_[member, nk::slice],
+        expected_t copied = copy_device_to_host(mixed.segment_clique.view(), cliques_[member, nk::slice],
                                                 trainer.streams->stream(member));
         if (copied)
             copied = copy_device_to_host(mixed.segment_lengths.view(), lengths_[member, nk::slice],
@@ -659,7 +761,7 @@ expected_t dataset_source_t::relate_(trainer_t& trainer) noexcept {
 
     for (std::size_t member = 0; member != gpus; ++member) {
         u32_t const vertex_base = (first + static_cast<u32_t>(member)) * segments;
-        if (expected_t related = relate_roles(bags_[member, nk::slice], roles_[member, nk::slice],
+        if (expected_t related = relate_roles(cliques_[member, nk::slice], roles_[member, nk::slice],
                                               lengths_[member, nk::slice], f32r1_view_t {}, vertex_base, edges_);
             !related)
             return related;
@@ -669,29 +771,28 @@ expected_t dataset_source_t::relate_(trainer_t& trainer) noexcept {
         [[maybe_unused]] status_t const gpu_scope = (stream).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
         expected_t staged = replica.relations.upload(
-            edges_.attract(), edges_.repel(), edges_.ignore(), replica.batch.segment_lengths.view(),
-            mixer_.world_lengths(member).flatten<1>(), replica.batch.segment_key.view(),
-            mixer_.world_keys(member).flatten<1>(), world_segments, vertex_base,
-            config.contrastive.ambient_repulsion_weight, stream);
-        // Every row takes its bag's positive's group, so a caption shares its image's.
-        std::fill_n(bag_groups_.data(), segments, temperature_group_t {0});
+            edges_.attract(), edges_.repel(), edges_.ignore(),
+            {replica.batch.segment_lengths.view(), replica.batch.segment_identity.view(),
+             replica.batch.segment_modality.view()},
+            {mixer_.world_lengths(member).flatten<1>(), mixer_.world_identities(member).flatten<1>(),
+             mixer_.world_modalities(member).flatten<1>()},
+            world_segments, vertex_base, config.contrastive.ambient_repulsion_weight, stream);
+        // Every row takes its clique's positive target's group, so a caption shares its image's.
+        std::fill_n(clique_groups_.data(), segments, temperature_group_t {0});
         for (u32_t segment = 0; segment != segments; ++segment)
-            if (lengths_[member, segment] != 0u && roles_[member, segment] == segment_role_t::positive_k &&
-                bags_[member, segment] < segments)
-                bag_groups_[bags_[member, segment]] = temperature_group_t {
+            if (lengths_[member, segment] != 0u && roles_[member, segment] == segment_role_t::positive_target_k &&
+                cliques_[member, segment] < segments)
+                clique_groups_[cliques_[member, segment]] = temperature_group_t {
                     config.contrastive.temperature_group_of_modality[std::size_t(modalities_[member, segment])]};
         for (u32_t segment = 0; segment != segments; ++segment)
-            groups_[member, segment] = lengths_[member, segment] != 0u && bags_[member, segment] < segments
-                                           ? bag_groups_[bags_[member, segment]]
+            groups_[member, segment] = lengths_[member, segment] != 0u && cliques_[member, segment] < segments
+                                           ? clique_groups_[cliques_[member, segment]]
                                            : temperature_group_t {0};
         if (staged) staged = copy_host_to_device(groups_[member, nk::slice], replica.temperature_groups.span(), stream);
         if (staged) // the host columns are reused for the next GPU, so their copies land first
             if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
                 staged = cuda_failure(result, "relation staging drain failed (member={})", member);
         if (!staged) return staged;
-        contrastive_relations_view_t view = replica.relations.view();
-        view.to_vertex_modality = mixer_.world_modalities(member).flatten<1>();
-        trainer.contrastive.rebind_relations(member, view);
     }
     return {};
 }

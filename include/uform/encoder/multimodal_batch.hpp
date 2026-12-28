@@ -130,12 +130,14 @@ using modality_view_t = nk::tensor_view<modality_t, 1>;
 /** Rank-1 mutable span over a segment's @ref modality_t tags — @b [max_segments_per_gpu] . */
 using modality_span_t = nk::tensor_span<modality_t, 1>;
 
-/** One segment's part in its bag: the anchor and its positives attract each other, and a negative
- *  repels the anchor while it ignores the positives and the other negatives. */
+/** One segment's part in its clique, by its side and its truth: positive anchors and positive
+ *  targets attract each other, a negative of one side repels the positives of the other, and every
+ *  other pair is ignored. */
 enum class segment_role_t : u8_t {
-    anchor_k = 0,
-    positive_k = 1,
-    negative_k = 2,
+    positive_anchor_k = 0,
+    negative_anchor_k = 1,
+    positive_target_k = 2,
+    negative_target_k = 3,
 };
 
 /** Which side of a late-interaction score a segment takes: a query's tokens score a document's,
@@ -146,6 +148,26 @@ enum class late_interaction_side_t : u8_t {
     document_k = 2,
     query_and_document_k = 3,
 };
+
+/** What a segment is to the segments of other cliques, on one cache line; a nil UUID or a zero
+ *  hash names none. */
+struct alignas(64) segment_identity_t {
+
+    /** The dataset entry the segment belongs to: equal items attract. */
+    uuid128_t item {};
+
+    /** What that entry was cut from, a video or an article: equal sources are ignored. */
+    uuid128_t source {};
+
+    /** StringZilla's hash of a caption's bytes, and in a positive target that of its clique's first
+     *  true caption, labels aside: equal contents are ignored. */
+    u64_t content = 0;
+
+    /** Whether the segment names an entry at all; a label that many items share names none. */
+    [[nodiscard]] constexpr bool names_an_entry() const noexcept { return !item.is_nil() || !source.is_nil(); }
+};
+
+static_assert(sizeof(segment_identity_t) == 64, "An identity fits one cache line, so relating a vertex reads one line");
 
 /** Scalars in one image patch — @c patch_size² · channels , the projection fan-in the tower peels
  *  @c (patch_side,patch_side,channels) into; channels are the innermost rank. */
@@ -253,15 +275,15 @@ struct multimodal_batch_shape_t {
     /** How many positions one row spans — what most of the literature calls @c seq_len . */
     u32_t max_columns_per_row = 0;
 
-    /** How many contrastive bags one GPU's step holds — the mixer's routing unit, so a bag's
-     *  segments land together on one member. The @b count is latched capacity while each bag's
+    /** How many contrastive cliques one GPU's step holds — the mixer's routing unit, so a clique's
+     *  segments land together on one member. The @b count is latched capacity while each clique's
      *  segment degree is content (fixed capacity, variable degree). Zero keeps every segment its
      *  own routing unit — the masked pipeline's degenerate case and the default. */
-    u32_t max_bags_per_gpu = 0;
+    u32_t max_cliques_per_gpu = 0;
 
-    /** Most segments one bag holds: an anchor, its positives and its negatives, as the loader's
-     *  roles allow. Zero means no loader groups segments into role bags. */
-    u32_t max_bag_segments = 0;
+    /** Most segments one clique holds: an anchor, its positives and its negatives, as the loader's
+     *  roles allow. Zero means no loader groups segments into role cliques. */
+    u32_t max_clique_segments = 0;
 
     /** Most legal bytes one choice segment offers, the width of
      *  @ref multimodal_batch::segment_choices ; zero allocates no choice columns. */
@@ -338,7 +360,7 @@ struct multimodal_batch_view_t {
  *  @tparam alloc_type_ A byte-typed allocator handle ( @c gpu_arena_alloc_t ,
  *      @c pinned_alloc_t , @c gpu_alloc_t ) — rebound per element type inside.
  */
-template <typename alloc_type_>
+template <st::an_allocator<b8_t> alloc_type_>
 struct multimodal_batch {
 
     /** @p alloc_type_ rebound to @p value_type_ — every tensor's allocator spelling. */
@@ -362,25 +384,25 @@ struct multimodal_batch {
      *  @c text_k . */
     nk::tensor<modality_t, rebound<modality_t>, 1> segment_modality {};
 
-    /** @b [max_segments_per_gpu] each live segment's bag — the loader packs a bag's segments
-     *  contiguously and tags them with its local bag index in @c [0,max_bags_per_gpu) , and the
-     *  mixer routes whole bags, renumbering to the destination-local index. Meaningful only when
-     *  the shape's @ref multimodal_batch_shape_t::max_bags_per_gpu is nonzero; a PAD segment's bag
-     *  value is inert — the mixer's nonzero-length filter excludes it from every bag before the
-     *  tag is consulted. */
-    nk::tensor<u32_t, rebound<u32_t>, 1> segment_bag {};
+    /** @b [max_segments_per_gpu] each live segment's clique — the loader packs a clique's segments
+     *  contiguously and tags them with its local clique index in @c [0,max_cliques_per_gpu) , and
+     *  the mixer routes whole cliques, renumbering to the destination-local index. Meaningful only
+     *  when the shape's @ref multimodal_batch_shape_t::max_cliques_per_gpu is nonzero; a PAD
+     *  segment's clique value is inert — the mixer's nonzero-length filter excludes it from every
+     *  clique before the tag is consulted. */
+    nk::tensor<u32_t, rebound<u32_t>, 1> segment_clique {};
 
-    /** @b [max_segments_per_gpu] each segment's @ref segment_role_t in its bag; PAD segments hold
-     *  @c anchor_k , inert. */
+    /** @b [max_segments_per_gpu] each segment's @ref segment_role_t in its clique; PAD segments
+     *  hold @c positive_anchor_k , inert. */
     nk::tensor<segment_role_t, rebound<segment_role_t>, 1> segment_role {};
 
     /** @b [max_segments_per_gpu] leading tokens of each segment no score reads, such as a
      *  "query: " prefix. */
     nk::tensor<u32_t, rebound<u32_t>, 1> segment_prefix_length {};
 
-    /** @b [max_segments_per_gpu] each segment's sample and anchor names, which
-     *  @ref contrastive_key_relation relates; zero names none. */
-    nk::tensor<u64_t, rebound<u64_t>, 1> segment_key {};
+    /** @b [max_segments_per_gpu] what each segment is, which @ref relate_identities relates across
+     *  cliques; PAD names nothing. */
+    nk::tensor<segment_identity_t, rebound<segment_identity_t>, 1> segment_identity {};
 
     /** @b [max_segments_per_gpu] each segment's @ref late_interaction_side_t ; PAD and @c none_k
      *  segments are skipped. */
@@ -440,10 +462,10 @@ struct multimodal_batch {
      *  summing to one per segment; zero under the pads. */
     nk::tensor<f32_t, rebound<f32_t>, 2> segment_choice_targets {};
 
-    /** @b [3] segments dropped whole because the batch had no room for them, the bags they made up,
-     *  and the cells those bags would have taken. Its owner zeroes it before a fill and reads it
-     *  after, and every placement walk adds its dropped segments; the mixer adds a loaded batch's
-     *  counts and its own drops to the mixed batch's. */
+    /** @b [3] segments dropped whole because the batch had no room for them, the cliques they made
+     *  up, and the cells those cliques would have taken. Its owner zeroes it before a fill and
+     *  reads it after, and every placement walk adds its dropped segments; the mixer adds a loaded
+     *  batch's counts and its own drops to the mixed batch's. */
     nk::tensor<u32_t, rebound<u32_t>, 1> dropped {};
 
     /** The segment capacity of this batch — @c max_segments_per_gpu , PAD-inclusive, the pooling
@@ -487,10 +509,11 @@ struct multimodal_batch {
             return result_t::fail(status_code_t::invalid_argument_k,
                                   "a batch needs all three capacities (rows={} segments={} columns={})",
                                   shape.max_rows_per_gpu, shape.max_segments_per_gpu, shape.max_columns_per_row);
-        if (shape.max_bags_per_gpu > shape.max_segments_per_gpu)
-            return result_t::fail(status_code_t::invalid_argument_k,
-                                  "bag budget exceeds segment budget (bags={} segments={}) — each bag needs a segment",
-                                  shape.max_bags_per_gpu, shape.max_segments_per_gpu);
+        if (shape.max_cliques_per_gpu > shape.max_segments_per_gpu)
+            return result_t::fail(
+                status_code_t::invalid_argument_k,
+                "clique budget exceeds segment budget (cliques={} segments={}) — each clique needs a segment",
+                shape.max_cliques_per_gpu, shape.max_segments_per_gpu);
         multimodal_batch batch;
         batch.segment_offsets = nk::tensor<u32_t, rebound<u32_t>, 1>::uninitialized({shape.max_segments_per_gpu + 1u},
                                                                                     rebound<u32_t> {allocator})
@@ -501,18 +524,18 @@ struct multimodal_batch {
         batch.segment_modality = nk::tensor<modality_t, rebound<modality_t>, 1>::uninitialized(
                                      {shape.max_segments_per_gpu}, rebound<modality_t> {allocator})
                                      .value;
-        batch.segment_bag = nk::tensor<u32_t, rebound<u32_t>, 1>::uninitialized({shape.max_segments_per_gpu},
-                                                                                rebound<u32_t> {allocator})
-                                .value;
+        batch.segment_clique = nk::tensor<u32_t, rebound<u32_t>, 1>::uninitialized({shape.max_segments_per_gpu},
+                                                                                   rebound<u32_t> {allocator})
+                                   .value;
         batch.segment_role = nk::tensor<segment_role_t, rebound<segment_role_t>, 1>::uninitialized(
                                  {shape.max_segments_per_gpu}, rebound<segment_role_t> {allocator})
                                  .value;
         batch.segment_prefix_length = nk::tensor<u32_t, rebound<u32_t>, 1>::uninitialized({shape.max_segments_per_gpu},
                                                                                           rebound<u32_t> {allocator})
                                           .value;
-        batch.segment_key = nk::tensor<u64_t, rebound<u64_t>, 1>::uninitialized({shape.max_segments_per_gpu},
-                                                                                rebound<u64_t> {allocator})
-                                .value;
+        batch.segment_identity = nk::tensor<segment_identity_t, rebound<segment_identity_t>, 1>::uninitialized(
+                                     {shape.max_segments_per_gpu}, rebound<segment_identity_t> {allocator})
+                                     .value;
         batch.segment_side = nk::tensor<late_interaction_side_t, rebound<late_interaction_side_t>, 1>::uninitialized(
                                  {shape.max_segments_per_gpu}, rebound<late_interaction_side_t> {allocator})
                                  .value;
@@ -526,8 +549,8 @@ struct multimodal_batch {
                                                                                  rebound<u16_t> {allocator})
                                  .value;
         bool const dropped_allocated = allocate_uninitialized(batch.dropped, {3u}, rebound<u32_t> {allocator});
-        if (!batch.segment_offsets || !batch.segment_lengths || !batch.segment_modality || !batch.segment_bag ||
-            !batch.segment_role || !batch.segment_prefix_length || !batch.segment_key || !batch.segment_side ||
+        if (!batch.segment_offsets || !batch.segment_lengths || !batch.segment_modality || !batch.segment_clique ||
+            !batch.segment_role || !batch.segment_prefix_length || !batch.segment_identity || !batch.segment_side ||
             !batch.tokens || !batch.image_shapes || !batch.video_shapes || !dropped_allocated)
             return result_t::fail(status_code_t::out_of_memory_k,
                                   "batch allocation failed (rows={} segments={} columns={})", shape.max_rows_per_gpu,

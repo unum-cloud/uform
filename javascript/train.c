@@ -125,7 +125,7 @@ typedef struct uform_js_trainer_call_t {
 
     /** The inputs a deferred call holds until it is final, each @c NULL when absent. */
     struct {
-        napi_ref modalities, contents_data, contents_offsets, bags, temperature_groups, sides;
+        napi_ref modalities, contents_data, contents_offsets, cliques, temperature_groups, sides;
         napi_ref choices_data, choices_offsets, choice_targets_data, choice_targets_offsets;
         napi_ref attract_offsets, attract_ids, attract_weights;
         napi_ref repel_offsets, repel_ids, repel_weights;
@@ -168,7 +168,7 @@ static bool uform_js_float_field(napi_env env, napi_value object, char const* na
     return true;
 }
 
-/** Reads a batch envelope: the row, segment, column, bag and choice capacities, and the image,
+/** Reads a batch envelope: the row, segment, column, clique and choice capacities, and the image,
  *  video and audio slices. */
 static bool uform_js_batch_from_value(napi_env env, napi_value value, uform_batch_shape_t* batch) {
     napi_value const image = uform_js_property(env, value, "image");
@@ -177,7 +177,7 @@ static bool uform_js_batch_from_value(napi_env env, napi_value value, uform_batc
     return uform_js_size_field(env, value, "maxRowsPerDevice", &batch->max_rows_per_device) &&
            uform_js_size_field(env, value, "maxSegmentsPerDevice", &batch->max_segments_per_device) &&
            uform_js_size_field(env, value, "maxColumnsPerRow", &batch->max_columns_per_row) &&
-           uform_js_size_field(env, value, "maxBagsPerDevice", &batch->max_bags_per_device) &&
+           uform_js_size_field(env, value, "maxCliquesPerDevice", &batch->max_cliques_per_device) &&
            uform_js_size_field(env, value, "maxChoicesPerItem", &batch->max_choices_per_item) &&
            uform_js_size_field(env, image, "patchSide", &batch->image.patch_side) &&
            uform_js_size_field(env, image, "channels", &batch->image.channels) &&
@@ -376,7 +376,7 @@ static uform_js_trainer_t* uform_js_trainer_live(napi_env env, napi_callback_inf
 static void uform_js_release_step(napi_env env, uform_js_call_t* call) {
     uform_js_trainer_call_t* const step = (uform_js_trainer_call_t*)call;
     napi_ref* const inputs[] = {&step->inputs.modalities,          &step->inputs.contents_data,
-                                &step->inputs.contents_offsets,    &step->inputs.bags,
+                                &step->inputs.contents_offsets,    &step->inputs.cliques,
                                 &step->inputs.temperature_groups,  &step->inputs.sides,
                                 &step->inputs.choices_data,        &step->inputs.choices_offsets,
                                 &step->inputs.choice_targets_data, &step->inputs.choice_targets_offsets,
@@ -465,11 +465,11 @@ static bool uform_js_choices_from_value(napi_env env, napi_value const* argument
     return true;
 }
 
-/** @c step(executor, completion, modalities, contents, offsets, bags, temperatureGroups, sides,
+/** <tt>step(executor, completion, modalities, contents, offsets, cliques, temperatureGroups, sides,
  *  choices, choiceOffsets, choiceTargets, choiceTargetOffsets, attractOffsets, attractIds,
  *  attractWeights, repelOffsets, repelIds, repelWeights, ignoreOffsets, ignoreIds, arena,
- *  outputsScalar, stats) → @c {stats, embeddings}, the report present when @c stats was given, and
- *  the embeddings when an arena was. */
+ *  outputsScalar, stats)</tt> → @c {stats, embeddings}, the report present when @c stats was given,
+ *  and the embeddings when an arena was. */
 static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
     napi_value arguments[23], self = NULL, deferred = NULL;
     uform_js_trainer_t* const trainer = uform_js_trainer_live(env, info, 23, arguments, &self);
@@ -494,7 +494,7 @@ static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
                                  &step.count, &step.contents) &&
         uform_js_array_from_value(env, arguments[2], "modalities", napi_int32_array, &modalities, &modalities_count) &&
         (modalities_count == step.count || uform_js_throw_field(env, "modalities", "must hold one entry per item")) &&
-        uform_js_per_item_from_value(env, arguments[5], "bags", step.count, &step.bags) &&
+        uform_js_per_item_from_value(env, arguments[5], "cliques", step.count, &step.cliques) &&
         uform_js_per_item_from_value(env, arguments[6], "temperatureGroups", step.count, &step.temperature_groups) &&
         (!with_sides || uform_js_sides_from_value(env, arguments[7], &call->header, step.count, &step.sides)) &&
         uform_js_choices_from_value(env, arguments + 8, step.count, &call->header, &step.choices,
@@ -511,7 +511,7 @@ static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
     }
     uform_js_input_t const inputs[] = {
         {arguments[2], &call->inputs.modalities},           {arguments[3], &call->inputs.contents_data},
-        {arguments[4], &call->inputs.contents_offsets},     {arguments[5], &call->inputs.bags},
+        {arguments[4], &call->inputs.contents_offsets},     {arguments[5], &call->inputs.cliques},
         {arguments[6], &call->inputs.temperature_groups},   {arguments[7], &call->inputs.sides},
         {arguments[8], &call->inputs.choices_data},         {arguments[9], &call->inputs.choices_offsets},
         {arguments[10], &call->inputs.choice_targets_data}, {arguments[11], &call->inputs.choice_targets_offsets},

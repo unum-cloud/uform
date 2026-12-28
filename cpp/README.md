@@ -178,7 +178,7 @@ uform_trainer_init_vram_t init {
     .depth = 12,
     .hidden = 512,
     .batch = {.max_rows_per_device = 64, .max_segments_per_device = 256, .max_columns_per_row = 1024,
-              .max_bags_per_device = 128, .image = {.patch_side = 16}},
+              .max_cliques_per_device = 128, .image = {.patch_side = 16}},
     .objective = uform_objective_joint_k,
     .mesh = mesh.handle(),
     .seed = 42,
@@ -190,15 +190,15 @@ init.schedule.steps = 100000;
 auto [trainer, trainer_status] = uf::trainer_t::init_vram(init);
 
 std::size_t const attract_offsets[] = {0, 1, 2, 3, 4};
-std::uint32_t const attract_ids[] = {1, 0, 3, 2}, bags[] = {0, 0, 1, 1};
+std::uint32_t const attract_ids[] = {1, 0, 3, 2}, cliques[] = {0, 0, 1, 1};
 uform_trainer_step_stats_t stats {};
 uf::trainer_step_config_t const config {
-    .bags = bags, .relations = {.attract = {attract_offsets, attract_ids, nullptr}}, .stats = &stats};
+    .cliques = cliques, .relations = {.attract = {attract_offsets, attract_ids, nullptr}}, .stats = &stats};
 auto [embeddings, step_status] = trainer.on(executor).step(modalities, contents, config);
 uf::status_t const saved = trainer.on(executor).save(uf::bytes_view("checkpoint.safetensors"));
 ```
 
-`trainer_step_config_t` gathers a step's per-item inputs: `bags`, `temperature_groups`, `sides`, the `choices` and `choice_targets` tapes `text_choose` takes and answers, the `relations` edge sets, and an optional `arena` for the pooled embeddings the loss scored.
+`trainer_step_config_t` gathers a step's per-item inputs: `cliques`, `temperature_groups`, `sides`, the `choices` and `choice_targets` tapes `text_choose` takes and answers, the `relations` edge sets, and an optional `arena` for the pooled embeddings the loss scored.
 The SDK checks every per-item span and tape against the step's items before the call, and leaves the edge sets to the library.
 `step` answers the pooled embeddings when its config names an arena, and an empty `written_rows_t` otherwise.
 A trainer refers to its mesh, so the mesh outlives every trainer made over it, and `mesh.describe()` answers a `uform_mesh_description_t`.

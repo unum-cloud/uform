@@ -150,7 +150,7 @@ pub struct uform_trainer_step_t {
     pub count: usize,
     pub modalities: *const uform_modality_t,
     pub contents: uform_tape_view_t,
-    pub bags: *const u32,
+    pub cliques: *const u32,
     pub temperature_groups: *const u32,
     pub sides: *const uform_late_interaction_side_t,
     pub choices: uform_tape_view_t,
@@ -525,8 +525,8 @@ pub struct BatchShape {
     pub max_segments_per_device: usize,
     /// Positions one row spans, the sequence length.
     pub max_columns_per_row: usize,
-    /// Bags one device's step holds; zero keeps every item its own routing unit.
-    pub max_bags_per_device: usize,
+    /// Cliques one device's step holds; zero keeps every item its own routing unit.
+    pub max_cliques_per_device: usize,
     /// Legal bytes one item offers to choose from at most; zero makes no choices.
     pub max_choices_per_item: usize,
     /// The image geometry.
@@ -905,7 +905,8 @@ impl Edges<'_> {
 
 /// The contrastive targets of one step, resolved per pair in this order: a pair `ignore` names is
 /// skipped, one `attract` names pulls together, one `repel` names pushes apart, and every other
-/// pair follows the run's [`Negatives`].
+/// pair follows the run's [`Negatives`]. An item with no attract edge pushes its repels apart under
+/// [`PairLossForm::Balanced`] alone, as the other forms weigh them against its attracts.
 ///
 /// Mirrors `uform_relations_view_t`.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -987,9 +988,9 @@ fn lower_choices(
 ///
 /// Mirrors `uform_trainer_step_t`.
 pub struct TrainerStepConfig<'config, 'arena, 'executor, Stats = &'config mut TrainerStepStats> {
-    /// The bag of each item, items sharing a bag landing on one device; empty keeps every item
-    /// its own bag.
-    pub bags: &'config [u32],
+    /// The clique of each item, items sharing a clique landing on one device; empty keeps every
+    /// item its own clique.
+    pub cliques: &'config [u32],
     /// The temperature group of each item, each below the run's `temperature_groups`; empty puts
     /// every item in group zero.
     pub temperature_groups: &'config [u32],
@@ -1018,7 +1019,7 @@ pub struct TrainerStepConfig<'config, 'arena, 'executor, Stats = &'config mut Tr
 impl Default for TrainerStepConfig<'_, '_, '_> {
     fn default() -> Self {
         TrainerStepConfig {
-            bags: &[],
+            cliques: &[],
             temperature_groups: &[],
             sides: &[],
             choices: (&[], &[]),
@@ -1372,11 +1373,11 @@ impl<
         if modalities.len() != count {
             return Err(fail(Status::ShapeMismatch, "every item needs one modality"));
         }
-        if [config.bags.len(), config.temperature_groups.len(), config.sides.len()]
+        if [config.cliques.len(), config.temperature_groups.len(), config.sides.len()]
             .iter()
             .any(|&length| length != 0 && length != count)
         {
-            return Err(fail(Status::ShapeMismatch, "pass no bags, groups or sides, or one per item"));
+            return Err(fail(Status::ShapeMismatch, "pass no cliques, groups or sides, or one per item"));
         }
         let (choices, choice_targets) = lower_choices(config.choices, config.choice_targets, count)?;
         let relations = uform_relations_view_t {
@@ -1398,7 +1399,7 @@ impl<
             // `Modality` is `repr(i32)`, the platform `int` the C enum lowers to.
             modalities: modalities.as_ptr().cast(),
             contents: batch.tape,
-            bags: optional(config.bags),
+            cliques: optional(config.cliques),
             temperature_groups: optional(config.temperature_groups),
             // `LateInteractionSide` is `repr(i32)`, the platform `int` the C enum lowers to.
             sides: match config.sides.is_empty() {
@@ -1578,8 +1579,8 @@ mod tests {
 
         let unpaired = receiver.step([Modality::Text], contents, TrainerStepConfig::default());
         assert_eq!(status_of(unpaired), Some(Status::ShapeMismatch));
-        let bags = TrainerStepConfig { bags: &[0], ..TrainerStepConfig::default() };
-        assert_eq!(status_of(receiver.step(modalities, contents, bags)), Some(Status::ShapeMismatch));
+        let cliques = TrainerStepConfig { cliques: &[0], ..TrainerStepConfig::default() };
+        assert_eq!(status_of(receiver.step(modalities, contents, cliques)), Some(Status::ShapeMismatch));
         let sides = TrainerStepConfig { sides: &[LateInteractionSide::Query], ..TrainerStepConfig::default() };
         assert_eq!(status_of(receiver.step(modalities, contents, sides)), Some(Status::ShapeMismatch));
         let untargeted = TrainerStepConfig {

@@ -138,8 +138,8 @@ def _print_sources() -> None:
     print(f"  {'name':30} {'anchor field':30} {'positive field':25} {'media':8} disk")
     print(f"  {'-' * 30} {'-' * 30} {'-' * 25} {'-' * 8} {'-' * 35}")
     for name, entry in DATASETS.items():
-        anchor = entry.get("anchor") or entry.get("text") or "-"
-        positive = entry.get("positive") or "-"
+        anchor = entry.get("positive_anchor") or entry.get("text") or "-"
+        positive = entry.get("positive_target") or "-"
         media = entry.get("media") or "-"
         size = _dataset_size(entry["glob"])
         print(f"  {name:30} {anchor:30} {positive:25} {media:8} {size}")
@@ -156,13 +156,13 @@ def _emit_json() -> None:
         "sources": {
             name: {
                 "default_path": entry["glob"],
-                "anchor_field": entry.get("anchor"),
-                "positive_field": entry.get("positive"),
+                "anchor_field": entry.get("positive_anchor"),
+                "positive_field": entry.get("positive_target"),
                 "text_field": entry.get("text"),
                 "media_field": entry.get("media"),
-                "negative_field": entry.get("negative"),
+                "negative_field": entry.get("negative_target"),
                 "anchor_prefix": entry.get("anchor_prefix"),
-                "positive_prefix": entry.get("positive_prefix"),
+                "target_prefix": entry.get("target_prefix"),
             }
             for name, entry in DATASETS.items()
         },

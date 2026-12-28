@@ -59,16 +59,16 @@ struct host_relations_t {
     std::vector<u32_t> attract_offsets, attract_ids, repel_offsets, repel_ids, ignore_offsets, ignore_ids;
     std::vector<f32_t> attract_scores, repel_scores;
     std::vector<u32_t> vertex_effective, neighbor_effective;
-    std::vector<u64_t> vertex_keys, neighbor_keys;
+    std::vector<segment_identity_t> vertex_identities, neighbor_identities;
+    contrastive_positives_t positives = contrastive_positives_t::own_copy_k;
     std::size_t self_edge_base = 0;
     f32_t ambient = 1.0f;
 
-    struct resolved_edge_t {
-        f64_t target, weight;
-    };
-    [[nodiscard]] resolved_edge_t resolve(u32_t vertex, u32_t neighbor_global) const {
-        if (!vertex_effective.empty() && vertex_effective[vertex] == 0) return {0.0, 0.0};
-        if (!neighbor_effective.empty() && neighbor_effective[neighbor_global] == 0) return {0.0, 0.0};
+    [[nodiscard]] contrastive_pair_relation_t resolve(u32_t vertex, u32_t neighbor_global) const {
+        using relation_t = contrastive_pair_relation_t;
+        using set_t = contrastive_edge_set_t;
+        if (!vertex_effective.empty() && vertex_effective[vertex] == 0) return {};
+        if (!neighbor_effective.empty() && neighbor_effective[neighbor_global] == 0) return {};
         auto in_run = [&](std::vector<u32_t> const& offsets, std::vector<u32_t> const& ids,
                           std::size_t* found_position) -> bool {
             if (offsets.empty()) return false;
@@ -79,21 +79,23 @@ struct host_relations_t {
                 }
             return false;
         };
-        if (in_run(ignore_offsets, ignore_ids, nullptr)) return {0.0, 0.0};
+        if (in_run(ignore_offsets, ignore_ids, nullptr)) return {};
         bool const is_self = neighbor_global == self_edge_base + vertex;
-        bool const keyed = !vertex_keys.empty();
-        if (attract_ids.empty() && !keyed)
-            return is_self ? resolved_edge_t {1.0, 1.0} : resolved_edge_t {-1.0, f64_t(ambient)};
-        if (is_self) return {0.0, 0.0};
-        contrastive_key_relation_t const by_key = keyed ? contrastive_key_relation(vertex_keys[vertex],
-                                                                                   neighbor_keys[neighbor_global])
-                                                        : contrastive_key_relation_t::unrelated_k;
-        if (by_key == contrastive_key_relation_t::attract_k) return {1.0, 1.0};
+        if (positives == contrastive_positives_t::own_copy_k)
+            return is_self ? relation_t {set_t::attract_k, 1.0f} : relation_t::weighed(set_t::repel_k, ambient);
+        if (is_self) return {};
         std::size_t position = 0;
-        if (in_run(attract_offsets, attract_ids, &position)) return {1.0, f64_t(attract_scores[position])};
-        if (in_run(repel_offsets, repel_ids, &position)) return {-1.0, f64_t(repel_scores[position])};
-        if (by_key == contrastive_key_relation_t::ignore_k) return {0.0, 0.0};
-        return {-1.0, f64_t(ambient)};
+        if (in_run(attract_offsets, attract_ids, &position))
+            return relation_t::weighed(set_t::attract_k, attract_scores[position]);
+        segment_relation_t const by_identity = !vertex_identities.empty()
+                                                   ? relate_identities(vertex_identities[vertex],
+                                                                       neighbor_identities[neighbor_global])
+                                                   : segment_relation_t::unrelated_k;
+        if (by_identity == segment_relation_t::attract_k) return {set_t::attract_k, 1.0f};
+        if (in_run(repel_offsets, repel_ids, &position))
+            return relation_t::weighed(set_t::repel_k, repel_scores[position]);
+        if (by_identity == segment_relation_t::ignore_k) return {};
+        return relation_t::weighed(set_t::repel_k, ambient);
     }
 
     /** Copy the three sets of @p edges , every ID shifted by @p base . */
@@ -108,56 +110,69 @@ struct host_relations_t {
                 if (scores) scores->push_back(set.weights[edge]);
             }
         };
+        positives = contrastive_positives_t::named_k;
         copy(edges.attract(), attract_offsets, attract_ids, &attract_scores);
         copy(edges.repel(), repel_offsets, repel_ids, &repel_scores);
         copy(edges.ignore(), ignore_offsets, ignore_ids, nullptr);
     }
 };
 
-/** One GPU's bags as a loader writes them: the bag, role, length, repel weight and key
- *  of every segment. */
-struct host_bags_t {
-    std::vector<u32_t> bags, lengths;
+/** One GPU's cliques as a loader writes them: the clique, role, length, repel weight and
+ *  identity of every segment. */
+struct host_cliques_t {
+    std::vector<u32_t> cliques, lengths;
     std::vector<segment_role_t> roles;
     std::vector<f32_t> weights;
-    std::vector<u64_t> keys;
+    std::vector<segment_identity_t> identities;
 
-    /** Append one segment. */
-    void add(u32_t bag, segment_role_t role, u32_t length, f32_t weight = 1.0f, u64_t key = 0) {
-        bags.push_back(bag), roles.push_back(role), lengths.push_back(length), weights.push_back(weight);
-        keys.push_back(key);
+    /** Append one segment, which without an @p identity is cut from a source its
+     *  clique alone has. */
+    void add(u32_t clique, segment_role_t role, u32_t length, f32_t weight = 1.0f, segment_identity_t identity = {}) {
+        cliques.push_back(clique), roles.push_back(role), lengths.push_back(length), weights.push_back(weight);
+        if (!identity.names_an_entry() && identity.content == 0u) identity.source = {{clique, 1}};
+        identities.push_back(identity);
     }
 
     /** Relate @c [first,first+count) of these segments as one GPU's rows over all of them
      *  as the world. */
     [[nodiscard]] expected_t relate(host_edges_t& edges, u32_t first, u32_t count) const {
         auto const rows = nk::range(first, first + count);
-        u32r1_view_t const bag_column = std::span {bags}, length_column = std::span {lengths};
+        u32r1_view_t const clique_column = std::span {cliques}, length_column = std::span {lengths};
         nk::tensor_view<segment_role_t, 1> const role_column = std::span {roles};
         f32r1_view_t const weight_column = std::span {weights};
-        return relate_roles(bag_column[rows, nk::slice], role_column[rows, nk::slice], length_column[rows, nk::slice],
-                            weight_column[rows, nk::slice], first, edges);
+        return relate_roles(clique_column[rows, nk::slice], role_column[rows, nk::slice],
+                            length_column[rows, nk::slice], weight_column[rows, nk::slice], first, edges);
     }
 };
 
-/** Ten segments in four bags with one PAD among them: a triplet {0,1,2} whose negative weighs 2, a
- *  multi-positive {3,4,5}, a PAD {6}, and a pair {7,8} with a light negative 9; segments 1, 4 and 8
- *  share one key across three bags, which attract through the resolver and name no edge. */
-[[nodiscard]] static host_bags_t ragged_bags_() {
+/** Sixteen segments in five cliques with one PAD among them: a triplet {0,1,2} whose negative
+ *  weighs 2, a multi-positive {3,4,5}, a PAD {6}, a pair {7,8} with a light negative 9, and an item
+ *  10 under three captions {11,12,13}, a negative caption 14 and a negative label 15; segments 1, 4
+ *  and 8 are one item across three cliques, which attract through the resolver and name no edge. */
+[[nodiscard]] static host_cliques_t ragged_cliques_() {
     using role_t = segment_role_t;
-    host_bags_t bags;
-    bags.add(0, role_t::anchor_k, 4), bags.add(0, role_t::positive_k, 3, 1.0f, 11);
-    bags.add(0, role_t::negative_k, 2, 2.0f);
-    bags.add(1, role_t::anchor_k, 5), bags.add(1, role_t::positive_k, 1, 1.0f, 11), bags.add(1, role_t::positive_k, 2);
-    bags.add(2, role_t::anchor_k, 0);
-    bags.add(3, role_t::anchor_k, 6), bags.add(3, role_t::positive_k, 2, 1.0f, 11);
-    bags.add(3, role_t::negative_k, 3, 0.5f);
-    return bags;
+    segment_identity_t const shared {.item = {{11}}};
+    host_cliques_t cliques;
+    cliques.add(0, role_t::positive_anchor_k, 4), cliques.add(0, role_t::positive_target_k, 3, 1.0f, shared);
+    cliques.add(0, role_t::negative_target_k, 2, 2.0f);
+    cliques.add(1, role_t::positive_anchor_k, 5), cliques.add(1, role_t::positive_target_k, 1, 1.0f, shared),
+        cliques.add(1, role_t::positive_target_k, 2);
+    cliques.add(2, role_t::positive_anchor_k, 0);
+    cliques.add(3, role_t::positive_anchor_k, 6), cliques.add(3, role_t::positive_target_k, 2, 1.0f, shared);
+    cliques.add(3, role_t::negative_target_k, 3, 0.5f);
+    cliques.add(4, role_t::positive_target_k, 8, 1.0f, {.item = {{21}}, .source = {{20}}, .content = 1});
+    cliques.add(4, role_t::positive_anchor_k, 3, 1.0f, {.item = {{21}}, .source = {{20}}, .content = 2});
+    cliques.add(4, role_t::positive_anchor_k, 3, 1.0f, {.item = {{21}}, .source = {{20}}, .content = 3});
+    cliques.add(4, role_t::positive_anchor_k, 3, 1.0f, {.item = {{21}}, .source = {{20}}, .content = 5});
+    cliques.add(4, role_t::negative_anchor_k, 3, 2.0f, {.source = {{20}}, .content = 7});
+    cliques.add(4, role_t::negative_anchor_k, 3, 0.5f, {.content = 9});
+    return cliques;
 }
 
 /** The Float64 oracle: the exact per-header math of the segments loss over the @b [vertices,hidden]
  *  and @b [neighbors,hidden] towers, held on the BFloat16 grid, in the balanced or the sigmoid
- *  @p form ; the sigmoid one weighs every repel on the attracts' scale. */
+ *  @p form ; the sigmoid one weighs every repel on the attracts' scale, and a row without an
+ *  attract at nothing. */
 static f64_t host_loss(f64r2_view_t vertices, f64r2_view_t neighbors, std::span<u32_t const> prefixes,
                        host_relations_t const& relations, f64_t beta, f64_t bias, std::size_t vertices_per_mesh,
                        contrastive_pair_loss_form_t form) {
@@ -168,11 +183,13 @@ static f64_t host_loss(f64r2_view_t vertices, f64r2_view_t neighbors, std::span<
         // Signed weight totals over the whole neighbor axis.
         f64_t pos_weight = 0.0, neg_weight = 0.0;
         for (std::size_t neighbor = 0; neighbor != num_neighbors; ++neighbor) {
-            host_relations_t::resolved_edge_t const resolved = relations.resolve(u32_t(vertex), u32_t(neighbor));
-            if (resolved.target > 0) pos_weight += resolved.weight;
-            else if (resolved.target < 0) neg_weight += resolved.weight;
+            contrastive_pair_relation_t const resolved = relations.resolve(u32_t(vertex), u32_t(neighbor));
+            if (resolved.set == contrastive_edge_set_t::attract_k) pos_weight += resolved.weight;
+            else if (resolved.set == contrastive_edge_set_t::repel_k) neg_weight += resolved.weight;
         }
-        f64_t const pos_scale = 1.0 / fu::max_of(pos_weight, sum_negatives ? f64_t(1.0) : f64_t(1.0e-12));
+        f64_t const pos_scale = sum_negatives && pos_weight == 0.0
+                                    ? 0.0
+                                    : 1.0 / fu::max_of(pos_weight, sum_negatives ? 1.0 : 1.0e-12);
         f64_t const neg_scale = sum_negatives ? pos_scale : 1.0 / fu::max_of(neg_weight, f64_t(1.0e-12));
         f64_t vertex_loss = 0.0;
         for (std::size_t prefix_index = 0; prefix_index != prefixes.size(); ++prefix_index) {
@@ -180,16 +197,17 @@ static f64_t host_loss(f64r2_view_t vertices, f64r2_view_t neighbors, std::span<
             f64r1_view_t const ours = vertices[vertex, prefix, nk::slice];
             f64_t const vertex_norm = std::sqrt(dot(ours, ours));
             for (std::size_t neighbor = 0; neighbor != num_neighbors; ++neighbor) {
-                host_relations_t::resolved_edge_t const resolved = relations.resolve(u32_t(vertex), u32_t(neighbor));
-                if (resolved.weight == 0.0) continue;
+                contrastive_pair_relation_t const resolved = relations.resolve(u32_t(vertex), u32_t(neighbor));
+                if (resolved.set == contrastive_edge_set_t::ignore_k) continue;
                 f64r1_view_t const theirs = neighbors[neighbor, prefix, nk::slice];
                 f64_t const raw = dot(ours, theirs), neighbor_norm = std::sqrt(dot(theirs, theirs));
                 f64_t const denominator = vertex_norm * neighbor_norm;
                 f64_t const cosine = denominator > 1.0e-2 ? raw / denominator : 0.0;
                 f64_t const logit = beta * cosine + bias;
-                f64_t const negated = -resolved.target * logit;
+                bool const attracts = resolved.set == contrastive_edge_set_t::attract_k;
+                f64_t const negated = attracts ? -logit : logit;
                 f64_t const softplus = fu::max_of(negated, 0.0) + std::log1p(std::exp(-std::fabs(negated)));
-                vertex_loss += resolved.weight * softplus * (resolved.target > 0 ? pos_scale : neg_scale);
+                vertex_loss += resolved.weight * softplus * (attracts ? pos_scale : neg_scale);
             }
         }
         loss += vertex_loss;
@@ -199,19 +217,19 @@ static f64_t host_loss(f64r2_view_t vertices, f64r2_view_t neighbors, std::span<
 
 /** The Float64 ranked oracle: per anchor row and prefix, every positive's scaled cosine against
  *  every negative's, @c Σ_p Σ_n w_p · w_n · softplus(β · (c_n − c_p))/(Σw_p · Σw_n) , where the
- *  bias cancels; @p targets , @p weights and @p scaled hold one entry per neighbor. */
+ *  bias cancels; @p cells and @p scaled hold one entry per neighbor. */
 static f64_t host_ranked_loss(f64r2_view_t vertices, f64r2_view_t neighbors, std::span<u32_t const> prefixes,
                               host_relations_t const& relations, f64_t beta, std::size_t vertices_per_mesh,
-                              std::span<f64_t> targets, std::span<f64_t> weights, std::span<f64_t> scaled) {
+                              std::span<contrastive_pair_relation_t> cells, std::span<f64_t> scaled) {
     std::size_t const num_vertices = vertices.extent(0), num_neighbors = neighbors.extent(0);
     f64_t loss = 0.0;
     for (std::size_t vertex = 0; vertex != num_vertices; ++vertex) {
         f64_t positive_weight = 0.0, negative_weight = 0.0;
         for (std::size_t neighbor = 0; neighbor != num_neighbors; ++neighbor) {
-            host_relations_t::resolved_edge_t const resolved = relations.resolve(u32_t(vertex), u32_t(neighbor));
-            targets[neighbor] = resolved.target, weights[neighbor] = resolved.weight;
-            if (resolved.target > 0) positive_weight += resolved.weight;
-            else if (resolved.target < 0) negative_weight += resolved.weight;
+            contrastive_pair_relation_t const resolved = relations.resolve(u32_t(vertex), u32_t(neighbor));
+            cells[neighbor] = resolved;
+            if (resolved.set == contrastive_edge_set_t::attract_k) positive_weight += resolved.weight;
+            else if (resolved.set == contrastive_edge_set_t::repel_k) negative_weight += resolved.weight;
         }
         if (positive_weight == 0.0 || negative_weight == 0.0) continue;
         for (std::size_t prefix_index = 0; prefix_index != prefixes.size(); ++prefix_index) {
@@ -224,12 +242,13 @@ static f64_t host_ranked_loss(f64r2_view_t vertices, f64r2_view_t neighbors, std
                 scaled[neighbor] = denominator > 1.0e-2 ? beta * dot(ours, theirs) / denominator : 0.0;
             }
             for (std::size_t positive = 0; positive != num_neighbors; ++positive) {
-                if (!(targets[positive] > 0) || weights[positive] == 0.0) continue;
+                if (cells[positive].set != contrastive_edge_set_t::attract_k) continue;
                 for (std::size_t negative = 0; negative != num_neighbors; ++negative) {
-                    if (!(targets[negative] < 0) || weights[negative] == 0.0) continue;
+                    if (cells[negative].set != contrastive_edge_set_t::repel_k) continue;
                     f64_t const margin = scaled[negative] - scaled[positive];
                     f64_t const softplus = fu::max_of(margin, 0.0) + std::log1p(std::exp(-std::fabs(margin)));
-                    loss += weights[positive] * weights[negative] * softplus / (positive_weight * negative_weight);
+                    loss += f64_t(cells[positive].weight) * cells[negative].weight * softplus /
+                            (positive_weight * negative_weight);
                 }
             }
         }
@@ -237,15 +256,13 @@ static f64_t host_ranked_loss(f64r2_view_t vertices, f64r2_view_t neighbors, std
     return loss / f64_t(vertices_per_mesh);
 }
 
-/** The Float64 oracle of @p form , the ranked one scratching in @p targets , @p weights and
- *  @p scaled . */
+/** The Float64 oracle of @p form , the ranked one scratching in @p cells and @p scaled . */
 static f64_t host_pair_loss(contrastive_pair_loss_form_t form, f64r2_view_t vertices, f64r2_view_t neighbors,
                             std::span<u32_t const> prefixes, host_relations_t const& relations, f64_t beta, f64_t bias,
-                            std::size_t vertices_per_mesh, std::span<f64_t> targets, std::span<f64_t> weights,
+                            std::size_t vertices_per_mesh, std::span<contrastive_pair_relation_t> cells,
                             std::span<f64_t> scaled) {
     if (form == contrastive_pair_loss_form_t::ranked_k)
-        return host_ranked_loss(vertices, neighbors, prefixes, relations, beta, vertices_per_mesh, targets, weights,
-                                scaled);
+        return host_ranked_loss(vertices, neighbors, prefixes, relations, beta, vertices_per_mesh, cells, scaled);
     return host_loss(vertices, neighbors, prefixes, relations, beta, bias, vertices_per_mesh, form);
 }
 
@@ -257,10 +274,12 @@ enum class oracle_graph_t : u32_t {
 };
 
 /** One single-GPU oracle case: run the loss, compare to the host oracle, finite-difference the
- *  force on a few sampled channels, and check captured replays land where the eager run did. */
+ *  force on a few sampled channels, and check captured replays land where the eager run did. The
+ *  tower's last row is scaled by @p last_row_scale , down to a Float32 norm of zero. */
 static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, std::vector<u32_t> const& prefixes,
                                  oracle_graph_t graph, bool has_pad, f32_t ambient_weight,
-                                 contrastive_pair_loss_form_t form, f32_t inverse_temperature, f32_t bias) {
+                                 contrastive_pair_loss_form_t form, f32_t inverse_temperature, f32_t bias,
+                                 f32_t last_row_scale) {
     if (!cuda_devices_visible_(1)) return case_result_t::skipped(no_gpu_device_k);
     int const stream_devices[] = {static_cast<int>(0)};
     auto [stream_executor, make_stream_status] = spawn_test_executor(stream_devices);
@@ -286,15 +305,18 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     // The tower on the BFloat16 grid in Float64 for the oracle, its bit patterns for the device;
     // the squared index keeps rows wider than the filler's period from repeating each other.
     std::size_t const scalars = num_vertices * hidden;
-    st::basic_vector<f64_t> host_tower, host_grad, targets, weights, scaled;
+    st::basic_vector<f64_t> host_tower, host_grad, scaled;
+    st::basic_vector<contrastive_pair_relation_t> relation_row;
     std::vector<bf16_t> staging(scalars);
     if (!expect_true(!st::failed(host_tower.resize(scalars)) && !st::failed(host_grad.resize(scalars)) &&
-                         !st::failed(targets.resize(num_vertices)) && !st::failed(weights.resize(num_vertices)) &&
-                         !st::failed(scaled.resize(num_vertices)),
+                         !st::failed(relation_row.resize(num_vertices)) && !st::failed(scaled.resize(num_vertices)),
                      "host staging failed"))
         return {};
+    auto const scale_at = [&](std::size_t index) noexcept {
+        return index / hidden == num_vertices - 1 ? f64_t(last_row_scale) : 1.0;
+    };
     for (std::size_t index = 0; index != scalars; ++index)
-        host_tower[index] = hash_fill(index * index, num_vertices + hidden);
+        host_tower[index] = scale_at(index) * hash_fill(index * index, num_vertices + hidden);
     if (!expect_true(narrow_to_bf16(host_tower, staging), "tower rounding failed")) return {};
     bf16_t* tower = arena.allocate_object<bf16_t>(scalars);
     bf16_t* grad = arena.allocate_object<bf16_t>(scalars);
@@ -312,13 +334,13 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     host_relations.ambient = ambient_weight;
     auto [relations, make_relations_status] = contrastive_relations_t::make(arena, u32_t(num_vertices), 32);
     if (!expect_true(make_relations_status, "relations make: {}", make_relations_status.description_)) return {};
-    host_bags_t const bags = ragged_bags_();
-    if (!expect_true(graph != oracle_graph_t::roles_k || bags.lengths.size() == num_vertices,
-                     "the role graph spans {} vertices, not {}", bags.lengths.size(), num_vertices))
+    host_cliques_t const cliques = ragged_cliques_();
+    if (!expect_true(graph != oracle_graph_t::roles_k || cliques.lengths.size() == num_vertices,
+                     "the role graph spans {} vertices, not {}", cliques.lengths.size(), num_vertices))
         return {};
     std::vector<u32_t> host_effective(num_vertices, 1u);
     if (has_pad) host_effective[num_vertices - 1] = 0u;
-    if (graph == oracle_graph_t::roles_k) host_effective = bags.lengths;
+    if (graph == oracle_graph_t::roles_k) host_effective = cliques.lengths;
     if (expected_t uploaded = copy_host_to_device(std::span<u32_t const> {host_effective},
                                                   u32r1_span_t {effective, num_vertices}, stream);
         !expect_true(uploaded, "effective lengths upload: {}", uploaded.description_))
@@ -333,6 +355,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     if (graph == oracle_graph_t::explicit_edges_k) {
         // Vertex 0 attracts {1 (w=2)} and ignores {2}; vertex 1 repels {0 (w=5)}; no vertex names
         // itself, and the rest are ambient.
+        host_relations.positives = contrastive_positives_t::named_k;
         host_relations.attract_offsets = {0, 1};
         host_relations.attract_ids = {1};
         host_relations.attract_scores = {2.0f};
@@ -351,22 +374,23 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
              std::span {host_relations.attract_scores}},
             {std::span {host_relations.repel_offsets}, std::span {host_relations.repel_ids},
              std::span {host_relations.repel_scores}},
-            {std::span {host_relations.ignore_offsets}, std::span {host_relations.ignore_ids}, {}}, effective_view,
-            effective_view, {}, {}, num_vertices, 0, ambient_weight, stream);
+            {std::span {host_relations.ignore_offsets}, std::span {host_relations.ignore_ids}, {}}, {effective_view},
+            {effective_view}, num_vertices, 0, ambient_weight, stream);
     }
     else if (graph == oracle_graph_t::roles_k) {
         auto [edges, status] = host_edges_t::make(u32_t(num_vertices), 32);
         if (!expect_true(status, "edges make: {}", status.description_)) return {};
-        staged = bags.relate(edges, 0, u32_t(num_vertices));
+        staged = cliques.relate(edges, 0, u32_t(num_vertices));
         if (!expect_true(staged, "relate: {}", staged.description_)) return {};
         host_relations.adopt(edges);
-        host_relations.vertex_keys = bags.keys;
-        host_relations.neighbor_keys = bags.keys;
-        u64r1_span_t const keys {arena.allocate_object<u64_t>(num_vertices), num_vertices};
-        staged = copy_host_to_device(std::span<u64_t const> {bags.keys}, keys, stream);
+        host_relations.vertex_identities = cliques.identities;
+        host_relations.neighbor_identities = cliques.identities;
+        nk::tensor_span<segment_identity_t, 1> const identities {
+            arena.allocate_object<segment_identity_t>(num_vertices), num_vertices};
+        staged = copy_host_to_device(std::span<segment_identity_t const> {cliques.identities}, identities, stream);
         if (staged)
-            staged = relations.upload(edges.attract(), edges.repel(), edges.ignore(), effective_view, effective_view,
-                                      keys, keys, num_vertices, 0, ambient_weight, stream);
+            staged = relations.upload(edges.attract(), edges.repel(), edges.ignore(), {effective_view, identities},
+                                      {effective_view, identities}, num_vertices, 0, ambient_weight, stream);
     }
     else
         staged = relations.upload_self_edges(u32_t(num_vertices), effective_view, effective_view, 0, ambient_weight,
@@ -396,7 +420,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     auto const oracle_of = [&](st::basic_vector<f64_t> const& towers) noexcept {
         f64r2_view_t const rows {towers.data(), num_vertices, hidden};
         return host_pair_loss(form, rows, rows, prefixes, host_relations, inverse_temperature, bias, live_vertices,
-                              targets, weights, scaled);
+                              relation_row, scaled);
     };
     f64_t const oracle = oracle_of(host_tower);
     f64_t const relative = std::fabs(f64_t(device_loss) - oracle) / fu::max_of(std::fabs(oracle), 1.0e-9);
@@ -414,7 +438,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     f64_t error_squares = 0.0, numeric_squares = 0.0;
     for (std::size_t sample = 0; sample != 6; ++sample) {
         std::size_t const index = (sample * 977ull + 13ull) % scalars;
-        f64_t const step_size = 1.0e-2, original = host_tower[index];
+        f64_t const step_size = 1.0e-2 * scale_at(index), original = host_tower[index];
         host_tower[index] = original + step_size;
         if (!expect_true(narrow_to_bf16(host_tower, staging), "perturbation rounding failed")) return {};
         f64_t const plus = host_tower[index], loss_plus = oracle_of(host_tower);
@@ -479,14 +503,14 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
                 cosines[other] = denominator > 1.0e-2 ? dot(ours, theirs) / denominator : 0.0;
                 f64_t const centred = dot(unit_rows[row, nk::slice], unit_rows[other, nk::slice]);
                 cell(retrieval_column_t::centred_products_k) += centred * centred;
-                host_relations_t::resolved_edge_t const resolved = host_relations.resolve(u32_t(row), u32_t(other));
-                if (resolved.target > 0 && resolved.weight != 0.0)
+                contrastive_pair_relation_t const resolved = host_relations.resolve(u32_t(row), u32_t(other));
+                if (resolved.set == contrastive_edge_set_t::attract_k)
                     best = fu::max_of(best, cosines[other]), positives += 1.0,
                     cell(retrieval_column_t::attract_cosine_k) += cosines[other];
             }
             for (std::size_t other = 0; other != num_vertices && host_effective[row] != 0u; ++other) {
-                host_relations_t::resolved_edge_t const resolved = host_relations.resolve(u32_t(row), u32_t(other));
-                if (!(resolved.target < 0) || resolved.weight == 0.0) continue;
+                contrastive_pair_relation_t const resolved = host_relations.resolve(u32_t(row), u32_t(other));
+                if (resolved.set != contrastive_edge_set_t::repel_k) continue;
                 bool const outranks = cosines[other] >= best;
                 negatives += 1.0, above += outranks;
                 bool hard = false;
@@ -558,6 +582,158 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     return {};
 }
 
+/** A cell as the tables below write it: its weight, negative where it repels. */
+[[nodiscard]] static constexpr f32_t signed_weight_(contrastive_pair_relation_t relation) noexcept {
+    return relation.set == contrastive_edge_set_t::repel_k ? -relation.weight : relation.weight;
+}
+
+/**
+ *  @brief Write the signed weight of every cell of the grid.
+ *
+ *  __grid_size__ grid-stride over the cells; no dynamic shared memory.
+ */
+static __global__ void resolve_cells_kernel_(contrastive_relations_view_t relations, f32r2_span_t cells) {
+    std::size_t const columns = cells.extent(1), total = cells.extent(0) * columns;
+    for (std::size_t cell = blockIdx.x * blockDim.x + threadIdx.x; cell < total; cell += gridDim.x * blockDim.x) {
+        contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, u32_t(cell / columns),
+                                                                               u32_t(cell % columns));
+        cells[cell / columns, cell % columns] = signed_weight_(relation);
+    }
+}
+
+/** Every cell of two GPUs' cliques against a table derived from the rules alone, through the device
+ *  resolver and its host mirror. Each GPU holds a captioned picture, a captioned video clip and a
+ *  labelled picture: the captioned pictures are one, two clips share a source video and one of them
+ *  returns under another caption, a negative caption of either GPU is a true caption of the
+ *  other's, its clip's first in one case, and the labels match. */
+static case_result_t test_two_gpu_cells() {
+    if (!cuda_devices_visible_(1)) return case_result_t::skipped(no_gpu_device_k);
+    constexpr u32_t rows_k = 11, world_k = 2 * rows_k, edges_k = 32;
+    using role_t = segment_role_t;
+    constexpr uuid128_t image {{0x51}}, album {{0x50}}, clip {{0x61}}, sibling {{0x62}}, video {{0x60}};
+    constexpr u64_t a1 = 1, a2 = 3, a3 = 5, negative = 7, b1 = 9, c1 = 11, c2 = 17, d1 = 13, d2 = 15;
+    constexpr segment_identity_t stored {.item = {{0x71}}, .source = {{0x70}}};
+    constexpr segment_identity_t other_stored {.item = {{0x81}}, .source = {{0x80}}};
+    constexpr segment_identity_t label {.content = 2}, negative_label {.content = 4};
+    host_cliques_t cliques;
+    cliques.add(0, role_t::positive_target_k, 1, 1.0f, {.item = image, .source = album, .content = a1});
+    cliques.add(1, role_t::positive_target_k, 1, 1.0f, {.item = clip, .source = video, .content = c1});
+    cliques.add(2, role_t::positive_target_k, 1, 1.0f, stored);
+    cliques.add(0, role_t::positive_anchor_k, 1, 1.0f, {.item = image, .source = album, .content = a1});
+    cliques.add(0, role_t::positive_anchor_k, 1, 1.0f, {.item = image, .source = album, .content = a2});
+    cliques.add(0, role_t::positive_anchor_k, 1, 1.0f, {.item = image, .source = album, .content = a3});
+    cliques.add(0, role_t::negative_anchor_k, 1, 2.0f, {.source = album, .content = negative});
+    cliques.add(0, role_t::negative_anchor_k, 1, 1.0f, {.source = album, .content = d1});
+    cliques.add(1, role_t::positive_anchor_k, 1, 1.0f, {.item = clip, .source = video, .content = c1});
+    cliques.add(2, role_t::positive_anchor_k, 1, 1.0f, label),
+        cliques.add(2, role_t::negative_anchor_k, 1, 1.0f, negative_label);
+    cliques.add(0, role_t::positive_target_k, 1, 1.0f, {.item = image, .source = album, .content = b1});
+    cliques.add(1, role_t::positive_target_k, 1, 1.0f, {.item = sibling, .source = video, .content = d1});
+    cliques.add(2, role_t::positive_target_k, 1, 1.0f, other_stored);
+    cliques.add(0, role_t::positive_anchor_k, 1, 1.0f, {.item = image, .source = album, .content = b1});
+    cliques.add(1, role_t::positive_anchor_k, 1, 1.0f, {.item = sibling, .source = video, .content = d1});
+    cliques.add(1, role_t::positive_anchor_k, 1, 1.0f, {.item = sibling, .source = video, .content = d2});
+    cliques.add(1, role_t::negative_anchor_k, 1, 0.5f, {.source = video, .content = a2});
+    cliques.add(2, role_t::positive_anchor_k, 1, 1.0f, label),
+        cliques.add(2, role_t::negative_anchor_k, 1, 3.0f, negative_label);
+    cliques.add(3, role_t::positive_anchor_k, 1, 1.0f, {.item = clip, .source = video, .content = c2});
+    cliques.add(9, role_t::positive_anchor_k, 0);
+    constexpr f32_t expected[world_k][world_k] = {
+        {0, -1, -1, 1, 1, 1, -2, -1, -1, 0, 0, 1, -1, -1, 1, -1, -1, -1, 0, 0, -1, 0},
+        {-1, 0, -1, -1, -1, -1, -1, -1, 1, 0, 0, -1, 0, -1, -1, 0, 0, 0, 0, 0, 1, 0},
+        {-1, -1, 0, -1, -1, -1, -1, -1, -1, 1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, -1, 0},
+        {1.5f, -1, -1, 0, 0.75f, 0.75f, 0, 0, -1, 0, 0, 1, -1, -1, 1, -1, -1, -1, 0, 0, -1, 0},
+        {1.5f, -1, -1, 0.75f, 0, 0.75f, 0, 0, -1, 0, 0, 1, -1, -1, 1, -1, -1, 0, 0, 0, -1, 0},
+        {1.5f, -1, -1, 0.75f, 0.75f, 0, 0, 0, -1, 0, 0, 1, -1, -1, 1, -1, -1, -1, 0, 0, -1, 0},
+        {-2, -1, -1, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1, -1, 0, -1, -1, -1, 0, 0, -1, 0},
+        {-1, -1, -1, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0, 0, -1, -1, 0, 0, -1, 0},
+        {-1, 1, -1, -1, -1, -1, -1, -1, 0, 0, 0, -1, 0, -1, -1, 0, 0, 0, 0, 0, 1, 0},
+        {0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {1, -1, -1, 1, 1, 1, 0, 0, -1, 0, 0, 0, -1, -1, 1, -1, -1, -1, 0, 0, -1, 0},
+        {-1, 0, -1, -1, -1, -1, -1, 0, 0, 0, 0, -1, 0, -1, -1, 1, 1, -0.5f, 0, 0, 0, 0},
+        {-1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, -1, -1, 0, -1, -1, -1, -1, 1, -3, -1, 0},
+        {1, -1, -1, 1, 1, 1, 0, 0, -1, 0, 0, 1, -1, -1, 0, -1, -1, -1, 0, 0, -1, 0},
+        {-1, 0, -1, -1, -1, -1, -1, 0, 0, 0, 0, -1, 1, -1, -1, 0, 1, 0, 0, 0, 0, 0},
+        {-1, 0, -1, -1, -1, -1, -1, -1, 0, 0, 0, -1, 1, -1, -1, 1, 0, 0, 0, 0, 0, 0},
+        {-1, 0, -1, -1, 0, -1, -1, -1, 0, 0, 0, -1, -0.5f, -1, -1, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -3, 0, 0, 0, 0, 0, 0, 0, 0},
+        {-1, 1, -1, -1, -1, -1, -1, -1, 1, 0, 0, -1, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
+
+    int const stream_devices[] = {static_cast<int>(0)};
+    auto [stream_executor, make_stream_status] = spawn_test_executor(stream_devices);
+    if (!expect_true(make_stream_status, "stream: {}", make_stream_status.description_)) return {};
+    auto& stream = stream_executor.stream(0);
+    if ((stream).bind().failed()) return {};
+    auto [arena, make_arena_status] = gpu_arena_t::make(0, 64ull << 20);
+    if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
+    auto [relations, make_relations_status] = contrastive_relations_t::make(arena, rows_k, edges_k);
+    auto [edges, make_edges_status] = host_edges_t::make(rows_k, edges_k);
+    if (!expect_true(make_relations_status && make_edges_status, "relations: {}{}", make_relations_status.description_,
+                     make_edges_status.description_))
+        return {};
+    u32r1_span_t const lengths {arena.allocate_object<u32_t>(world_k), world_k};
+    nk::tensor_span<segment_identity_t, 1> const identities {arena.allocate_object<segment_identity_t>(world_k),
+                                                             world_k};
+    f32r2_span_t const cells {arena.allocate_object<f32_t>(rows_k * world_k), rows_k, world_k};
+    expected_t staged = copy_host_to_device(std::span<u32_t const> {cliques.lengths}, lengths, stream);
+    if (staged)
+        staged = copy_host_to_device(std::span<segment_identity_t const> {cliques.identities}, identities, stream);
+    if (!expect_true(staged, "columns upload: {}", staged.description_)) return {};
+
+    host_relations_t host;
+    host.vertex_effective = cliques.lengths, host.neighbor_effective = cliques.lengths;
+    host.vertex_identities = cliques.identities, host.neighbor_identities = cliques.identities;
+    for (u32_t first = 0; first != world_k; first += rows_k) {
+        auto const owned = nk::range(first, first + rows_k);
+        staged = cliques.relate(edges, first, rows_k);
+        if (staged)
+            staged = relations.upload(edges.attract(), edges.repel(), edges.ignore(),
+                                      {lengths[owned, nk::slice], identities[owned, nk::slice]}, {lengths, identities},
+                                      world_k, first, 1.0f, stream);
+        if (staged)
+            staged = launch_kernel(&resolve_cells_kernel_, dim3 {1u, 1u, 1u}, dim3 {256u, 1u, 1u}, stream,
+                                   relations.view(), cells);
+        if (!expect_true(staged, "GPU {}: {}", first / rows_k, staged.description_)) return {};
+        cuStreamSynchronize(native_stream(stream));
+        host.adopt(edges);
+        f32_t resolved[rows_k][world_k];
+        cuMemcpyDtoH(resolved, device_address(cells.data()), sizeof(resolved));
+        for (u32_t row = 0; row != rows_k; ++row)
+            for (u32_t column = 0; column != world_k; ++column) {
+                contrastive_pair_relation_t const mirrored = host.resolve(first + row, column);
+                f32_t const wanted = expected[first + row][column];
+                expect_true(resolved[row][column] == wanted && signed_weight_(mirrored) == wanted,
+                            "vertex {} against {} resolves to {}, on the host to {}, not {}", first + row, column,
+                            resolved[row][column], signed_weight_(mirrored), wanted);
+            }
+    }
+
+    // A GPU may hold repels and no attract, and then no vertex attracts its own copy.
+    u32_t const attract_offsets[] = {0, 0, 0}, repel_offsets[] = {0, 1, 1}, repel_ids[] = {1};
+    f32_t const repel_weights[] = {3.0f}, repels_alone[] = {0, -3, 0, 0};
+    staged = relations.upload({std::span {attract_offsets}, {}, {}},
+                              {std::span {repel_offsets}, std::span {repel_ids}, std::span {repel_weights}}, {}, {}, {},
+                              2, 0, 0.0f, stream);
+    if (staged)
+        staged = launch_kernel(&resolve_cells_kernel_, dim3 {1u, 1u, 1u}, dim3 {256u, 1u, 1u}, stream, relations.view(),
+                               f32r2_span_t {cells.data(), 2, 2});
+    if (!expect_true(staged, "repels alone: {}", staged.description_)) return {};
+    cuStreamSynchronize(native_stream(stream));
+    f32_t resolved[4];
+    cuMemcpyDtoH(resolved, device_address(cells.data()), sizeof(resolved));
+    for (std::size_t cell = 0; cell != 4; ++cell)
+        expect_true(resolved[cell] == repels_alone[cell], "without attracts, cell {} resolves to {}, not {}", cell,
+                    resolved[cell], repels_alone[cell]);
+    expect_true(
+        !relations.upload({std::span {attract_offsets}, {}, {}}, {std::span {repel_offsets}, std::span {repel_ids}, {}},
+                          {}, {}, {}, 2, 0, 0.0f, stream),
+        "edges without weights are refused");
+    return {};
+}
+
 /** Negative tests: every invalid staging must fail loudly, never fall back. */
 static case_result_t test_negatives() {
     if (!cuda_devices_visible_(1)) return case_result_t::skipped(no_gpu_device_k);
@@ -575,13 +751,13 @@ static case_result_t test_negatives() {
     f32_t scores[2] = {1.0f, 1.0f};
     u32_t empty_offsets[5] = {0, 0, 0, 0, 0};
     expected_t unsorted = relations.upload({{offsets, 5}, {unsorted_ids, 2}, {scores, 2}}, {{empty_offsets, 5}, {}, {}},
-                                           {}, {}, {}, {}, {}, 8, 0, 1.0f, stream);
+                                           {}, {}, {}, 8, 0, 1.0f, stream);
     expect_true(!unsorted, "unsorted run is rejected loudly");
     u32_t overflowing_ids[6] = {0, 1, 2, 3, 4, 5};
     u32_t overflow_offsets[5] = {0, 6, 6, 6, 6};
     f32_t overflow_scores[6] = {1, 1, 1, 1, 1, 1};
     expected_t overflow = relations.upload({{overflow_offsets, 5}, {overflowing_ids, 6}, {overflow_scores, 6}},
-                                           {{empty_offsets, 5}, {}, {}}, {}, {}, {}, {}, {}, 8, 0, 1.0f, stream);
+                                           {{empty_offsets, 5}, {}, {}}, {}, {}, {}, 8, 0, 1.0f, stream);
     expect_true(!overflow, "edge-capacity overflow is rejected loudly");
     infiniband_coordinates_t coordinates;
     expect_true(!infiniband_coordinates_t::from_text("lid banana\n", coordinates), "corrupt coordinates are rejected");
@@ -597,8 +773,8 @@ struct loss_readout_t {
 /** The sharded oracle: one global batch split across a simulated two-host, eight-GPU world on one
  *  device. Every simulated rank scores its rows against all sixteen subgraphs, and the per-rank
  *  loss and temperature summands must add up to one global call and to the Float64 oracle, PAD rows
- *  excluded from the mean. Under @c roles_k each rank holds a triplet, a multi-positive bag and a
- *  pair, and the triplets' anchors share keys with those four ranks away. */
+ *  excluded from the mean. Under @c roles_k each rank holds a triplet, a multi-positive clique and
+ *  a pair, and the triplets' anchors share an item or a source with those four ranks away. */
 static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_loss_form_t form) {
     if (!cuda_devices_visible_(1)) return case_result_t::skipped(no_gpu_device_k);
     constexpr u32_t ranks_k = 16, vertices_k = 8, hidden_k = 64, world_k = ranks_k * vertices_k;
@@ -613,40 +789,46 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
 
     // Every third rank ends in a PAD row, which neither scores nor counts toward the mean.
-    st::basic_vector<f64_t> host_tower, targets, weights, scaled;
+    st::basic_vector<f64_t> host_tower, scaled;
+    st::basic_vector<contrastive_pair_relation_t> relation_row;
     std::vector<bf16_t> staging(world_k * hidden_k);
-    if (!expect_true(!st::failed(host_tower.resize(world_k * hidden_k)) && !st::failed(targets.resize(world_k)) &&
-                         !st::failed(weights.resize(world_k)) && !st::failed(scaled.resize(world_k)),
+    if (!expect_true(!st::failed(host_tower.resize(world_k * hidden_k)) && !st::failed(relation_row.resize(world_k)) &&
+                         !st::failed(scaled.resize(world_k)),
                      "host staging failed"))
         return {};
     u32_t host_lengths[world_k];
     for (std::size_t index = 0; index != host_tower.size(); ++index) host_tower[index] = hash_fill(index, 31);
     if (!expect_true(narrow_to_bf16(host_tower, staging), "tower rounding failed")) return {};
     u32_t live_vertices = 0;
-    host_bags_t world_bags;
+    host_cliques_t world_cliques;
     for (u32_t vertex = 0; vertex != world_k; ++vertex) {
         host_lengths[vertex] = (vertex / vertices_k) % 3u == 0u && vertex % vertices_k == vertices_k - 1u ? 0u : 4u;
         live_vertices += host_lengths[vertex] != 0u;
         using role_t = segment_role_t;
         u32_t const rank = vertex / vertices_k, local = vertex % vertices_k;
-        u32_t const local_bags[vertices_k] = {0, 0, 0, 1, 1, 1, 2, 2};
-        role_t const local_roles[vertices_k] = {role_t::anchor_k, role_t::positive_k, role_t::negative_k,
-                                                role_t::anchor_k, role_t::positive_k, role_t::positive_k,
-                                                role_t::anchor_k, role_t::positive_k};
-        world_bags.add(rank * 3u + local_bags[local], local_roles[local], host_lengths[vertex],
-                       local == 2u ? 1.5f : 1.0f, local == 0u ? rank % 4u + 1u : 0u);
+        u32_t const local_cliques[vertices_k] = {0, 0, 0, 1, 1, 1, 2, 2};
+        role_t const local_roles[vertices_k] = {
+            role_t::positive_anchor_k, role_t::positive_target_k, role_t::negative_target_k, role_t::positive_anchor_k,
+            role_t::positive_target_k, role_t::positive_target_k, role_t::positive_anchor_k, role_t::positive_target_k};
+        segment_identity_t identity {.source = {{rank * 3u + local_cliques[local], 1}}};
+        if (local == 0u) (rank % 2u == 0u ? identity.item : identity.source) = {{rank % 4u + 1u}};
+        world_cliques.add(rank * 3u + local_cliques[local], local_roles[local], host_lengths[vertex],
+                          local == 2u ? 1.5f : 1.0f, identity);
     }
     bf16r2_span_t const tower {arena.allocate_object<bf16_t>(world_k * hidden_k), world_k, hidden_k};
     bf16r2_span_t const row_grad {arena.allocate_object<bf16_t>(world_k * hidden_k), world_k, hidden_k};
     f32r2_span_t const column_grad {arena.allocate_object<f32_t>(world_k * hidden_k), world_k, hidden_k};
     u32r1_span_t const world_lengths {arena.allocate_object<u32_t>(world_k), world_k};
-    u64r1_span_t const world_keys {arena.allocate_object<u64_t>(world_k), world_k};
+    nk::tensor_span<segment_identity_t, 1> const world_identities {arena.allocate_object<segment_identity_t>(world_k),
+                                                                   world_k};
     f32r1_span_t const temperatures {arena.allocate_object<f32_t>(2), 2};
     f32r2_span_t const outputs {arena.allocate_object<f32_t>(3 * (ranks_k + 1)), ranks_k + 1, 3};
     f32_t const host_temperatures[2] = {beta_k, bias_k};
     expected_t uploaded = copy_host_to_device(std::span<bf16_t const> {staging}, tower.flatten<1>(), stream);
     if (uploaded) uploaded = copy_host_to_device(std::span {host_lengths}, world_lengths, stream);
-    if (uploaded) uploaded = copy_host_to_device(std::span<u64_t const> {world_bags.keys}, world_keys, stream);
+    if (uploaded)
+        uploaded = copy_host_to_device(std::span<segment_identity_t const> {world_cliques.identities}, world_identities,
+                                       stream);
     if (uploaded) uploaded = copy_host_to_device(std::span {host_temperatures}, temperatures, stream);
     if (!expect_true(uploaded, "world upload: {}", uploaded.description_)) return {};
     contrastive_recipe_t recipe;
@@ -660,11 +842,11 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
         auto const owned = nk::range(first_vertex, first_vertex + rows);
         expected_t staged {};
         if (graph == oracle_graph_t::roles_k) {
-            staged = world_bags.relate(edges, first_vertex, rows);
+            staged = world_cliques.relate(edges, first_vertex, rows);
             if (staged)
                 staged = relations.upload(edges.attract(), edges.repel(), edges.ignore(),
-                                          world_lengths[owned, nk::slice], world_lengths, world_keys[owned, nk::slice],
-                                          world_keys, world_k, first_vertex, 1.0f, stream);
+                                          {world_lengths[owned, nk::slice], world_identities[owned, nk::slice]},
+                                          {world_lengths, world_identities}, world_k, first_vertex, 1.0f, stream);
             // The host edges are refilled by the next call, so their copies land first.
             if (staged && cuStreamSynchronize(native_stream(stream)) != CUDA_SUCCESS)
                 staged = expected_t::fail(status_code_t::device_k, "relation staging drain failed");
@@ -744,13 +926,13 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     host_relations.neighbor_effective.assign(host_lengths, host_lengths + world_k);
     if (graph == oracle_graph_t::roles_k) {
         host_relations.adopt(global_edges);
-        host_relations.vertex_keys = world_bags.keys;
-        host_relations.neighbor_keys = world_bags.keys;
+        host_relations.vertex_identities = world_cliques.identities;
+        host_relations.neighbor_identities = world_cliques.identities;
     }
     f64r2_view_t const host_rows {host_tower.data(), world_k, hidden_k};
     auto oracle_at = [&](f64_t beta, f64_t bias) noexcept {
-        return host_pair_loss(form, host_rows, host_rows, prefixes, host_relations, beta, bias, live_vertices, targets,
-                              weights, scaled);
+        return host_pair_loss(form, host_rows, host_rows, prefixes, host_relations, beta, bias, live_vertices,
+                              relation_row, scaled);
     };
     f64_t const step_size = 1.0e-4;
     loss_readout_t oracle;
@@ -863,10 +1045,9 @@ static case_result_t test_distributed() {
         return {};
     ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     auto [distributed, make_distributed_status] = distributed_contrastive_segments_t::make(
-        domain, colocated, arenas, streams, {towers, gpus}, {relations, gpus}, {grads, gpus}, config, {prefix_dims, 1},
-        numerics);
+        domain, colocated, arenas, streams, {towers, gpus}, {grads, gpus}, config, {prefix_dims, 1}, numerics);
     if (!expect_true(make_distributed_status, "distributed make: {}", make_distributed_status.description_)) return {};
-    expected_t ran = distributed(contrastive_recipe_t {}, streams);
+    expected_t ran = distributed({relations, gpus}, contrastive_recipe_t {}, streams);
     if (!expect_true(ran, "distributed run: {}", ran.description_)) return {};
     for (std::size_t rank = 0; rank != gpus; ++rank) {
         if ((streams.stream(rank)).bind().failed()) return {};
@@ -995,12 +1176,12 @@ static case_result_t test_cross_domain() {
         return {};
     ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     auto [distributed, make_distributed_status] = distributed_contrastive_segments_t::make(
-        multimem, colocated, arenas, streams, {towers.data(), gpus}, {relations.data(), gpus}, {grads.data(), gpus},
-        config, {prefix_dims, 1}, numerics);
+        multimem, colocated, arenas, streams, {towers.data(), gpus}, {grads.data(), gpus}, config, {prefix_dims, 1},
+        numerics);
     if (!expect_true(make_distributed_status, "cross-domain make: {}", make_distributed_status.description_)) return {};
     sz::string_view_t const tier = multimem.description();
     u32_t const world_domains = distributed.world_domains();
-    expected_t ran = distributed(contrastive_recipe_t {}, streams);
+    expected_t ran = distributed(relations, contrastive_recipe_t {}, streams);
     if (!expect_true(ran, "cross-domain run over {} domains on {}: {}", world_domains, tier, ran.description_))
         return {};
     for (u32_t rank = 0; rank != gpus; ++rank) {
@@ -1672,9 +1853,9 @@ static case_result_t test_pool_parity() {
     return {};
 }
 
-/** One GPU's late-interaction layout for the tokens cases: a triplet bag, a multi-positive bag, a
- *  PAD segment and a segment that both queries and is queried, over ragged spans and documents laid
- *  across three bands. */
+/** One GPU's late-interaction layout for the tokens cases: a triplet clique, a multi-positive
+ *  clique, a PAD segment and a segment that both queries and is queried, over ragged spans and
+ *  documents laid across three bands. */
 struct host_tokens_layout_t {
     static constexpr std::size_t segments_k = 8, width_k = 32, head_rows_k = 96, query_rows_k = 16;
     static constexpr std::size_t documents_k = 8, document_rows_k = 128, band_k = 32;
@@ -1742,9 +1923,10 @@ static f64_t host_tokens_loss(std::span<f64_t const> vectors, std::size_t gpus, 
         for (std::size_t document = 0; document != segments; ++document) {
             late_interaction_side_t const other = layout_t::sides_k[document % layout_t::segments_k];
             if (!layout_t::documents(other) || layout_t::spans_k[document % layout_t::segments_k] == 0) continue;
-            host_relations_t::resolved_edge_t const resolved = relations.resolve(u32_t(query), u32_t(document));
-            if (resolved.weight == 0) continue;
-            (resolved.target > 0 ? positives : negatives).push_back({beta * score(query, document), resolved.weight});
+            contrastive_pair_relation_t const resolved = relations.resolve(u32_t(query), u32_t(document));
+            if (resolved.set == contrastive_edge_set_t::ignore_k) continue;
+            (resolved.set == contrastive_edge_set_t::attract_k ? positives : negatives)
+                .push_back({beta * score(query, document), resolved.weight});
         }
         f64_t positive_weight = 0, negative_weight = 0, row = 0;
         for (scored_t const& positive : positives) positive_weight += positive.weight;
@@ -1761,12 +1943,13 @@ static f64_t host_tokens_loss(std::span<f64_t const> vectors, std::size_t gpus, 
 }
 
 /** The per-GPU relation rows of @ref host_tokens_layout_t on GPU @p gpu of @p gpus : the
- *  triplet's attract and hard negative, the multi-positive bag's two positives, and the two-sided
- *  segment attracting the next GPU's first positive while ignoring itself. Appended to @p world
- *  as global rows. */
+ *  triplet's attract and hard negative, the multi-positive clique's two positives, and the
+ *  two-sided segment attracting the next GPU's first positive while ignoring itself. Appended to
+ *  @p world as global rows. */
 static void append_tokens_relations(host_relations_t& world, std::size_t gpu, std::size_t gpus) {
     u32_t const base = u32_t(gpu * host_tokens_layout_t::segments_k);
     u32_t const next = u32_t(((gpu + 1u) % gpus) * host_tokens_layout_t::segments_k);
+    world.positives = contrastive_positives_t::named_k;
     if (world.attract_offsets.empty()) world.attract_offsets = world.repel_offsets = world.ignore_offsets = {0};
     for (u32_t segment = 0; segment != host_tokens_layout_t::segments_k; ++segment) {
         if (segment == 0) world.attract_ids.push_back(base + 1), world.attract_scores.push_back(1.0f);
@@ -1865,8 +2048,8 @@ struct device_tokens_inputs_t {
     uploaded = inputs.relations.upload(
         {std::span {attract_offsets}, std::span {attract_ids}, std::span {attract_scores}},
         {std::span {repel_offsets}, std::span {repel_ids}, std::span {repel_scores}},
-        {std::span {ignore_offsets}, std::span {ignore_ids}, {}}, {}, {}, {}, {}, world_segments, row_begin,
-        host.ambient, stream);
+        {std::span {ignore_offsets}, std::span {ignore_ids}, {}}, {}, {}, world_segments, row_begin, host.ambient,
+        stream);
     if (!uploaded) return result_t::fail(std::move(uploaded));
     return result_t {std::move(inputs)};
 }
@@ -1936,7 +2119,7 @@ static case_result_t test_tokens_oracle() {
 
     cuMemcpyDtoH(staging.data(), device_address(inputs.token_vectors_grad.data()), scalars * sizeof(bf16_t));
     if (!expect_true(widen_from_bf16(staging, gradient), "gradient widening failed")) return {};
-    // Query tokens of the triplet and the multi-positive bag, tokens of three documents, and
+    // Query tokens of the triplet and the multi-positive clique, tokens of three documents, and
     // the two-sided segment.
     std::size_t const rows[] = {0, 2, 32, 33, 4, 12, 30, 53, 65};
     for (std::size_t const row : rows)
@@ -2249,8 +2432,8 @@ static case_result_t test_items_sides() {
 
     ut::trainer_config_t config;
     config.batch = multimodal_batch_shape_t {4u, 8u, 64u};
-    config.batch.max_bags_per_gpu = 4u;
-    config.batch.max_bag_segments = 2u;
+    config.batch.max_cliques_per_gpu = 4u;
+    config.batch.max_clique_segments = 2u;
     config.depth = 1;
     config.hidden = 256;
     config.steps = 1;
@@ -2277,14 +2460,14 @@ static case_result_t test_items_sides() {
                         "the moon is three hundred thousand kilometres away";
     std::size_t const offsets[] = {0, 28, 70, 90, sizeof(text) - 1};
     modality_t const modalities[] = {modality_t::text_k, modality_t::text_k, modality_t::text_k, modality_t::text_k};
-    u32_t const bags[] = {0, 0, 1, 1};
+    u32_t const cliques[] = {0, 0, 1, 1};
     std::size_t const attract_offsets[] = {0, 1, 2, 3, 4};
     u32_t const attract_ids[] = {1, 0, 3, 2};
     late_interaction_side_t const sides[] = {late_interaction_side_t::query_k, late_interaction_side_t::document_k,
                                              late_interaction_side_t::query_k, late_interaction_side_t::document_k};
     source.items.modalities = modalities;
     source.items.contents = {std::as_bytes(std::span {text}), offsets};
-    source.items.bags = bags;
+    source.items.cliques = cliques;
     source.items.attract = {{attract_ids, attract_offsets}, {}};
     source.items.sides = sides;
     ut::step_report_t report;
@@ -2313,35 +2496,52 @@ int main(int argc, char** argv) {
     constexpr contrastive_pair_loss_form_t balanced_k = contrastive_pair_loss_form_t::balanced_k;
     constexpr contrastive_pair_loss_form_t ranked_k = contrastive_pair_loss_form_t::ranked_k;
     constexpr contrastive_pair_loss_form_t sigmoid_k = contrastive_pair_loss_form_t::sigmoid_k;
-    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f)", test_oracle,
-                  8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f);
-    run_test_case("test_oracle(8, 64, {32, 64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f)",
+    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f, 1.0f)",
+                  test_oracle, 8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f,
+                  0.0f, 1.0f);
+    run_test_case("test_oracle(8, 64, {32, 64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f, 1.0f)",
                   test_oracle, 8, 64, std::vector<u32_t> {32, 64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f,
-                  0.0f);
-    run_test_case("test_oracle(8, 64, {64}, graph_t::explicit_edges_k, false, 0.5f, balanced_k, 1.0f, 0.0f)",
+                  0.0f, 1.0f);
+    run_test_case("test_oracle(8, 64, {64}, graph_t::explicit_edges_k, false, 0.5f, balanced_k, 1.0f, 0.0f, 1.0f)",
                   test_oracle, 8, 64, std::vector<u32_t> {64}, graph_t::explicit_edges_k, false, 0.5f, balanced_k, 1.0f,
-                  0.0f);
-    run_test_case("test_oracle(10, 64, {32, 64}, graph_t::roles_k, false, 1.0f, balanced_k, 1.0f, 0.0f)", test_oracle,
-                  10, 64, std::vector<u32_t> {32, 64}, graph_t::roles_k, false, 1.0f, balanced_k, 1.0f, 0.0f);
-    run_test_case("test_oracle(10, 64, {32, 64}, graph_t::roles_k, false, 1.0f, ranked_k, 1.0f, 0.0f)", test_oracle, 10,
-                  64, std::vector<u32_t> {32, 64}, graph_t::roles_k, false, 1.0f, ranked_k, 1.0f, 0.0f);
-    run_test_case("test_oracle(10, 64, {32, 64}, graph_t::roles_k, false, 1.0f, sigmoid_k, 1.0f, 0.0f)", test_oracle,
-                  10, 64, std::vector<u32_t> {32, 64}, graph_t::roles_k, false, 1.0f, sigmoid_k, 1.0f, 0.0f);
-    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 1.0f, ranked_k, 1.0f, 0.0f)", test_oracle, 8,
-                  64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 1.0f, ranked_k, 1.0f, 0.0f);
-    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, true, 1.0f, balanced_k, 1.0f, 0.0f)", test_oracle, 8,
-                  64, std::vector<u32_t> {64}, graph_t::self_edges_k, true, 1.0f, balanced_k, 1.0f, 0.0f);
-    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 0.0f, balanced_k, 1.0f, 0.0f)", test_oracle,
-                  8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 0.0f, balanced_k, 1.0f, 0.0f);
-    run_test_case("test_oracle(33, 256, {32, 256}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f)",
+                  0.0f, 1.0f);
+    run_test_case("test_oracle(16, 64, {32, 64}, graph_t::roles_k, false, 1.0f, balanced_k, 1.0f, 0.0f, 1.0f)",
+                  test_oracle, 16, 64, std::vector<u32_t> {32, 64}, graph_t::roles_k, false, 1.0f, balanced_k, 1.0f,
+                  0.0f, 1.0f);
+    run_test_case("test_oracle(16, 64, {32, 64}, graph_t::roles_k, false, 1.0f, ranked_k, 1.0f, 0.0f, 1.0f)",
+                  test_oracle, 16, 64, std::vector<u32_t> {32, 64}, graph_t::roles_k, false, 1.0f, ranked_k, 1.0f, 0.0f,
+                  1.0f);
+    run_test_case("test_oracle(16, 64, {32, 64}, graph_t::roles_k, false, 1.0f, sigmoid_k, 1.0f, 0.0f, 1.0f)",
+                  test_oracle, 16, 64, std::vector<u32_t> {32, 64}, graph_t::roles_k, false, 1.0f, sigmoid_k, 1.0f,
+                  0.0f, 1.0f);
+    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 1.0f, ranked_k, 1.0f, 0.0f, 1.0f)",
+                  test_oracle, 8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 1.0f, ranked_k, 1.0f, 0.0f,
+                  1.0f);
+    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, true, 1.0f, balanced_k, 1.0f, 0.0f, 1.0f)",
+                  test_oracle, 8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, true, 1.0f, balanced_k, 1.0f,
+                  0.0f, 1.0f);
+    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 0.0f, balanced_k, 1.0f, 0.0f, 1.0f)",
+                  test_oracle, 8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 0.0f, balanced_k, 1.0f,
+                  0.0f, 1.0f);
+    run_test_case("test_oracle(33, 256, {32, 256}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f, 1.0f)",
                   test_oracle, 33, 256, std::vector<u32_t> {32, 256}, graph_t::self_edges_k, false, 1.0f, balanced_k,
-                  1.0f, 0.0f);
-    run_test_case("test_oracle(64, 1024, {1024}, graph_t::self_edges_k, false, 1.0f, sigmoid_k, 10.0f, -10.0f)",
+                  1.0f, 0.0f, 1.0f);
+    run_test_case("test_oracle(64, 1024, {1024}, graph_t::self_edges_k, false, 1.0f, sigmoid_k, 10.0f, -10.0f, 1.0f)",
                   test_oracle, 64, 1024, std::vector<u32_t> {1024}, graph_t::self_edges_k, false, 1.0f, sigmoid_k,
-                  10.0f, -10.0f);
-    run_test_case("test_oracle(64, 1024, {1024}, graph_t::self_edges_k, false, 1.0f, ranked_k, 10.0f, -10.0f)",
+                  10.0f, -10.0f, 1.0f);
+    run_test_case("test_oracle(64, 1024, {1024}, graph_t::self_edges_k, false, 1.0f, ranked_k, 10.0f, -10.0f, 1.0f)",
                   test_oracle, 64, 1024, std::vector<u32_t> {1024}, graph_t::self_edges_k, false, 1.0f, ranked_k, 10.0f,
-                  -10.0f);
+                  -10.0f, 1.0f);
+    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f, 0.02f)",
+                  test_oracle, 8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f,
+                  0.0f, 0.02f);
+    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f, 0.001f)",
+                  test_oracle, 8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f,
+                  0.0f, 0.001f);
+    run_test_case("test_oracle(8, 64, {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f, 0.0f, 1.0e-25f)",
+                  test_oracle, 8, 64, std::vector<u32_t> {64}, graph_t::self_edges_k, false, 1.0f, balanced_k, 1.0f,
+                  0.0f, 1.0e-25f);
+    run_test_case("test_two_gpu_cells", test_two_gpu_cells);
     run_test_case("test_negatives", test_negatives);
     run_test_case("test_sharded_oracle(graph_t::self_edges_k, balanced_k)", test_sharded_oracle, graph_t::self_edges_k,
                   balanced_k);

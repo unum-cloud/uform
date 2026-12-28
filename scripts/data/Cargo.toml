@@ -63,6 +63,7 @@ unicode-normalization = "0.1"
 # Unicode 16, as in the interpreter that made the recorded fingerprints: a later table prints more letters unescaped.
 unicode-properties = "=0.1.3"
 ureq = "3"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]

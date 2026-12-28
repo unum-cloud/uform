@@ -208,7 +208,7 @@ trainer, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{
 	Hidden:    512,
 	Objective: uform.ObjectiveJoint,
 	Batch: uform.BatchShape{MaxRowsPerDevice: 64, MaxSegmentsPerDevice: 256, MaxColumnsPerRow: 1024,
-		MaxBagsPerDevice: 128, Image: uform.ImageShape{PatchSide: 16}},
+		MaxCliquesPerDevice: 128, Image: uform.ImageShape{PatchSide: 16}},
 	Masking:         uform.MaskingDefaults(),
 	Contrastive:     uform.ContrastiveDefaults(uform.PairLossFormDerived),
 	LateInteraction: uform.LateInteractionDefaults(),
@@ -219,7 +219,7 @@ trainer, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{
 
 stats := new(uform.TrainerStepStats)
 relations := uform.Relations{Attract: uform.Edges{Offsets: []uint{0, 1, 2, 3, 4}, IDs: []uint32{1, 0, 3, 2}}}
-config := &uform.TrainerStepConfig{Bags: []uint32{0, 0, 1, 1}, Relations: relations, Stats: stats}
+config := &uform.TrainerStepConfig{Cliques: []uint32{0, 0, 1, 1}, Relations: relations, Stats: stats}
 _, err = trainer.On(executor).Step(modalities, contents, config)
 err = trainer.On(executor).Save("checkpoint.safetensors", nil)
 ```

@@ -98,7 +98,7 @@ export interface BatchShape {
   maxRowsPerDevice?: number;
   maxSegmentsPerDevice?: number;
   maxColumnsPerRow?: number;
-  maxBagsPerDevice?: number;
+  maxCliquesPerDevice?: number;
   /** Legal bytes one item offers to choose from at most; absent makes no choices. */
   maxChoicesPerItem?: number;
   image?: { patchSide?: number; channels?: number };
@@ -210,8 +210,8 @@ export interface TrainerBatch {
   modalities: readonly Modality[];
   /** Each item's bytes, UTF-8 text or an encoded file, or a tape of them. */
   contents: readonly (string | Uint8Array)[] | TapeView<Uint8Array>;
-  /** The bag of each item; items sharing a bag land on one device. */
-  bags?: Uint32Array | number[];
+  /** The clique of each item; items sharing a clique land on one device. */
+  cliques?: Uint32Array | number[];
   /** The temperature group of each item. */
   temperatureGroups?: Uint32Array | number[];
   /** The late-interaction side of each item; absent makes every item `LateInteractionSide.None`. */
@@ -281,7 +281,7 @@ function trainerStep(
         modalities,
         contents.data,
         contents.offsets,
-        uint32Of(batch.bags),
+        uint32Of(batch.cliques),
         uint32Of(batch.temperatureGroups),
         batch.sides,
         choices?.data,
@@ -361,7 +361,7 @@ export class Trainer implements Disposable {
   /**
    *  Applies one optimizer step over this process's items and every
    *  peer's. Calls `uform_trainer_step`.
-   *  @param batch - This process's items, their modalities, bags and relations.
+   *  @param batch - This process's items, their modalities, cliques and relations.
    *  @param config - Where the report and the scored embeddings land.
    */
   step(batch: TrainerBatch, config: TrainerStepConfig = {}): Stepped {

@@ -231,7 +231,7 @@ export interface CompiledTrainer {
       modalities: Int32Array,
       contents: Uint8Array,
       offsets: Offsets,
-      bags: Uint32Array | undefined,
+      cliques: Uint32Array | undefined,
       temperatureGroups: Uint32Array | undefined,
       sides: readonly LateInteractionSide[] | undefined,
       choices: Uint8Array | undefined,

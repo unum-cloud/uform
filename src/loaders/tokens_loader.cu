@@ -165,12 +165,6 @@ expected_t ul::pack_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view
                                             loaded.segment_modality.span(), loaded.dropped.span(), gpu_stream);
             !packed)
             return packed;
-        // A document names no role, key, prefix or late-interaction side; none keeps stale bytes.
-        expected_t cleared = zero_async(loaded.segment_side.span(), gpu_stream);
-        if (cleared) cleared = zero_async(loaded.segment_role.span(), gpu_stream);
-        if (cleared) cleared = zero_async(loaded.segment_key.span(), gpu_stream);
-        if (cleared) cleared = zero_async(loaded.segment_prefix_length.span(), gpu_stream);
-        if (!cleared) return cleared;
     }
     return {};
 }
@@ -192,13 +186,13 @@ expected<tokens_loader_parquet_t> tokens_loader_parquet_t::make(gpu_direct_stora
     // naming no column counts every row of a group complete.
     std::size_t groups = 0;
     for (sz::string_t const& path : paths) {
-        auto [metadata, read_status] = parquet_file_t::table_metadata(session, path);
+        auto [footer, read_status] = parquet_file_t::read_footer(session, path);
         if (!read_status) return result_t::fail(std::move(read_status));
-        if (metadata.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
-        if (expected_t appended = loader.groups_.append_shard(path, metadata); !appended)
+        if (footer.rows == 0) return result_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", path);
+        if (expected_t appended = loader.groups_.append_shard(path, footer); !appended)
             return result_t::fail(std::move(appended));
-        groups += metadata.group_rows.size();
-        loader.reservoir_.charge(metadata);
+        groups += footer.row_groups.size();
+        loader.reservoir_.charge(footer);
     }
     if (expected_t reserved = loader.groups_.reserve(groups); !reserved) return result_t::fail(std::move(reserved));
     return result_t {std::move(loader)};
@@ -256,7 +250,7 @@ expected<sz::strings_view_t> tokens_loader_parquet_t::drawn_shards(u32_t gpu_ran
         if (!status) return expected_t::fail(std::move(status));
         if (bytes == 0) return expected_t::fail(status_code_t::invalid_argument_k, "shard {} is empty", paths[index]);
         byte_prefix[index + 1] = byte_prefix[index] + bytes;
-        reservoir.charge(parquet_length_metadata_t {0, bytes});
+        reservoir.charge_read(bytes);
     }
     return {};
 }

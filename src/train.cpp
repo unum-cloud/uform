@@ -293,7 +293,7 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
     config.batch = encoder::multimodal_batch_shape_t {static_cast<u32_t>(batch.max_rows_per_device),
                                                       static_cast<u32_t>(batch.max_segments_per_device),
                                                       static_cast<u32_t>(batch.max_columns_per_row)};
-    config.batch.max_bags_per_gpu = static_cast<u32_t>(batch.max_bags_per_device);
+    config.batch.max_cliques_per_gpu = static_cast<u32_t>(batch.max_cliques_per_device);
     config.batch.max_choices_per_segment = static_cast<u32_t>(batch.max_choices_per_item);
     if (batch.image.patch_side)
         config.batch.image = {static_cast<u32_t>(batch.image.patch_side),
@@ -511,8 +511,8 @@ static prepared_call_t trainer_step_(uform_trainer_step_t* arguments) noexcept {
             return {{uform_status_invalid_argument_k, "An item's modality is unrecognized"}};
         held->modalities[item] = static_cast<modality_t>(arguments->modalities[item]);
     }
-    if (arguments->bags && !config.batch.max_bags_per_gpu)
-        return {{uform_status_invalid_argument_k, "Bags need the batch's bag budget"}};
+    if (arguments->cliques && !config.batch.max_cliques_per_gpu)
+        return {{uform_status_invalid_argument_k, "Cliques need the batch's clique budget"}};
     for (std::size_t item = 0; arguments->sides && item != count; ++item) {
         if (past_last_enumerator(arguments->sides[item], uform_late_interaction_side_query_and_document_k))
             return {{uform_status_invalid_argument_k, "An item's side is unrecognized"}};
@@ -548,17 +548,18 @@ static prepared_call_t trainer_step_(uform_trainer_step_t* arguments) noexcept {
     if (arguments->embeddings)
         if (failure_t const refused = rewind_arena(
                 *arguments->arena,
-                {contents.data, contents.offsets, arguments->modalities, arguments->bags, arguments->temperature_groups,
-                 choices.data, choices.offsets, targets.data, targets.offsets, relations.attract.offsets,
-                 relations.attract.ids, relations.attract.weights, relations.repel.offsets, relations.repel.ids,
-                 relations.repel.weights, relations.ignore.offsets, relations.ignore.ids, relations.ignore.weights});
+                {contents.data, contents.offsets, arguments->modalities, arguments->cliques,
+                 arguments->temperature_groups, choices.data, choices.offsets, targets.data, targets.offsets,
+                 relations.attract.offsets, relations.attract.ids, relations.attract.weights, relations.repel.offsets,
+                 relations.repel.ids, relations.repel.weights, relations.ignore.offsets, relations.ignore.ids,
+                 relations.ignore.weights});
             refused.message)
             return {refused};
 
     ut::items_source_t& source = held->items;
     source.items = {{held->modalities.data(), count},
                     tape_of<b8_t const>(contents, count),
-                    {arguments->bags, arguments->bags ? count : 0},
+                    {arguments->cliques, arguments->cliques ? count : 0},
                     {arguments->temperature_groups, arguments->temperature_groups ? count : 0},
                     edges_of(attract, count),
                     edges_of(arguments->relations.repel, count),

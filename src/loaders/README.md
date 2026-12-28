@@ -13,7 +13,7 @@ Each modality and pairing has one unit, beside the storage and shard readers the
 - `image_loader.cu`: decoding, cropping, resizing and patchifying images.
 - `video_loader.cu`: the multi-engine NVDEC decoder and tube extraction.
 - `audio_loader.cu`: the libav decoder session on a ForkUnion pool and waveform framing.
-- `paired_loader.cu`: an anchor text and its positive, with an optional hard negative, each pair one bag.
+- `paired_loader.cu`: an anchor text and its positive, with an optional hard negative, each pair one clique.
 - `choices_loader.cu`: a text state, the single-byte labels legal after it, and their target probabilities.
 
 ## Constraints
@@ -50,9 +50,9 @@ read     each GPU draws one dataset and reads its row groups from ≥2 shards
   │
 decode   JPEG and video on that GPU; PNG, WebP, audio and container demux on a host pool
   │
-pack     batches_per_fill batches of rows × columns, cut into segments and bags
+pack     batches_per_fill batches of rows × columns, cut into segments and cliques
   │
-mix      every step, bags shuffle across all GPUs over multimem and InfiniBand
+mix      every step, cliques shuffle across all GPUs over multimem and InfiniBand
   │
 train    relations → encoder → loss
 ```
@@ -71,16 +71,16 @@ mixed    GPU 0 ▣▤▥▦   GPU 1 ▦▣▤▥   GPU 2 ▥▦▣▤   GPU 3 �
   Each GPU refills on its own phase of the period, so a step pays for a share of the reads and the world's datasets rotate a few at a time.
   `dataset_source_t::phases_` holds the phases.
 - __Diversity from the world.__
-  The mixer routes every bag to any GPU of the colocated domain, so a post-mix batch holds segments from as many datasets as there are GPUs.
+  The mixer routes every clique to any GPU of the colocated domain, so a post-mix batch holds segments from as many datasets as there are GPUs.
   `multimodal_batch_mixer_t` in `src/encoder/multimodal_batch.cu` routes them.
 - __Capacity is latched, content varies.__
-  Rows, segments and bags are fixed capacities of the batch, while how many items fill them is content.
-  Whatever cannot fit drops whole and loudly, never split: a bag that cannot land on its destination drops in the mixer.
+  Rows, segments and cliques are fixed capacities of the batch, while how many items fill them is content.
+  Whatever cannot fit drops whole and loudly, never split: a clique that cannot land on its destination drops in the mixer.
 - __Segments share rows.__
   A segment never crosses a row, and several share one row back to back, so short texts and small images pack many per row.
 - __Anchors trail.__
   The loader and the mixer both lay every other role out first and the anchors after them, so short captions pack together instead of each stranding a row beside full-row media.
-  `route_destination_` in `src/encoder/multimodal_batch.cu` lands each bag as one run per band.
+  `route_destination_` in `src/encoder/multimodal_batch.cu` lands each clique as one run per band.
 - __The post-mix batch sets the budgets.__
   The model trains on what the mixer delivers, so every capacity must hold at the destination, not only where a fill packed it.
 - __Keyed and reproducible.__

@@ -13,11 +13,11 @@ mod identities_withhold;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use clap::Parser;
@@ -41,7 +41,7 @@ const FOOTER: u64 = 1 << 20;
 #[derive(Parser)]
 struct Arguments {
     /// The bucket whose shards are replaced in place.
-    #[arg(long, conflicts_with = "input", required_unless_present = "input")]
+    #[arg(long, conflicts_with = "input", required_unless_present_any = ["input", "shard"])]
     bucket: Option<String>,
     #[arg(long, default_value = "eu-north-1")]
     region: String,
@@ -51,6 +51,9 @@ struct Arguments {
     /// Where the shards of `--input` are written.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// One shard that is in no corpus yet, replaced where it is.
+    #[arg(long, conflicts_with_all = ["bucket", "input", "cuts", "state", "prefixes"])]
+    shard: Option<PathBuf>,
     /// Lists of rows to withhold: tab-separated, with the columns `shard`, `row` and `row_sha256`.
     #[arg(long, num_args = 1..)]
     cuts: Vec<PathBuf>,
@@ -59,8 +62,8 @@ struct Arguments {
     text: Option<String>,
     /// Keeps the journal, whose shards a rerun skips, and the old footers. An extended shard is its
     /// old self again once it is cut to the old size less its footer's, and that footer follows.
-    #[arg(long)]
-    state: PathBuf,
+    #[arg(long, required_unless_present = "shard")]
+    state: Option<PathBuf>,
     /// Shards handled at once.
     #[arg(long, default_value_t = 16)]
     jobs: usize,
@@ -288,7 +291,7 @@ impl Pass {
     }
 }
 
-fn read_finished(path: &std::path::Path) -> Result<HashMap<String, String>> {
+fn read_finished(path: &Path) -> Result<HashMap<String, String>> {
     let text = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
     let entry = |line: &str| {
         let fields: Vec<_> = line.split('\t').collect();
@@ -297,23 +300,46 @@ fn read_finished(path: &std::path::Path) -> Result<HashMap<String, String>> {
     Ok(text.lines().filter_map(entry).collect())
 }
 
+/// Replaces the shard with its named self, and keeps neither a journal nor the old footer.
+fn name_shard(path: &Path, text: Option<String>) -> Result<()> {
+    let folder = path.parent().context("no folder")?;
+    let scratch = tempfile::tempdir()?;
+    let pass = Pass {
+        store: Store::Folder { input: folder.into(), output: folder.into() },
+        cuts: Cuts::new(),
+        text,
+        state: scratch.path().into(),
+        dry_run: false,
+        finished: HashMap::new(),
+        journal: Mutex::new(File::create(scratch.path().join("journal.tsv"))?),
+    };
+    let key = path.file_name().and_then(|name| name.to_str()).context("no name")?.to_string();
+    let (kind, total) = pass.handle(&Object { key, size: path.metadata()?.len(), etag: String::new() })?;
+    println!("{}: {} rows, {kind}, peak memory {}", path.display(), total.rows, shards::peak_memory()?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let start = Instant::now();
+    if let Some(shard) = &arguments.shard {
+        return name_shard(shard, arguments.text);
+    }
     let store = match (arguments.bucket, arguments.input, arguments.output) {
         (Some(name), None, None) => Store::bucket(name, arguments.region)?,
         (None, Some(input), Some(output)) => Store::Folder { input, output },
         _ => bail!("give a bucket, or an input and an output folder"),
     };
-    std::fs::create_dir_all(&arguments.state)?;
-    let journal = arguments.state.join("journal.tsv");
+    let state = arguments.state.context("give a folder for the state")?;
+    std::fs::create_dir_all(&state)?;
+    let journal = state.join("journal.tsv");
     let pass = Pass {
         store,
         cuts: identities_withhold::read_cuts(&arguments.cuts)?,
         text: arguments.text,
         finished: read_finished(&journal)?,
         journal: Mutex::new(OpenOptions::new().create(true).append(true).open(&journal)?),
-        state: arguments.state,
+        state,
         dry_run: arguments.dry_run,
     };
     let prefixes = if arguments.prefixes.is_empty() { vec![String::new()] } else { arguments.prefixes };
