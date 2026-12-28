@@ -24,7 +24,9 @@ stays small. Captioned clips of a source already in the existing `clips-*` shard
     category:    string        # the source's class or label, empty when none
     start_time:  double        # the clip's start within the source video, seconds
     end_time:    double        # the clip's end within the source video, seconds
-    key:         string        # xxh64 of the source file's bytes
+    key:         binary[32]    # SHA-256 of `mp4`
+    item:        binary[16]    # the name of the clip, from the source's SHA-256 and `start_time`
+    source:      binary[16]    # the name of the source, from its SHA-256
 
 Sources are cut in batches of at most `BATCH_BYTES` of raw files. Each batch closes its shards and
 writes `<ledger-dir>/batch-NNNN.json`; with `--bucket` it uploads the shards and checks each object's
@@ -42,13 +44,13 @@ Date: December 13, 2026
 # dependencies = [
 #     "huggingface_hub",
 #     "pyarrow>=21.0.0",
-#     "xxhash",
 # ]
 # ///
 
 import argparse
 import csv
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -72,10 +74,8 @@ from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-import xxhash
 from acquire_shared import data_root
 from huggingface_hub import snapshot_download
-from sharding import name_rows
 
 CLIP_SECONDS = 10.0
 WHOLE_BELOW_SECONDS = 20.0
@@ -114,7 +114,9 @@ SCHEMA = pa.schema(
         ("category", pa.string()),
         ("start_time", pa.float64()),
         ("end_time", pa.float64()),
-        ("key", pa.string()),
+        ("key", pa.binary(32)),
+        ("item", pa.binary(16)),
+        ("source", pa.binary(16)),
     ]
 )
 
@@ -296,13 +298,12 @@ def _transcode_all(targets: dict[Path, Path], locks: list[Path]) -> dict[Path, t
     return results
 
 
-def _source_key(path: Path) -> str:
-    """The xxh64 hex digest of a source file's bytes."""
-    digest = xxhash.xxh64()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1 << 23):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _name(kind: bytes, name: bytes) -> bytes:
+    """The version 8 UUID that names a row, as `row_keys_and_fingerprints.rs` makes it."""
+    digest = bytearray(hashlib.sha256(kind + b"\0" + name).digest()[:16])
+    digest[6] = digest[6] & 0x0F | 0x80
+    digest[8] = digest[8] & 0x3F | 0x80
+    return bytes(digest)
 
 
 def _overlapping(spans: Spans, start: float, end: float) -> list[str]:
@@ -315,7 +316,8 @@ def _clip_rows(source: Source, corpus: str, scratch_root: Path, media: Path) -> 
     try:
         with tempfile.TemporaryDirectory(dir=scratch_root) as scratch:
             clips = cut(media, Path(scratch))
-        key = _source_key(source.path)
+        with source.path.open("rb") as film:
+            digest = hashlib.file_digest(film, "sha256").digest()
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         return [], _failure(error)
     rows = [
@@ -328,7 +330,9 @@ def _clip_rows(source: Source, corpus: str, scratch_root: Path, media: Path) -> 
             "category": source.category,
             "start_time": start,
             "end_time": end,
-            "key": key,
+            "key": hashlib.sha256(payload).digest(),
+            "item": _name(b"clip", digest + b"\0" + str(math.floor(start * 1000 + 0.5)).encode()),
+            "source": _name(b"file", digest),
         }
         for start, end, payload in clips
     ]
@@ -366,7 +370,6 @@ class _ShardWriter:
             self._flush_group()
         if self.writer is not None:
             self.writer.close()
-            name_rows(f"{self._path()}.pending")
             self.closed.append((self._path(), self.shard_rows))
             self.writer, self.index, self.shard_rows, self.shard_bytes = None, self.index + 1, 0, 0
 
@@ -392,13 +395,13 @@ class _ShardWriter:
         return entries
 
 
-def _existing_clips(out_dir: Path) -> dict[tuple[str, str], tuple[int, set[str]]]:
-    """The captioned clip count and shard names of every `(key, video_id)` in the published `clips-*` shards."""
-    found: dict[tuple[str, str], tuple[int, set[str]]] = {}
+def _existing_clips(out_dir: Path) -> dict[tuple[bytes, str], tuple[int, set[str]]]:
+    """The captioned clip count and shard names of every `(source, video_id)` in the published `clips-*` shards."""
+    found: dict[tuple[bytes, str], tuple[int, set[str]]] = {}
     for shard in sorted(out_dir.glob("clips-*.parquet")):
-        table = pq.read_table(shard, columns=["key", "video_id"])
+        table = pq.read_table(shard, columns=["source", "video_id"])
         for pair, count in Counter(
-            zip(*(table[name].to_pylist() for name in ("key", "video_id")), strict=True)
+            zip(*(table[name].to_pylist() for name in ("source", "video_id")), strict=True)
         ).items():
             total, names = found.get(pair, (0, set()))
             found[pair] = (total + count, names | {shard.name})
@@ -505,7 +508,7 @@ def _cut_batch(batch: list[Source], corpus: str, args: argparse.Namespace, exist
                 failures[source] = failure
                 continue
             captioned = [row for row in rows if row["captions"]]
-            found, shards = existing.get((rows[0]["key"], source.video_id), (0, set()))
+            found, shards = existing.get((rows[0]["source"], source.video_id), (0, set()))
             if found and found != len(captioned):
                 ledger["kept"].append(
                     {"path": str(source.path), "reason": f"{found} captioned clips in shards, {len(captioned)} cut now"}

@@ -124,10 +124,10 @@ def test_resolved_download_command_injection() -> None:
     expected = str(round(min(1.0, targets["cc12m"] / cc12m.estimated_full_gigabytes) * cc12m.full_units))
     assert cmd[cmd.index("--max-shards") + 1] == expected
 
-    audioset = next(r for r in acquire_manifest.STAGING_ROWS if r.dataset == "audioset")
-    acmd = audioset.resolved_download_command(targets["audioset"])
-    assert "--fraction" in acmd
-    assert 0.0 < float(acmd[acmd.index("--fraction") + 1]) <= 1.0
+    pes2o = next(r for r in acquire_manifest.STAGING_ROWS if r.dataset == "pes2o")
+    fraction_cmd = pes2o.resolved_download_command(targets["pes2o"])
+    assert "--fraction" in fraction_cmd
+    assert 0.0 < float(fraction_cmd[fraction_cmd.index("--fraction") + 1]) <= 1.0
 
     coco = next(r for r in acquire_manifest.STAGING_ROWS if r.dataset == "coco_captions")
     assert coco.resolved_download_command(targets["coco_captions"]) == list(coco.download_command)
@@ -142,11 +142,17 @@ def test_no_row_uses_unsupported_acquire_flags() -> None:
         assert banned.isdisjoint(row.download_command), (row.dataset, row.download_command)
 
 
+def test_every_row_has_a_glob() -> None:
+    """Each row is named as a mixture names it, or says itself where its shards lie."""
+    for row in acquire_manifest.STAGING_ROWS:
+        assert row.registry_glob.endswith(".parquet"), row.dataset
+
+
 def test_shardable_classification() -> None:
     """`shardable` marks the rank/world-aware downloaders (acquire / acquire_clips), not the whole ones."""
     by_name = {row.dataset: row for row in acquire_manifest.STAGING_ROWS}
     assert by_name["cc12m"].shardable  # acquire (webdataset)
-    assert by_name["audioset"].shardable  # acquire (hf_snapshot)
+    assert by_name["docci"].shardable  # acquire (hf_snapshot)
     assert by_name["howto100m"].shardable  # acquire_clips
     assert not by_name["coco_captions"].shardable  # archetype B, own argparse
     assert not by_name["didemo"].shardable  # archetype B

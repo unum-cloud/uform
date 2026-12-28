@@ -23,7 +23,6 @@ Date: December 14, 2026
 # dependencies = [
 #     "huggingface_hub",
 #     "pyarrow>=21.0.0",
-#     "xxhash",
 # ]
 # ///
 

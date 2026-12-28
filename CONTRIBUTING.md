@@ -76,9 +76,9 @@ Configuring CMake also arms the hooks in `.githooks/`; to arm them without a bui
 | `bench/`                   | the encoder and training-kernel benchmarks and their harness | `unum::uform::bench`     |
 | `test/`                    | one conformance suite per cell, the harness, Python suites   | `unum::uform::test`      |
 | `verification/`            | Promela models of the mesh protocols and their Spin runner   | none                     |
-| `scripts/datasets/`        | acquisition, repack and mining scripts, and their tests      | none                     |
+| `scripts/datasets/`        | a file for each dataset, and the Python scripts and tests    | none                     |
 | `scripts/tools/`           | the tools that shape, name and check training shards         | none                     |
-| `scripts/library/`         | the Rust modules that several tools share                    | none                     |
+| `scripts/library/`         | the Rust modules that the tools and datasets share           | none                     |
 | `scripts/mixtures/`        | the dataset mixture JSONs a run trains on                    | none                     |
 | `scripts/slurm/`           | the `.sbatch` runners and the cluster notes                  | none                     |
 | `cpp/uform/`               | the header-only C++ SDK over the C ABI                       | `unum::uform`            |
@@ -737,7 +737,7 @@ The training configurations are the exception: a zero rate, span, ratio, tempera
 
 Every Python script in `scripts/datasets/` that runs on its own has a PEP 723 header, as in `uv run scripts/datasets/<name>.py`.
 The tools that shape, name and check training shards are in Rust, as the binaries of the one package `scripts/Cargo.toml`.
-Run one from that folder, as in `cargo run --release --bin identities -- --help`; the first build needs CMake and a C++ compiler.
+Run one from that folder, as in `cargo run --release --bin rewrite_bucket_shards -- --help`; the first build needs CMake and a C++ compiler.
 Datasets land under `UFORM_DATA_ROOT`, or under the untracked `data/` at the repository root when it is unset.
 The Python tests run as [Test Suites](#test-suites) describes, in a pytest session of their own, and the Rust ones with `cargo test --release` in `scripts/`.
 

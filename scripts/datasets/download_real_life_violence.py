@@ -5,7 +5,7 @@ are everyday activity such as sports, eating and walking, balancing the other vi
 
 The `34data/real-life-violence` snapshot ships four zips of `Violence/V_<N>.mp4` and
 `NonViolence/NV_<N>.mp4`, a few of them AVI. `repack_video_clips` remuxes each to MP4, cutting the few
-over 20 s, captioned with its class in the words `download_xd_violence.py` uses and grounded by its class
+over 20 s, captioned with its class in the words `xd_violence.rs` uses and grounded by its class
 folder name. The release has no split, so every clip is packed.
 
 CLI usage:
@@ -22,7 +22,6 @@ Date: December 14, 2026
 # dependencies = [
 #     "huggingface_hub",
 #     "pyarrow>=21.0.0",
-#     "xxhash",
 # ]
 # ///
 

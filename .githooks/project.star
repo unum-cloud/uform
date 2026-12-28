@@ -292,6 +292,104 @@ example(accepts = "rust_modules", path = "rust/probe.rs", text = source_file("ru
 mod tests {}
 """))
 
+CORPUS_TOOLS_PATHS = ["scripts/corpus_tools.rs", "scripts/datasets/*.rs", "scripts/library/*.rs", "scripts/tools/*.rs"]
+
+CORPUS_SHARED_STATE = (r"\b(\w*Mutex|\w*RwLock|Atomic[A-Z][a-z0-9]+|OnceLock|OnceCell|LazyLock|LazyCell|RefCell|UnsafeCell|Condvar)\b" +
+                       r"|\bstatic\s+mut\b|\bthread_local!")
+
+def _corpus_code(c):
+    """The lines of a corpus tool's file with comments blanked, so a check judges only the code."""
+    return blank(c.lines(), "comments")
+
+def _corpus_imports(c):
+    """A tool reaches only the library and the datasets, and a dataset file or a library module only the library."""
+    path = c.path()
+    folder = path.split("/")[1]
+    declares_files = folder == "corpus_tools.rs" or path.endswith("/mod.rs")
+    is_packer = path == "scripts/tools/pack_downloads_into_shards.rs"
+    code = _corpus_code(c)
+    found = []
+    for hit in c.hits(["crate", "dataset", "module", "include"]):
+        line = code[hit.line - 1]
+        if hit.key == "crate" and re.search(r"\bcrate::", line):
+            reached = re.sub(r".*?\bcrate::(\{|\w*).*", r"\1", line, 1)
+            if folder in ["datasets", "library"] and reached != "library":
+                found.append("line %d: crate::%s - use crate::library:: alone" % (hit.line, reached))
+            elif folder == "tools" and re.search(r"\buse\s+crate::", line):
+                found.append("line %d: use crate::%s reaches into another file" % (hit.line, reached))
+        elif hit.key == "dataset" and folder == "tools" and re.search(r"\bdatasets::\w", line):
+            if not re.search(r"\bdatasets::find_(dataset|set)\b", line) and not (is_packer and re.search(r"\bdatasets::wikipedia\b", line)):
+                found.append("line %d: a tool finds a dataset by its name, with find_dataset or find_set" % hit.line)
+        elif hit.key == "module" and re.match(r"\s*(pub(\([a-z]+\))?\s+)?mod\s", line):
+            if not declares_files or re.search(r"\bmod\s+tools\b", line):
+                found.append("line %d: only corpus_tools.rs and the mod.rs of a folder declare files, and no tool is one of them" % hit.line)
+        elif hit.key == "include" and re.search(r"\binclude!", line):
+            found.append("line %d: include! - declare the file as a module" % hit.line)
+    if not found:
+        return []
+    return [c.deny(found, "%s reaches past the library - move what it shares into a library module and the rest into the file itself:" % path)]
+
+check("corpus_imports", _corpus_imports, paths = CORPUS_TOOLS_PATHS, view = "raw", patterns = {
+    "crate": r"\bcrate::",
+    "dataset": r"\bdatasets::",
+    "module": r"^\s*(pub(\([a-z]+\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*\s*;|tools\b)",
+    "include": r"\binclude!",
+})
+example(rejects = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""use crate::fetch_downloads_by_ranges::Fetcher;
+"""))
+example(rejects = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""use corpus_tools::datasets::nexar;
+"""))
+example(rejects = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""mod probe_sources;
+"""))
+example(rejects = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""include!("probe_sources.rs");
+"""))
+example(accepts = "corpus_imports", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""use corpus_tools::datasets::find_set;
+use corpus_tools::library::row_keys_and_fingerprints::{self, Uuid};
+
+// A dataset is found by its name, not by a `use corpus_tools::datasets::nexar` or a `mod nexar;`.
+"""))
+example(accepts = "corpus_imports", path = "scripts/tools/pack_downloads_into_shards.rs", text = source_file("scripts/tools/pack_downloads_into_shards.rs", r"""use corpus_tools::datasets::wikipedia::{self, Export, HoldOut};
+"""))
+example(rejects = "corpus_imports", path = "scripts/datasets/probe.rs", text = source_file("scripts/datasets/probe.rs", r"""use crate::datasets::nexar::DATASET;
+"""))
+example(rejects = "corpus_imports", path = "scripts/datasets/probe.rs", text = source_file("scripts/datasets/probe.rs", r"""use crate::{find_set, library::downloads_and_row_readers::Dataset};
+"""))
+example(accepts = "corpus_imports", path = "scripts/datasets/probe.rs", text = source_file("scripts/datasets/probe.rs", r"""use crate::library::downloads_and_row_readers::{Dataset, Source};
+"""))
+example(rejects = "corpus_imports", path = "scripts/library/probe.rs", text = source_file("scripts/library/probe.rs", r"""use crate::datasets::wikipedia::Export;
+"""))
+example(rejects = "corpus_imports", path = "scripts/corpus_tools.rs", text = source_file("scripts/corpus_tools.rs", r"""pub mod tools;
+"""))
+example(accepts = "corpus_imports", path = "scripts/corpus_tools.rs", text = source_file("scripts/corpus_tools.rs", r"""pub mod datasets;
+"""))
+example(accepts = "corpus_imports", path = "scripts/datasets/mod.rs", text = source_file("scripts/datasets/mod.rs", r"""pub mod nexar;
+
+use crate::library::downloads_and_row_readers::Dataset;
+"""))
+
+def _corpus_shared_state(c):
+    """A corpus tool shares no mutable state between workers, whatever type would hold it."""
+    code = _corpus_code(c)
+    lines = [hit.line for hit in c.hits("state") if re.search(CORPUS_SHARED_STATE, code[hit.line - 1])]
+    if not lines:
+        return []
+    return [c.deny(lines, "%s shares mutable state - give each worker its own scratch and counts, and merge them after the pool:" % c.path())]
+
+check("corpus_shared_state", _corpus_shared_state, paths = CORPUS_TOOLS_PATHS, view = "raw", patterns = {"state": CORPUS_SHARED_STATE})
+example(rejects = "corpus_shared_state", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""static OFFERED: AtomicUsize = AtomicUsize::new(0);
+"""))
+example(rejects = "corpus_shared_state", path = "scripts/library/probe.rs", text = source_file("scripts/library/probe.rs", r"""use forkunion::{BasicSpinMutex, SpinMutex};
+"""))
+example(rejects = "corpus_shared_state", path = "scripts/datasets/probe.rs", text = source_file("scripts/datasets/probe.rs", r"""use std::cell::{LazyCell, RefCell, UnsafeCell};
+"""))
+example(rejects = "corpus_shared_state", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""static mut OFFERED: usize = 0;
+"""))
+example(accepts = "corpus_shared_state", path = "scripts/tools/probe.rs", text = source_file("scripts/tools/probe.rs", r"""// Each worker keeps its own counts, so no Mutex, RefCell or static mut holds them.
+struct PictureWorker {
+    offered: usize,
+}
+"""))
+
 def _verb_field_order(c):
     misordered = []
     commenting = False

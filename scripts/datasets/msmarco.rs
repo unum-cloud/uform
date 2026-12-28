@@ -1,8 +1,22 @@
-//! Questions of MS MARCO, each with the passage that answers it and the closest ones that do not.
+//! MS MARCO: questions, each with the passage that answers it and the 50 closest ones that do not.
+//!
+//! The hub's `sentence-transformers/msmarco` ships three configs that name texts by their numbers:
+//!
+//! - `labeled-list` has a row for each question, with its `query_id`, the passages retrieved for it
+//!   in `doc_ids`, the best first, and in `labels` a 1 for an answer and a 0 for a passage that was
+//!   retrieved high but is no answer. These are the hard negatives, so none are mined again here;
+//! - `corpus` has the 8.8 million passages, as `passage_id` and `passage`;
+//! - `queries` has the questions, as `query_id` and `query`.
+//!
+//! Its config `triplets` has only numbers and a single negative for each question, so it is not
+//! used.
+//!
+//! A row holds `query`, its first answer as `positive`, and in `negatives` the first 50 passages
+//! that are none, the hardest first, so that a loader which takes a few takes the hardest.
 //!
 //! File: scripts/datasets/msmarco.rs
 //! Author: Ash Vardanian
-//! Date: December 27, 2026
+//! Date: July 5, 2026
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -12,35 +26,49 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use arrow::array::{ArrayRef, AsArray, LargeStringArray, ListBuilder, RecordBatch, StringArray, StringBuilder};
 use arrow::datatypes::Int64Type;
-use corpus_tools::shards::{train_folder, writer};
-use rayon::prelude::*;
+use forkunion as fu;
 
-use crate::pair_sets_draw::rank;
-use crate::pair_sets_sources::{batches, files, strings};
+use crate::library::downloads_and_row_readers::{
+    Dataset, Folders, Reader, Set, Source, batches, glob_paths, rank, strings,
+};
+use crate::library::parquet_and_tar_shards;
+use crate::library::worker_pools_and_footprint::{map_in_order, try_for_each};
 
-const NEGATIVES: usize = 50;
-const ROWS_IN_SHARD: usize = 25_000;
-const ROWS_IN_GROUP: usize = 1_000;
+pub const DATASET: Dataset = Dataset {
+    name: "msmarco",
+    sources: &[Source::Hub {
+        repository: "sentence-transformers/msmarco",
+        revision: "main",
+        patterns: &["queries/*.parquet", "corpus/*.parquet", "labeled-list/*.parquet"],
+    }],
+    sets: &[Set { name: "msmarco", folder: "msmarco", reader: Reader::Shards(write) }],
+};
 
-struct Texts {
+const MSMARCO_NEGATIVES: usize = 50;
+const MSMARCO_IN_SHARD: usize = 25_000;
+const MSMARCO_IN_GROUP: usize = 1_000;
+
+/// The queries or the passages of MS MARCO, found by their numbers.
+struct MsMarcoTexts {
     parts: Vec<LargeStringArray>,
     places: HashMap<u32, (u32, u32)>,
 }
 
-impl Texts {
-    fn read(pattern: &Path, [id, text]: [&str; 2]) -> Result<Self> {
-        let parts = files(pattern)?.into_par_iter().map(|path| {
-            let parts = batches(&path, &[id, text])?.map(|batch| {
+impl MsMarcoTexts {
+    fn read(folder: &Path, pattern: &str, [id, text]: [&str; 2], pool: &mut fu::ThreadPool) -> Result<Self> {
+        let files = glob_paths(folder, pattern)?;
+        let parts = map_in_order(pool, files.len(), |at| {
+            let parts = batches(&files[at], &[id, text])?.map(|batch| {
                 let batch = batch?;
                 Ok((strings(&batch, id)?, strings(&batch, text)?))
             });
             parts.collect::<Result<Vec<_>>>()
         });
-        let parts: Vec<_> = parts.collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+        let parts: Vec<_> = parts?.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
         let mut places = HashMap::new();
         for (part, (ids, _)) in parts.iter().enumerate() {
             for (row, id) in ids.iter().enumerate() {
-                places.insert(id.context("no id")?.parse()?, (part as u32, row as u32));
+                places.insert(id.context("no id")?.parse()?, (u32::try_from(part)?, u32::try_from(row)?));
             }
         }
         Ok(Self { parts: parts.into_iter().map(|(_, texts)| texts).collect(), places })
@@ -61,13 +89,13 @@ struct Question {
 }
 
 /// Returns the questions of the source and the ones written.
-pub fn build(sources: &Path, output: &Path) -> Result<(usize, usize)> {
-    let source = sources.join("sentence-transformers--msmarco");
-    let queries = Texts::read(&source.join("queries/*.parquet"), ["query_id", "query"])?;
-    let passages = Texts::read(&source.join("corpus/*.parquet"), ["passage_id", "passage"])?;
-    let read = files(&source.join("labeled-list/*.parquet"))?.into_par_iter().map(|path| {
+fn write(&Folders { download, output, .. }: &Folders, pool: &mut fu::ThreadPool) -> Result<(usize, usize)> {
+    let queries = MsMarcoTexts::read(download, "queries/*.parquet", ["query_id", "query"], pool)?;
+    let passages = MsMarcoTexts::read(download, "corpus/*.parquet", ["passage_id", "passage"], pool)?;
+    let lists = glob_paths(download, "labeled-list/*.parquet")?;
+    let read = map_in_order(pool, lists.len(), |at| {
         let mut questions = Vec::new();
-        for batch in batches(&path, &[])? {
+        for batch in batches(&lists[at], &[])? {
             let batch = batch?;
             let ids = strings(&batch, "query_id")?;
             let documents = batch.column_by_name("doc_ids").context("no doc_ids")?.as_list::<i32>().clone();
@@ -79,13 +107,13 @@ pub fn build(sources: &Path, output: &Path) -> Result<(usize, usize)> {
                 let of = |wanted: i64| (0..labels.len()).filter(move |&at| labels[at] == wanted);
                 let id: u32 = ids.value(row).parse()?;
                 let positive = of(1).next().map(|at| documents.value(at).parse()).transpose()?;
-                let negatives = of(0).take(NEGATIVES).map(|at| Ok(documents.value(at).parse()?));
+                let negatives = of(0).take(MSMARCO_NEGATIVES).map(|at| Ok(documents.value(at).parse()?));
                 questions.push((id, positive, negatives.collect::<Result<Vec<u32>>>()?));
             }
         }
         Ok(questions)
     });
-    let read: Vec<_> = read.collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+    let read: Vec<_> = read?.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
     let total = read.len();
     let ranked = read.into_iter().filter_map(|(id, positive, negatives)| Some((id, positive?, negatives)));
     let mut questions = ranked
@@ -96,10 +124,11 @@ pub fn build(sources: &Path, output: &Path) -> Result<(usize, usize)> {
     questions.sort_unstable_by_key(|question| question.rank);
     questions.dedup_by_key(|question| question.rank);
 
-    let folder = train_folder(output, "msmarco", "v1")?;
-    questions.par_chunks(ROWS_IN_SHARD).enumerate().try_for_each(|(shard, questions)| -> Result<()> {
+    let folder = parquet_and_tar_shards::train_folder(output, "msmarco", "v4")?;
+    let by_shard: Vec<&[Question]> = questions.chunks(MSMARCO_IN_SHARD).collect();
+    try_for_each(pool, by_shard.len(), |shard| {
         let mut out = None;
-        for questions in questions.chunks(ROWS_IN_GROUP) {
+        for questions in by_shard[shard].chunks(MSMARCO_IN_GROUP) {
             let text =
                 |texts: Result<Vec<&str>>| Ok::<_, anyhow::Error>(Arc::new(StringArray::from(texts?)) as ArrayRef);
             let mut negatives = ListBuilder::new(StringBuilder::new());
@@ -121,7 +150,7 @@ pub fn build(sources: &Path, output: &Path) -> Result<(usize, usize)> {
             ])?;
             if out.is_none() {
                 let path = folder.join(format!("all-{shard:05}.parquet"));
-                out = Some(writer(File::create_new(&path)?, batch.schema(), ROWS_IN_GROUP)?);
+                out = Some(parquet_and_tar_shards::writer(File::create_new(&path)?, batch.schema(), MSMARCO_IN_GROUP)?);
             }
             out.as_mut().unwrap().write(&batch)?;
         }

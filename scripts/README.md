@@ -27,12 +27,12 @@ uv run scripts/datasets/acquire_corpus.py --modality all             # stage eve
 __Budgets and the cap vocabulary.__
 No source is pulled whole; the allocator's per-dataset GB target converts to one uniform cap flag.
 `--fraction F` (a leading `units × f` slice) and `--max-shards N` compose with the tighter one winning (`acquire_shared.cap_shards`); `--max-clips N` is the clip-native spelling for the YouTube-fetch datasets; and `--index-cap N` (`$UFORM_INDEX_CAP`) bounds how many windows an unbounded clip index even enumerates — distinct from the fetch cap, so `--fraction` / `--max-clips` lower the fetch below it, never above.
-`--fanout N` on the clip fetchers is a parallelism knob, not a cap; the record repackers (C4-200M, Enron, Google Text-Norm) cap by `--max-records N`.
+`--fanout N` on the clip fetchers is a parallelism knob, not a cap; the record repacker of Enron caps by `--max-records N`.
 A downloader caps _before_ transfer: it enumerates the sorted upstream shard list and keeps only the leading slice, so a fraction never downloads-then-deletes.
 
 __Lifecycle: acquire → repack → clean.__
-Some corpora arrive in the mixture's parquet schema and are usable immediately (WebVid, AudioSet, COCO); others arrive as raw shards and need a one-time repack to parquet, which the shared `acquire()` helper does inline per shard, dispatching on the downloader's `source_kind`.
-WebDataset tars are muxed to parquet by the `webdataset` source kind (CC-12M, LAION-CC3M, Panda-70M), Kinetics-400 by its media-fetch downloader (joined to `annotations/train.csv`), zstd / TSV text shards by the `text_jsonl` source kind (C4-200M, Google Text Normalization), and HuggingFace parquet snapshots — peS2o among them — by the `hf_snapshot` source kind with a column projection.
+Some corpora arrive in the mixture's parquet schema and are usable immediately (COCO); others arrive as raw shards and need a one-time repack to parquet, which the shared `acquire()` helper does inline per shard, dispatching on the downloader's `source_kind`.
+WebDataset tars are muxed to parquet by the `webdataset` source kind (CC-12M, LAION-CC3M, Panda-70M), Kinetics-400 by its media-fetch downloader (joined to `annotations/train.csv`), zstd text shards by the `text_jsonl` source kind, and HuggingFace parquet snapshots — peS2o among them — by the `hf_snapshot` source kind with a column projection.
 Each path writes into a rank-private scratch, commits through an atomic rename, and drops the raw shard after a verified parquet write, so a repack is disk-neutral-to-positive and resumable.
 `clean_media_shards.py` is an optional later pass that decode-verifies media and drops corrupt rows into a parallel `*_clean` tree.
 
@@ -47,8 +47,51 @@ A single-machine `uv run scripts/datasets/acquire_corpus.py --modality all` is t
 
 __Disk runbook.__
 The data root is typically a large scratch volume; keep headroom.
-Over-pulls are trimmed by deleting the unwanted split or shards (`snapshot_download` only adds, never removes) — e.g. AudioSet's `unbal_train` (2.2 TB) is dropped so audio stays curated.
-Audio is intentionally the thinnest modality (`MODALITY_WEIGHTS` gives it the smallest share); growing it into AudioSet's `unbal_train` (2.2 TB) is available via a larger `--fraction`, but deliberately down-weighted.
+Over-pulls are trimmed by deleting the unwanted split or shards (`snapshot_download` only adds, never removes).
+Audio is intentionally the thinnest modality (`MODALITY_WEIGHTS` gives it the smallest share).
+
+## Source Fetching
+
+A dataset with a Rust file in `scripts/datasets/` is fetched by `fetch_downloads_by_ranges`, and one with a `download_<name>.py` by that script.
+The Rust file says what the dataset is, names its hub repository or address, its revision and the globs of the files to take, and holds the reader that packs it.
+`fetch_downloads_by_ranges source <name>` downloads and checks those files, then prints the command that packs each set, or that the files are read as fetched.
+
+```sh
+cargo run --release --bin fetch_downloads_by_ranges -- source nexar --output downloads
+cargo run --release --bin fetch_downloads_by_ranges -- hub HuggingFaceFW/fineweb-2 --patterns 'data/deu_Latn/train/*.parquet' --files 4 --output downloads
+cargo run --release --bin fetch_downloads_by_ranges -- --threads 6 source stackoverflow --output downloads
+cargo run --release --bin fetch_downloads_by_ranges -- url https://example.org/archive.7z --size 1234 --sha256 <64 digits> --output downloads/example.org
+cargo run --release --bin fetch_downloads_by_ranges -- sample --shaped 'shaped/*.parquet' --source 'source/*.parquet' --join url --compare text
+```
+
+__Where files land.__
+A hub dataset lands in `<output>/<owner>--<name>`, the folder that `pairs` and `pictures` read as `--sources`, and a file at an address lands in the folder that its dataset's file or `--output` names.
+The revision is resolved to a commit first, and every file is listed and fetched at that commit, which the run prints.
+Globs choose the paths, one after `!` leaves paths out, and `--files N` takes the first N matches in the order of their paths.
+
+__How files are checked.__
+Every worker fetches ranges of 64 MiB at once, each written into `<file>.part` where it belongs.
+A journal beside the part lists its finished ranges and the version of the file, so a rerun asks only for what is missing and never resumes another version.
+A finished part is hashed with SHA-256 once and named only if its digest is the one the source names: the hub's `lfs.oid`, or `--sha256` for an address.
+A part whose digest differs is never named, and its journal is dropped, so the next run fetches it whole.
+Small hub files outside LFS, and addresses without a published SHA-256 such as archive.org's, are checked by size.
+Every named file gets a `<file>.sha256` beside it, which `sha256sum -c` reads.
+A file already at its path at the right size without that record is hashed instead of fetched when the source names a digest, and is recorded only if the two match; otherwise it is refused and left as it is.
+
+__Running beside training.__
+`--rate 200M` holds what all workers receive together to 200 MB/s, so that a fetch leaves a training run its network.
+The rate is split evenly among the workers that have ranges to fetch, and each paces its own share, so the last few ranges of a run arrive below it.
+`HF_TOKEN`, when set, is sent to the hub alone, for gated datasets, and is never printed.
+Every run ends with a footprint line: peak memory, bytes read and written, and seconds.
+
+__Sampled content.__
+`sample` draws rows of a shaped copy by the hash of their join value, finds the same rows in its source, and fails if more than 1% of them are damaged.
+A row is damaged when it keeps under 98% of its source's letters, or when no run of its folded letters is 95% of the shorter text.
+A shaped set is sampled against its source before it is written to the bucket.
+
+__Adding a dataset.__
+Write `scripts/datasets/<name>.rs` with the description, the sources and the reader, and add its module and its line in `DATASETS` to `scripts/datasets/mod.rs`.
+A test fails when a file is missing there, or when its name is not the dataset's with `-` as `_`.
 
 ## Bucket Layout
 
@@ -97,13 +140,15 @@ A name is a UUID of version 8, made from the first 16 bytes of the SHA-256 of a 
 | Sentence pair                | `text`, the English sentence             | The same as `item`           |
 | Translated passage           | `text`, its own text                     | `text`, the original passage |
 
-A hash is the xxh64 of the original file as 16 hexadecimal digits, which is what `key` holds once a picture is in a `.tar` or a film is cut.
+A hash is the SHA-256 of the original file, its 32 bytes before any re-encoding.
+A shard whose pictures lie in a `.tar`, or whose clips were cut from a film that `key` names, gets its names when it is packed, and `rewrite_bucket_shards write` refuses one that has none.
+A row that has names keeps them, and they are never computed again.
 A start is in whole milliseconds, rounded to the nearest with halves up, printed in decimal after a zero byte.
 The columns of a shard decide its form, never its path, so a shard that a builder has just written and its copy in a bucket give a row the same names.
 
-Wikipedia rows are the exception, since `wikipedia-pairs` names them from the article's own identifiers: a section by its article and place, a lead or a set of link words by the article's subject.
+Wikipedia rows are the exception, since `pack_downloads_into_shards wikipedia` names them from the article's own identifiers: a section by its article and place, a lead or a set of link words by the article's subject.
 
-The builders name a shard before they commit it, so they need `cargo`, CMake and a C++ compiler: the `webdataset` source kind, which stages CC-12M, LAION-CC3M and Panda-70M, the downloaders of Kinetics-400, DiDeMo and MSR-VTT, `repack_webdataset_to_parquet.py` and `repack_video_clips.py`.
+The builders name a shard before they commit it, so they need `cargo`, CMake and a C++ compiler: the `webdataset` source kind, which stages CC-12M, LAION-CC3M and Panda-70M, the downloaders of Kinetics-400, DiDeMo and MSR-VTT, and `repack_webdataset_to_parquet.py`.
 Panda-70M ships no hash of the films its clips were cut from, so its builder writes their names, the part of `key` before the last dot, into a column `film`.
 The tool takes `source` from `film` where a shard has it, and reads no `video_id`.
 In the video sets, the text column with the corpus name is `corpus`; it was called `source` before these columns existed.
@@ -114,18 +159,26 @@ The Rust tools in this folder build training shards, check them against the froz
 They are one package, `corpus-tools`, and each is a binary of it, run from `scripts/`:
 
 ```sh
-cargo run --release --bin identities -- --input corpus --output named --state state --cuts matches/mr-tydi.tsv
-cargo run --release --bin overlap-check -- 'mr-tydi/**/*.parquet' --root corpus --evals evals --miracl-sources miracl --output matches
-cargo run --release --bin picture-check -- 'open-images/*/train/*.parquet' --root corpus --tests evals/flickr30k --output matches
-cargo run --release --bin key-check -- 'docci/v1/train/*.parquet' 'docci/v1/test/*.parquet' --root corpus --output matches
-cargo run --release --bin append-keys -- overlap-keys.tsv matches/mr-tydi.tsv
-cargo run --release --bin wikipedia-pairs -- export --source wiki --exclude held-out.tsv --out-root corpus --scratch scratch
-cargo run --release --bin pair-sets -- stackexchange s2orc --sources downloads --output corpus
+cargo run --release --bin fetch_downloads_by_ranges -- source stackoverflow --output downloads
+cargo run --release --bin rewrite_bucket_shards -- write --input corpus --output named --state state --cuts matches/mr-tydi.tsv
+cargo run --release --bin check_shards_against_tests -- text 'mr-tydi/**/*.parquet' --root corpus --evals evals --miracl-sources miracl --output matches --record overlap-keys.tsv
+cargo run --release --bin check_shards_against_tests -- pictures 'open-images/*/train/*.parquet' --root corpus --tests evals/flickr30k --output matches --record overlap-keys.tsv
+cargo run --release --bin check_shards_against_tests -- keys 'docci/v4/train/*.parquet' 'docci/v4/test/*.parquet' --root corpus --output matches
+cargo run --release --bin pack_downloads_into_shards -- wikipedia export --source wiki --exclude held-out.tsv --out-root corpus --scratch scratch
+cargo run --release --bin pack_downloads_into_shards -- pairs stackexchange stackoverflow --sources downloads --output corpus --scratch scratch
+cargo run --release --bin pack_downloads_into_shards -- pictures fireviewer --sources downloads --output corpus
+cargo run --release --bin pack_downloads_into_shards -- clips write mevid --sources downloads/mevid --output corpus --state state --scratch scratch
+cargo run --release --bin check_shards_against_tests -- profile 'corpus/coco-captions/v4/train/*.parquet' --columns captions
 ```
 
 The first build needs CMake, a C++ compiler and `cargo`.
 
-`identities` adds the columns `item` and `source` to finished shards and leaves their other bytes as they are.
+`fetch_downloads_by_ranges` downloads the sources and checks them, as [Source Fetching](#source-fetching) describes.
+
+`rewrite_bucket_shards` changes shards where they are, through two verbs.
+`rewrite_bucket_shards write` adds the columns `item` and `source` to finished shards and leaves their other bytes as they are.
+`rewrite_bucket_shards plan` reads the lists and names the rows as `write` does, prints what `write` would change, and writes nothing to the store.
+`--threads` sets how many shards it handles at once, by default one for each core it may use.
 With `--shard` it names one new shard where it is, which is how the builders call it.
 It can also withhold the rows that a list names, which go to a shard of excluded rows beside the dataset's tests.
 With `--captions` it removes listed captions, each with its language, from rows that stay.
@@ -133,36 +186,151 @@ With `--new-captions` it writes new translations, each in place of every caption
 The list is a Parquet file with the columns `shard`, `row`, `key`, `row_sha256`, `model`, `language` and `text`.
 A shard without the model's two columns gets them, which gives each of its rows a new fingerprint, so read those again for a later list.
 A text in the wrong script or with an HTML reference is not written: `refused.tsv` in the state folder lists it, and its row keeps what it had.
-With `--character-references` it reads HTML references in the captions of pictures, films and sounds, so `d&#39;un` becomes `d'un`.
-Texts are read in the columns that follow their release, as in `mmarco/v2:query,positive,negative`.
+With `--new-columns` it appends the columns of each list to the shards that the list names, behind their old bytes.
+A list is a Parquet file with the columns `shard`, `row` and `row_sha256`, and every other column is one to add, of any type.
+A row that no list names gets an empty list in a column of lists, as the translators' columns have, and a null in any other.
+A shard that has a column of that name already is refused, unless `--existing replace` writes the listed column in its place.
+Its rows get new fingerprints either way, so read those again for a later list.
+With `--read-references` it reads HTML references in the captions of pictures, films and sounds, so `d&#39;un` becomes `d'un`.
+Texts are read in the columns that follow their release, as in `mmarco/v2:query,positive,negative`, or in every release in those that the option gives, as in `--read-references=query,positive`.
 A row whose name was made of a text that changed gets a new `item`, and each row whose `source` was the old one follows it.
 A translation and its English passage are in different shards, so a run that leaves out a shard of a release, or in which a `source` names no row, is refused before it writes.
 The state folder keeps the names that changed, in `renamed.tsv`; use the same folder to continue a run, or to run again once a language is added.
 It refuses a listed row that has changed since the list was made.
 It also refuses to cut a shard whose rows list others by their position, in `partner_rows` or `negative_indices`, since a cut would shift them.
 
-Three tools list the training rows that hold a part of a frozen test, for `identities` to withhold: `overlap-check` compares texts, `picture-check` compares pictures, and `key-check` compares the keys of pictures within one dataset.
-`overlap-check` reads HTML references in rows and tests, so `A&amp;M` in one matches `A&M` in the other.
+`rewrite_bucket_shards write` keeps a journal in the state folder, with a line for each object right after it is replaced.
+A rerun skips the objects it lists where the store replaces what it reads: by their ETags in a bucket, and by their keys in a folder given as both `--input` and `--output`.
+
+| Before                                | After                                             |
+| ------------------------------------- | ------------------------------------------------- |
+| `identities --dry-run …`              | `rewrite_bucket_shards plan …`                    |
+| `identities …`                        | `rewrite_bucket_shards write …`                   |
+| `identities --jobs 16 …`              | `rewrite_bucket_shards write --threads 16 …`      |
+| `identities --character-references …` | `rewrite_bucket_shards write --read-references …` |
+
+`check_shards_against_tests` lists the training rows that hold a part of a frozen test, for `rewrite_bucket_shards` to withhold, and profiles the texts of shards.
+Its verb `text` compares texts, `pictures` compares pictures, and `keys` compares the keys of pictures within one dataset.
+`--threads` sets how many workers these three run, by default one for each core it may use.
+`text` reads HTML references in rows and tests, so `A&amp;M` in one matches `A&M` in the other.
 Its `rare/` lists hold more rows to withhold: a short test sentence inside a longer text, the docstring of a test function, or a copy with other numbers, if the test text is in at most 30 rows.
 The rows are counted over every list in the output folder, so check all datasets into one folder before `rare/` is used.
-`append-keys` adds new lists to the record of all rows found so far.
-`picture-check` finds a picture that was resized, encoded again or lightly cropped, but not one that is mirrored, rotated or cropped by about 15% on each side.
-`key-check` misses a picture that was encoded again, as its key is another one.
+With `--record`, `text` and `pictures` add each dataset's rows to cut to the end of the record of all rows found so far, before the dataset's list marks it done, and never change a line of the record.
+The verb `record` adds lists that exist already, as `check_shards_against_tests record overlap-keys.tsv matches/mr-tydi.tsv` does.
+`pictures` finds a picture that was resized, encoded again or lightly cropped, but not one that is mirrored, rotated or cropped by about 15% on each side.
+`keys` misses a picture that was encoded again, as its key is another one.
+The verb `profile` prints what the text columns of some shards hold, as a proposal of a dataset needs.
+For each column, or each one that `--columns` names, it gives the bytes of a text as mean, deviation, minimum and maximum, the share of distinct texts, the ten most repeated and ten drawn at random.
+It also gives the unigram entropy of the bytes in nats and in bits, the least loss a model reaches that knows only how often each byte comes.
+A column of lists is read as the texts the lists hold.
+Distinct texts are kept whole for the count, so a column of long texts takes about their size in memory.
 
-`wikipedia-pairs` exports three sets from the articles of USearchWiki: a section's title with its text, the words of links with the lead they reach, and a subject's title with its lead in many languages.
-Its other verb, `hold-out`, lists the articles that never train, and `export` leaves them out.
+| Before            | After                                                                                    |
+| ----------------- | ---------------------------------------------------------------------------------------- |
+| `overlap-check …` | `check_shards_against_tests text …`                                                      |
+| `picture-check …` | `check_shards_against_tests pictures …`                                                  |
+| `key-check …`     | `check_shards_against_tests keys …`                                                      |
+| `append-keys …`   | `check_shards_against_tests record …`, or `--record …` on the check that writes the list |
 
-`request-translations` turns a list of rows into tables of captions to translate.
-A list names each row by `shard`, `key` and, for a clip, `start_time`; `first_step` puts the rows that training needs first at the start.
-A row asks again for each language that only an older translator wrote, and for new languages until it has two.
+The new forms in full:
+
+```sh
+cargo run --release --bin check_shards_against_tests -- text 'mr-tydi/**/*.parquet' --root corpus --evals evals --miracl-sources miracl --output matches
+cargo run --release --bin check_shards_against_tests -- pictures 'open-images/*/train/*.parquet' --root corpus --tests evals/flickr30k --output matches
+cargo run --release --bin check_shards_against_tests -- keys 'docci/v1/train/*.parquet' 'docci/v1/test/*.parquet' --root corpus --output matches
+cargo run --release --bin check_shards_against_tests -- record overlap-keys.tsv matches/mr-tydi.tsv
+cargo run --release --bin check_shards_against_tests -- profile 'corpus/coco-captions/v4/train/*.parquet' --columns captions
+```
+
+`translate_captions_and_texts` writes the tables of captions that the translator reads, and its verb `request` turns a list of rows into them.
+A list names each row by `shard`, `row` and `key`; `first_step` puts the rows that training needs first at the start.
+A key may be the 32 bytes of a SHA-256 or the older text, and a listed row whose shard holds another key at its place is counted and gets no request.
+A table holds the shard in `name` and its count of rows in `rows`, then the `row`, its 32-byte `key`, the `language` and the `text`, so the translator joins its texts back by shard, row and language.
+A row of a shard whose keys are not yet 32 bytes is refused.
+A row asks again for each language that only an older translator wrote, and for new languages until it has two, drawn from its key.
 A picture gives its short English originals, or else the first sentence of its description.
 A clip gives its short English captions, or else the first sentence of a long one.
 A row without a usable English caption gets no translation, and the run counts such rows by dataset and reason.
 `--without` names the languages that stay with the translator they have.
 
-`pair-sets` shapes downloaded text pairs into ten sets: `stackexchange`, `hackernews`, `s2orc`, `c4-200m`, `google-text-norm`, `github-typo`, `msmarco`, `webfaq`, `webfaq-aligned` and `webfaq-negatives`.
-The three WebFAQ sets are made from its earlier releases, whose folder `--webfaq` names.
-It does not remove rows that match a test, so `overlap-check` comes after it.
+Its verb `write-back` turns the tables that the translator finished into the two lists that `rewrite_bucket_shards write` reads, and writes nothing to the store.
+It reads the tables of one part, as `ready/third/*/*.parquet`, with `name`, `rows`, `row`, `key`, `language`, `text` and `translator`, and names their shards in `v4` where they still say `v1`.
+Each text is held against its row in the shard under `--root`, and takes that row's fingerprint as `row_sha256`.
+It writes the texts for `--new-captions` to `new-captions-<part>.parquet`, and the captions for `--captions` to `remove-<part>.tsv`.
+A caption of a `--remove` list goes into the second only if its `part` is one that `--stored` names and its row holds it, under the model whose columns hold it.
+A `--leave-out` list leaves texts out of the write by shard, row and language, and a text that a `--skipped` list names stops the run before anything is written.
+A text of any translator but TranslateGemma 27B, or a row with two texts in one language, stops the run as well.
+A text whose row has another key or whose shard has another count of rows is refused, and so is a caption to remove that its row does not hold.
+Each refused line goes to the `.refused.tsv` beside its list, and the run prints a line for each table and each list with what it read, left out, listed, removed and refused.
+
+| Before                   | After                                    |
+| ------------------------ | ---------------------------------------- |
+| `request-translations …` | `translate_captions_and_texts request …` |
+
+The new forms in full:
+
+```sh
+cargo run --release --bin translate_captions_and_texts -- request rows.parquet --root corpus --output requests
+cargo run --release --bin translate_captions_and_texts -- write-back --tables 'ready/third/*/*.parquet' --root bucket --leave-out article-zh.parquet --skipped captions-skipped-zh-clips.parquet --remove article-zh.parquet --stored first second --output lists
+```
+
+## Packing Shards
+
+`pack_downloads_into_shards` turns downloads into training shards, one verb for each kind of download:
+
+- `pack_downloads_into_shards pictures <sets>` packs the pictures of a set into `.tar` files with a row for each picture beside them.
+- `pack_downloads_into_shards clips plan|write <dataset>` cuts the films of a dataset into keyframe-aligned clips.
+- `pack_downloads_into_shards merge <prefix>` rewrites the small shards of one subset into few.
+- `pack_downloads_into_shards pairs <sets>` shapes downloaded text pairs into sets.
+- `pack_downloads_into_shards wikipedia hold-out|export` makes retrieval pairs from the articles of USearchWiki.
+
+Each file in `scripts/datasets/` says what a dataset's download holds and how it is read, and `scripts/library/downloads_and_row_readers.rs` declares the four kinds of reader: pictures, films, pairs, and shards of a shape of their own.
+Each verb runs on one ForkUnion pool whose workers keep what they read, made and counted, and the verb adds those up once the pool is done.
+`pack_downloads_into_shards clips` takes `--threads`, by default every core the process may run on, `pack_downloads_into_shards wikipedia export` takes it with 256 by default, and the other verbs use every core.
+
+| Before                         | After                                                |
+| ------------------------------ | ---------------------------------------------------- |
+| `pair-sets stackexchange ...`  | `pack_downloads_into_shards pairs stackexchange ...` |
+| `wikipedia-pairs hold-out ...` | `pack_downloads_into_shards wikipedia hold-out ...`  |
+| `wikipedia-pairs export ...`   | `pack_downloads_into_shards wikipedia export ...`    |
+
+__Pictures.__
+`pack_downloads_into_shards pictures` packs two downloaded sets, `seraphim-drones` and `fireviewer`.
+A picture is stored as a JPEG of at most 1,024 pixels on its longer side, and one that does not decode is counted and left out.
+`collection` names the gathered set that a picture is from, where the source says.
+`other_class_grounding` names only classes that the same collection marks, since a class that it never marks may be in the picture.
+The source's own test split goes to `test/`, and a file that the source holds twice is kept once.
+It names each picture's `item` and `source` from the file as the source holds it, and adds no captions.
+
+__Clips.__
+`pack_downloads_into_shards clips` stream-copies each clip, or first transcodes it to 8-bit 4:2:0 H.264 with libx264, in the range it had, when the codec is outside `video_codec_t` or its pixels are other than the 8-bit 4:2:0 that NVDEC decodes.
+It writes each clip's `key`, `item` and `source` itself, from the SHA-256 of the clip and of its film.
+Clips some caption overlaps go to the set's captioned shards, `captioned-*` unless the set names others, and the rest to `uncaptioned-*`, with labels in a `grounding` column.
+The official test videos of Nexar and XD-Violence are packed apart, as the sets `nexar-heldout` and `xd-violence-heldout`.
+A film listed in `--withhold` is packed into `test/excluded-overlap-*` shards instead of train.
+`plan` reads and probes every film and says what `write` would do; `write` journals each film in `<state>/<dataset>.tsv` once the shards holding its clips are complete.
+With `--bucket`, each complete shard is put into the bucket as a new object and leaves the local folder.
+Films of one size go to one worker in the order listed, so the first of two films with the same bytes is the one packed.
+Each worker numbers its shards of a subset from its own place after those held, every `--threads`-th number, so a pass may leave gaps.
+Each worker completes a subset's shard only when it is full or the pass ends, and `pack_downloads_into_shards merge <prefix>` rewrites the small shards of one subset into as few shards of up to 1 GiB as their bytes allow, deleting the old ones only after the new ones are read back.
+
+__Pairs.__
+`pack_downloads_into_shards pairs` makes eleven sets: `stackexchange`, `stackoverflow`, `hackernews`, `s2orc`, `c4-200m`, `google-text-norm`, `github-typo`, `msmarco`, `webfaq`, `webfaq-aligned` and `webfaq-negatives`.
+The three WebFAQ sets are made from its earlier releases, `webfaq/v1` and `webfaq/v2` under `--sources`.
+A set of pairs is a random draw of two million, or of `--limit`.
+Each worker keeps its own first pairs by rank, up to about twice the limit, and the draw keeps the first of them all, so a draw holds up to twice the limit for every worker.
+`--parts` draws every pair, reading the source that many times and keeping another part of the pairs each time.
+`msmarco`, `stackoverflow` and the WebFAQ sets are always written whole.
+`stackexchange` reads every site but Stack Overflow, which `stackoverflow` reads from the full archive.
+`stackoverflow` pairs a question with its accepted answer, and streams them out of Stack Exchange's archive with `7zz`, which must be on the path.
+An answer that readers voted below zero is left out, even if the asker accepted it.
+Until they are paired, its questions and answers spill into a folder under `--scratch`, which is removed at the end.
+Its text keeps the words of lists, links and emphasis, and marks code as Markdown does.
+It does not remove rows that match a test, so `check_shards_against_tests text` comes after it.
+
+__Wikipedia.__
+`pack_downloads_into_shards wikipedia export` writes three sets from the articles of USearchWiki: a section's title with its text, the words of links with the lead they reach, and a subject's title with its lead in many languages.
+`pack_downloads_into_shards wikipedia hold-out` lists the articles that never train, and `export` leaves them out.
 
 ## Text
 
@@ -293,7 +461,7 @@ The augmentation family supplies the _multi-positive_ side by construction: each
 
 > ¹ Public (FERC release); named `enron_email` and acquired via `uv run scripts/datasets/download_enron.py`.
 > Thread → reply pairs and cross-thread hard-negative mining remain future work.
-> ² Named `aeslc` and acquired via `uv run scripts/datasets/download_aeslc.py` (the `hf_snapshot` source kind).
+> ² Named `aeslc` and fetched by `fetch_downloads_by_ranges source aeslc`.
 > ³ Notes are private by nature, so no public corpus exists.
 
 For Enron, the `webdataset` source kind muxes the tarball into `(subject, body)` pairs (quoted / forwarded thread history stripped).
@@ -339,19 +507,19 @@ Code corpora pair docstrings with functions and group equivalent solutions.
 - CodeNet: 14M submissions, 50+ languages ⁵
 - AnghaBench / ExeBench: C → LLVM IR pairs ⁶
 
-> ¹ Acquired via `uv run scripts/datasets/download_codecontests.py` (the `hf_snapshot` source kind).
+> ¹ Fetched by `fetch_downloads_by_ranges source code-contests`.
 > ² Production LLVM IR from Rust / Julia / Swift / C-C++ (\~1.3T tokens).
 > ³ Named `starcoderdata` (single-text code-MLM, full files beyond CommitPackFT's diffs).
 > ⁴ A sibling view of `commitpackft` — `old_contents` + the commit `subject` → `new_contents`.
 > ⁵ Wishlist competitive submissions carrying accept/reject, CPU-time, and memory labels with the broadest language coverage of the code sets.
 > ⁶ Wishlist whose source ↔ IR pairs need a clang `-emit-llvm` pass, with ExeBench also shipping I/O examples for execution-grounded objectives.
 
-StarCoderData is acquired via `uv run scripts/datasets/download_starcoderdata.py` (the `hf_snapshot` source kind, 86 languages); the same corpus also feeds the deterministic lint/format before → after pairs, which are still 🔜.
+StarCoderData is fetched by `fetch_downloads_by_ranges source starcoderdata` (86 languages, gated, so it needs `HF_TOKEN`); the same corpus also feeds the deterministic lint/format before → after pairs, which are still 🔜.
 The view serves non-AR copy/edit fast-apply, expressed as the separate `commitpackft_apply` mixture entry reusing `paired_loader_parquet_t`.
 The HF mirrors leave their parquet schema undocumented.
 
 CodeContests has a competition-skewed language mix (C++ / Python / Java) that buys NL ↔ code alignment and equivalence supervision rather than language breadth.
-ComPile-IR is staged as a capped shard count via `uv run scripts/datasets/download_compile_ir.py --max-shards N` (the `hf_snapshot` source kind) so the mixture weight, not the byte count, controls representation.
+ComPile-IR is staged as a capped file count via `fetch_downloads_by_ranges source compile-ir --files N` so the mixture weight, not the byte count, controls representation.
 
 [codesearchnet]: https://github.com/github/CodeSearchNet
 [poj104]: https://github.com/microsoft/CodeXGLUE/tree/main/Code-Code/Clone-detection-POJ-104
@@ -383,16 +551,16 @@ These now parse through the mixture JSONs' `(positive_anchor, positive_target)` 
 - PleIAs Post-OCR: \~1B words permissive OCR → clean
 - GitHub Typo Corpus: real code-comment-register typos ³
 
-> ¹ Named `c4_200m` and acquired via `uv run scripts/datasets/download_c4_200m.py --max-shards N`.
+> ¹ Named `c4_200m`, fetched by `fetch_downloads_by_ranges source c4-200m` and packed by `pack_downloads_into_shards pairs c4-200m`.
 > The gold GEC sets (cLang-8, JFLEG, W\&I+LOCNESS, CoNLL-2014) stay as evals because they are non-commercial or gated.
-> ² Named `google_text_norm` and acquired via `uv run scripts/datasets/download_google_text_norm.py`.
+> ² Named `google_text_norm`, fetched by `fetch_downloads_by_ranges source google-text-norm` and packed by `pack_downloads_into_shards pairs google-text-norm`.
 > Ships via the `pavanBuduguppa/asr_inverse_text_normalization` mirror of the Sproat data (the original GCS bucket is now gated).
-> ³ Named `github_typo` and acquired via `uv run scripts/datasets/download_github_typo.py` (the `hf_snapshot` source kind).
+> ³ Named `github_typo`, fetched by `fetch_downloads_by_ranges source github-typo` and packed by `pack_downloads_into_shards pairs github-typo`.
 
 The corpus comes from the `chirunder/github_typo_corrections` parquet mirror (the upstream S3 bucket is decommissioned); ~353K real edits with the best register match to the code mix, but a murky GitHub-ToS license — stage research-only, complementing the free synthetic keyboard/OCR-confusion generators.
 
-For C4_200M, the `text_jsonl` source kind repacks one TSV shard at a time (default one ~18M-pair shard); C4-derived with Apache-licensed corruption code — the permissive workhorse for the semantic-regularizer A/B.
-For Google Text Normalization, the `text_jsonl` source kind repacks into `(written, spoken, semiotic_class)` columns; the downloader drops the PLAIN / PUNCT identity rows on device so only the class-conditional rewrites (date / cardinal / ordinal / decimal / money / measure / time / telephone / electronic / fraction / address / letters) reach the loss — the sweet spot for the one-pass non-AR head.
+C4_200M is C4-derived with Apache-licensed corruption code — the permissive workhorse for the semantic-regularizer A/B.
+For Google Text Normalization, a sentence that reads aloud as it is written is refused like any text paired with itself, so only sentences with class-conditional rewrites (date / cardinal / ordinal / decimal / money / measure / time / telephone / electronic / fraction / address / letters) reach the loss — the sweet spot for the one-pass non-AR head.
 
 [c4200m]: https://huggingface.co/datasets/liweili/c4_200m
 [googletn]: https://github.com/rwsproat/text-normalization-data
@@ -426,7 +594,7 @@ CSAM is entirely out of scope.
 > ³ Original gated via DrivenData under a Meta research-only / non-commercial agreement; HF mirrors are unlicensed re-uploads — not staged.
 > ⁴ `jherng/xd-violence` (MIT tag) ships the raw MP4 clips beside C3D/I3D/Swin `.npy` features.
 
-`uv run scripts/datasets/download_xd_violence.py` pulls only the clips and cuts them like the other Video sets.
+`fetch_downloads_by_ranges source xd-violence` pulls only the videos, and `pack_downloads_into_shards clips` cuts them like the other Video sets.
 > ⁵ `jinmang2/ucf_crime` (cc0 tag) ships anomaly/normal video zips; `uv run scripts/datasets/download_ucf_crime.py` joins them to the UCA sentences, and the license provenance still needs vetting.
 
 Civil Comments is CC0-1.0, commercial-OK.
@@ -684,20 +852,20 @@ Captioned clips train the video-text contrastive objective.
 - BOSTVG: 10,018 videos with tube annotations; research-only per paper, no explicit release license
 
 > ¹ Fetched and repacked on demand via `uv run scripts/datasets/download_msrvtt.py` (its media-fetch downloader) because the license blocks redistribution.
-> ² Repacked to parquet by the `webdataset` source kind (Panda-70M's tars) or the `hf_snapshot` source kind (WebVid's snapshot parquet).
+> ² Repacked to parquet by the `webdataset` source kind (Panda-70M's tars); WebVid's Parquet is read as `fetch_downloads_by_ranges source webvid-10m` fetches it.
 > ³ Acquired via `uv run scripts/datasets/download_howto100m.py`.
 > HMDB-51 (`uv run scripts/datasets/download_hmdb51.py`) is kept only as a small video smoke test, not a training corpus.
 > ⁴ The per-moment descriptions are packed into a `captions` list<string> by the `webdataset` source kind, which muxes the MP4 tars to parquet inline; no external fetch.
 > ⁵ The `webdataset` source kind re-encodes each clip's JPEG frames to MP4 (ffmpeg) and packs the referring motion expressions into a `captions` list<string>.
 > ⁶ Fetched on demand from YouTube by its media-fetch downloader.
-> ⁷ Cut by `scripts/datasets/repack_video_clips.py` into keyframe-aligned clips of about 10 s.
+> ⁷ Cut into keyframe-aligned clips of about 10 s, as [Packing Shards](#packing-shards) describes, or by `scripts/datasets/repack_video_clips.py`.
 
 `repack_video_clips.py` stream-copies each clip, or first transcodes it to 8-bit H.264 when the codec is outside `video_codec_t` or deeper than 8 bits.
-It needs `cargo` beside `ffmpeg`, to name the rows of each shard.
+It names the rows of each shard itself, as `pack_downloads_into_shards` does.
 Clips some description overlaps go to `clips-*` shards and the rest to `uncaptioned-*`, with labels in a `grounding` column.
 Sources are cut, uploaded and retired in batches of at most 30 GB with `--bucket` and `--retire-with`.
-> An official test or validation split, where the release has one, is held out of training and packed apart into `<set>-heldout` shards by the same downloader with `--held-out`.
-> ⁸ `download_msrvtt_clips.py`, `download_hmdb51_clips.py` and `download_activitynet_captions_clips.py` cut the mirrors that ship the videos into the same clip shards, beside the downloaders above.
+> An official test or validation split, where the release has one, is held out of training and packed apart into `<set>-heldout` shards by the same downloader with `--held-out`, or as a set of its own by `pack_downloads_into_shards clips`.
+> ⁸ `download_msrvtt_clips.py` and `download_activitynet_captions_clips.py` cut the mirrors that ship the videos into the same clip shards; HMDB-51 is cut from its original release.
 
 The dense masks are dropped (mask-head loader out of scope), and expressions refer to sub-clip object motion, so treat MeViS as supplementary video-text rather than a precision benchmark.
 The downloaders are `uv run scripts/datasets/download_vatex.py` / `uv run scripts/datasets/download_activitynet_captions.py`, because the media is not redistributable.
@@ -760,8 +928,8 @@ AudioCaps and AudioSet are read through `audio_loader_parquet_t`; VGGSound is on
 
 > ¹ WAV/PCM payloads decoded by `AudioParquetLoader` → `AudioDecoderPool.decode_clip_tape_to_logmel`.
 > ² Parquet payloads with event labels joined into the contrastive text.
-> Acquired via `uv run scripts/datasets/download_audioset.py` and capped with `--fraction` / `--max-shards` (the `hf_snapshot` source kind).
-> The default stages only the curated `bal_train` + `eval` splits (~48 GB), with `unbal_train` (2.2 TB) opt-in.
+> Fetched by `fetch_downloads_by_ranges source audioset` and capped with `--files N`.
+> The curated `bal_train` and `eval` splits (~48 GB) sort first, so a cap takes them before `unbal_train` (2.2 TB).
 > ³ The five human captions per clip are packed into a `captions` list<string> by the `webdataset` source kind; WAV audio bytes ship inline, so no external fetch is needed.
 > ⁴ Fetched on demand from YouTube via `uv run scripts/datasets/download_auto_acd.py` (its media-fetch downloader, bestaudio → mp3 per clip).
 

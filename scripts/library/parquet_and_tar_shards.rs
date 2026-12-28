@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,7 +17,11 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
+/// A metadata entry that lists the columns once more, and whose readers trust it over the file.
+pub const LISTED_COLUMNS: &str = "huggingface";
 const ATTEMPTS: u64 = 5;
+/// Of a member's header in a `.tar`, and what its bytes are padded to.
+pub const TAR_BLOCK: usize = 512;
 
 pub fn find_shards(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
     let mut paths = BTreeSet::new();
@@ -72,17 +77,64 @@ pub fn train_folder(output: &Path, set: &str, release: &str) -> Result<PathBuf> 
 }
 
 pub fn writer(file: File, schema: SchemaRef, rows_in_group: usize) -> Result<ArrowWriter<File>> {
-    let properties = WriterProperties::builder()
+    Ok(ArrowWriter::try_new(file, schema, Some(properties(rows_in_group)?))?)
+}
+
+/// The corpus' encoding: bounds per chunk and no page index, since cuDF fails on a fixed-width
+/// binary column that has one.
+pub fn properties(rows_in_group: usize) -> Result<WriterProperties> {
+    Ok(WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
         .set_max_row_group_row_count(Some(rows_in_group))
         .set_statistics_enabled(EnabledStatistics::Chunk)
         .set_offset_index_disabled(true)
-        .build();
-    Ok(ArrowWriter::try_new(file, schema, Some(properties))?)
+        .build())
 }
 
-pub fn peak_memory() -> Result<String> {
-    let status = std::fs::read_to_string("/proc/self/status")?;
-    let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:")).context("no VmHWM")?;
-    Ok(peak.trim().to_string())
+/// Writes the bytes as twice as many lowercase hexadecimal digits.
+pub fn write_hex(bytes: &[u8], out: &mut [u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for (digits, byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *digits = [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]];
+    }
+}
+
+/// Names a member in its ustar or GNU header: the 64 digits of its key, a dot and its extension,
+/// with no prefix before them.
+pub fn write_name(header: &mut [u8; TAR_BLOCK], key: &[u8; 32], extension: &[u8]) -> Result<()> {
+    let mut typed = tar::Header::from_byte_slice(header).clone();
+    if let Some(ustar) = typed.as_ustar_mut() {
+        ustar.prefix.fill(0);
+    }
+    let old = typed.as_old_mut();
+    ensure!(65 + extension.len() <= old.name.len(), "an extension of {} bytes", extension.len());
+    old.name.fill(0);
+    write_hex(key, &mut old.name[..64]);
+    old.name[64] = b'.';
+    old.name[65..65 + extension.len()].copy_from_slice(extension);
+    // As GNU tar writes it, which `set_cksum` does not: six digits, a zero byte and a space.
+    old.cksum.fill(b' ');
+    let sum: u32 = typed.as_bytes().iter().map(|&byte| u32::from(byte)).sum();
+    write!(&mut typed.as_old_mut().cksum[..], "{sum:06o}\0 ")?;
+    header.copy_from_slice(typed.as_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_renamed_member_keeps_no_prefix_and_its_checksum_holds() {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(format!("{}picture.jpeg", "folder/".repeat(15))).unwrap();
+        header.set_size(0);
+        header.set_cksum();
+        assert!(header.as_ustar().unwrap().prefix[0] != 0);
+        write_name(header.as_mut_bytes(), &[0xab; 32], b"jpg").unwrap();
+        let archive = [header.as_bytes().as_slice(), &[0; 2 * TAR_BLOCK]].concat();
+        let mut archive = tar::Archive::new(archive.as_slice());
+        let member = archive.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(member.path().unwrap().to_str().unwrap(), format!("{}.jpg", "ab".repeat(32)));
+    }
 }

@@ -4,26 +4,38 @@
 //! Author: Ash Vardanian
 //! Date: December 27, 2026
 
-use std::fs::{self, File};
-use std::ops::Range;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::BehaviorVersion;
+use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart};
 use bytes::Bytes;
+use clap::Args;
 use futures::future::try_join_all;
 use memmap2::Mmap;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::errors::{ParquetError, Result as ParquetResult};
+use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::reader::{ChunkReader, Length};
 use stringzilla::Sha256;
 use tokio::runtime::Runtime;
 
+use crate::library::worker_pools_and_footprint::Footprint;
+
 /// S3 copies no part smaller than this, except the last.
 const SMALLEST_PART: u64 = 5 << 20;
+/// The most S3 takes in one PutObject, and in one copied part.
 const PART_LIMIT: u64 = 5 << 30;
+/// The longest part of an object that `put` sends in parts.
+const PUT_PART: usize = 512 << 20;
 
 #[derive(Clone, Debug)]
 pub struct Object {
@@ -31,6 +43,9 @@ pub struct Object {
     pub size: u64,
     /// Empty in a folder.
     pub etag: String,
+    /// When a folder's file was last written, as its listing found it, which `delete` checks; none
+    /// in a bucket, whose ETag does that.
+    pub modified: Option<SystemTime>,
 }
 
 /// What the store says about an object it has just taken.
@@ -96,19 +111,52 @@ pub fn map(path: &Path) -> Result<Bytes> {
 /// Writes the file whole or not at all.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().context("no folder")?)?;
-    let partial = path.with_extension("partial");
+    let partial = path.with_added_extension("partial");
     fs::write(&partial, bytes)?;
     Ok(fs::rename(&partial, path)?)
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for three in bytes.chunks(3) {
-        let bits = three.iter().chain(&[0, 0]).take(3).fold(0usize, |bits, &byte| bits << 8 | byte as usize);
-        text.extend((0..4).map(|at| if at <= three.len() { DIGITS[bits >> (18 - 6 * at) & 63] as char } else { '=' }));
+/// Writes the object under `key` as a multipart upload with a CRC64-NVME of the whole, over the
+/// given object and no other, and gives its ETag and checksum. `parts` sends the parts under the
+/// upload's ID; an upload that fails is aborted, and the error says when even that fails.
+async fn upload(
+    client: &Client,
+    name: &str,
+    key: &str,
+    replaced: Option<&Object>,
+    parts: impl AsyncFnOnce(&str) -> Result<Vec<CompletedPart>>,
+) -> Result<(String, String)> {
+    let upload = client
+        .create_multipart_upload()
+        .bucket(name)
+        .key(key)
+        .checksum_algorithm(ChecksumAlgorithm::Crc64Nvme)
+        .checksum_type(ChecksumType::FullObject)
+        .send()
+        .await?;
+    let id = upload.upload_id().context("no upload")?;
+    let done = async {
+        let parts = CompletedMultipartUpload::builder().set_parts(Some(parts(id).await?)).build();
+        let complete = client.complete_multipart_upload().bucket(name).key(key).upload_id(id).multipart_upload(parts);
+        let complete = match replaced {
+            Some(object) => complete.if_match(&object.etag),
+            None => complete.if_none_match("*"),
+        };
+        let done = complete.send().await?;
+        let checksum = done.checksum_crc64_nvme().context("no checksum")?;
+        anyhow::Ok((done.e_tag().context("no ETag")?.to_string(), checksum.to_string()))
+    };
+    match done.await {
+        Ok(done) => Ok(done),
+        // An open upload holds its parts, and is billed for them, until it is closed
+        Err(error) => match client.abort_multipart_upload().bucket(name).key(key).upload_id(id).send().await {
+            Ok(_) => Err(error),
+            Err(abort) => Err(error.context(format!(
+                "upload {id} of {key} was not aborted and may linger: {}",
+                DisplayErrorContext(&abort)
+            ))),
+        },
     }
-    text
 }
 
 impl Store {
@@ -140,7 +188,9 @@ impl Store {
                         if path.is_dir() {
                             folders.push(path);
                         } else if key.starts_with(prefix) {
-                            objects.push(Object { key, size: path.metadata()?.len(), etag: String::new() });
+                            let metadata = path.metadata()?;
+                            let modified = Some(metadata.modified()?);
+                            objects.push(Object { key, size: metadata.len(), etag: String::new(), modified });
                         }
                     }
                 }
@@ -151,8 +201,9 @@ impl Store {
                     for object in page?.contents() {
                         objects.push(Object {
                             key: object.key().context("no key")?.into(),
-                            size: object.size().context("no size")? as u64,
+                            size: u64::try_from(object.size().context("no size")?)?,
                             etag: object.e_tag().context("no ETag")?.into(),
+                            modified: None,
                         });
                     }
                 }
@@ -170,8 +221,9 @@ impl Store {
                 match runtime.block_on(client.head_object().bucket(name).key(key).send()) {
                     Ok(head) => Some(Object {
                         key: key.into(),
-                        size: head.content_length().context("no size")? as u64,
+                        size: u64::try_from(head.content_length().context("no size")?)?,
                         etag: head.e_tag().context("no ETag")?.into(),
+                        modified: None,
                     }),
                     Err(error) if error.as_service_error().is_some_and(|error| error.is_not_found()) => None,
                     Err(error) => return Err(error.into()),
@@ -180,7 +232,8 @@ impl Store {
         })
     }
 
-    pub fn read(&self, object: &Object, ranges: &[Range<u64>]) -> Result<Pieces> {
+    /// The ranges of the object, counted as read in `footprint`.
+    pub fn read(&self, object: &Object, ranges: &[Range<u64>], footprint: &mut Footprint) -> Result<Pieces> {
         let parts = match self {
             Store::Folder { input, .. } => vec![(0, map(&input.join(&object.key))?)],
             Store::Bucket { client, name, runtime } => {
@@ -196,104 +249,115 @@ impl Store {
                 runtime.block_on(try_join_all(ranges.iter().cloned().map(get)))?
             }
         };
+        footprint.read += ranges.iter().map(|range| range.end - range.start).sum::<u64>();
         Ok(Pieces { size: object.size, parts })
     }
 
     /// Stores the bytes under the key, over the given object and no other.
-    pub fn put(&self, key: &str, bytes: Bytes, replaced: Option<&Object>) -> Result<Stored> {
-        let digest = Sha256::hash(&bytes);
-        let checksum = base64(digest.as_ref());
+    pub fn put(&self, key: &str, bytes: Bytes, replaced: Option<&Object>, footprint: &mut Footprint) -> Result<Stored> {
         let size = bytes.len() as u64;
-        match self {
+        let checksum = || aws_smithy_types::base64::encode(Sha256::hash(&bytes));
+        let stored = match self {
             Store::Folder { output, .. } => {
-                write_whole(&output.join(key), &bytes)?;
-                Ok(Stored { etag: String::new(), checksum, size, sent: size })
+                // As `If-None-Match: *` does in a bucket, though not at once with the write.
+                let path = output.join(key);
+                ensure!(replaced.is_some() || !path.try_exists()?, "{key} is already in {}", output.display());
+                write_whole(&path, &bytes)?;
+                Stored { etag: String::new(), checksum: checksum(), size, sent: size }
+            }
+            Store::Bucket { client, name, runtime } if size > PART_LIMIT => {
+                let send = async |id: &str| {
+                    let part = |(at, chunk): (usize, Bytes)| async move {
+                        let number = i32::try_from(at + 1)?;
+                        let part = client.upload_part().bucket(name).key(key).upload_id(id).part_number(number);
+                        let part = part.checksum_algorithm(ChecksumAlgorithm::Crc64Nvme).body(ByteStream::from(chunk));
+                        let etag = part.send().await?.e_tag().map(String::from);
+                        anyhow::Ok(CompletedPart::builder().part_number(number).set_e_tag(etag).build())
+                    };
+                    let chunks = bytes.chunks(PUT_PART).map(|chunk| bytes.slice_ref(chunk));
+                    try_join_all(chunks.enumerate().map(part)).await
+                };
+                let (etag, checksum) = runtime.block_on(upload(client, name, key, replaced, send))?;
+                Stored { etag, checksum, size, sent: size }
             }
             Store::Bucket { client, name, runtime } => {
+                let checksum = checksum();
                 let put = client.put_object().bucket(name).key(key).checksum_sha256(&checksum);
                 let put = match replaced {
                     Some(object) => put.if_match(&object.etag),
                     None => put.if_none_match("*"),
                 };
                 let done = runtime.block_on(put.body(ByteStream::from(bytes)).send())?;
-                Ok(Stored { etag: done.e_tag().context("no ETag")?.into(), checksum, size, sent: size })
+                Stored { etag: done.e_tag().context("no ETag")?.into(), checksum, size, sent: size }
+            }
+        };
+        footprint.written += stored.sent;
+        Ok(stored)
+    }
+
+    /// Replaces the object with its first `body` bytes and a new tail.
+    pub fn extend(&self, object: &Object, body: u64, tail: Bytes, footprint: &mut Footprint) -> Result<Stored> {
+        let (client, name, runtime) = match self {
+            Store::Bucket { client, name, runtime } if body >= SMALLEST_PART => (client, name, runtime),
+            _ => {
+                let old = self.read(object, std::slice::from_ref(&(0..body)), footprint)?;
+                let old = old.get_bytes(0, usize::try_from(body)?)?;
+                return self.put(&object.key, [old, tail].concat().into(), Some(object), footprint);
+            }
+        };
+        ensure!(body <= PART_LIMIT, "{} is too long to copy in one part", object.key);
+        let sent = tail.len() as u64;
+        let send = async |id: &str| {
+            let copy = client
+                .upload_part_copy()
+                .bucket(name)
+                .key(&object.key)
+                .upload_id(id)
+                .part_number(1)
+                .copy_source(format!("{name}/{}", object.key))
+                .copy_source_if_match(&object.etag)
+                .copy_source_range(format!("bytes=0-{}", body - 1))
+                .send();
+            let end = client
+                .upload_part()
+                .bucket(name)
+                .key(&object.key)
+                .upload_id(id)
+                .part_number(2)
+                .checksum_algorithm(ChecksumAlgorithm::Crc64Nvme)
+                .body(ByteStream::from(tail))
+                .send();
+            let (copy, end) = futures::join!(copy, end);
+            let copied = copy?.copy_part_result().and_then(|part| part.e_tag().map(String::from));
+            let ended = end?.e_tag().map(String::from);
+            let part = |number, etag| CompletedPart::builder().part_number(number).set_e_tag(etag).build();
+            anyhow::Ok(vec![part(1, copied), part(2, ended)])
+        };
+        let (etag, checksum) = runtime.block_on(upload(client, name, &object.key, Some(object), send))?;
+        footprint.written += sent;
+        Ok(Stored { etag, checksum, size: body + sent, sent })
+    }
+
+    /// Removes the object from the results, from a bucket only while it is the one given.
+    pub fn delete(&self, object: &Object) -> Result<()> {
+        match self {
+            Store::Folder { output, .. } => {
+                let path = output.join(&object.key);
+                let metadata = path.metadata()?;
+                let is_same = metadata.len() == object.size && object.modified == Some(metadata.modified()?);
+                ensure!(is_same, "{} changed since it was found", object.key);
+                Ok(fs::remove_file(path)?)
+            }
+            Store::Bucket { client, name, runtime } => {
+                let delete = client.delete_object().bucket(name).key(&object.key).if_match(&object.etag);
+                runtime.block_on(delete.send())?;
+                Ok(())
             }
         }
     }
 
-    /// Replaces the object with its first `body` bytes and a new tail.
-    pub fn extend(&self, object: &Object, body: u64, tail: Bytes) -> Result<Stored> {
-        let (client, name, runtime) = match self {
-            Store::Bucket { client, name, runtime } if body >= SMALLEST_PART => (client, name, runtime),
-            _ => {
-                let old = self.read(object, std::slice::from_ref(&(0..body)))?.get_bytes(0, body as usize)?;
-                return self.put(&object.key, [old, tail].concat().into(), Some(object));
-            }
-        };
-        ensure!(body <= PART_LIMIT, "{} is too long to copy in one part", object.key);
-        runtime.block_on(async {
-            let upload = client
-                .create_multipart_upload()
-                .bucket(name)
-                .key(&object.key)
-                .checksum_algorithm(ChecksumAlgorithm::Crc64Nvme)
-                .checksum_type(ChecksumType::FullObject)
-                .send()
-                .await?;
-            let id = upload.upload_id().context("no upload")?;
-            let finish = async {
-                let sent = tail.len() as u64;
-                let copy = client
-                    .upload_part_copy()
-                    .bucket(name)
-                    .key(&object.key)
-                    .upload_id(id)
-                    .part_number(1)
-                    .copy_source(format!("{name}/{}", object.key))
-                    .copy_source_if_match(&object.etag)
-                    .copy_source_range(format!("bytes=0-{}", body - 1))
-                    .send();
-                let end = client
-                    .upload_part()
-                    .bucket(name)
-                    .key(&object.key)
-                    .upload_id(id)
-                    .part_number(2)
-                    .checksum_algorithm(ChecksumAlgorithm::Crc64Nvme)
-                    .body(ByteStream::from(tail))
-                    .send();
-                let (copy, end) = futures::join!(copy, end);
-                let copied = copy?.copy_part_result().and_then(|part| part.e_tag().map(String::from));
-                let ended = end?.e_tag().map(String::from);
-                let part = |number, etag| CompletedPart::builder().part_number(number).set_e_tag(etag).build();
-                let parts = CompletedMultipartUpload::builder().parts(part(1, copied)).parts(part(2, ended)).build();
-                let done = client
-                    .complete_multipart_upload()
-                    .bucket(name)
-                    .key(&object.key)
-                    .upload_id(id)
-                    .if_match(&object.etag)
-                    .multipart_upload(parts)
-                    .send()
-                    .await?;
-                anyhow::Ok(Stored {
-                    etag: done.e_tag().context("no ETag")?.into(),
-                    checksum: done.checksum_crc64_nvme().context("no checksum")?.into(),
-                    size: body + sent,
-                    sent,
-                })
-            };
-            let done = finish.await;
-            if done.is_err() {
-                // An open upload holds its parts, and is billed for them, until it is closed
-                client.abort_multipart_upload().bucket(name).key(&object.key).upload_id(id).send().await.ok();
-            }
-            done
-        })
-    }
-
     /// Whether the store holds the object just as it answered, and it ends with these bytes.
-    pub fn verify(&self, key: &str, stored: &Stored, end: &[u8]) -> Result<()> {
+    pub fn verify(&self, key: &str, stored: &Stored, end: &[u8], footprint: &mut Footprint) -> Result<()> {
         let object = match self {
             Store::Folder { output, .. } => {
                 let bytes = map(&output.join(key))?;
@@ -307,33 +371,179 @@ impl Store {
                 ensure!(checksum == stored.checksum, "{key} has the checksum {checksum}, not {}", stored.checksum);
                 Object {
                     key: key.into(),
-                    size: head.content_length().unwrap_or_default() as u64,
-                    etag: head.e_tag().unwrap_or_default().into(),
+                    size: u64::try_from(head.content_length().context("no size")?)?,
+                    etag: head.e_tag().context("no ETag")?.into(),
+                    modified: None,
                 }
             }
         };
         ensure!(object.etag == stored.etag && object.size == stored.size, "{key} is not the object that was written");
-        let start = object.size - end.len() as u64;
-        let read = self.read(&object, std::slice::from_ref(&(start..object.size)))?.get_bytes(start, end.len())?;
+        let start =
+            object.size.checked_sub(end.len() as u64).with_context(|| format!("{key} is shorter than its end"))?;
+        let read = self.read(&object, std::slice::from_ref(&(start..object.size)), footprint)?;
+        let read = read.get_bytes(start, end.len())?;
         ensure!(read == end, "{key} does not end as it was made");
         Ok(())
+    }
+}
+
+/// Read first from the end of a Parquet file for its footer; a longer footer is read again. A
+/// replaced object is read back as far.
+pub const FOOTER: u64 = 1 << 20;
+/// The journal of a state folder, whose finished objects a rerun skips.
+pub const JOURNAL: &str = "journal.tsv";
+/// Where the shards of a pass are read and replaced: a bucket, or a folder and a second one.
+#[derive(Args)]
+pub struct StoreOptions {
+    /// The bucket whose shards are replaced in place.
+    #[arg(long, conflicts_with = "input")]
+    pub bucket: Option<String>,
+    #[arg(long, default_value = "eu-north-1")]
+    pub region: String,
+    /// A folder laid out like the bucket, which is only read.
+    #[arg(long, requires = "output")]
+    pub input: Option<PathBuf>,
+    /// Where the shards of `--input` are written.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+}
+
+impl StoreOptions {
+    pub fn open(&self) -> Result<Store> {
+        match (&self.bucket, &self.input, &self.output) {
+            (Some(name), None, None) => Store::bucket(name.clone(), self.region.clone()),
+            (None, Some(input), Some(output)) => Ok(Store::Folder { input: input.clone(), output: output.clone() }),
+            _ => bail!("give a bucket, or an input and an output folder"),
+        }
+    }
+}
+
+/// Whether the store replaces what it reads, as a bucket does: only then does a line of the journal
+/// still tell what its object holds, by its ETag in a bucket and by its key in one folder.
+pub fn replaces_in_place(store: &Store) -> bool {
+    match store {
+        Store::Bucket { .. } => true,
+        Store::Folder { input, output } => input == output,
+    }
+}
+
+/// Appends the lines to a journal in one write and keeps them there before anything follows.
+pub fn append_lines(file: &mut File, text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    file.write_all(text.as_bytes())?;
+    Ok(file.sync_data()?)
+}
+
+/// Opens a file of lines to append to, without the last line if a stopped run left it unfinished.
+pub fn open_lines(path: &Path) -> Result<File> {
+    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let size = file.metadata()?.len();
+    let start = size.saturating_sub(64 << 10);
+    let mut end = Vec::new();
+    file.seek(SeekFrom::Start(start))?;
+    file.read_to_end(&mut end)?;
+    if !end.is_empty() && !end.ends_with(b"\n") {
+        let kept = end.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+        ensure!(kept > 0 || start == 0, "{} ends in a line too long to be one of its own", path.display());
+        file.set_len(start + kept as u64)?;
+    }
+    Ok(file)
+}
+
+/// The lines that one verb keeps in its journal: how many fields each holds, and which holds the
+/// new ETag. The key of the object is the second.
+pub struct Journal {
+    pub verb: &'static str,
+    pub fields: RangeInclusive<usize>,
+    pub etag: usize,
+}
+
+/// The ETag that each object finished before has, by its key. Refuses a journal with a line that is
+/// not one of this verb's, as another verb's in the same state folder.
+pub fn read_finished(path: &Path, journal: &Journal) -> Result<HashMap<String, String>> {
+    let text = if path.exists() { fs::read_to_string(path)? } else { String::new() };
+    let mut finished = HashMap::new();
+    for (at, line) in text.lines().enumerate() {
+        let count = line.split('\t').count();
+        let mut fields = line.split('\t');
+        match (fields.nth(1), fields.nth(journal.etag - 2)) {
+            (Some(key), Some(etag)) if journal.fields.contains(&count) => finished.insert(key.into(), etag.into()),
+            _ => bail!(
+                "line {} of {} has {count} fields, as no journal of `{}` does; give each verb its own state folder",
+                at + 1,
+                path.display(),
+                journal.verb
+            ),
+        };
+    }
+    Ok(finished)
+}
+
+/// The footer of a Parquet object, read through `read` from its end: `first` bytes, then as many as
+/// a longer footer needs. Returns the pieces read, the footer, and where the footer starts.
+pub fn read_footer(
+    object: &Object,
+    first: u64,
+    mut read: impl FnMut(Range<u64>) -> Result<Pieces>,
+) -> Result<(Pieces, ArrowReaderMetadata, u64)> {
+    ensure!(object.size >= 12, "it is no Parquet file");
+    let mut length = first.min(object.size);
+    loop {
+        let pieces = read(object.size - length..object.size)?;
+        let end = pieces.get_bytes(object.size - 8, 8)?;
+        let footer = u64::from(u32::from_le_bytes(end[..4].try_into()?)) + 8;
+        ensure!(&end[4..] == b"PAR1" && footer <= object.size, "it is no Parquet file");
+        if footer > length {
+            length = footer;
+            continue;
+        }
+        let options = ArrowReaderOptions::new().with_encoding_stats_as_mask(false);
+        let metadata = ParquetMetaDataReader::new()
+            .with_metadata_options(Some(options.metadata_options().clone()))
+            .parse_and_finish(&pieces)?;
+        let metadata = ArrowReaderMetadata::try_new(metadata.into(), options)?;
+        return Ok((pieces, metadata, object.size - footer));
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_folder_puts_a_new_object_only_where_none_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = super::Store::Folder { input: folder.path().into(), output: folder.path().into() };
+        let mut footprint = crate::library::worker_pools_and_footprint::Footprint::start();
+        let put = |bytes: &'static [u8], replaced, footprint: &mut _| {
+            store.put("set/all-00000.parquet", bytes::Bytes::from_static(bytes), replaced, footprint)
+        };
+        put(b"old", None, &mut footprint).unwrap();
+        assert!(put(b"new", None, &mut footprint).is_err());
+        let old = store.find("set/all-00000.parquet").unwrap().unwrap();
+        put(b"newer", Some(&old), &mut footprint).unwrap();
+        assert_eq!(&super::map(&folder.path().join("set/all-00000.parquet")).unwrap()[..], b"newer");
+        assert_eq!(footprint.written, 8);
+    }
+
+    #[test]
+    fn a_folder_deletes_a_file_only_as_it_was_found() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = super::Store::Folder { input: folder.path().into(), output: folder.path().into() };
+        let (key, mut footprint) =
+            ("set/all-00000.parquet", crate::library::worker_pools_and_footprint::Footprint::start());
+        store.put(key, bytes::Bytes::from_static(b"old"), None, &mut footprint).unwrap();
+        let found = store.find(key).unwrap().unwrap();
+        store.put(key, bytes::Bytes::from_static(b"replaced"), Some(&found), &mut footprint).unwrap();
+        assert!(store.delete(&found).is_err());
+        store.delete(&store.find(key).unwrap().unwrap()).unwrap();
+        assert!(store.find(key).unwrap().is_none());
+    }
+
+    #[test]
     fn a_read_starts_in_the_piece_that_holds_its_first_byte() {
         let parts = vec![(0, bytes::Bytes::from_static(b"ab")), (2, bytes::Bytes::from_static(b"cd"))];
         let read = parquet::file::reader::ChunkReader::get_read(&super::Pieces { size: 4, parts }, 2).unwrap();
         assert_eq!(&read.into_inner()[..], b"cd");
-    }
-
-    #[test]
-    fn base64_pads() {
-        assert_eq!(
-            ["", "f", "fo", "foo", "foob"].map(|text| super::base64(text.as_bytes())).join(" "),
-            " Zg== Zm8= Zm9v Zm9vYg=="
-        );
     }
 }

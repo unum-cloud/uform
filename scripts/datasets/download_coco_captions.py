@@ -19,7 +19,7 @@ shards, ~4000 images each (~120K train + ~5K val images).
 
 Shard cap and replacement.
 `--max-shards N` (or `--fraction F`) cap how many of the upstream caption shards are pulled BEFORE any
-transfer, mirroring `download_audioset.py`. Because this REPLACES the broken VQA corpus, `--replace`
+transfer. Because this REPLACES the broken VQA corpus, `--replace`
 (default on) deletes any pre-existing `*.parquet` in the destination `data/` dir before writing the
 real shards, so the registry glob `data/coco_captions/data/*.parquet` picks up only the real shards.
 

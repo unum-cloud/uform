@@ -20,9 +20,7 @@ Fraction mechanism.
 `fraction_mechanism` records HOW the fraction is realised on the wire for each downloader:
 
   - "fraction"      — downloader has a true `--fraction` flag (shards * fraction).
-  - "max-shards"    — downloader caps by `--max-shards N` (compile_ir, cc12m, laion_cc3m, kinetics, webvid).
-  - "shards"        — fineweb2 per-language depth `--shards N` (+ `--fraction` over languages).
-  - "language-subset" — starcoderdata `--top10` / `--only` language gate.
+  - "max-shards"    — downloader caps by `--max-shards N` (cc12m, laion_cc3m, kinetics400).
   - "pre-staged"    — already fully on `$UFORM_DATA_ROOT`; no download script exists (and none needed).
   - "snapshot-full" — downloader pulls the whole repo: no fraction knob today. `flag` says so; to
                       hit the per-modality budget without over-pulling, a `--max-shards`-style knob
@@ -35,7 +33,7 @@ disk * `SAFETY_MARGIN`), `MODALITY_WEIGHTS` splits it across modalities (favouri
 keeping text substantial, audio thin), and `allocate_targets` water-fills each modality's share across its
 growable rows (`weight > 0`) up to each row's full size. A row's GB target then converts to a concrete
 `--max-shards` / `--max-clips` / `--fraction` value via `derive_cap` using its `cap_flag` / `full_units`, so
-the per-dataset caps live in one allocator that reads the disk rather than as constants across 52 downloaders.
+the per-dataset caps live in one allocator that reads the disk rather than as constants across the downloaders.
 
 Downloader CLI.
 `acquire` accepts `--fraction` / `--max-shards` / `--out-dir` / `--data-root` / `--only` (split or language
@@ -46,6 +44,8 @@ injects the allocator's derived cap before the driver runs it.
 
 Every row whose `requires_new_knob` is True or whose `fraction_mechanism` is "no-downloader" is a BLOCKER
 surfaced by the driver's balance table.
+
+Datasets with a `scripts/datasets/<name>.rs` file have no row: `fetch_downloads_by_ranges source <name>` fetches them.
 
 File: scripts/datasets/acquire_manifest.py
 Author: Ash Vardanian
@@ -161,7 +161,7 @@ class StagingRow:
 
         For a row with a `cap_flag`, `derive_cap` computes the `(flag, value)` for `target_gigabytes` and it
         replaces that flag's value in the stored argv (appending the flag if absent); rows without a
-        `cap_flag` (always-full, or feature-capped like fineweb_2's `--shards`) return the argv unchanged.
+        `cap_flag` (always-full) return the argv unchanged.
         """
         if self.download_command is None:
             return None
@@ -200,20 +200,7 @@ def _uv(*args: str) -> list[str]:
 #: per-modality sums are tuned to ~750 GB each (printed by the driver's balance table).
 STAGING_ROWS: list[StagingRow] = [
     # Text modality, ~750 GB target. Text is the dominant source and is already ~700 GB staged on
-    # $UFORM_DATA_ROOT, so its fractions are capped FAR below 0.35 for the web/code giants
-    # (fineweb-2, starcoderdata, compile_ir) — staging 35% of compile_ir alone (~950 GB) would blow
-    # the whole budget. The web/wiki/QA corpora already present are kept (the driver skips them as
-    # present); the only NEW text pulls are a code slice.
-    StagingRow(
-        dataset="fineweb_2",
-        modality="text",
-        fraction=0.40,
-        estimated_full_gigabytes=840.0,  # curated 42-language superset at full per-language depth.
-        estimated_download_gigabytes=336.0,  # 42 langs x 4 shards already staged (~40% depth design).
-        fraction_mechanism="shards",
-        download_command=_uv("scripts/datasets/download_fineweb2.py", "--data-root", DATA_ROOT, "--shards", "4"),
-        weight=3.0,  # grows via --shards per-language depth; cap_flag None (depth is not a single-ratio cap).
-    ),
+    # $UFORM_DATA_ROOT. The web/wiki/QA corpora already present are kept.
     StagingRow(
         dataset="finewiki_i18n",
         modality="text",
@@ -292,68 +279,6 @@ STAGING_ROWS: list[StagingRow] = [
         cap_flag="--fraction",
     ),
     StagingRow(
-        dataset="starcoderdata",
-        modality="text",
-        fraction=0.05,
-        estimated_full_gigabytes=783.0,  # full 86-language BigCode slice.
-        estimated_download_gigabytes=40.0,  # --top10 high-volume languages only.
-        fraction_mechanism="fraction",
-        # A --fraction slice across all 86 languages; pass --only <langs> or --shards N
-        # for per-language curation.
-        download_command=_uv(
-            "scripts/datasets/download_starcoderdata.py", "--data-root", DATA_ROOT, "--fraction", "0.05"
-        ),
-        weight=2.0,
-        cap_flag="--fraction",
-    ),
-    StagingRow(
-        dataset="compile_ir",
-        glob_override="data/compile-ir/data/**/*.parquet",  # no compile_ir entry in any mixture
-        modality="text",
-        fraction=0.012,
-        estimated_full_gigabytes=783.0,  # measured: 116 shards = 34 GB -> ~0.29 GB/shard x 2700.
-        estimated_download_gigabytes=32.0,  # first 50 of ~2700 shards.
-        fraction_mechanism="max-shards",
-        download_command=_uv("scripts/datasets/download_compile_ir.py", "--max-shards", "50"),
-        weight=1.0,
-        full_units=2700,
-        cap_flag="--max-shards",
-    ),
-    StagingRow(
-        dataset="poj_104",
-        modality="text",
-        fraction=1.00,
-        estimated_full_gigabytes=0.1,  # 104 C++ problems x ~500 solutions, ~50 MB convert-parquet.
-        estimated_download_gigabytes=0.1,
-        fraction_mechanism="fraction",
-        download_command=_uv("scripts/datasets/download_poj104.py", "--data-root", DATA_ROOT),
-        flag="code equivalence classes: each problem's ~500 solutions are mutual positives (download_poj104.py).",
-    ),
-    StagingRow(
-        dataset="the_vault",
-        modality="text",
-        fraction=0.20,
-        estimated_full_gigabytes=40.0,  # full tier across 10 languages; the small tier is ~2 GB.
-        estimated_download_gigabytes=2.0,
-        fraction_mechanism="fraction",
-        # ~5% --fraction slice approximates the small tier; pass --only <langs>
-        # for per-language selection.
-        download_command=_uv("scripts/datasets/download_the_vault.py", "--data-root", DATA_ROOT, "--fraction", "0.05"),
-        weight=0.5,
-        cap_flag="--fraction",
-        flag="multilingual docstring<->code, 10 languages; staged as a --fraction slice (per-tier curation dropped).",
-    ),
-    StagingRow(
-        dataset="xlcost",
-        modality="text",
-        fraction=1.00,
-        estimated_full_gigabytes=0.5,  # 7-language program-level convert-parquet, ~0.5 GB.
-        estimated_download_gigabytes=0.5,
-        fraction_mechanism="fraction",
-        download_command=_uv("scripts/datasets/download_xlcost.py", "--data-root", DATA_ROOT),
-        flag="cross-lingual NL<->code across 7 languages (download_xlcost.py).",
-    ),
-    StagingRow(
         dataset="civil_comments",
         modality="text",
         fraction=0.40,
@@ -397,7 +322,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     # Image modality — budget-allocated across MODALITY_WEIGHTS; cross-modal image+text.
     StagingRow(
-        dataset="datacomp_small",
+        dataset="datacomp-small",
         modality="image",
         fraction=0.10,
         estimated_full_gigabytes=16.0,  # skipped in bulk; ~16 GB partial already on disk.
@@ -429,7 +354,7 @@ STAGING_ROWS: list[StagingRow] = [
         cap_flag="--max-shards",
     ),
     StagingRow(
-        dataset="laion_cc3m",
+        dataset="laion-cc3m",
         modality="image",
         fraction=0.35,
         estimated_full_gigabytes=1070.0,  # measured: 200 tars = 372 GB -> ~1.86 GB/tar x 575.
@@ -475,6 +400,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="docci",
+        glob_override="data/docci/docci-*.parquet",  # no docci entry in any mixture
         modality="image",
         fraction=1.00,
         estimated_full_gigabytes=7.5,  # 14.6K images x 1 dense human description, bytes inline.
@@ -485,6 +411,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="visual_genome",
+        glob_override="data/visual_genome/visual_genome-*.parquet",  # no visual_genome entry in any mixture
         modality="image",
         fraction=1.00,
         estimated_full_gigabytes=15.5,  # ~108K images x dense region phrases, bytes inline.
@@ -505,6 +432,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="xm3600",
+        glob_override="data/xm3600/xm3600-*.parquet",  # no xm3600 entry in any mixture
         modality="image",
         fraction=1.00,
         estimated_full_gigabytes=7.0,  # 36-language pull, ~3,600 unique images after group-by.
@@ -514,17 +442,7 @@ STAGING_ROWS: list[StagingRow] = [
         flag="36-language HUMAN captions, cross-lingual multi-positive; tiny high-quality set (min_epochs=1).",
     ),
     StagingRow(
-        dataset="rsicd",
-        modality="image",
-        fraction=1.00,
-        estimated_full_gigabytes=1.0,  # ~11K remote-sensing images x 5 captions.
-        estimated_download_gigabytes=1.0,
-        fraction_mechanism="fraction",
-        download_command=_uv("scripts/datasets/download_rsicd.py", "--out-dir", f"{DATA_ROOT}/rsicd"),
-        flag="remote-sensing / aerial, 5 captions each (multi-positive); download_rsicd.py pulls + repacks.",
-    ),
-    StagingRow(
-        dataset="fashion_iq",
+        dataset="fashion-iq",
         modality="image",
         fraction=1.00,
         estimated_full_gigabytes=2.0,  # royokong/fashioniq_val, ~6K triplets with image bytes.
@@ -545,35 +463,7 @@ STAGING_ROWS: list[StagingRow] = [
         flag="download_droid.py pulls + self-repacks the LeRobot camera MP4 into a flat "
         "(image, instruction, action) parquet inline; no separate repack step.",
     ),
-    StagingRow(
-        dataset="funsd",
-        glob_override="data/funsd/funsd/data/*.parquet",  # no funsd entry in any mixture
-        modality="image",
-        fraction=1.00,
-        estimated_full_gigabytes=0.5,  # 149 train + 50 test scanned forms.
-        estimated_download_gigabytes=0.5,
-        fraction_mechanism="snapshot-full",
-        download_command=_uv("scripts/datasets/download_funsd.py", "--out-dir", f"{DATA_ROOT}/funsd"),
-        flag="layout dataset; image struct loads but words/bboxes need a layout-aware loader to train.",
-    ),
     # Video modality, ~750 GB target.
-    StagingRow(
-        dataset="webvid_10m",
-        glob_override="data/webvid-10m/data/train-*.parquet",  # no webvid_10m entry in any mixture
-        modality="video",
-        fraction=0.24,
-        estimated_full_gigabytes=411.0,  # measured: 108 shards = 98 GB -> ~0.91 GB/shard x 452.
-        estimated_download_gigabytes=92.0,
-        fraction_mechanism="max-shards",
-        download_command=_uv(
-            "scripts/datasets/download_webvid_10m.py", "--out-dir", f"{DATA_ROOT}/webvid-10m", "--max-shards", "108"
-        ),
-        flag="has --max-shards knob; 108 of ~452 parquet shards (~92 GB measured) carries the video modality. "
-        "Already parquet — no repack.",
-        weight=2.0,
-        full_units=452,
-        cap_flag="--max-shards",
-    ),
     StagingRow(
         dataset="kinetics400",
         glob_override="data/kinetics400/train/*.parquet",  # no kinetics400 entry in any mixture
@@ -684,31 +574,6 @@ STAGING_ROWS: list[StagingRow] = [
         cap_flag="--max-clips",
     ),
     # Audio modality, ~750 GB target.
-    StagingRow(
-        dataset="audioset",
-        glob_override="data/audioset/data/**/*.parquet",  # no audioset entry in any mixture; bal_train/eval splits
-        modality="audio",
-        fraction=0.02,
-        estimated_full_gigabytes=641.0,  # measured: 73 shards = 50 GB -> ~0.68 GB/shard x 943.
-        estimated_download_gigabytes=48.0,
-        fraction_mechanism="fraction",
-        download_command=_uv(
-            "scripts/datasets/download_audioset.py", "--out-dir", f"{DATA_ROOT}/audioset", "--fraction", "0.02"
-        ),
-        flag="bal_train+eval sort first, so a --fraction slice keeps the curated ~48 GB first and spills into "
-        "unbal_train as the budget grows; `--only bal_train,eval` would pin it to the curated splits only.",
-        weight=3.0,
-        cap_flag="--fraction",
-    ),
-    StagingRow(
-        dataset="audiocaps",
-        modality="audio",
-        fraction=1.00,
-        estimated_full_gigabytes=41.0,  # full AudioCaps, already staged.
-        estimated_download_gigabytes=41.0,
-        fraction_mechanism="snapshot-full",
-        download_command=_uv("scripts/datasets/download_audiocaps.py", "--out-dir", f"{DATA_ROOT}/audiocaps"),
-    ),
     StagingRow(
         dataset="clotho",
         modality="audio",

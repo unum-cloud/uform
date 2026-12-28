@@ -176,8 +176,7 @@ def _acquire_plan() -> tuple[list[str], list[str]]:
 
     A shardable downloader reads a Slurm `(rank, world)` split, so it rank-partitions its work across the
     acquisition workers — the HuggingFace-shard path (`from acquire import acquire`), the shared YouTube-clip
-    path (`acquire_clips`, striding `clips[rank::world]`), or a direct `resolve_rank_world` (e.g. the msmarco
-    derived-join). A whole downloader (TSV-CSV / multi-repo / the HF-mirror media sets / the generic
+    path (`acquire_clips`, striding `clips[rank::world]`), or a direct `resolve_rank_world`. A whole downloader (TSV-CSV / multi-repo / the HF-mirror media sets / the generic
     `text_pairs`) cannot sub-shard and runs one-per-worker. `download_smokes.py` is excluded — it stages
     eval probes, not a training corpus.
     """

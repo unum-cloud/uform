@@ -28,8 +28,7 @@ This single file is BOTH the orchestrator and the per-shard repack worker:
         num_frames:  int32         # frame count that went into the encode
 
 Atomic write (temporary sibling file + `os.replace`); the source tar is deleted on success unless
-`--keep-raw` is passed. Mirrors the tar->parquet pattern of `repack_kinetics400_to_parquet.py` and the
-symlink-into-`data/` guard of `download_poj104.py`.
+`--keep-raw` is passed. Mirrors the tar->parquet pattern of `repack_kinetics400_to_parquet.py`.
 
 Volume cap: the cap unit is the split (sorted `["train", "valid", "valid_u"]`); with neither
 `--fraction` nor `--max-shards` all splits are pulled, either flag keeps the leading slice.
@@ -88,7 +87,7 @@ def _selected_splits(max_shards: int | None, fraction: float | None) -> list[str
 
 
 def _symlink_into_data(destination: str) -> None:
-    """Point `<repo>/data/mevis` at the host data-root copy (the `download_poj104.py` guard)."""
+    """Point `<repo>/data/mevis` at the host data-root copy."""
     project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     symlink_path = os.path.join(project_root, "data", "mevis")
     if os.path.realpath(symlink_path) == os.path.realpath(destination):

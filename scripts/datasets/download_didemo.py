@@ -24,7 +24,7 @@ This single file is BOTH the orchestrator and the per-shard repack worker:
 
 Atomic write (temporary sibling file + `os.replace`) verified by re-hashing every mp4 payload; the
 source tar is deleted on success unless `--keep-raw` is passed. Mirrors the tar->parquet+join pattern
-of `repack_kinetics400_to_parquet.py` and the symlink-into-`data/` guard of `download_poj104.py`.
+of `repack_kinetics400_to_parquet.py`.
 
 Volume cap: the cap unit is the split (sorted `["test", "train"]`); with neither `--fraction` nor
 `--max-shards` both splits are pulled, either flag keeps the leading slice (so `--max-shards 1` pulls
@@ -134,7 +134,7 @@ def _assemble_train_tar(destination: str) -> None:
 
 
 def _symlink_into_data(destination: str) -> None:
-    """Point `<repo>/data/didemo` at the host data-root copy (the `download_poj104.py` guard)."""
+    """Point `<repo>/data/didemo` at the host data-root copy."""
     project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     symlink_path = os.path.join(project_root, "data", "didemo")
     if os.path.realpath(symlink_path) == os.path.realpath(destination):

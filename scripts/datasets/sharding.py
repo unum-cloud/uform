@@ -90,8 +90,8 @@ def name_rows(shard: str | os.PathLike) -> None:
     @param[in] shard The Parquet file, replaced where it is; name it before the rename that commits it.
     """
     manifest = Path(__file__).resolve().parents[1] / "Cargo.toml"
-    tool = ["cargo", "run", "--quiet", "--release", "--manifest-path", str(manifest), "--bin", "identities", "--"]
-    subprocess.run([*tool, "--shard", str(shard)], check=True)
+    tool = ["cargo", "run", "--quiet", "--release", "--manifest-path", str(manifest), "--bin", "rewrite_bucket_shards"]
+    subprocess.run([*tool, "--", "write", "--shard", str(shard)], check=True)
 
 
 @contextlib.contextmanager

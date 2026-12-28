@@ -267,9 +267,9 @@ uform/
 ├── test/             conformance suites, one file per cell, and the binding suites in python/
 ├── verification/     Promela models of the mesh protocols, checked with Spin
 ├── scripts/
-│   ├── datasets/     dataset acquisition, repacking and mining
+│   ├── datasets/     a file for each dataset, with its source and its reader
 │   ├── tools/        the tools that shape, name and check training shards
-│   ├── library/      the Rust modules that several tools share
+│   ├── library/      the Rust modules that the tools and datasets share
 │   ├── mixtures/     the dataset mixtures a run trains on
 │   └── slurm/        cluster runners for training, tests and acquisition
 ├── cpp/              the header-only C++ SDK over the C ABI

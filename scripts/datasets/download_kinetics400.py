@@ -14,7 +14,7 @@ worker, no separate repack script. Only the train split is repacked (the registr
 
 Shard cap.
 The full corpus is ~467 GB. `--max-shards N` (or `--fraction F`) cap how many of the upstream
-`.tar.gz` shards are pulled BEFORE any transfer starts, mirroring `download_audioset.py`. With
+`.tar.gz` shards are pulled BEFORE any transfer starts. With
 NEITHER flag the whole repo is pulled (backwards-compatible default).
 
 CLI usage:
