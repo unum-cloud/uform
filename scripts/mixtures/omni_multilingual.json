@@ -2,1530 +2,1349 @@
   "mixture": "omni_multilingual",
   "datasets": [
     {
-      "name": "cc12m-original",
-      "weight": 0.041484,
+      "name": "cc12m",
+      "weight": 0.0383475,
       "epochs": 4,
-      "glob": "data/uform-data/standard/cc12m/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "glob": "data/cc12m/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen3vl8b_caption_english",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "redcaps-original",
-      "weight": 0.035146,
+      "name": "redcaps",
+      "weight": 0.0377662,
       "epochs": 4,
-      "glob": "data/uform-data/standard/redcaps/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "glob": "data/redcaps/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen3vl8b_caption_english",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "redcaps-qwen3vl8b",
-      "weight": 0.031972,
+      "name": "marqo-gs",
+      "weight": 0.0329612,
       "epochs": 4,
-      "glob": "data/uform-data/standard/redcaps/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
+      "glob": "data/marqo-gs/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen3vl8b_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "marqo-gs-qwen35",
-      "weight": 0.027199,
+      "name": "laion-cc3m",
+      "weight": 0.0158423,
       "epochs": 4,
-      "glob": "data/uform-data/standard/marqo-gs/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/laion-cc3m/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen3vl8b_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "marqo-gs-qwen35-zh",
-      "weight": 0.027199,
+      "name": "open-images",
+      "weight": 0.013945,
       "epochs": 4,
-      "glob": "data/uform-data/standard/marqo-gs/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/open-images/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen3vl8b_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "cc12m-qwen3vl8b",
-      "weight": 0.026669,
+      "name": "pop-memoire",
+      "weight": 0.0111924,
       "epochs": 4,
-      "glob": "data/uform-data/standard/cc12m/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
+      "glob": "data/pop-memoire/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "wit-original",
-      "weight": 0.018429,
+      "name": "foodi-ml",
+      "weight": 0.0087433,
       "epochs": 4,
-      "glob": "data/uform-data/standard/wit/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "glob": "data/foodi-ml/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "open-images-qwen35",
-      "weight": 0.01217,
+      "name": "datacomp-small",
+      "weight": 0.0084695,
       "epochs": 4,
-      "glob": "data/uform-data/standard/open-images/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/datacomp-small/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen3vl8b_caption_english",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "open-images-qwen35-zh",
-      "weight": 0.01217,
+      "name": "abo",
+      "weight": 0.0079344,
       "epochs": 4,
-      "glob": "data/uform-data/standard/open-images/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/abo/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "datacomp-small-original",
-      "weight": 0.011767,
+      "name": "inat21",
+      "weight": 0.0074684,
       "epochs": 4,
-      "glob": "data/uform-data/standard/datacomp-small/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "glob": "data/inat21/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "laion-cc3m-original",
-      "weight": 0.01036,
+      "name": "openfoodfacts",
+      "weight": 0.0070792,
       "epochs": 4,
-      "glob": "data/uform-data/standard/laion-cc3m/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "glob": "data/openfoodfacts/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "laion-cc3m-qwen3vl8b",
-      "weight": 0.01036,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/laion-cc3m/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "wit-qwen3vl8b",
-      "weight": 0.009951,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/wit/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "pop_memoire-qwen35",
-      "weight": 0.009945,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/pop_memoire/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "pop_memoire-qwen35-zh",
-      "weight": 0.009945,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/pop_memoire/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "wit-qwen35",
-      "weight": 0.0085,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/wit/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "wit-qwen35-zh",
-      "weight": 0.0085,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/wit/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "abo-qwen35",
-      "weight": 0.007051,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/abo/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "abo-qwen35-zh",
-      "weight": 0.007051,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/abo/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "foodi_ml-qwen35",
-      "weight": 0.006699,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/foodi_ml/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "foodi_ml-qwen35-zh",
-      "weight": 0.006699,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/foodi_ml/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "inat21-qwen35",
-      "weight": 0.006636,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/inat21/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "inat21-qwen35-zh",
-      "weight": 0.006636,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/inat21/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "openfoodfacts-qwen35",
-      "weight": 0.006291,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/openfoodfacts/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "openfoodfacts-qwen35-zh",
-      "weight": 0.006291,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/openfoodfacts/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "paris_musees-qwen35",
-      "weight": 0.004696,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/paris_musees/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "paris_musees-qwen35-zh",
-      "weight": 0.004696,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/paris_musees/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "deepfashion-qwen35",
-      "weight": 0.00469,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/deepfashion/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "deepfashion-qwen35-zh",
-      "weight": 0.00469,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/deepfashion/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "marqo-gs-qwen3vl8b",
-      "weight": 0.004181,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/marqo-gs/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "laion-cc3m-qwen35",
-      "weight": 0.003717,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/laion-cc3m/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "laion-cc3m-qwen35-zh",
-      "weight": 0.003717,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/laion-cc3m/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "flickr30k-original",
-      "weight": 0.003305,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/flickr30k/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "stair_captions-qwen35",
-      "weight": 0.003295,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/stair_captions/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "stair_captions-qwen35-zh",
-      "weight": 0.003295,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/stair_captions/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "datacomp-small-qwen3vl8b",
-      "weight": 0.003285,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/datacomp-small/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "inaturalist-qwen35",
-      "weight": 0.003251,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/inaturalist/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "inaturalist-qwen35-zh",
-      "weight": 0.003251,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/inaturalist/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "facesynthetics-qwen35",
-      "weight": 0.002968,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/facesynthetics/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "facesynthetics-qwen35-zh",
-      "weight": 0.002968,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/facesynthetics/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "pa100k-qwen35",
-      "weight": 0.002968,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/pa100k/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "pa100k-qwen35-zh",
-      "weight": 0.002968,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/pa100k/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "fairface-qwen35",
-      "weight": 0.002934,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/fairface/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "fairface-qwen35-zh",
-      "weight": 0.002934,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/fairface/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "minc-qwen35",
-      "weight": 0.002737,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/minc/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "minc-qwen35-zh",
-      "weight": 0.002737,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/minc/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "dota-qwen35",
-      "weight": 0.002355,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/dota/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "dota-qwen35-zh",
-      "weight": 0.002355,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/dota/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "foodi_ml-original",
-      "weight": 0.002141,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/foodi_ml/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "sardet-qwen35",
-      "weight": 0.002087,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/sardet/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "sardet-qwen35-zh",
-      "weight": 0.002087,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/sardet/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "fashionpedia-qwen35",
-      "weight": 0.00203,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/fashionpedia/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "fashionpedia-qwen35-zh",
-      "weight": 0.00203,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/fashionpedia/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "museum_furniture-qwen35",
-      "weight": 0.002028,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/museum_furniture/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "museum_furniture-qwen35-zh",
-      "weight": 0.002028,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/museum_furniture/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "bundesarchiv-qwen35",
-      "weight": 0.001923,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/bundesarchiv/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "bundesarchiv-qwen35-zh",
-      "weight": 0.001923,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/bundesarchiv/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "detectiumfire-qwen35",
-      "weight": 0.001734,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/detectiumfire/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "detectiumfire-qwen35-zh",
-      "weight": 0.001734,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/detectiumfire/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "resisc45-qwen35",
-      "weight": 0.001666,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/resisc45/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "resisc45-qwen35-zh",
-      "weight": 0.001666,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/resisc45/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "opensurfaces-qwen35",
-      "weight": 0.001631,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/opensurfaces/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "opensurfaces-qwen35-zh",
-      "weight": 0.001631,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/opensurfaces/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "celebamask-qwen35",
-      "weight": 0.001625,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/celebamask/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "celebamask-qwen35-zh",
-      "weight": 0.001625,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/celebamask/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "firearm_cctv-qwen35",
-      "weight": 0.001614,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/firearm_cctv/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "firearm_cctv-qwen35-zh",
-      "weight": 0.001614,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/firearm_cctv/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "fitrs-original",
-      "weight": 0.001598,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/fitrs/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "fitrs-qwen35",
-      "weight": 0.001598,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/fitrs/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "fitrs-qwen35-zh",
-      "weight": 0.001598,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/fitrs/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "visual_genome-original",
-      "weight": 0.001567,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/visual_genome/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "visual_genome-qwen3vl8b",
-      "weight": 0.001567,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/visual_genome/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "visual_genome-qwen35",
-      "weight": 0.001567,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/visual_genome/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "visual_genome-qwen35-zh",
-      "weight": 0.001567,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/visual_genome/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "ade20k-qwen35",
-      "weight": 0.001398,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/ade20k/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "ade20k-qwen35-zh",
-      "weight": 0.001398,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/ade20k/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "semart-qwen35",
-      "weight": 0.001372,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/semart/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "semart-qwen35-zh",
-      "weight": 0.001372,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/semart/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "deepfashion_multimodal-qwen35",
-      "weight": 0.001329,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/deepfashion_multimodal/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "deepfashion_multimodal-qwen35-zh",
-      "weight": 0.001329,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/deepfashion_multimodal/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "peta-qwen35",
-      "weight": 0.001293,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/peta/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "peta-qwen35-zh",
-      "weight": 0.001293,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/peta/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "deepfashion_multimodal-original",
-      "weight": 0.001283,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/deepfashion_multimodal/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "magicbrush-qwen35",
-      "weight": 0.001115,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/magicbrush/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "magicbrush-qwen35-zh",
-      "weight": 0.001115,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/magicbrush/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "spot_the_diff-qwen35",
-      "weight": 0.001083,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/spot_the_diff/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "spot_the_diff-qwen35-zh",
-      "weight": 0.001083,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/spot_the_diff/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "vrsbench-original",
-      "weight": 0.001076,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/vrsbench/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "vrsbench-qwen35",
-      "weight": 0.001076,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/vrsbench/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "vrsbench-qwen35-zh",
-      "weight": 0.001076,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/vrsbench/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "abo_native-qwen35",
-      "weight": 0.001048,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/abo_native/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "abo_native-qwen35-zh",
-      "weight": 0.001048,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/abo_native/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "hod-qwen35",
-      "weight": 0.000962,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/hod/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "hod-qwen35-zh",
-      "weight": 0.000962,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/hod/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "easyportrait-qwen35",
-      "weight": 0.000938,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/easyportrait/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "easyportrait-qwen35-zh",
-      "weight": 0.000938,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/easyportrait/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "codrone-qwen35",
-      "weight": 0.000938,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/codrone/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "codrone-qwen35-zh",
-      "weight": 0.000938,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/codrone/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "pidray-qwen35",
-      "weight": 0.000914,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/pidray/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "pidray-qwen35-zh",
-      "weight": 0.000914,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/pidray/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "cuhk_avenue-qwen35",
-      "weight": 0.000896,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/cuhk_avenue/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "cuhk_avenue-qwen35-zh",
-      "weight": 0.000896,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/cuhk_avenue/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "cmingre-qwen35",
-      "weight": 0.000839,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/cmingre/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "cmingre-qwen35-zh",
-      "weight": 0.000839,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/cmingre/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "military_objects-qwen35",
-      "weight": 0.000838,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/military_objects/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "military_objects-qwen35-zh",
-      "weight": 0.000838,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/military_objects/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "vulca-qwen35",
-      "weight": 0.000797,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/vulca/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "vulca-qwen35-zh",
-      "weight": 0.000797,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/vulca/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "cctv_accident-qwen35",
-      "weight": 0.000751,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/cctv_accident/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "cctv_accident-qwen35-zh",
-      "weight": 0.000751,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/cctv_accident/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "doclaynet-original",
-      "weight": 0.000727,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/doclaynet/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "doclaynet-qwen3vl8b",
-      "weight": 0.000727,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/doclaynet/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "doclaynet-qwen35",
-      "weight": 0.000727,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/doclaynet/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "doclaynet-qwen35-zh",
-      "weight": 0.000727,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/doclaynet/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "dtd-qwen35",
-      "weight": 0.000704,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/dtd/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "dtd-qwen35-zh",
-      "weight": 0.000704,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/dtd/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "sohas-qwen35",
-      "weight": 0.000664,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/sohas/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "sohas-qwen35-zh",
-      "weight": 0.000664,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/sohas/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "aro-original",
-      "weight": 0.000615,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/aro/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "aro-qwen35",
-      "weight": 0.000615,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/aro/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "aro-qwen35-zh",
-      "weight": 0.000615,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/aro/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "docci-original",
-      "weight": 0.000585,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/docci/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "name": "coco-captions",
+      "weight": 0.0332877,
+      "epochs": 6,
+      "glob": "data/coco-captions/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen3vl8b_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "docci-qwen3vl8b",
-      "weight": 0.000585,
+      "name": "paris-musees",
+      "weight": 0.0052849,
       "epochs": 4,
-      "glob": "data/uform-data/standard/docci/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
+      "glob": "data/paris-musees/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "docci-qwen35",
-      "weight": 0.000585,
+      "name": "deepfashion",
+      "weight": 0.0052775,
       "epochs": 4,
-      "glob": "data/uform-data/standard/docci/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/deepfashion/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "docci-qwen35-zh",
-      "weight": 0.000585,
+      "name": "inaturalist",
+      "weight": 0.0036588,
       "epochs": 4,
-      "glob": "data/uform-data/standard/docci/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/inaturalist/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "nutrition5k-qwen35",
-      "weight": 0.000554,
+      "name": "facesynthetics",
+      "weight": 0.0033397,
       "epochs": 4,
-      "glob": "data/uform-data/standard/nutrition5k/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/facesynthetics/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "nutrition5k-qwen35-zh",
-      "weight": 0.000554,
+      "name": "pa100k",
+      "weight": 0.0083541,
       "epochs": 4,
-      "glob": "data/uform-data/standard/nutrition5k/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/pa100k/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "rsicd-original",
-      "weight": 0.000514,
+      "name": "fairface",
+      "weight": 0.0033026,
       "epochs": 4,
-      "glob": "data/uform-data/standard/rsicd/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "glob": "data/fairface/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "rsicd-qwen3vl8b",
-      "weight": 0.000514,
+      "name": "minc",
+      "weight": 0.0030799,
       "epochs": 4,
-      "glob": "data/uform-data/standard/rsicd/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
+      "glob": "data/minc/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "rsicd-qwen35",
-      "weight": 0.000514,
+      "name": "fitrs",
+      "weight": 0.0067472,
       "epochs": 4,
-      "glob": "data/uform-data/standard/rsicd/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/fitrs/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "rsicd-qwen35-zh",
-      "weight": 0.000514,
+      "name": "dota",
+      "weight": 0.0066317,
       "epochs": 4,
-      "glob": "data/uform-data/standard/rsicd/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/dota/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "original_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "original_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "dashcam_collision-qwen35",
-      "weight": 0.000514,
+      "name": "sardet",
+      "weight": 0.0058747,
       "epochs": 4,
-      "glob": "data/uform-data/standard/dashcam_collision/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/sardet/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "dashcam_collision-qwen35-zh",
-      "weight": 0.000514,
+      "name": "fashionpedia",
+      "weight": 0.0022842,
       "epochs": 4,
-      "glob": "data/uform-data/standard/dashcam_collision/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/fashionpedia/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "fashion_iq-original",
-      "weight": 0.000513,
+      "name": "museum-furniture",
+      "weight": 0.0022817,
       "epochs": 4,
-      "glob": "data/uform-data/standard/fashion_iq/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "glob": "data/museum-furniture/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "fashion_iq-qwen3vl8b",
-      "weight": 0.000513,
+      "name": "deepfashion-multimodal",
+      "weight": 0.0022174,
       "epochs": 4,
-      "glob": "data/uform-data/standard/fashion_iq/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
+      "glob": "data/deepfashion-multimodal/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "fashion_iq-qwen35",
-      "weight": 0.000513,
+      "name": "bundesarchiv",
+      "weight": 0.0021646,
       "epochs": 4,
-      "glob": "data/uform-data/standard/fashion_iq/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/bundesarchiv/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "fashion_iq-qwen35-zh",
-      "weight": 0.000513,
+      "name": "detectiumfire",
+      "weight": 0.0048805,
       "epochs": 4,
-      "glob": "data/uform-data/standard/fashion_iq/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/detectiumfire/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "open-images-qwen3vl8b",
-      "weight": 0.000443,
+      "name": "resisc45",
+      "weight": 0.0046886,
       "epochs": 4,
-      "glob": "data/uform-data/standard/open-images/*.parquet",
-      "positive_anchor": "qwen3vl8b_caption_english",
+      "glob": "data/resisc45/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "original_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "original_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "ambientcg-qwen35",
-      "weight": 0.000416,
+      "name": "opensurfaces",
+      "weight": 0.0018355,
       "epochs": 4,
-      "glob": "data/uform-data/standard/ambientcg/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/opensurfaces/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "ambientcg-qwen35-zh",
-      "weight": 0.000416,
+      "name": "celebamask",
+      "weight": 0.001829,
       "epochs": 4,
-      "glob": "data/uform-data/standard/ambientcg/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/celebamask/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "tattoos-qwen35",
-      "weight": 0.000413,
+      "name": "firearm-cctv",
+      "weight": 0.0045422,
       "epochs": 4,
-      "glob": "data/uform-data/standard/tattoos/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/firearm-cctv/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "tattoos-qwen35-zh",
-      "weight": 0.000413,
+      "name": "vrsbench",
+      "weight": 0.0045422,
       "epochs": 4,
-      "glob": "data/uform-data/standard/tattoos/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/vrsbench/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions",
+        "original_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "original_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "chvg-qwen35",
-      "weight": 0.000387,
+      "name": "doclaynet",
+      "weight": 0.001636,
       "epochs": 4,
-      "glob": "data/uform-data/standard/chvg/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/doclaynet/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen3vl8b_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "chvg-qwen35-zh",
-      "weight": 0.000387,
+      "name": "ade20k",
+      "weight": 0.0015734,
       "epochs": 4,
-      "glob": "data/uform-data/standard/chvg/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/ade20k/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "sugarcrepe-original",
-      "weight": 0.000381,
+      "name": "semart",
+      "weight": 0.0015445,
       "epochs": 4,
-      "glob": "data/uform-data/standard/sugarcrepe/*.parquet",
-      "positive_anchor": "original_caption_english",
+      "glob": "data/semart/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "sugarcrepe-qwen35",
-      "weight": 0.000381,
+      "name": "peta",
+      "weight": 0.0036407,
       "epochs": 4,
-      "glob": "data/uform-data/standard/sugarcrepe/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "glob": "data/peta/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "sugarcrepe-qwen35-zh",
-      "weight": 0.000381,
+      "name": "abo-native",
+      "weight": 0.00118,
       "epochs": 4,
-      "glob": "data/uform-data/standard/sugarcrepe/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/abo-native/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "figaro-qwen35",
-      "weight": 0.000304,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/figaro/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "figaro-qwen35-zh",
-      "weight": 0.000304,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/figaro/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "sardet_rec-qwen35",
-      "weight": 0.000273,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/sardet_rec/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "sardet_rec-qwen35-zh",
-      "weight": 0.000273,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/sardet_rec/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "name": "rsicd",
+      "weight": 0.002892,
+      "epochs": 4,
+      "glob": "data/rsicd/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen3vl8b_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "wildfire_smoke-qwen35",
-      "weight": 0.000255,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/wildfire_smoke/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "wildfire_smoke-qwen35-zh",
-      "weight": 0.000255,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/wildfire_smoke/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "cov_ctr-qwen35",
-      "weight": 0.000252,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/cov_ctr/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "cov_ctr-qwen35-zh",
-      "weight": 0.000252,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/cov_ctr/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "name": "fashion-iq",
+      "weight": 0.0011544,
+      "epochs": 4,
+      "glob": "data/fashion-iq/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen3vl8b_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
     {
-      "name": "slake-qwen35",
-      "weight": 0.000212,
-      "epochs": 4,
-      "glob": "data/uform-data/standard/slake/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
+      "name": "hod",
+      "weight": 0.0027084,
+      "epochs": 4,
+      "glob": "data/hod/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
-      "media": "jpg"
-    },
+      "media": "jpg"
+    },
     {
-      "name": "slake-qwen35-zh",
-      "weight": 0.000212,
+      "name": "easyportrait",
+      "weight": 0.0010563,
       "epochs": 4,
-      "glob": "data/uform-data/standard/slake/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/easyportrait/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
       "positive_target": "jpg",
       "media": "jpg"
     },
-    {
-      "name": "construction_safety-qwen35",
-      "weight": 0.000186,
+    {
+      "name": "codrone",
+      "weight": 0.0026424,
+      "epochs": 4,
+      "glob": "data/codrone/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "pidray",
+      "weight": 0.0025722,
       "epochs": 4,
-      "glob": "data/uform-data/standard/construction_safety/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "construction_safety-qwen35-zh",
-      "weight": 0.000186,
+      "glob": "data/pidray/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "original_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "original_grounding",
+        "other_class_grounding"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "cuhk-avenue",
+      "weight": 0.0025227,
       "epochs": 4,
-      "glob": "data/uform-data/standard/construction_safety/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "whoops-original",
-      "weight": 0.00014,
+      "glob": "data/cuhk-avenue/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "cmingre",
+      "weight": 0.0009442,
       "epochs": 4,
-      "glob": "data/uform-data/standard/whoops/*.parquet",
-      "positive_anchor": "original_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "whoops-qwen35",
-      "weight": 0.00014,
+      "glob": "data/cmingre/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "military-objects",
+      "weight": 0.0023598,
+      "epochs": 4,
+      "glob": "data/military-objects/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "original_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "original_grounding",
+        "other_class_grounding"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "vulca",
+      "weight": 0.0008963,
       "epochs": 4,
-      "glob": "data/uform-data/standard/whoops/*.parquet",
-      "positive_anchor": "qwen35_caption_english",
-      "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "whoops-qwen35-zh",
-      "weight": 0.00014,
+      "glob": "data/vulca/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "cctv-accident",
+      "weight": 0.0021143,
       "epochs": 4,
-      "glob": "data/uform-data/standard/whoops/*.parquet",
-      "positive_anchor": "qwen35_caption_chinese",
+      "glob": "data/cctv-accident/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
       "positive_target": "jpg",
-      "media": "jpg"
-    },
-    {
-      "name": "parallel_sent_wikimatrix",
-      "weight": 0.066667,
-      "epochs": 4,
-      "glob": "data/parallel-sent-wikimatrix/en-*/train-*.parquet",
-      "positive_anchor": "english",
-      "positive_target": "non_english"
-    },
-    {
-      "name": "parallel_sent_tatoeba",
-      "weight": 0.042424,
-      "epochs": 4,
-      "glob": "data/parallel-sent-tatoeba/en-*/train-*.parquet",
-      "positive_anchor": "english",
-      "positive_target": "non_english"
-    },
-    {
-      "name": "paws_x",
-      "weight": 0.030303,
-      "epochs": 4,
-      "glob": "data/paws-x/*/train-*.parquet",
-      "positive_anchor": "sentence1",
-      "positive_target": "sentence2"
-    },
-    {
-      "name": "mr_tydi_multipos",
-      "weight": 0.030303,
-      "epochs": 4,
-      "glob": "data/mr-tydi/mrtydi-v1.1-*/train.parquet",
-      "positive_anchor": "query",
-      "positive_target": "positive",
-      "negative_target": "negative",
+      "media": "jpg"
+    },
+    {
+      "name": "dtd",
+      "weight": 0.0007924,
+      "epochs": 4,
+      "glob": "data/dtd/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "sohas",
+      "weight": 0.0018688,
+      "epochs": 8,
+      "glob": "data/sohas/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "original_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "original_grounding",
+        "other_class_grounding"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "nutrition5k",
+      "weight": 0.0006234,
+      "epochs": 4,
+      "glob": "data/nutrition5k/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "ambientcg",
+      "weight": 0.0004684,
+      "epochs": 4,
+      "glob": "data/ambientcg/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "tattoos",
+      "weight": 0.0011634,
+      "epochs": 8,
+      "glob": "data/tattoos/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "chvg",
+      "weight": 0.0010891,
+      "epochs": 8,
+      "glob": "data/chvg/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "original_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "original_grounding",
+        "other_class_grounding"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "figaro",
+      "weight": 0.0003414,
+      "epochs": 8,
+      "glob": "data/figaro/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "sardet-rec",
+      "weight": 0.0004057,
+      "epochs": 8,
+      "glob": "data/sardet-rec/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "wildfire-smoke",
+      "weight": 0.0004123,
+      "epochs": 8,
+      "glob": "data/wildfire-smoke/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "cov-ctr",
+      "weight": 0.0002837,
+      "epochs": 8,
+      "glob": "data/cov-ctr/v4/train/*.parquet",
+      "positive_anchor": [
+        "original_caption_chinese",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "slake",
+      "weight": 0.0002391,
+      "epochs": 8,
+      "glob": "data/slake/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "construction-safety",
+      "weight": 0.0001973,
+      "epochs": 8,
+      "glob": "data/construction-safety/v4/train/*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]",
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "wit",
+      "weight": 0.0255348,
+      "epochs": 4,
+      "glob": "data/wit/v4/train/all-*.parquet",
+      "positive_anchor": [
+        "original_caption_english",
+        "qwen3vl8b_caption_english",
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "magicbrush",
+      "weight": 0.001246,
+      "epochs": 4,
+      "glob": "data/magicbrush/v4/train/all-*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "negative_target": "partner_rows",
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "spot-the-diff",
+      "weight": 0.0030426,
+      "epochs": 4,
+      "glob": "data/spot-the-diff/v4/train/all-*.parquet",
+      "positive_anchor": [
+        "qwen35_caption_english",
+        "qwen35_caption_chinese",
+        "translategemma27b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": [
+        "qwen35_anticaption_english[1]",
+        "qwen35_anticaption_chinese[1]"
+      ],
+      "negative_target": "partner_rows",
+      "positive_target": "jpg",
+      "media": "jpg"
+    },
+    {
+      "name": "webfaq",
+      "weight": 0.08,
+      "glob": "data/webfaq/v4/train/*.parquet",
+      "positive_anchor": "question",
+      "positive_target": "answer",
       "anchor_prefix": "query: ",
-      "target_prefix": "passage: "
+      "target_prefix": "passage: ",
+      "epochs": 4,
+      "balance": "square_root"
+    },
+    {
+      "name": "swim-ir",
+      "weight": 0.035,
+      "glob": "data/swim-ir/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "text",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "epochs": 4,
+      "balance": "square_root"
+    },
+    {
+      "name": "parallel-sent-wikimatrix",
+      "weight": 0.0305554,
+      "glob": "data/parallel-sent-wikimatrix/v4/train/*-*.parquet",
+      "positive_anchor": "english",
+      "positive_target": "non_english",
+      "epochs": 4,
+      "balance": "square_root"
+    },
+    {
+      "name": "parallel-sent-tatoeba",
+      "weight": 0.0194446,
+      "glob": "data/parallel-sent-tatoeba/v4/train/*-*.parquet",
+      "positive_anchor": "english",
+      "positive_target": "non_english",
+      "epochs": 4,
+      "balance": "square_root"
     },
     {
       "name": "mmarco",
-      "weight": 0.030303,
-      "epochs": 4,
-      "glob": "data/mmarco/pairs/*/train.parquet",
+      "weight": 0.05,
+      "glob": "data/mmarco/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "positive",
       "negative_target": "negative",
       "anchor_prefix": "query: ",
-      "target_prefix": "passage: "
+      "target_prefix": "passage: ",
+      "epochs": 4,
+      "balance": "square_root"
     },
     {
-      "name": "allnli_multipos",
-      "weight": 0.035871,
-      "epochs": 4,
-      "glob": "data/all-nli/pair/train-*.parquet",
+      "name": "paws-x",
+      "weight": 0.006,
+      "epochs": 1,
+      "glob": "data/paws-x/v4/train/*.parquet",
+      "positive_anchor": "sentence1",
+      "positive_target": "sentence2",
+      "balance": "square_root"
+    },
+    {
+      "name": "mr-tydi",
+      "weight": 0.005,
+      "epochs": 2,
+      "glob": "data/mr-tydi/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "positive",
+      "negative_target": "negative",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "all-nli",
+      "weight": 0.0109191,
+      "epochs": 1,
+      "glob": "data/all-nli/v4/train/*.parquet",
       "positive_anchor": "anchor",
-      "positive_target": "positive"
+      "positive_target": "positive",
+      "negative_target": "negative"
     },
     {
-      "name": "quora_multipos",
-      "weight": 0.016304,
-      "epochs": 4,
-      "glob": "data/quora-duplicates/pair/train-*.parquet",
+      "name": "quora-duplicates",
+      "weight": 0.0049629,
+      "epochs": 1,
+      "glob": "data/quora-duplicates/v4/train/*.parquet",
       "positive_anchor": "anchor",
-      "positive_target": "positive"
+      "positive_target": "positive",
+      "negative_target": "negative"
     },
     {
-      "name": "natural_questions",
-      "weight": 0.019565,
-      "epochs": 4,
-      "glob": "data/natural-questions/**/*.parquet",
+      "name": "natural-questions",
+      "weight": 0.0052965,
+      "epochs": 1,
+      "glob": "data/natural-questions/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "answer",
       "anchor_prefix": "query: ",
@@ -1533,9 +1352,8 @@
     },
     {
       "name": "gooaq",
-      "weight": 0.013043,
-      "epochs": 4,
-      "glob": "data/gooaq/pair/train-*.parquet",
+      "weight": 0.0039701,
+      "glob": "data/gooaq/v4/train/all-*.parquet",
       "positive_anchor": "question",
       "positive_target": "answer",
       "anchor_prefix": "query: ",
@@ -1543,19 +1361,20 @@
     },
     {
       "name": "hotpotqa",
-      "weight": 0.009783,
-      "epochs": 4,
-      "glob": "data/hotpotqa/distractor/train-*.parquet",
+      "weight": 0.0029778,
+      "epochs": 1,
+      "glob": "data/hotpotqa/v4/train/*.parquet",
       "positive_anchor": "question",
-      "positive_target": "answer",
+      "positive_target": "positive",
+      "negative_target": "negative",
       "anchor_prefix": "query: ",
       "target_prefix": "passage: "
     },
     {
       "name": "pubmedqa",
-      "weight": 0.019565,
-      "epochs": 4,
-      "glob": "data/pubmedqa/pqa_artificial/train-*.parquet",
+      "weight": 0.0059557,
+      "epochs": 1,
+      "glob": "data/pubmedqa/v4/train/*.parquet",
       "positive_anchor": "question",
       "positive_target": "long_answer",
       "anchor_prefix": "query: ",
@@ -1563,46 +1382,355 @@
     },
     {
       "name": "paq",
-      "weight": 0.013043,
-      "epochs": 4,
-      "glob": "data/paq/pair/train-*.parquet",
+      "weight": 0.0039701,
+      "epochs": 1,
+      "glob": "data/paq/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "answer",
       "anchor_prefix": "query: ",
       "target_prefix": "passage: "
     },
     {
-      "name": "wikianswers",
-      "weight": 0.013043,
-      "epochs": 4,
-      "glob": "data/wikianswers-duplicates/pair/train-*.parquet",
+      "name": "wikianswers-duplicates",
+      "weight": 0.0039701,
+      "epochs": 1,
+      "glob": "data/wikianswers-duplicates/v4/train/*.parquet",
       "positive_anchor": "anchor",
       "positive_target": "positive"
     },
     {
-      "name": "reddit_title_body",
-      "weight": 0.009783,
-      "epochs": 4,
-      "glob": "data/reddit-title-body/parquet/reddit_*.parquet",
+      "name": "reddit-title-body",
+      "weight": 0.0029778,
+      "epochs": 1,
+      "glob": "data/reddit-title-body/v4/train/*.parquet",
       "positive_anchor": "title",
       "positive_target": "body"
     },
     {
+      "name": "cornstack",
+      "weight": 0.0825,
+      "glob": "data/cornstack/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "document",
+      "negative_target": "negatives"
+    },
+    {
+      "name": "the-vault",
+      "weight": 0.0785714,
+      "glob": "data/the-vault/v4/train/*.parquet",
+      "positive_anchor": "docstring",
+      "positive_target": "code"
+    },
+    {
+      "name": "xlcost",
+      "weight": 0.0039286,
+      "epochs": 2,
+      "glob": "data/xlcost/v4/train/*-*.parquet",
+      "positive_anchor": "text",
+      "positive_target": "code"
+    },
+    {
+      "name": "activitynet-captions",
+      "weight": 0.017206,
+      "epochs": 2,
+      "glob": "data/activitynet-captions/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "ucf-crime",
+      "weight": 0.0043873,
+      "epochs": 2,
+      "glob": "data/ucf-crime/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions",
+        "class_grounding"
+      ],
+      "negative_anchor": [
+        "other_class_grounding"
+      ],
+      "shared": [
+        "class_grounding",
+        "other_class_grounding"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "didemo",
+      "weight": 0.0028064,
+      "epochs": 2,
+      "glob": "data/didemo/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": "other_moment_captions",
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "charades",
+      "weight": 0.0034736,
+      "epochs": 2,
+      "glob": "data/charades/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "grounding",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions",
+        "ordered_captions"
+      ],
+      "negative_anchor": [
+        "other_moment_grounding",
+        "swapped_order_captions"
+      ],
+      "shared": [
+        "grounding",
+        "other_moment_grounding",
+        "ordered_captions",
+        "swapped_order_captions"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "ava",
+      "weight": 0.0030927,
+      "epochs": 2,
+      "glob": "data/ava/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions"
+      ],
+      "negative_anchor": "other_moment_captions",
+      "shared": [
+        "captions",
+        "translategemma27b_captions",
+        "other_moment_captions"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "finevideo",
+      "weight": 0.047241,
+      "glob": "data/finevideo/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "negative_anchor": "other_moment_captions",
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "lovr",
+      "weight": 0.0087802,
+      "epochs": 2,
+      "glob": "data/lovr/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "pe-video",
+      "weight": 0.0111711,
+      "epochs": 2,
+      "glob": "data/pe-video/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "msr-vtt",
+      "weight": 0.0014051,
+      "epochs": 2,
+      "glob": "data/msr-vtt/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "msvd",
+      "weight": 0.0002128,
+      "epochs": 2,
+      "glob": "data/msvd/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
       "name": "audiocaps",
-      "weight": 0.1,
-      "epochs": 4,
-      "glob": "data/audiocaps/data/train-*.parquet",
+      "weight": 0.0046065,
+      "epochs": 2,
+      "glob": "data/audiocaps/v4/train/*.parquet",
       "positive_anchor": "caption",
       "positive_target": "audio",
       "media": "audio"
     },
     {
-      "name": "clotho_train",
-      "weight": 0.1,
-      "glob": "data/clotho/clotho-data-train-*.parquet",
+      "name": "clotho",
+      "weight": 0.0003935,
+      "epochs": 2,
+      "glob": "data/clotho/v4/train/*.parquet",
       "positive_anchor": "captions",
       "positive_target": "audio",
       "media": "audio"
+    },
+    {
+      "name": "miracl",
+      "weight": 0.009,
+      "epochs": 2,
+      "glob": "data/miracl/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "positive",
+      "negative_target": "negative",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "tvpreid",
+      "weight": 0.0002239,
+      "epochs": 2,
+      "glob": "data/tvpreid/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions"
+      ],
+      "positive_target": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "wikipedia-sections",
+      "weight": 0.025,
+      "epochs": 4,
+      "glob": "data/wikipedia-sections/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "passage",
+      "negative_target": "other_sections",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "wikipedia-aligned",
+      "weight": 0.015,
+      "glob": "data/wikipedia-aligned/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "passage",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "wikipedia-anchors",
+      "weight": 0.01,
+      "epochs": 4,
+      "glob": "data/wikipedia-anchors/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "passage",
+      "negative_target": "other_leads",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "msmarco",
+      "weight": 0.008,
+      "epochs": 4,
+      "glob": "data/msmarco/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "positive",
+      "negative_target": "negatives",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "stackexchange",
+      "weight": 0.006,
+      "epochs": 4,
+      "glob": "data/stackexchange/v4/train/*.parquet",
+      "positive_anchor": "title",
+      "positive_target": "body",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "hackernews",
+      "weight": 0.002,
+      "epochs": 4,
+      "glob": "data/hackernews/v4/train/*.parquet",
+      "positive_anchor": "title",
+      "positive_target": "body",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "s2orc",
+      "weight": 0.004,
+      "epochs": 4,
+      "glob": "data/s2orc/v4/train/*.parquet",
+      "positive_anchor": "abstract",
+      "positive_target": "citation",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "c4-200m",
+      "weight": 0.002,
+      "epochs": 1,
+      "glob": "data/c4-200m/v4/train/*.parquet",
+      "positive_anchor": "corrupted",
+      "positive_target": "corrected"
+    },
+    {
+      "name": "google-text-norm",
+      "weight": 0.002,
+      "epochs": 1,
+      "glob": "data/google-text-norm/v4/train/*.parquet",
+      "positive_anchor": "written",
+      "positive_target": "spoken"
+    },
+    {
+      "name": "github-typo",
+      "weight": 0.001,
+      "epochs": 1,
+      "glob": "data/github-typo/v4/train/*.parquet",
+      "positive_anchor": "text",
+      "positive_target": "correction"
     }
   ]
 }

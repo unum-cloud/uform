@@ -26,6 +26,7 @@ Date: July 5, 2026
 # ///
 
 import json
+import re
 from functools import cache
 from pathlib import Path
 
@@ -34,10 +35,11 @@ from pathlib import Path
 project_root = Path(__file__).resolve().parents[2]
 mixtures_dir = project_root / "scripts" / "mixtures"
 
-column_fields = ("text", "positive_anchor", "positive_target", "negative_target", "media")
+column_fields = ("text", "positive_anchor", "negative_anchor", "shared", "positive_target", "negative_target", "media")
 """The dataset-entry keys whose VALUES are actual parquet column names; their union is a dataset's
-column contract. `text` is the MLM document column; the other four are the contrastive relation
-columns."""
+column contract. `text` is the MLM document column; the others are the contrastive relation columns,
+of which `positive_anchor`, `negative_anchor` and `shared` may name several, each taking one element of a list
+where its name ends in `[k]`."""
 
 #: Per-mixture (not per-dataset) keys, excluded from the cross-mixture agreement check in
 #: `dataset_spec`: the draw share, and the optional `epochs` cap, the most passes over the
@@ -46,9 +48,35 @@ columns."""
 _per_mixture_dataset_keys = ("weight", "epochs")
 
 
+_published_glob = re.compile(r"data/([^/]+)/([v*][^/]*)/train/")
+"""How a glob over a published set starts, `data/<dataset>/<release>/train/`, a release being `v` and a number."""
+
+
 def _resolve_glob(glob: str) -> str:
     """Absolute path-glob, anchoring a repo-relative mixture `glob` under the project root."""
     return glob if Path(glob).is_absolute() else str(project_root / glob)
+
+
+def check_release(glob: str, root: Path = project_root) -> None:
+    """Raise unless a published set's `glob` names one release, which the set's card lists as `checked`.
+
+    The card is `data/<dataset>/README.md` under `root`. Where the release's folder is missing too, or the card is one
+    that a downloader fetched, there is nothing to compare.
+    """
+    published = _published_glob.match(glob)
+    if not published:
+        return
+    dataset, release = published.groups()
+    if re.search(r"[*?\[]", release):
+        raise ValueError(f"{glob!r} reads every release that matches {release!r}; name one")
+    card = root / "data" / dataset / "README.md"
+    front = card.read_text().split("\n---")[0] if card.exists() else ""
+    checked = re.search(r"^checked: \[(.*)\]$", front, re.MULTILINE)
+    if not checked and not card.with_name(release).exists():
+        return
+    releases = checked[1].split(", ") if checked else []
+    if release not in releases:
+        raise ValueError(f"{glob!r} reads {release}, but the card of {dataset!r} lists {releases} as checked")
 
 
 @cache
@@ -67,12 +95,14 @@ def resolve_mixture(name: str) -> list[tuple[str, float, str | None]]:
 
     `text_field` is the dataset's MLM `text` column, or its `positive_target` column when the mixture is
     contrastive; `None` only if a dataset declares neither. This exact three-tuple is a hard contract with
-    `data_unigram_floor.py` and the C++ loader — do not add or reorder fields.
+    `data_unigram_floor.py` and the C++ loader — do not add or reorder fields. Raises where `check_release`
+    refuses a dataset's glob.
     """
     if name not in mixtures():
         raise KeyError(f"unknown mixture {name!r}; known: {sorted(mixtures())}")
     resolved: list[tuple[str, float, str | None]] = []
     for dataset in mixtures()[name]["datasets"]:
+        check_release(dataset["glob"])
         text_field = dataset.get("text") or dataset.get("positive_target")
         resolved.append((_resolve_glob(dataset["glob"]), float(dataset["weight"]), text_field))
     return resolved
@@ -115,17 +145,26 @@ def dataset_glob(name: str) -> str:
     return _resolve_glob(dataset_spec(name)["glob"])
 
 
-def dataset_columns(name: str) -> set[str]:
-    """The set of parquet column names a dataset's mixtures declare — its column contract.
+def entry_columns(entry: dict) -> set[str]:
+    """The parquet column names one entry's `column_fields` declare, without any `[k]`."""
+    columns: set[str] = set()
+    for field in column_fields:
+        named = entry.get(field) or ()
+        columns.update(re.sub(r"\[\d+\]$", "", column) for column in ([named] if isinstance(named, str) else named))
+    return columns
 
-    The union of the `text` / `positive_anchor` / `positive_target` / `negative_target` / `media` VALUES. A dataset referenced by
-    no mixture (e.g. an eval-only probe) returns the empty set rather than raising, so the `acquire` column
-    assert over it is vacuous.
+
+def dataset_columns(name: str) -> set[str]:
+    """The set of parquet column names a dataset's downloader must write — its column contract.
+
+    The union of the `column_fields` VALUES. A dataset referenced by no mixture (e.g. an eval-only probe)
+    returns the empty set rather than raising, so the `acquire` column assert over it is vacuous. So does a
+    published one, whose shards hold captions that no downloader writes.
     """
     if name not in _dataset_names():
         return set()
     spec = dataset_spec(name)
-    return {spec[field] for field in column_fields if spec.get(field)}
+    return set() if _published_glob.match(spec["glob"]) else entry_columns(spec)
 
 
 def dataset_media_column(name: str) -> str | None:

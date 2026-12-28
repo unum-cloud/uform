@@ -730,9 +730,11 @@ The training configurations are the exception: a zero rate, span, ratio, tempera
 
 ## Data Scripts
 
-Every script in `scripts/data/` has a PEP 723 header, so it runs on its own as `uv run scripts/data/<name>.py`.
+Every Python script in `scripts/data/` that runs on its own has a PEP 723 header, as in `uv run scripts/data/<name>.py`.
+The tools that shape, name and check training shards are in Rust, as the binaries of the one package `scripts/data/Cargo.toml`.
+Run one from that folder, as in `cargo run --release --bin identities -- --help`; the first build needs CMake and a C++ compiler.
 Datasets land under `UFORM_DATA_ROOT`, or under the untracked `data/` at the repository root when it is unset.
-Their tests run as [Test Suites](#test-suites) describes, in a pytest session of their own.
+The Python tests run as [Test Suites](#test-suites) describes, in a pytest session of their own, and the Rust ones with `cargo test --release` in `scripts/data/`.
 
 ## Bindings
 

@@ -4,25 +4,36 @@
     {
       "name": "msrvtt_captions",
       "weight": 0.1355,
-      "glob": "data/msrvtt-captions/train_9k.parquet",
-      "positive_anchor": "captions",
+      "glob": "data/msr-vtt/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions"
+      ],
       "positive_target": "mp4",
       "media": "mp4",
-      "negative_target": "negative_indices",
       "positives_per_caption": 8
     },
     {
       "name": "ava",
       "weight": 0.2075,
-      "glob": "data/ava/clips-*.parquet",
-      "positive_anchor": "captions",
+      "glob": "data/ava/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions"
+      ],
+      "negative_anchor": "other_moment_captions",
+      "shared": [
+        "captions",
+        "translategemma27b_captions",
+        "other_moment_captions"
+      ],
       "positive_target": "mp4",
       "media": "mp4"
     },
     {
       "name": "bodycam_vqa",
       "weight": 0.0527,
-      "glob": "data/bodycam-vqa/clips-*.parquet",
+      "glob": "data/bodycam-vqa/v4/train/captioned-*.parquet",
       "positive_anchor": "captions",
       "positive_target": "mp4",
       "media": "mp4"
@@ -30,7 +41,7 @@
     {
       "name": "mrvs",
       "weight": 0.037,
-      "glob": "data/mrvs/clips-*.parquet",
+      "glob": "data/mrvs/v4/train/captioned-*.parquet",
       "positive_anchor": "captions",
       "positive_target": "mp4",
       "media": "mp4"
@@ -38,15 +49,20 @@
     {
       "name": "msvd",
       "weight": 0.0544,
-      "glob": "data/msvd/clips-*.parquet",
-      "positive_anchor": "captions",
+      "glob": "data/msvd/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions",
+        "translategemma12b_captions",
+        "nllb3b_captions"
+      ],
       "positive_target": "mp4",
       "media": "mp4"
     },
     {
       "name": "nexar",
       "weight": 0.0848,
-      "glob": "data/nexar/clips-*.parquet",
+      "glob": "data/nexar/v4/train/captioned-*.parquet",
       "positive_anchor": "captions",
       "positive_target": "mp4",
       "media": "mp4"
@@ -54,7 +70,7 @@
     {
       "name": "real_life_violence",
       "weight": 0.065,
-      "glob": "data/real-life-violence/clips-*.parquet",
+      "glob": "data/real-life-violence/v4/train/captioned-*.parquet",
       "positive_anchor": "captions",
       "positive_target": "mp4",
       "media": "mp4"
@@ -62,16 +78,22 @@
     {
       "name": "tvpreid",
       "weight": 0.116,
-      "glob": "data/tvpreid/clips-*.parquet",
-      "positive_anchor": "captions",
+      "glob": "data/tvpreid/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions"
+      ],
       "positive_target": "mp4",
       "media": "mp4"
     },
     {
       "name": "ucf_crime",
       "weight": 0.2471,
-      "glob": "data/ucf-crime/clips-*.parquet",
-      "positive_anchor": "captions",
+      "glob": "data/ucf-crime/v4/train/captioned-*.parquet",
+      "positive_anchor": [
+        "captions",
+        "translategemma27b_captions"
+      ],
       "positive_target": "mp4",
       "media": "mp4"
     }

@@ -29,6 +29,7 @@ Date: July 5, 2026
 
 import json
 import re
+import tempfile
 from pathlib import Path
 
 import mixtures
@@ -47,7 +48,7 @@ expected_mixtures = (
     "omni_multilingual",
 )
 
-column_fields = ("text", "positive_anchor", "positive_target", "negative_target", "media")
+column_fields = ("text", "positive_anchor", "negative_anchor", "shared", "positive_target", "negative_target", "media")
 """The dataset-entry keys whose values are actual parquet column names (mirrors `mixtures.column_fields`)."""
 
 #: A mixture dataset name -> its `download_<stem>.py` stem, where the two differ. Every
@@ -80,6 +81,12 @@ def _mixture_path(name: str) -> Path:
 def _load_mixture(name: str) -> dict:
     """Parse one mixture JSON straight off disk (independent of `mixtures`' `"mixture"`-key filter)."""
     return json.loads(_mixture_path(name).read_text())
+
+
+def _named(entry: dict, field: str) -> list[str]:
+    """The columns one entry's `field` names, be it a string or an array of them."""
+    named = entry.get(field, [])
+    return [named] if isinstance(named, str) else named
 
 
 def _download_stem(name: str) -> str:
@@ -154,6 +161,8 @@ def test_dataset_entry_fields() -> None:
             assert entry["glob"], f"{label}: empty 'glob'"
             has_column = "text" in entry or "positive_anchor" in entry or "positive_target" in entry
             assert has_column, f"{label}: no column field (need 'text' or 'anchor'/'positive')"
+            captions = _named(entry, "positive_anchor") + _named(entry, "negative_anchor")
+            assert set(_named(entry, "shared")) <= set(captions), f"{label}: 'shared' names no caption column"
             epochs = entry.get("epochs", 1)
             assert isinstance(epochs, int), f"{label}: 'epochs' {epochs!r} not an integer"
             assert not isinstance(epochs, bool), f"{label}: 'epochs' is a bool"
@@ -168,6 +177,18 @@ def test_column_consistency() -> None:
         mixtures.dataset_spec(dataset_name)
 
 
+def test_entry_columns_flatten_captions() -> None:
+    """An entry's caption arrays join its other columns, each `[k]` naming the list it picks from."""
+    entry = {
+        "positive_anchor": ["caption", "label"],
+        "negative_anchor": ["wrong[1]"],
+        "shared": "label",
+        "positive_target": "jpg",
+        "media": "jpg",
+    }
+    assert mixtures.entry_columns(entry) == {"caption", "label", "wrong", "jpg"}
+
+
 def test_resolve_mixture_triples() -> None:
     """`resolve_mixture` yields one `(glob, weight, text_field)` per dataset, every weight strictly > 0."""
     for name in expected_mixtures:
@@ -180,6 +201,42 @@ def test_resolve_mixture_triples() -> None:
             assert isinstance(weight, float), f"{name}: weight {weight!r} is not a float"
             assert weight > 0.0, f"{name}: non-positive weight {weight}"
             assert text_field is None or isinstance(text_field, str), f"{name}: bad text_field {text_field!r}"
+
+
+def test_unchecked_releases_raise() -> None:
+    """A glob over every release raises, as does one of a release that no card lists as checked."""
+    with tempfile.TemporaryDirectory() as root:
+        card = Path(root) / "data" / "pairs" / "README.md"
+        card.parent.mkdir(parents=True)
+        card.write_text("---\ndataset: pairs\nchecked: [v1, v3]\n---\n")
+        (Path(root) / "data" / "bare" / "v1").mkdir(parents=True)
+        mixtures.check_release("data/pairs/v3/train/*.parquet", Path(root))
+        for glob in ("data/pairs/v*/train/*.parquet", "data/pairs/v2/train/*.parquet", "data/bare/v1/train/*"):
+            try:
+                mixtures.check_release(glob, Path(root))
+            except ValueError:
+                continue
+            raise AssertionError(f"check_release accepted {glob}")
+
+
+def test_translations_are_read() -> None:
+    """Every translation that a release's card lists is read by an entry of that release.
+
+    The card lists a translation's languages beside it, as `nllb3b_languages` for `nllb3b_captions`. A column without
+    such a neighbor, as `other_moment_captions`, may stay unread, and a set without a card is not compared.
+    """
+    read: dict[tuple[str, str], set[str]] = {}
+    for name in expected_mixtures:
+        for entry in _load_mixture(name)["datasets"]:
+            if published := re.match(r"data/([^/]+)/([^/]+)/train/", entry["glob"]):
+                read.setdefault(published.groups(), set()).update(mixtures.entry_columns(entry))
+    for (dataset, release), columns in read.items():
+        card = mixtures.project_root / "data" / dataset / "README.md"
+        listed = re.findall(r"^Columns(?: of `(.+)`)?: (.+)$", card.read_text() if card.exists() else "", re.MULTILINE)
+        for columns_of, line in listed:
+            held = set(re.findall(r"`(\w+)`", line)) if columns_of in ("", release) else set()
+            translated = {column for column in held if column.replace("_captions", "_languages") in held - {column}}
+            assert translated <= columns, f"no entry of {dataset}/{release} reads {sorted(translated - columns)}"
 
 
 def test_unknown_mixture_raises() -> None:
@@ -220,7 +277,10 @@ def main() -> int:
         test_mixture_files_load,
         test_dataset_entry_fields,
         test_column_consistency,
+        test_entry_columns_flatten_captions,
         test_resolve_mixture_triples,
+        test_unchecked_releases_raise,
+        test_translations_are_read,
         test_unknown_mixture_raises,
         test_download_coverage_reported,
     )

@@ -4,7 +4,7 @@
     {
       "name": "audiocaps",
       "weight": 1.0,
-      "glob": "data/audiocaps/data/train-*.parquet",
+      "glob": "data/audiocaps/v4/train/*.parquet",
       "positive_anchor": "caption",
       "positive_target": "audio",
       "media": "audio"

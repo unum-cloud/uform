@@ -1,16 +1,16 @@
 """Print every training mixture and source corpus registered in this repo.
 
 The discoverability entry point — when in doubt, run it before launching any trainer. Mixtures are
-the canonical `(corpus_name, weight)` blends defined in the `scripts/data/*.json` mixture files and
+the canonical `(corpus_name, weight)` blends defined in the `scripts/mixtures/*.json` mixture files and
 keyed by `<MODALITY>_<NATURE>` slug (`mixtures.mixtures()`); they resolve against the
 single `DATASETS` map, the flat cross-mixture dataset view (`mixtures.datasets()`).
 
 Usage:
     uv run scripts/data/list_registry.py             # all sections
-    uv run scripts/data/list_registry.py--trainers   # trainer-to-data convention
-    uv run scripts/data/list_registry.py--mixtures   # per-trainer corpus mixtures
-    uv run scripts/data/list_registry.py--sources    # the DATASETS corpus registry
-    uv run scripts/data/list_registry.py--json       # machine-readable
+    uv run scripts/data/list_registry.py --trainers  # trainer-to-data convention
+    uv run scripts/data/list_registry.py --mixtures  # per-trainer corpus mixtures
+    uv run scripts/data/list_registry.py --sources   # the DATASETS corpus registry
+    uv run scripts/data/list_registry.py --json      # machine-readable
 
 File: scripts/data/list_registry.py
 Author: Ash Vardanian
@@ -40,7 +40,7 @@ PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # The text trainers collapsed into one objective-weighted unified trainer (`python
 # -m python_train`). Its MLM + contrastive-pair mixtures are the
-# single-source-of-truth `scripts/data/*.json` mixtures.
+# single-source-of-truth `scripts/mixtures/*.json` mixtures.
 #: Canonical mixture registry — keyed by the `<MODALITY>_<NATURE>` slug, each a
 #: `(corpus, weight)` list.
 MIXTURES: dict[str, list[tuple[str, float]]] = {
@@ -58,7 +58,7 @@ _TRAINERS: list[dict] = [
         "task": "Base: span-masked byte modelling over the text_masked mixture",
         "data_arg": "--mixture scripts/mixtures/text_masked.json",
         "mixture": "text_masked (scripts/mixtures/text_masked.json)",
-        "example": "--hidden 512 --depth 12 --columns 2048 --steps 50000",
+        "example": "--tier small --steps 50000",
         "notes": "Multilingual web, wiki, Q&A and code text; weighted globs of parquet shards.",
     },
     {
@@ -66,7 +66,7 @@ _TRAINERS: list[dict] = [
         "task": "Embedder: Matryoshka SigLIP over the text_contrastive mixture",
         "data_arg": "--mixture scripts/mixtures/text_contrastive.json",
         "mixture": "text_contrastive (scripts/mixtures/text_contrastive.json)",
-        "example": "--hidden 512 --depth 12 --resume <Base checkpoint>",
+        "example": "--tier small --resume <Base checkpoint>",
         "notes": "Paired (anchor, positive) text with optional hard negatives; every unnamed pair repels.",
     },
 ]
@@ -139,6 +139,7 @@ def _print_sources() -> None:
     print(f"  {'-' * 30} {'-' * 30} {'-' * 25} {'-' * 8} {'-' * 35}")
     for name, entry in DATASETS.items():
         anchor = entry.get("positive_anchor") or entry.get("text") or "-"
+        anchor = anchor if isinstance(anchor, str) else ", ".join(anchor)
         positive = entry.get("positive_target") or "-"
         media = entry.get("media") or "-"
         size = _dataset_size(entry["glob"])

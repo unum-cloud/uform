@@ -49,6 +49,34 @@ The data root is typically a large scratch volume; keep headroom.
 Over-pulls are trimmed by deleting the unwanted split or shards (`snapshot_download` only adds, never removes) — e.g. AudioSet's `unbal_train` (2.2 TB) is dropped so audio stays curated.
 Audio is intentionally the thinnest modality (`MODALITY_WEIGHTS` gives it the smallest share); growing it into AudioSet's `unbal_train` (2.2 TB) is available via a larger `--fraction`, but deliberately down-weighted.
 
+## Bucket Layout
+
+Published sets live in one bucket, and a run reads its training shards there through a read-only mount.
+Every dataset has a card at `<dataset>/README.md`.
+Every shard has the path `<dataset>/<release>/<split>/<subset>-<shard>.{parquet,tar}`, part by part:
+
+- __Dataset__, as `coco-captions`: one source, with its card beside its releases.
+- __Release__, as `v4`: whole by itself, and its row order never changes.
+- __Split__, one of `train`, `test`, `source` and `annotations`: training reads only `train`.
+- __Subset__, as `en`, `captioned` or `all`: what the balance across a dataset draws by.
+- __Shard__, five digits as `00017`: a `.tar` and a `.parquet` of one name belong together.
+
+A subset is named by what its rows share:
+
+- A language, as `en` or `ceb`: two letters, or three where none exist.
+- A class, as `captioned` or `human`.
+- `all`, where a dataset has neither.
+- `frozen`, only under `test`: the exact items the scores use.
+- `excluded` and `excluded-overlap-<subset>`, only under `test`: rows withheld because a test holds the same item.
+
+While no run reads a release, rows may be withheld from it, columns added, and texts corrected or translated anew.
+Each such change is recorded on the card and under the release's `annotations/`.
+
+A glob names one release, as in `data/mmarco/v4/train/*.parquet`, so a new release never joins a mixture by itself.
+A row that matches a test never stays under `train`, because nothing stands between the bucket and a batch.
+A card lists the releases whose rows were compared with the tests under `checked` in its front matter.
+`mixtures.py` refuses a glob over several releases, and one of a release that the card under `data/` does not list; run `uv run scripts/data/test_mixtures.py` where a run will read its data.
+
 ## Row Identity
 
 Every training shard names its rows in two `fixed_size_binary[16]` columns, `item` and `source`, and neither is ever null.

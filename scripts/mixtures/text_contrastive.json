@@ -80,7 +80,7 @@
     {
       "name": "mmarco",
       "weight": 0.05,
-      "glob": "data/mmarco/pairs/*/train.parquet",
+      "glob": "data/mmarco/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "positive",
       "negative_target": "negative",
@@ -90,7 +90,7 @@
     {
       "name": "pubmedqa",
       "weight": 0.06,
-      "glob": "data/pubmedqa/pqa_artificial/train-*.parquet",
+      "glob": "data/pubmedqa/v4/train/*.parquet",
       "positive_anchor": "question",
       "positive_target": "long_answer",
       "anchor_prefix": "query: ",
@@ -115,7 +115,7 @@
     {
       "name": "gooaq",
       "weight": 0.04,
-      "glob": "data/gooaq/pair/train-*.parquet",
+      "glob": "data/gooaq/v4/train/all-*.parquet",
       "positive_anchor": "question",
       "positive_target": "answer",
       "anchor_prefix": "query: ",
@@ -124,16 +124,17 @@
     {
       "name": "hotpotqa",
       "weight": 0.03,
-      "glob": "data/hotpotqa/distractor/train-*.parquet",
+      "glob": "data/hotpotqa/v4/train/*.parquet",
       "positive_anchor": "question",
-      "positive_target": "answer",
+      "positive_target": "positive",
+      "negative_target": "negative",
       "anchor_prefix": "query: ",
       "target_prefix": "passage: "
     },
     {
       "name": "paq",
       "weight": 0.04,
-      "glob": "data/paq/pair/train-*.parquet",
+      "glob": "data/paq/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "answer",
       "anchor_prefix": "query: ",
@@ -142,7 +143,7 @@
     {
       "name": "s2orc",
       "weight": 0.02,
-      "glob": "data/s2orc/abstract-citation-pair/train-*.parquet",
+      "glob": "data/s2orc/v4/train/*.parquet",
       "positive_anchor": "abstract",
       "positive_target": "citation",
       "anchor_prefix": "query: ",
@@ -190,7 +191,7 @@
     {
       "name": "xlcost",
       "weight": 0.02,
-      "glob": "data/xlcost/*-program-level/train/*.parquet",
+      "glob": "data/xlcost/v4/train/*-*.parquet",
       "positive_anchor": "text",
       "positive_target": "code"
     }
