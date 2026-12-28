@@ -19,17 +19,18 @@
  *  @c negative_anchor , and text prefixes in @c anchor_prefix and @c target_prefix . Both caption
  *  keys take one column or a list of them, and @c "captions[0]" takes one element of a list
  *  column; the ones @c shared repeats hold labels many items share, which act inside their own
- *  cliques alone. Each GPU draws one entry by weight per batch and packs its next
- *  @c batches_per_fill batches in one fill, refilling on its own steps of that period, so the
- *  mixer's world-wide shuffle sees datasets rotate a few GPUs at a time. An entry over Parquet
- *  shards may cap its draws at @c epochs passes over its rows, after which
- *  @ref unum::uform::train::mixture_sampler_t retires it. Pairs route as cliques, so one mixture
- *  never mixes them with plain text, whose segments route alone.
+ *  cliques alone. Each GPU draws one entry by weight per batch and packs its next @c
+ *  batches_per_fill batches in one fill, refilling on its own steps of that period, so the mixer's
+ *  world-wide shuffle sees datasets rotate a few GPUs at a time. A run shows every row of an entry
+ *  over Parquet shards at most @c epochs times on average, by the entry's own @c epochs or the
+ *  document's, 3 where neither names them; @ref unum::uform::train::mixture_sampler_t spreads a
+ *  capped entry over the whole run. Pairs route as cliques, so one mixture never mixes them with
+ *  plain text, whose segments route alone.
  *
  *  A paired entry of several languages may set @c balance to @c square_root : a fill then draws a
  *  subset of its shards, @c lao for @c lao-00000.parquet , by the square root of the subset's rows,
- *  and a row group of that subset by rows. Its @c epochs then cap each subset, whose share goes to
- *  the entry's other subsets, and the entry retires with its last one.
+ *  and a row group of that subset by rows. Its @c epochs then cap each subset, and what a capped
+ *  one leaves goes to the entry's other subsets.
  *
  *  A choices entry names its columns in a @c choices object: the text @c state an answer
  *  follows, the legal @c choices bytes, their @c targets probabilities, and the @c group of each
@@ -110,7 +111,7 @@ struct paired_columns_t {
     loaders::role_sides_t sides {};
 
     /** How a fill draws among the subsets of the shards, from the @c balance key. By the square
-     *  root, @c epochs caps each subset on its own. */
+     *  root, the cap holds for each subset on its own. */
     loaders::subset_draw_t subset_draw = loaders::subset_draw_t::by_rows_k;
 };
 
@@ -127,9 +128,9 @@ struct mixture_entry_t {
     /** The share of the draws this entry takes, relative to the other entries. */
     f64_t weight = 0.0;
 
-    /** The most passes over the entry's rows a run draws before the entry retires; zero, the key
-     *  absent, for no cap. */
-    std::size_t epochs = 0;
+    /** The most showings of each row over the planned steps, on average; zero, the key absent, for
+     *  the mixture's own @c epochs . */
+    f64_t epochs = 0.0;
 
     /** The columns of the entry's kind. */
     std::variant<text_columns_t, choices_columns_t, paired_columns_t> columns {};
@@ -143,6 +144,9 @@ struct mixture_t {
 
     /** The mixture's name. */
     sz::string_t name {};
+
+    /** The most showings of each row of a dataset that names no @c epochs of its own. */
+    f64_t epochs = 3.0;
 
     /** The datasets in file order. */
     st::basic_vector<mixture_entry_t> datasets {};
@@ -175,94 +179,87 @@ struct mixture_t {
 /** What the sampler needs of one entry's loader. */
 struct entry_rows_t {
 
-    /** The rows its epochs count, null when the files count none. */
+    /** The rows its cap counts, null when the files count none. */
     loaders::row_group_table_t const* table = nullptr;
 
     /** The pairs or documents one batch draws. */
     std::size_t batch_pairs = 1;
+
+    /** The showings of its row that one of those pairs counts for. */
+    f64_t shown_share = 1.0;
 };
 
 /**
  *  @brief The entry draw of a mixture, keyed by the run seed, the data step and the drawing GPU's
- *      world coordinate, which retires an entry once the run has drawn its @c epochs passes.
+ *      world coordinate, at rates planned once from the datasets' caps.
  *
- *  An entry's weight is its share of the pairs, so a batch draws an entry by its weight over the
- *  pairs one of its batches holds. A retired entry's weight spreads over its modality's live
- *  entries, so the modality shares hold; a modality with none left spreads over every live entry,
- *  and with none at all the draw falls back to the mixture's weights. Retirement follows from the
- *  keyed draws alone, counting the pairs each batch draws rather than those it admits: before a
- *  draw, the sampler replays every world GPU's fills from step 0 at the steps @ref fill_period_t
- *  draws them, so all GPUs and a resumed run agree on the live entries at every fill.
+ *  An entry's weight is its share of the pairs, and its @c epochs cap the showings of each of its
+ *  rows over the planned steps. The plan splits the pairs of a step over the modalities, then each
+ *  modality's over its entries, then each entry's over its subsets, by weight and never past a cap,
+ *  so what a capped one leaves goes to its peers at every step alike. No draw is counted: a cap
+ *  holds for the mean of the draws, and a pair counts by the captions a mean clique shows.
  */
 struct mixture_sampler_t {
 
     /**
-     *  @brief Size the counters for @p entries , whose loaders hold @p rows each, filled over
-     *      @p period . The @p entries and their tables must outlive the sampler.
+     *  @brief Hold @p entries , whose loaders hold @p rows each, filled over @p period ; they draw
+     *      once planned. The @p entries and their tables must outlive the sampler.
      *
      *  @par Statuses:
-     *  - @c status_code_t::invalid_argument_k An entry caps passes over shards that count no rows.
+     *  - @c status_code_t::invalid_argument_k An entry of shards without row counts names
+     *    @c epochs .
      */
     [[nodiscard]] static expected<mixture_sampler_t> make(std::span<mixture_entry_t const> entries,
                                                           std::span<entry_rows_t const> rows,
                                                           fill_period_t period) noexcept;
 
-    /** The entry batch @p batch of world GPU @p gpu_index 's fill draws at @p step over the
-     *  entries live after the world's fills before it, printing each retirement through @p report
-     *  unless null; the steps of successive calls never decrease. */
-    [[nodiscard]] expected<std::size_t> draw(u64_t seed, data_step_t step, u32_t gpu_index, u32_t batch,
-                                             void (*report)(sz::string_view_t) noexcept) noexcept;
+    /**
+     *  @brief Plan the draws from @p first_step to @p planned_steps , each dataset capped at its
+     *      own @c epochs or else at @p epochs , less the showings that @p draws holds.
+     *  @param[in,out] draws What the run has shown, and then the plan. A subset it does not name
+     *      has shown nothing, and one that no entry reads any more keeps its showings.
+     *
+     *  Planning again from a later step to the same end, with the showings the plan expected by
+     *  then, gives the same rates, so a resumed run of the same mixture goes on as it was.
+     */
+    [[nodiscard]] expected_t plan(draw_plan_t& draws, u32_t first_step, u32_t planned_steps, f64_t epochs) noexcept;
 
-    /** The subsets a fill of @p entry may draw at the step of the last @ref draw . */
-    [[nodiscard]] loaders::subset_epochs_t const& subset_epochs(std::size_t entry) const noexcept {
-        return subset_epochs_[entry];
+    /** The entry batch @p batch of world GPU @p gpu_index 's fill draws at @p step . */
+    [[nodiscard]] std::size_t draw(u64_t seed, data_step_t step, u32_t gpu_index, u32_t batch) const noexcept;
+
+    /** How often a fill of @p entry picks each of its subsets. */
+    [[nodiscard]] loaders::subset_weights_t const& subset_weights(std::size_t entry) const noexcept {
+        return subset_weights_[entry];
     }
 
     /** The pairs or documents one batch draws from @p entry . */
-    [[nodiscard]] std::size_t batch_pairs(std::size_t entry) const noexcept { return batch_pairs_[entry]; }
+    [[nodiscard]] std::size_t batch_pairs(std::size_t entry) const noexcept { return rows_[entry].batch_pairs; }
 
   private:
 
-    /** The entry batch @p batch of world GPU @p gpu_index draws at @p step over
-     *  @c weight_prefix_ . */
-    [[nodiscard]] std::size_t search_(u64_t seed, data_step_t step, u32_t gpu_index, u32_t batch) const noexcept;
-
-    /** Count the @p pairs of world GPU @p gpu_index 's fill at the step being replayed against the
-     *  epochs of @p entry , print the entry and each balanced subset that ends through @p report
-     *  unless null, and tell whether any did. */
-    [[nodiscard]] expected<bool> charge_(u64_t seed, u32_t gpu_index, std::size_t entry, std::size_t pairs,
-                                         void (*report)(sz::string_view_t) noexcept) noexcept;
-
-    /** Rebuild @c weight_prefix_ over the live entries after a retirement at @p step , or over
-     *  the mixture's weights once none is live, noting that through @p report unless null. */
-    void reweigh_(data_step_t step, void (*report)(sz::string_view_t) noexcept) noexcept;
+    /** Split into @c pairs_ the pairs that fill @p batches batches a step. */
+    [[nodiscard]] expected_t fill_batches_(f64_t batches) noexcept;
 
     /** The entries the weights, modalities and caps come from. */
     std::span<mixture_entry_t const> entries_ {};
 
-    /** @b [entries] the row groups each entry's loader draws, null where the files count no rows,
-     *  and the epochs its subsets have used. */
-    st::basic_vector<loaders::row_group_table_t const*> tables_ {};
-    st::basic_vector<loaders::subset_epochs_t> subset_epochs_ {};
+    /** @b [entries] what each entry's loader told of itself, and how it picks its subsets. */
+    st::basic_vector<entry_rows_t> rows_ {};
+    st::basic_vector<loaders::subset_weights_t> subset_weights_ {};
 
-    /** @b [entries] the pairs or documents one batch draws from each entry, and those the replay
-     *  counted, which a retirement prints as the subsets' own counts round up to more. */
-    st::basic_vector<std::size_t> batch_pairs_ {}, drawn_pairs_ {};
+    /** @b [entries] the entries, one modality's after another's, and @b [modalities+1] where each
+     *  modality starts. */
+    st::basic_vector<std::size_t> by_modality_ {}, modality_starts_ {};
 
-    /** @b [entries] the batches the fill being replayed draws from each entry, zero in between. */
-    st::basic_vector<std::size_t> fill_batches_ {};
+    /** @b [entries] in the order of @c by_modality_ , every entry's weight, the most pairs a step
+     *  may draw from it, and the pairs a step draws. */
+    st::basic_vector<f64_t> weights_ {}, caps_ {}, pairs_ {};
 
-    /** The row groups a replayed fill of a balanced entry read. */
-    loaders::row_group_pick_t pick_ {};
-
-    /** @b [entries+1] cumulative live weights per batch pair, the draw's search table. */
-    st::basic_vector<f64_t> weight_prefix_ {};
+    /** @b [entries+1] cumulative batches a step draws from each entry, the draw's search table. */
+    st::basic_vector<f64_t> batch_prefix_ {};
 
     /** The steps every GPU of the world fills at. */
     fill_period_t period_ {};
-
-    /** The steps whose fills the replay counted. */
-    u32_t replayed_steps_ = 0;
 };
 
 /** One GPU's fill: the batches read together, and the tables that mix them into steps. */
@@ -361,6 +358,11 @@ struct dataset_source_t {
     /** Make the loaded batches, the decoder sessions and the mixer from @p trainer 's arenas. */
     [[nodiscard]] expected_t attach(trainer_t& trainer) noexcept;
 
+    /** Plan the draws of @p trainer 's steps from the ones it completed to @p planned_steps . */
+    [[nodiscard]] expected_t plan(trainer_t& trainer, u32_t planned_steps) noexcept {
+        return sampler_.plan(trainer.draws, trainer.completed_steps, planned_steps, opened_.mixture.epochs);
+    }
+
     /** Free everything @ref attach made and forget the fills; the loaders stay open. */
     void detach() noexcept { *this = dataset_source_t {std::move(opened_), *load_streams_}; }
 
@@ -420,12 +422,10 @@ struct dataset_source_t {
     /** One stream per GPU for its fills, outliving the source. */
     cuda_executor_t* load_streams_ = nullptr;
 
-    /** The entry draw over the entries live under their @c epochs caps. */
+    /** The entry draw, which a plan starts. */
     mixture_sampler_t sampler_ {};
 
-    /** The same draw run ahead of the fills, as no sampler replays backward, the next step it
-     *  looks at, and the row groups of the fill it looks at. */
-    mixture_sampler_t ahead_sampler_ {};
+    /** The next step the reads ahead look at, and the row groups of the fill they look at. */
     u32_t ahead_step_ = 0;
     loaders::row_group_pick_t ahead_pick_ {};
 

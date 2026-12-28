@@ -26,7 +26,7 @@
 #include <cstdlib> // `std::getenv`
 #include <cstdio>  // `std::fopen` — reading an optional media fixture
 #include <cstring> // `std::memcmp` — a fill against its replay
-#include <cmath>   // `std::isfinite`
+#include <cmath>   // `std::isfinite`, `std::sqrt`
 
 #include <fcntl.h>    // `open`, `posix_fadvise` — a file out of the page cache
 #include <sched.h>    // `sched_yield`
@@ -436,76 +436,124 @@ static void test_glob_spans_depths_and_symlinks() {
 static_assert(fill_period_follows_a_run(1) && fill_period_follows_a_run(4) && fill_period_follows_a_run(5),
               "A run resumed at any step trains on the batches the uninterrupted run holds there");
 
-/** An entry capped at one pass retires within the fill whose batches drew its rows, its weight
- *  moves to its modality's live entry rather than across modalities, and a run resumed at a later
- *  step, inside a fill too, draws every fill the uninterrupted run held. */
-static void test_mixture_sampler_retires_capped_entries() {
-    auto const entry_of = [](char const* name, f64_t weight, std::size_t epochs, modality_t modality) {
-        ut::mixture_entry_t entry;
-        [[maybe_unused]] sz::status_t const named = entry.name.assign(sz::string_view_t {name});
-        entry.weight = weight, entry.epochs = epochs, entry.modality = modality;
-        return entry;
-    };
-    st::basic_vector<ut::mixture_entry_t> entries;
-    if (!expect_true(!st::failed(entries.push_back(entry_of("capped", 1.0, 1, modality_t::image_k))) &&
-                         !st::failed(entries.push_back(entry_of("image", 1.0, 0, modality_t::image_k))) &&
-                         !st::failed(entries.push_back(entry_of("text", 2.0, 0, modality_t::text_k))),
-                     "entry table alloc failed"))
+/** An entry named @p name , or none on a failed allocation. */
+[[nodiscard]] static ut::mixture_entry_t entry_of(char const* name, f64_t weight, f64_t epochs, modality_t modality) {
+    ut::mixture_entry_t entry;
+    [[maybe_unused]] sz::status_t const named = entry.name.assign(sz::string_view_t {name});
+    entry.weight = weight;
+    entry.epochs = epochs;
+    entry.modality = modality;
+    return entry;
+}
+
+/** A set with too few rows for its weight draws at its cap from the first step to the last planned
+ *  one, what it leaves goes to its modality's other set, and the draws follow the rates. */
+static void test_plan_spreads_a_cap_over_the_steps() {
+    ut::mixture_entry_t const entries[3] = {entry_of("rare", 1.0, 1.5, modality_t::image_k),
+                                            entry_of("text", 2.0, 0.0, modality_t::text_k),
+                                            entry_of("image", 1.0, 0.0, modality_t::image_k)};
+    row_group_table_t rare, wide;
+    if (!expect_true(append_shard_of(rare, "rare.parquet", 1, 4000) && append_shard_of(wide, "wide.parquet", 100, 4000),
+                     "the shards should append"))
         return;
-    // Two GPUs refilling on alternate steps, each batch of a fill drawing its entry for two pairs.
-    constexpr u32_t gpus = 2, batches = 2, steps = 2001;
-    constexpr std::size_t batch_pairs = 2, capped_rows = 12;
-    constexpr u64_t seed = 0xE90C5ull;
-    constexpr ut::fill_period_t period {.steps = batches, .domain_gpus = gpus};
-    row_group_table_t table;
-    if (!expect_true(append_shard_of(table, "capped.parquet", 1, capped_rows), "the shard should append")) return;
-    ut::entry_rows_t const rows[3] = {{&table, batch_pairs}, {nullptr, batch_pairs}, {nullptr, batch_pairs}};
+    // Both GPUs draw a batch a step; a draw of the rare set lays half of its row's captions.
+    constexpr u32_t gpus = 2, steps = 6000;
+    ut::entry_rows_t const rows[3] = {{&rare, 10, 0.5}, {&wide, 20}, {&wide, 5}};
+    auto [sampler, status] = ut::mixture_sampler_t::make(entries, rows, {.steps = 1, .domain_gpus = gpus});
+    if (!expect_true(status, "the sampler should make: {}", status.description_)) return;
+    ut::draw_plan_t draws;
+    if (!expect_true(sampler.plan(draws, 0, steps, 100.0), "the draws should plan")) return;
+    // In the order of names: image, rare, text.
+    f64_t const pairs[3] = {draws.subsets[1].rate / 0.5, draws.subsets[2].rate, draws.subsets[0].rate};
+    expect_true(std::abs(draws.subsets[1].rate * steps - 1.5 * 4000) < 1e-6,
+                "the rare set shows its rows 1.5 times: {}", draws.subsets[1].rate * steps / 4000);
+    expect_true(std::abs(pairs[0] + pairs[2] - pairs[1]) < 1e-6 * pairs[1],
+                "the images keep their half of the pairs: {} and {} beside {}", pairs[0], pairs[2], pairs[1]);
+    expect_true(std::abs(pairs[0] / 10 + pairs[1] / 20 + pairs[2] / 5 - gpus) < 1e-6, "a step fills {} batches", gpus);
 
-    st::basic_vector<std::size_t> drawn; // per batch of the fill each GPU holds at a step
-    if (!expect_true(!st::failed(drawn.resize(std::size_t {steps} * gpus * batches)), "draw table alloc failed"))
-        return;
-    nk::tensor_span<std::size_t, 3> const draws {drawn.data(), {steps, gpus, batches}};
-    // Draws the fills a run started at `first` holds at every step, oldest first as the source.
-    auto const run = [&](u32_t first, auto&& visit) noexcept {
-        auto [sampler, status] = ut::mixture_sampler_t::make(entries, rows, period);
-        if (!expect_true(status, "the sampler should make: {}", status.description_)) return;
-        for (data_step_t step {first}; step.ordinal != steps; ++step.ordinal)
-            for (u32_t trained = batches; trained-- != 0u;)
-                for (u32_t gpu = 0; gpu != gpus; ++gpu) {
-                    if (period.batch(gpu, step) != trained) continue;
-                    data_step_t const drawn_at = period.drawn_at(gpu, step);
-                    if (step.ordinal != first && drawn_at.ordinal != step.ordinal) continue;
-                    for (u32_t batch = 0; batch != batches; ++batch) {
-                        auto [entry, draw_status] = sampler.draw(seed, drawn_at, gpu, batch, nullptr);
-                        if (!expect_true(draw_status, "a draw should succeed: {}", draw_status.description_)) return;
-                        visit(drawn_at.ordinal, gpu, batch, entry);
-                    }
-                }
-    };
-
-    std::size_t capped_batches = 0, retired_step = 0;
-    run(0u, [&](std::size_t step, std::size_t gpu, std::size_t batch, std::size_t entry) noexcept {
-        draws[step, gpu, batch] = entry;
-        if (entry == 0) ++capped_batches, retired_step = step;
-    });
-    // One fill's batches draw over the same live entries, so the last fill may overshoot the cap.
-    expect_true(capped_batches * batch_pairs >= capped_rows && (capped_batches - batches) * batch_pairs < capped_rows,
-                "the capped entry retires within the fill that draws its {} rows, drew {}", capped_rows,
-                capped_batches * batch_pairs);
-
-    for (std::size_t const resumed_at : {retired_step, retired_step + 1, std::size_t {steps / 2}, steps / 2 + 1ul}) {
-        std::size_t image_batches = 0, later_batches = 0;
-        bool agrees = true;
-        run(static_cast<u32_t>(resumed_at),
-            [&](std::size_t step, std::size_t gpu, std::size_t batch, std::size_t entry) noexcept {
-                ++later_batches, image_batches += entry == 1;
-                agrees &= entry == draws[step, gpu, batch];
-            });
-        expect_true(agrees, "a run resumed at step {} draws as the fresh one did", resumed_at);
-        expect_true(image_batches * 10 >= later_batches * 4 && image_batches * 10 <= later_batches * 6,
-                    "the image entry takes the image modality's half of the draws, not a third, got {} of {}",
-                    image_batches, later_batches);
+    std::size_t batches[3] = {};
+    for (u32_t step = 0; step != steps; ++step)
+        for (u32_t gpu = 0; gpu != gpus; ++gpu) ++batches[sampler.draw(0xE90C5ull, {step}, gpu, 0)];
+    for (std::size_t entry = 0; entry != 3; ++entry) {
+        f64_t const planned = pairs[entry] * steps / static_cast<f64_t>(rows[entry].batch_pairs);
+        expect_true(std::abs(static_cast<f64_t>(batches[entry]) - planned) < 4 * std::sqrt(planned),
+                    "{} batches of {}, {} planned", batches[entry], entries[entry].name.view(), planned);
     }
+}
+
+/** A run resumed from its checkpoint draws on as it was, a set that joins then has shown nothing,
+ *  and one that leaves keeps its showings. */
+static void test_plan_resumes_from_a_checkpoint() {
+    ut::mixture_entry_t const entries[3] = {entry_of("rare", 1.0, 1.5, modality_t::image_k),
+                                            entry_of("image", 1.0, 0.0, modality_t::image_k),
+                                            entry_of("joining", 1.0, 1.0, modality_t::image_k)};
+    row_group_table_t rare, wide;
+    scratch_directory_t const scratch;
+    if (!expect_true(append_shard_of(rare, "rare.parquet", 1, 4000) &&
+                         append_shard_of(wide, "wide.parquet", 100, 4000) && !scratch.path.empty(),
+                     "the shards should append"))
+        return;
+    std::string const path = scratch.path / "step.safetensors";
+    ut::entry_rows_t const rows[3] = {{&rare, 10, 0.5}, {&wide, 20}, {&rare, 5}};
+    std::span const all_entries {entries};
+    std::span const all_rows {rows};
+    constexpr u32_t resumed_at = 1001, steps = 6000;
+    auto [whole, status] = ut::mixture_sampler_t::make(all_entries.first(2), all_rows.first(2), {});
+    auto [resumed, resumed_status] = ut::mixture_sampler_t::make(all_entries.first(2), all_rows.first(2), {});
+    auto [changed, changed_status] = ut::mixture_sampler_t::make(all_entries.subspan(1), all_rows.subspan(1), {});
+    if (!expect_true(status && resumed_status && changed_status, "the samplers should make")) return;
+    ut::draw_plan_t draws;
+    checkpoint_to_save_t checkpoint;
+    f32_t const tensor[1] = {};
+    if (!expect_true(checkpoint.insert("tensor", {tensor, 1, 1}), "a checkpoint holds a tensor")) return;
+    if (!expect_true(
+            whole.plan(draws, 0, steps, 3.0) && draws.save(checkpoint, resumed_at) && checkpoint.save(path.c_str()),
+            "the showings should save"))
+        return;
+    auto [loaded, load_status] = checkpoint_to_load_t::make(path.c_str());
+    if (!expect_true(load_status, "the checkpoint should load: {}", load_status.description_)) return;
+    auto [again, again_status] = ut::draw_plan_t::load(loaded);
+    auto [other, other_status] = ut::draw_plan_t::load(loaded);
+    if (!expect_true(again_status && other_status && again.subsets.size() == 2, "the showings should load: {}",
+                     again_status.description_))
+        return;
+
+    if (!expect_true(resumed.plan(again, resumed_at, steps, 3.0), "the draws should plan again")) return;
+    bool agrees = true;
+    for (u32_t step = resumed_at; step != steps; ++step)
+        agrees &= whole.draw(0xE90C5ull, {step}, 0, 0) == resumed.draw(0xE90C5ull, {step}, 0, 0);
+    expect_true(agrees, "a resumed run draws as the uninterrupted one");
+
+    if (!expect_true(changed.plan(other, resumed_at, steps, 3.0) && other.subsets.size() == 3,
+                     "the draws should plan over other sets"))
+        return;
+    // By name the image set and the joining one, then the set that left.
+    expect_true(other.subsets[1].shown == 0.0 && std::abs(other.subsets[1].rate * (steps - resumed_at) - 4000) < 1e-6,
+                "the joining set shows its rows once in the steps left: {}", other.subsets[1].rate);
+    expect_true(
+        other.subsets[2].rate == 0.0 && std::abs(other.subsets[2].shown - 1.5 * 4000 * resumed_at / steps) < 1e-6,
+        "the set that left keeps {} showings", other.subsets[2].shown);
+}
+
+/** Sets whose caps hold fewer batches than the steps draw end the run early, all at their caps. */
+static void test_plan_ends_with_the_data() {
+    ut::mixture_entry_t const entries[2] = {entry_of("text", 1.0, 1.0, modality_t::text_k),
+                                            entry_of("image", 1.0, 0.5, modality_t::image_k)};
+    row_group_table_t text, image;
+    if (!expect_true(append_shard_of(text, "text.parquet", 1, 1001) && append_shard_of(image, "image.parquet", 1, 200),
+                     "the shards should append"))
+        return;
+    ut::entry_rows_t const rows[2] = {{&text, 10}, {&image, 10}};
+    auto [sampler, status] = ut::mixture_sampler_t::make(entries, rows, {});
+    if (!expect_true(status, "the sampler should make: {}", status.description_)) return;
+    ut::draw_plan_t draws;
+    if (!expect_true(sampler.plan(draws, 0, 1000, 3.0), "the draws should plan")) return;
+    expect_true(draws.last_step == 110, "110 batches end the run at step {}", draws.last_step);
+    expect_true(
+        std::abs(draws.subsets[1].rate * 110 - 1000) < 1e-6 && std::abs(draws.subsets[0].rate * 110 - 100) < 1e-6,
+        "whole steps show {} and {} rows", draws.subsets[1].rate * 110, draws.subsets[0].rate * 110);
+    draws.subsets[1].shown = draws.subsets[0].shown = 1001;
+    expect_true(!sampler.plan(draws, 110, 1000, 3.0), "a run with every set at its cap has nothing to plan");
 }
 
 /** A balanced draw takes a language of a hundred times the rows ten times as often, however many
@@ -518,11 +566,11 @@ static void test_balanced_draw_weighs_square_roots() {
                          append_shard_of(table, "train/tha-00001.parquet", 50, 100) && table.reserve(pick),
                      "the shards should append"))
         return;
-    auto [epochs, status] = subset_epochs_t::make(table, subset_draw_t::by_square_root_k, 0);
+    auto [weights, status] = subset_weights_t::make(table, subset_draw_t::by_square_root_k);
     if (!expect_true(status, "the subsets should make: {}", status.description_)) return;
     std::size_t lao = 0, thai = 0;
     for (u32_t step = 0; step != 8000; ++step) {
-        if (!expect_true(table.pick({.seed = 0x515Eull, .step = {step}}, 1u, 1u, epochs, pick),
+        if (!expect_true(table.pick({.seed = 0x515Eull, .step = {step}}, 1u, 1u, weights, pick),
                          "a draw should succeed"))
             return;
         ++(pick.shards[0] == 0 ? lao : thai);
@@ -530,70 +578,41 @@ static void test_balanced_draw_weighs_square_roots() {
     expect_true(thai > lao * 8 && thai < lao * 12, "10 draws of Thai per one of Lao, got {} to {}", thai, lao);
 }
 
-/** A balanced entry's language leaves the draws after the step whose fills, both GPUs' together,
- *  took its last pass, the entry goes on with the others until they end, and a resumed run reads
- *  the same shards. */
-static void test_balanced_subsets_retire_one_by_one() {
-    st::basic_vector<ut::mixture_entry_t> entries;
-    for (char const* name : {"languages", "other"}) {
-        ut::mixture_entry_t entry;
-        [[maybe_unused]] sz::status_t const named = entry.name.assign(sz::string_view_t {name});
-        entry.weight = 1.0, entry.modality = modality_t::text_k;
-        ut::paired_columns_t columns;
-        if (entries.empty()) entry.epochs = 1, columns.subset_draw = subset_draw_t::by_square_root_k;
-        entry.columns = std::move(columns);
-        if (!expect_true(!st::failed(entries.push_back(std::move(entry))), "entry table alloc failed")) return;
-    }
-    // Every step both GPUs fill one batch of 7 pairs.
-    constexpr std::size_t world_gpus = 2, pairs = 7, small_rows = 40, large_rows = 800, steps = 600;
-    constexpr u64_t seed = 0xE90C5ull;
-    u64_t const loader_seed = splitmix64_hash_t {}(seed, sz::hash(entries[0].name.view()));
-    std::vector<std::vector<u32_t>> reads[world_gpus];
-    for (std::size_t const resumed_at : {std::size_t {0}, std::size_t {60}}) {
-        row_group_table_t table;
-        row_group_pick_t pick;
-        if (!expect_true(append_shard_of(table, "lao-00000.parquet", 1, small_rows) &&
-                             append_shard_of(table, "tha-00000.parquet", 10, large_rows / 20) &&
-                             append_shard_of(table, "tha-00001.parquet", 10, large_rows / 20) && table.reserve(pick),
-                         "the shards should append"))
+/** Languages take the pairs planned for them, whatever the length of their row groups and even from
+ *  a single one, and one planned none is never read. */
+static void test_subsets_split_pairs_not_groups() {
+    constexpr std::size_t languages_k = 4, rows = 1000;
+    constexpr std::size_t group_rows[languages_k] = {1000, 1500, 4000, 4000};
+    constexpr f64_t planned[languages_k] = {0.01, 0.19, 0.8, 0.0};
+    row_group_table_t table;
+    row_group_pick_t pick;
+    char const* const paths[languages_k] = {"lao-0.parquet", "tha-0.parquet", "vie-0.parquet", "zho-0.parquet"};
+    bool appended = true;
+    for (std::size_t language = 0; language != languages_k; ++language)
+        appended = appended && append_shard_of(table, paths[language], 1, group_rows[language]);
+    if (!expect_true(appended && table.reserve(pick), "the shards should append")) return;
+    auto [weights, status] = subset_weights_t::make(table, subset_draw_t::by_square_root_k);
+    if (!expect_true(status && weights.size() == languages_k && weights.name(table, 1) == "tha",
+                     "the subsets should make"))
+        return;
+    weights.weigh(planned);
+    f64_t taken[languages_k] = {};
+    constexpr u32_t fills = 20000;
+    for (u32_t step = 0; step != fills; ++step) {
+        if (!expect_true(table.pick({.seed = 0x515Eull, .step = {step}}, rows, 2, weights, pick),
+                         "a draw should succeed"))
             return;
-        ut::entry_rows_t const rows[2] = {{&table, pairs}, {nullptr, pairs}};
-        auto [sampler, status] = ut::mixture_sampler_t::make(entries, rows, {.steps = 1, .domain_gpus = world_gpus});
-        if (!expect_true(status, "the sampler should make: {}", status.description_)) return;
-        std::size_t small_pairs = 0, small_end = 0, last_read = 0, total_pairs = 0;
-        bool ends = true, agrees = true;
-        for (std::size_t step = resumed_at; step != steps; ++step) {
-            bool const ended = small_pairs >= small_rows;
-            for (std::size_t gpu = 0; gpu != world_gpus; ++gpu) {
-                u32_t const rank = static_cast<u32_t>(gpu);
-                std::vector<u32_t> read;
-                data_step_t const drawn_at {static_cast<u32_t>(step)};
-                auto [entry, draw_status] = sampler.draw(seed, drawn_at, rank, 0u, nullptr);
-                if (!expect_true(draw_status, "a draw should succeed: {}", draw_status.description_)) return;
-                if (entry == 0) {
-                    if (!expect_true(table.pick({.seed = loader_seed, .step = drawn_at, .pool = rank}, pairs, 2,
-                                                sampler.subset_epochs(0), pick),
-                                     "a pick should succeed"))
-                        return;
-                    std::size_t held = 0, pooled = 0;
-                    tape_view<u32_t const> const picked = pick.shard_groups();
-                    for (std::size_t shard = 0; shard != picked.size(); ++shard) {
-                        read.push_back(pick.shards[shard]), pooled += picked[shard].size();
-                        if (pick.shards[shard] == 0) held += picked[shard].size();
-                    }
-                    if (held) small_pairs += divide_round_up(pairs * held, pooled), small_end = step;
-                    ends &= !(ended && held), last_read = step, total_pairs += pairs;
-                }
-                if (resumed_at == 0) reads[gpu].push_back(read);
-                else agrees &= reads[gpu][step] == read;
-            }
+        std::size_t pooled = 0;
+        for (drawn_group_t const& drawn : pick.drawn) {
+            taken[drawn.group] += drawn.rows;
+            pooled += drawn.rows;
         }
-        expect_true(agrees, "a run resumed at step {} reads as the fresh one did", resumed_at);
-        if (resumed_at != 0) continue;
-        expect_true(ends && small_pairs >= small_rows, "the small language ends with its pass, took {}", small_pairs);
-        expect_true(last_read > small_end && last_read + 1 != steps && total_pairs >= table.rows(),
-                    "the entry ends after its small language, at step {} past {}, and took {} pairs", last_read,
-                    small_end, total_pairs);
+        if (!expect_true(pooled == rows, "a fill of {} rows draws from {}", rows, pooled)) return;
+    }
+    for (std::size_t language = 0; language != languages_k; ++language) {
+        f64_t const share = taken[language] / (static_cast<f64_t>(fills) * rows), plan = planned[language];
+        expect_true(std::abs(share - plan) <= 4 * std::sqrt(plan * (1 - plan) / (2 * fills)),
+                    "{} takes {} of the pairs, {} planned", paths[language], share, plan);
     }
 }
 
@@ -2305,9 +2324,11 @@ int main(int argc, char** argv) {
     run_test_case("test_draw_primitives_are_stable", test_draw_primitives_are_stable);
     run_test_case("test_jpeg_probe_resumes_past_metadata", test_jpeg_probe_resumes_past_metadata);
     run_test_case("test_glob_spans_depths_and_symlinks", test_glob_spans_depths_and_symlinks);
-    run_test_case("test_mixture_sampler_retires_capped_entries", test_mixture_sampler_retires_capped_entries);
+    run_test_case("test_plan_spreads_a_cap_over_the_steps", test_plan_spreads_a_cap_over_the_steps);
+    run_test_case("test_plan_resumes_from_a_checkpoint", test_plan_resumes_from_a_checkpoint);
+    run_test_case("test_plan_ends_with_the_data", test_plan_ends_with_the_data);
     run_test_case("test_balanced_draw_weighs_square_roots", test_balanced_draw_weighs_square_roots);
-    run_test_case("test_balanced_subsets_retire_one_by_one", test_balanced_subsets_retire_one_by_one);
+    run_test_case("test_subsets_split_pairs_not_groups", test_subsets_split_pairs_not_groups);
     run_test_case("test_file_pick_is_weighted_and_distinct", test_file_pick_is_weighted_and_distinct);
     run_test_case("test_segment_geometry_packs_multiple_per_row", test_segment_geometry_packs_multiple_per_row);
     run_test_case("test_media_fill_their_rows", test_media_fill_their_rows);

@@ -4,9 +4,12 @@
  *  @date October 18, 2026
  *  @brief The mixture reader and the dataset source declared in @c uform/train/datasets.hpp .
  */
+#include <cmath> // `std::isfinite`, `std::sqrt` — the caps and the balanced shares
 #include <ctime> // `nanosleep` — the wait before a failed read is asked again
 
-#include <algorithm> // `std::upper_bound`, `std::sort`, `std::fill_n`
+#include <algorithm> // `std::upper_bound`, `std::lower_bound`, `std::sort`, `std::fill_n`
+#include <limits>    // `std::numeric_limits` — the cap of rows that no footer counts
+#include <numeric>   // `std::accumulate`, `std::iota`, `std::partial_sum`
 #include <utility>   // `std::swap` — a step's batches into the mixer's table and back, `std::exchange`
 
 #include <cuda.h> // `cuStreamSynchronize`
@@ -107,6 +110,14 @@ using namespace unum::uform::train;
     return {};
 }
 
+/** Read the positive number @p value into @p epochs . */
+[[nodiscard]] static expected_t read_epochs_(yyjson_val* value, f64_t& epochs) noexcept {
+    if (!yyjson_is_num(value) || !(yyjson_get_num(value) > 0.0))
+        return expected_t::fail(status_code_t::invalid_argument_k, "\"epochs\" is not a positive number");
+    epochs = yyjson_get_num(value);
+    return {};
+}
+
 /** Parse one entry of the @c datasets array into @p entry . */
 [[nodiscard]] static expected_t read_entry_(yyjson_val* object, mixture_entry_t& entry) noexcept {
     if (!yyjson_is_obj(object))
@@ -139,11 +150,7 @@ using namespace unum::uform::train;
                 return expected_t::fail(status_code_t::invalid_argument_k, "\"weight\" is not a number");
             entry.weight = yyjson_get_num(value);
         }
-        else if (name == "epochs") {
-            if (!yyjson_is_uint(value) || yyjson_get_uint(value) == 0)
-                return expected_t::fail(status_code_t::invalid_argument_k, "\"epochs\" is not a positive integer");
-            entry.epochs = static_cast<std::size_t>(yyjson_get_uint(value));
-        }
+        else if (name == "epochs") { read = read_epochs_(value, entry.epochs); }
         else if (name == "balance") {
             if (!yyjson_equals_str(value, "square_root"))
                 return expected_t::fail(status_code_t::invalid_argument_k, "\"balance\" is not \"square_root\"");
@@ -206,8 +213,12 @@ expected<mixture_t> mixture_t::read(sz::string_view_t path) noexcept {
         if (!yyjson_is_arr(datasets) || yyjson_arr_size(datasets) == 0)
             return expected_t::fail(status_code_t::invalid_argument_k, "No \"datasets\" array");
         if (expected_t read = read_string_(name, "mixture", mixture.name); !read) return read;
-        if (yyjson_obj_size(root) != 2)
-            return expected_t::fail(status_code_t::invalid_argument_k, "Keys beside \"mixture\" and \"datasets\"");
+        yyjson_val* const epochs = yyjson_obj_get(root, "epochs");
+        if (epochs)
+            if (expected_t read = read_epochs_(epochs, mixture.epochs); !read) return read;
+        if (yyjson_obj_size(root) != (epochs ? 3u : 2u))
+            return expected_t::fail(status_code_t::invalid_argument_k,
+                                    "Keys beside \"mixture\", \"epochs\" and \"datasets\"");
         std::size_t index = 0, count = 0;
         yyjson_val* object = nullptr;
         yyjson_arr_foreach(datasets, index, count, object) {
@@ -262,138 +273,255 @@ multimodal_batch_shape_t mixture_t::shape(multimodal_batch_shape_t shape) const 
     return splitmix64_hash_t {}(seed, sz::hash(entry.name.view()));
 }
 
+/**
+ *  @brief Split @p total by @p weights , no share past its cap; what one cannot take goes to the
+ *      others by their weights, and a total past all the caps fills them.
+ *
+ *  Shares reach their caps in the order of cap over weight, so one pass in that order settles each:
+ *  behind the last capped one, the total left over the weight left stays the same.
+ */
+[[nodiscard]] static status_code_t split_by_weight_under_caps(f64_t total, std::span<f64_t const> weights,
+                                                              std::span<f64_t const> caps,
+                                                              std::span<f64_t> shares) noexcept {
+    st::basic_vector<std::size_t> order;
+    if (st::failed(order.resize(weights.size()))) return status_code_t::out_of_memory_k;
+    std::iota(order.begin(), order.end(), std::size_t {0});
+    std::sort(order.begin(), order.end(), [&](std::size_t first, std::size_t second) noexcept {
+        return caps[first] / weights[first] < caps[second] / weights[second];
+    });
+    // The weight left at each entry adds up from the last, as taking a large one away from the sum
+    // would lose the small ones after it.
+    f64_t left = 0.0;
+    for (std::size_t position = order.size(); position-- != 0;) {
+        left += weights[order[position]];
+        shares[order[position]] = left;
+    }
+    for (std::size_t const index : order) {
+        shares[index] = fu::min_of(caps[index], total * (weights[index] / shares[index]));
+        total -= shares[index];
+    }
+    return status_code_t::success_k;
+}
+
 expected<mixture_sampler_t> mixture_sampler_t::make(std::span<mixture_entry_t const> entries,
                                                     std::span<entry_rows_t const> rows, fill_period_t period) noexcept {
     using result_t = expected<mixture_sampler_t>;
     mixture_sampler_t sampler;
-    sampler.entries_ = entries, sampler.period_ = period;
-    if (st::failed(sampler.weight_prefix_.push_back(0.0)))
-        return result_t::fail(status_code_t::out_of_memory_k, "No room for the weight table");
-    for (std::size_t entry = 0; entry != entries.size(); ++entry) {
+    sampler.entries_ = entries;
+    sampler.period_ = period;
+    std::size_t const count = entries.size();
+    if (st::failed(sampler.by_modality_.resize(count)) || st::failed(sampler.weights_.resize(count)) ||
+        st::failed(sampler.caps_.resize(count)) || st::failed(sampler.pairs_.resize(count)) ||
+        st::failed(sampler.batch_prefix_.resize(count + 1)))
+        return result_t::fail(status_code_t::out_of_memory_k, "No room for the sampler table");
+    for (std::size_t entry = 0; entry != count; ++entry) {
         mixture_entry_t const& dataset = entries[entry];
-        row_group_table_t const* table = rows[entry].table;
-        if (dataset.epochs != 0 && (table == nullptr || table->rows() == 0))
+        entry_rows_t counted = rows[entry];
+        counted.batch_pairs = fu::max_of<std::size_t>(counted.batch_pairs, 1u);
+        if (counted.table && counted.table->rows() == 0) counted.table = nullptr;
+        if (dataset.epochs != 0.0 && !counted.table)
             return result_t::fail(status_code_t::invalid_argument_k,
                                   "{} caps its epochs, but only Parquet footers count rows", dataset.name.view());
-        subset_epochs_t epochs;
-        if (table) {
+        subset_weights_t weights;
+        if (counted.table) {
             auto const* const paired = std::get_if<paired_columns_t>(&dataset.columns);
             subset_draw_t const draw = paired ? paired->subset_draw : subset_draw_t::by_rows_k;
-            auto [counted, status] = subset_epochs_t::make(*table, draw, dataset.epochs);
+            auto [made, status] = subset_weights_t::make(*counted.table, draw);
             if (!status) return result_t::fail(std::move(status));
-            epochs = std::move(counted);
-            if (expected_t reserved = table->reserve(sampler.pick_); !reserved)
-                return result_t::fail(std::move(reserved));
+            weights = std::move(made);
         }
-        if (st::failed(sampler.tables_.push_back(std::move(table))) ||
-            st::failed(sampler.subset_epochs_.push_back(std::move(epochs))) ||
-            st::failed(sampler.batch_pairs_.push_back(fu::max_of<std::size_t>(rows[entry].batch_pairs, 1u))) ||
-            st::failed(sampler.drawn_pairs_.push_back(std::size_t {0})) ||
-            st::failed(sampler.fill_batches_.push_back(std::size_t {0})) ||
-            st::failed(sampler.weight_prefix_.push_back(0.0)))
+        if (st::failed(sampler.rows_.push_back(std::move(counted))) ||
+            st::failed(sampler.subset_weights_.push_back(std::move(weights))))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the sampler table");
     }
-    sampler.reweigh_({0u}, nullptr);
+    std::iota(sampler.by_modality_.begin(), sampler.by_modality_.end(), std::size_t {0});
+    std::stable_sort(sampler.by_modality_.begin(), sampler.by_modality_.end(),
+                     [&](std::size_t first, std::size_t second) noexcept {
+                         return entries[first].modality < entries[second].modality;
+                     });
+    for (std::size_t position = 0; position != count; ++position) {
+        mixture_entry_t const& dataset = entries[sampler.by_modality_[position]];
+        sampler.weights_[position] = dataset.weight;
+        if (position != 0 && dataset.modality == entries[sampler.by_modality_[position - 1]].modality) continue;
+        if (st::failed(sampler.modality_starts_.push_back(std::size_t {position})))
+            return result_t::fail(status_code_t::out_of_memory_k, "No room for the sampler table");
+    }
+    if (st::failed(sampler.modality_starts_.push_back(std::size_t {count})))
+        return result_t::fail(status_code_t::out_of_memory_k, "No room for the sampler table");
     return result_t {std::move(sampler)};
 }
 
-expected<std::size_t> mixture_sampler_t::draw(u64_t seed, data_step_t step, u32_t gpu_index, u32_t batch,
-                                              void (*report)(sz::string_view_t) noexcept) noexcept {
-    using result_t = expected<std::size_t>;
-    auto const capped_live = [&]() noexcept {
-        for (std::size_t entry = 0; entry != entries_.size(); ++entry)
-            if (entries_[entry].epochs != 0 && subset_epochs_[entry].live()) return true;
-        return false;
-    };
-    // A retirement changes every later draw, so the replay walks the steps in order, and stops
-    // once no capped entry is left to retire.
-    for (; replayed_steps_ < step.ordinal && capped_live(); ++replayed_steps_) {
-        data_step_t const replayed {replayed_steps_};
-        bool retired = false;
-        for (u32_t gpu = 0; gpu != period_.domain_gpus; ++gpu) {
-            if (period_.drawn_at(gpu, replayed).ordinal != replayed_steps_) continue;
-            for (u32_t filled = 0; filled != period_.steps; ++filled)
-                ++fill_batches_[search_(seed, replayed, gpu, filled)];
-            for (std::size_t entry = 0; entry != entries_.size(); ++entry) {
-                if (fill_batches_[entry] == 0) continue;
-                std::size_t const pairs = std::exchange(fill_batches_[entry], 0) * batch_pairs_[entry];
-                auto [ended, status] = charge_(seed, gpu, entry, pairs, report);
-                if (!status) return result_t::fail(std::move(status));
-                retired |= ended;
-            }
+/** A level of the pairs, and by how much the batches they fill grow faster from there on. */
+struct rate_change_t_ {
+    f64_t level = 0.0;
+    f64_t rate = 0.0;
+};
+
+/** An entry's pairs per unit of weight at its cap, and its weight in pairs and in batches. */
+struct capped_entry_t_ {
+    f64_t level = 0.0;
+    f64_t weight = 0.0;
+    f64_t batches = 0.0;
+};
+
+expected_t mixture_sampler_t::fill_batches_(f64_t batches) noexcept {
+    // Every modality takes its weight times one level, up to its cap. The batches grow with the
+    // level at a rate that changes only where an entry reaches its cap, so one walk over the
+    // changes finds the level that fills them.
+    auto const no_room = [] { return expected_t::fail(status_code_t::out_of_memory_k, "No room for the caps"); };
+    st::basic_vector<rate_change_t_> changes;
+    st::basic_vector<capped_entry_t_> capped;
+    for (std::size_t modality = 0; modality + 1 != modality_starts_.size(); ++modality) {
+        capped.clear();
+        for (std::size_t position = modality_starts_[modality]; position != modality_starts_[modality + 1]; ++position)
+            if (st::failed(capped.push_back(capped_entry_t_ {
+                    .level = caps_[position] / weights_[position],
+                    .weight = weights_[position],
+                    .batches = weights_[position] / static_cast<f64_t>(batch_pairs(by_modality_[position]))})))
+                return no_room();
+        std::sort(capped.begin(), capped.end(),
+                  [](capped_entry_t_ const& first, capped_entry_t_ const& second) noexcept {
+                      return first.level < second.level;
+                  });
+        for (std::size_t entry = capped.size() - 1; entry-- != 0;) {
+            capped[entry].weight += capped[entry + 1].weight;
+            capped[entry].batches += capped[entry + 1].batches;
         }
-        if (!retired) continue;
-        // Every GPU's fill of one step draws from the same subsets, so they retire after the step.
-        for (std::size_t entry = 0; entry != entries_.size(); ++entry)
-            if (tables_[entry]) subset_epochs_[entry].retire(*tables_[entry]);
-        reweigh_(replayed, report);
+        f64_t level = 0.0, rate = 0.0, reached = 0.0;
+        for (capped_entry_t_ const& entry : capped) {
+            f64_t const next = capped.front().weight * entry.batches / entry.weight;
+            if (st::failed(changes.push_back(rate_change_t_ {level, next - rate}))) return no_room();
+            level += (entry.level - reached) * entry.weight / capped.front().weight;
+            rate = next;
+            reached = entry.level;
+            if (!std::isfinite(level)) break;
+        }
+        if (std::isfinite(level) && st::failed(changes.push_back(rate_change_t_ {level, -rate}))) return no_room();
     }
-    return result_t {search_(seed, step, gpu_index, batch)};
-}
-
-expected<bool> mixture_sampler_t::charge_(u64_t seed, u32_t gpu_index, std::size_t entry, std::size_t pairs,
-                                          void (*report)(sz::string_view_t) noexcept) noexcept {
-    using result_t = expected<bool>;
-    std::size_t const epochs = entries_[entry].epochs;
-    if (epochs == 0) return result_t {false};
-    row_group_table_t const& table = *tables_[entry];
-    subset_epochs_t& subsets = subset_epochs_[entry];
-    bool const was_live = subsets.live();
-    // Only a balanced entry's subsets need the groups that the fill drew.
-    if (subsets.draw() == subset_draw_t::by_square_root_k)
-        if (expected_t picked = table.pick(
-                {.seed = loader_seed_(seed, entries_[entry]), .step = {replayed_steps_}, .pool = gpu_index}, pairs,
-                floor_shards_k, subsets, pick_);
-            !picked)
-            return result_t::fail(std::move(picked));
-    bool ended = false;
-    sz::string_t line;
-    subsets.charge(table, pick_, pairs, [&](sz::string_view_t shard) noexcept {
-        ended = true;
-        if (report && format_into(line, "uform: {} retired the subset of {} at step {} after {} passes",
-                                  entries_[entry].name.view(), shard, replayed_steps_, epochs))
-            report(line.view());
+    std::sort(changes.begin(), changes.end(), [](rate_change_t_ const& first, rate_change_t_ const& second) noexcept {
+        return first.level < second.level;
     });
-    drawn_pairs_[entry] += pairs;
-    if (!was_live || subsets.live()) return result_t {bool {ended}};
-    if (report && format_into(line, "uform: {} retired at step {} after {} pairs ({} passes over {} rows)",
-                              entries_[entry].name.view(), replayed_steps_, drawn_pairs_[entry], epochs, table.rows()))
-        report(line.view());
-    return result_t {true};
-}
-
-std::size_t mixture_sampler_t::search_(u64_t seed, data_step_t step, u32_t gpu_index, u32_t batch) const noexcept {
-    constexpr splitmix64_hash_t hash {};
-    f64_t const draw = static_cast<f64_t>(hash(seed, step.ordinal, gpu_index, batch) >> 11) * 0x1.0p-53 *
-                       weight_prefix_[weight_prefix_.size() - 1];
-    return fu::min_of<std::size_t>(
-        std::upper_bound(weight_prefix_.begin(), weight_prefix_.end(), draw) - weight_prefix_.begin() - 1,
-        entries_.size() - 1);
-}
-
-void mixture_sampler_t::reweigh_(data_step_t step, void (*report)(sz::string_view_t) noexcept) noexcept {
-    std::size_t const entries = entries_.size();
-    // A weight is a share of pairs, and a batch packs an entry's own count of them, so the draw
-    // weighs every batch by its weight per pair. A modality with no live entry adds nothing; the
-    // draw's scale spreads its share over the rest.
-    for (std::size_t entry = 0; entry != entries; ++entry) {
-        f64_t modality_weight = 0.0, live_weight = 0.0;
-        for (std::size_t peer = 0; peer != entries; ++peer)
-            if (entries_[peer].modality == entries_[entry].modality)
-                modality_weight += entries_[peer].weight,
-                    live_weight += subset_epochs_[peer].live() ? entries_[peer].weight : 0.0;
-        f64_t const weight = subset_epochs_[entry].live() ? entries_[entry].weight * modality_weight / live_weight
-                                                          : 0.0;
-        weight_prefix_[entry + 1] = weight_prefix_[entry] + weight / static_cast<f64_t>(batch_pairs_[entry]);
+    f64_t level = 0.0, rate = 0.0, filled = 0.0;
+    for (rate_change_t_ const& change : changes) {
+        f64_t const grown = filled + (change.level - level) * rate;
+        if (grown >= batches) break;
+        filled = grown;
+        level = change.level;
+        rate += change.rate;
     }
-    if (weight_prefix_[entries] > 0.0) return;
-    for (std::size_t entry = 0; entry != entries; ++entry)
-        weight_prefix_[entry + 1] = weight_prefix_[entry] +
-                                    entries_[entry].weight / static_cast<f64_t>(batch_pairs_[entry]);
-    sz::string_t line;
-    if (report &&
-        format_into(line, "uform: every entry retired at step {}, drawing by the mixture's weights", step.ordinal))
-        report(line.view());
+    if (rate > 0.0) level += (batches - filled) / rate;
+    for (std::size_t modality = 0; modality + 1 != modality_starts_.size(); ++modality) {
+        std::size_t const first = modality_starts_[modality], count = modality_starts_[modality + 1] - first;
+        std::span<f64_t const> const weights = std::span {weights_}.subspan(first, count);
+        if (split_by_weight_under_caps(level * std::accumulate(weights.begin(), weights.end(), 0.0), weights,
+                                       std::span {caps_}.subspan(first, count),
+                                       std::span {pairs_}.subspan(first, count)) != status_code_t::success_k)
+            return no_room();
+    }
+    return {};
+}
+
+/** Whether @p first comes before @p second by dataset and then by subset. */
+[[nodiscard]] static bool precedes_(subset_draws_t const& first, subset_draws_t const& second) noexcept {
+    int const datasets = std::string_view {first.dataset.view()}.compare(std::string_view {second.dataset.view()});
+    if (datasets != 0) return datasets < 0;
+    return std::string_view {first.subset.view()} < std::string_view {second.subset.view()};
+}
+
+expected_t mixture_sampler_t::plan(draw_plan_t& draws, u32_t first_step, u32_t planned_steps, f64_t epochs) noexcept {
+    if (planned_steps <= first_step)
+        return expected_t::fail(status_code_t::invalid_argument_k, "No step to plan from {} up to {}", first_step,
+                                planned_steps);
+    auto const no_room = [] { return expected_t::fail(status_code_t::out_of_memory_k, "No room for the plan"); };
+    std::size_t const count = entries_.size();
+    draw_plan_t planned;
+    planned.first_step = first_step;
+    std::sort(draws.subsets.begin(), draws.subsets.end(), precedes_);
+
+    // Every subset's room under its cap, in pairs.
+    st::basic_vector<f64_t> subset_caps, subset_pairs, subset_roots;
+    for (std::size_t position = 0; position != count; ++position) {
+        std::size_t const entry = by_modality_[position];
+        entry_rows_t const& rows = rows_[entry];
+        caps_[position] = rows.table ? 0.0 : std::numeric_limits<f64_t>::infinity();
+        if (!rows.table) continue;
+        f64_t const cap = entries_[entry].epochs != 0.0 ? entries_[entry].epochs : epochs;
+        subset_weights_t const& subsets = subset_weights_[entry];
+        for (std::size_t subset = 0; subset != subsets.size(); ++subset) {
+            subset_draws_t drawn;
+            if (sz::failed(drawn.dataset.assign(entries_[entry].name.view())) ||
+                sz::failed(drawn.subset.assign(subsets.name(*rows.table, subset))))
+                return no_room();
+            auto const saved = std::lower_bound(draws.subsets.begin(), draws.subsets.end(), drawn, precedes_);
+            if (saved != draws.subsets.end() && !precedes_(drawn, *saved)) drawn.shown = saved->shown;
+            f64_t const subset_rows = static_cast<f64_t>(subsets.rows(subset));
+            f64_t const room = fu::max_of(cap * subset_rows - drawn.shown, 0.0) / rows.shown_share;
+            caps_[position] += room;
+            if (st::failed(subset_caps.push_back(f64_t {room})) || st::failed(subset_pairs.push_back(0.0)) ||
+                st::failed(subset_roots.push_back(std::sqrt(subset_rows))) ||
+                st::failed(planned.subsets.push_back(std::move(drawn))))
+                return no_room();
+        }
+    }
+
+    // Every GPU draws one batch a step, so data for fewer batches end the run before its time.
+    f64_t const batches = static_cast<f64_t>(period_.domain_gpus);
+    f64_t supplied = 0.0;
+    for (std::size_t position = 0; position != count; ++position)
+        supplied += caps_[position] / static_cast<f64_t>(batch_pairs(by_modality_[position]));
+    u32_t steps = planned_steps - first_step;
+    if (supplied < batches * steps) {
+        steps = static_cast<u32_t>(supplied / batches);
+        planned.last_step = first_step + steps;
+    }
+    if (planned.last_step == first_step)
+        return expected_t::fail(status_code_t::invalid_argument_k, "Every dataset is at its cap by step {}",
+                                first_step);
+    for (f64_t& cap : caps_) cap /= steps;
+    for (f64_t& cap : subset_caps) cap /= steps;
+    if (expected_t filled = fill_batches_(batches); !filled) return filled;
+
+    for (std::size_t position = 0, first = 0; position != count; ++position) {
+        std::size_t const entry = by_modality_[position];
+        entry_rows_t const& rows = rows_[entry];
+        if (!rows.table) continue;
+        std::size_t const subsets = subset_weights_[entry].size();
+        std::span<f64_t> const pairs = std::span {subset_pairs}.subspan(first, subsets);
+        if (split_by_weight_under_caps(pairs_[position], std::span {subset_roots}.subspan(first, subsets),
+                                       std::span {subset_caps}.subspan(first, subsets),
+                                       pairs) != status_code_t::success_k)
+            return no_room();
+        subset_weights_[entry].weigh(pairs);
+        for (std::size_t subset = 0; subset != subsets; ++subset)
+            planned.subsets[first + subset].rate = pairs[subset] * rows.shown_share;
+        first += subsets;
+    }
+    // A search needs the entries in the mixture's order.
+    for (std::size_t position = 0; position != count; ++position)
+        batch_prefix_[by_modality_[position] + 1] = pairs_[position] /
+                                                    static_cast<f64_t>(batch_pairs(by_modality_[position]));
+    std::partial_sum(batch_prefix_.begin(), batch_prefix_.end(), batch_prefix_.begin());
+
+    // A dataset may leave the mixture and come back, so its showings stay.
+    std::size_t const read = planned.subsets.size();
+    std::sort(planned.subsets.begin(), planned.subsets.end(), precedes_);
+    for (subset_draws_t& saved : draws.subsets) {
+        std::span<subset_draws_t const> const now = std::span {planned.subsets}.first(read);
+        if (std::binary_search(now.begin(), now.end(), saved, precedes_)) continue;
+        saved.rate = 0.0;
+        if (st::failed(planned.subsets.push_back(std::move(saved)))) return no_room();
+    }
+    draws = std::move(planned);
+    return {};
+}
+
+std::size_t mixture_sampler_t::draw(u64_t seed, data_step_t step, u32_t gpu_index, u32_t batch) const noexcept {
+    constexpr splitmix64_hash_t hash {};
+    f64_t const point = static_cast<f64_t>(hash(seed, step.ordinal, gpu_index, batch) >> 11) * 0x1.0p-53 *
+                        batch_prefix_.back();
+    return fu::min_of<std::size_t>(
+        std::upper_bound(batch_prefix_.begin(), batch_prefix_.end(), point) - batch_prefix_.begin() - 1,
+        entries_.size() - 1);
 }
 
 /** A loader that a mixture's source holds. */
@@ -601,17 +729,16 @@ expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
     for (loader_t const& loader : opened_.loaders) {
         // Fills count the pairs or documents a batch's segments and rows hold, admitted or not.
         entry_rows_t counted {table_of_(loader), segments};
-        if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader))
+        if (auto const* paired = std::get_if<paired_loader_parquet_t>(&loader)) {
             counted.batch_pairs = paired->batch_pairs(shape.max_rows_per_gpu, segments, shape.max_columns_per_row);
+            counted.shown_share = paired->shown_share();
+        }
         if (st::failed(rows.push_back(std::move(counted))))
             return expected_t::fail(status_code_t::out_of_memory_k, "No room for the row count table");
     }
     auto [sampler, make_sampler_status] = mixture_sampler_t::make(opened_.mixture.datasets, rows, opened_.period);
     if (!make_sampler_status) return expected_t::fail(std::move(make_sampler_status));
     sampler_ = std::move(sampler);
-    auto [ahead_sampler, make_ahead_status] = mixture_sampler_t::make(opened_.mixture.datasets, rows, opened_.period);
-    if (!make_ahead_status) return expected_t::fail(std::move(make_ahead_status));
-    ahead_sampler_ = std::move(ahead_sampler);
     auto [ahead_reader, make_reader_status] = file_reader_ahead_t::make(opened_.readers);
     if (!make_reader_status) return expected_t::fail(std::move(make_reader_status));
     ahead_reader_ = std::move(ahead_reader);
@@ -664,26 +791,24 @@ static void report_read_ahead_(expected_t const& failed, data_step_t step) noexc
 expected_t dataset_source_t::fill(trainer_t& trainer, data_step_t step, step_report_t&) noexcept {
     std::size_t const gpus = trainer.replicas.size();
     u32_t const first_gpu = trainer.mesh->topology.first_gpu_index();
-    // The sampler replays forward only, so a resumed run redraws its oldest fill first.
-    for (u32_t batch = opened_.period.steps; batch-- != 0u;)
-        for (std::size_t member = 0; member != gpus; ++member) {
-            u32_t const gpu_index = first_gpu + static_cast<u32_t>(member);
-            data_step_t const drawn_at = opened_.period.drawn_at(gpu_index, step);
-            if (opened_.period.batch(gpu_index, step) != batch || fills_[member].holds(drawn_at)) continue;
-            expected_t filled = fill_member_(trainer, member, drawn_at);
-            // The same key draws the same rows, so a read the storage refused is asked again.
-            for (std::time_t const seconds : read_waits_k) {
-                if (!failed_to_read_(filled)) break;
-                wait_to_read_again_(filled, seconds);
-                filled = fill_member_(trainer, member, drawn_at);
-            }
-            if (!filled) {
-                fills_[member].entries.clear(); // some of its batches may be overwritten
-                return filled;
-            }
-            if (trainer.streams->stream(member).follow(load_streams_->stream(member)).failed())
-                return expected_t::fail(status_code_t::device_k, "The step cannot follow its fill");
+    for (std::size_t member = 0; member != gpus; ++member) {
+        u32_t const gpu_index = first_gpu + static_cast<u32_t>(member);
+        data_step_t const drawn_at = opened_.period.drawn_at(gpu_index, step);
+        if (fills_[member].holds(drawn_at)) continue;
+        expected_t filled = fill_member_(trainer, member, drawn_at);
+        // The same key draws the same rows, so a read the storage refused is asked again.
+        for (std::time_t const seconds : read_waits_k) {
+            if (!failed_to_read_(filled)) break;
+            wait_to_read_again_(filled, seconds);
+            filled = fill_member_(trainer, member, drawn_at);
         }
+        if (!filled) {
+            fills_[member].entries.clear(); // some of its batches may be overwritten
+            return filled;
+        }
+        if (trainer.streams->stream(member).follow(load_streams_->stream(member)).failed())
+            return expected_t::fail(status_code_t::device_k, "The step cannot follow its fill");
+    }
     // A fill reads for itself what was not read ahead of it.
     if (opened_.readers)
         if (expected_t ahead = read_ahead_(trainer, step); !ahead) report_read_ahead_(ahead, step);
@@ -736,13 +861,11 @@ expected_t dataset_source_t::append_fill_(u64_t seed, data_step_t drawn_at, u32_
                                           st::basic_vector<file_range_t>& ranges) noexcept {
     st::basic_vector<std::size_t> entries;
     for (u32_t batch = 0; batch != opened_.period.steps; ++batch) {
-        auto [entry, status] = ahead_sampler_.draw(seed, drawn_at, gpu_index, batch, nullptr);
-        if (!status) return expected_t::fail(std::move(status));
-        if (st::failed(entries.push_back(std::move(entry))))
+        if (st::failed(entries.push_back(sampler_.draw(seed, drawn_at, gpu_index, batch))))
             return expected_t::fail(status_code_t::out_of_memory_k, "No room for the batch entries");
     }
     std::sort(entries.begin(), entries.end());
-    subset_epochs_t const uncapped; // what texts and choices draw under
+    subset_weights_t const by_rows; // how texts and choices draw
     for (std::size_t begin = 0, end = 0; begin != entries.size(); begin = end) {
         while (end != entries.size() && entries[end] == entries[begin]) ++end;
         std::size_t const entry = entries[begin];
@@ -752,8 +875,8 @@ expected_t dataset_source_t::append_fill_(u64_t seed, data_step_t drawn_at, u32_
         fill_key_t const key {.seed = loader_seed_(seed, opened_.mixture.datasets[entry]),
                               .step = drawn_at,
                               .pool = gpu_index};
-        if (expected_t picked = table->pick(key, (end - begin) * ahead_sampler_.batch_pairs(entry), floor_shards_k,
-                                            paired ? ahead_sampler_.subset_epochs(entry) : uncapped, ahead_pick_);
+        if (expected_t picked = table->pick(key, (end - begin) * sampler_.batch_pairs(entry), floor_shards_k,
+                                            paired ? sampler_.subset_weights(entry) : by_rows, ahead_pick_);
             !picked)
             return picked;
         // Text pairs over a set of tars never open one.
@@ -782,13 +905,9 @@ expected_t dataset_source_t::fill_member_(trainer_t& trainer, std::size_t member
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the batch entries");
     for (std::size_t batch = 0; batch != batches.size(); ++batch) {
         switch (opened_.entry_draw) {
-        case entry_draw_t::by_weight_k: {
-            auto [entry, status] = sampler_.draw(trainer.config.seed, drawn_at, gpu_index, static_cast<u32_t>(batch),
-                                                 trainer.mesh->topology.is_lead() ? &report_line : nullptr);
-            if (!status) return expected_t::fail(std::move(status));
-            fill.entries[batch] = entry;
+        case entry_draw_t::by_weight_k:
+            fill.entries[batch] = sampler_.draw(trainer.config.seed, drawn_at, gpu_index, static_cast<u32_t>(batch));
             break;
-        }
         case entry_draw_t::by_gpu_k: fill.entries[batch] = gpu_index % opened_.mixture.datasets.size(); break;
         }
     }
@@ -859,12 +978,12 @@ expected_t dataset_source_t::fill_columns_(paired_columns_t const&, trainer_t& t
     }
     executor_stream_t& stream = load_streams_->stream(member);
     paired_loader_parquet_t& paired = std::get<paired_loader_parquet_t>(opened_.loaders[entry]);
-    subset_epochs_t const& epochs = sampler_.subset_epochs(entry);
+    subset_weights_t const& weights = sampler_.subset_weights(entry);
     switch (paired.modality()) {
     case modality_t::text_k:
-    case modality_t::audio_k: return paired.fill(stream, key, epochs, batches);
-    case modality_t::image_k: return paired.fill(stream, jpeg_[member], key, epochs, batches);
-    case modality_t::video_k: return paired.fill(stream, nvdec_[member], key, epochs, batches);
+    case modality_t::audio_k: return paired.fill(stream, key, weights, batches);
+    case modality_t::image_k: return paired.fill(stream, jpeg_[member], key, weights, batches);
+    case modality_t::video_k: return paired.fill(stream, nvdec_[member], key, weights, batches);
     }
     return expected_t::fail(status_code_t::invalid_argument_k, "An entry names no known modality");
 }

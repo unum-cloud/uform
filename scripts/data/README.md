@@ -6,7 +6,8 @@ This page is the modality-organized catalog of what those names point to, includ
 
 A checkbox marks whether the repository already has parsing code for the dataset: ✔ a mixture entry with a working downloader and a modality loader, 🔜 planned but not parseable yet — a wishlist row awaiting a downloader or loader, or a corpus not yet added.
 The format reads `downloaded → stored`; every corpus is converted on download into the same GPU-friendly parquet that cuDF reads zero-copy, so the stored form is always `parquet`.
-Where a section is a list rather than a table, each entry reads `corpus: role; format; coverage`.
+`Epochs` is the cap that `omni_multilingual.json` sets on the corpus, the most times a run shows each of its rows on average, and a dash marks a corpus that the mixture does not read.
+A section of two or three corpora is a list, where each entry reads `corpus: role; format; coverage; epochs`.
 
 ## Corpus Staging
 
@@ -171,16 +172,25 @@ The text stack spans masked-language pretraining (`MLM`), contrastive retrieval 
 
 Web crawls, encyclopedias and papers carry most of the masked-language pretraining.
 
-| Dataset                       | Role       | Format  | Coverage                             |
-| ----------------------------- | ---------- | ------- | ------------------------------------ |
-| ✔ [FineWeb][fineweb]          | MLM        | parquet | English web, 100-billion-token slice |
-| ✔ [FineWeb-2][fineweb2]       | MLM        | parquet | Multilingual web, 42 languages       |
-| ✔ [FineWiki][finewiki]        | MLM, pairs | parquet | Wikipedia, 325 languages ¹           |
-| ✔ [peS2o][pes2o]              | MLM        | parquet | AI2 scientific full text             |
-| ✔ [S2ORC][s2orc]              | MLM, pairs | parquet | Abstracts; abstract → citation pairs |
-| ✔ [arXiv][arxiv]              | pairs      | parquet | Article → abstract                   |
-| 🔜 [FineWeb-Edu][fineweb-edu] | MLM        | parquet | Quality-filtered web ²               |
-| 🔜 [RedPajama-V2][redpajama]  | MLM        | parquet | Alternative crawl ²                  |
+| Dataset                       | Role       | Format  | Epochs |
+| ----------------------------- | ---------- | ------- | -----: |
+| ✔ [FineWeb][fineweb]          | MLM        | parquet |      — |
+| ✔ [FineWeb-2][fineweb2]       | MLM        | parquet |      — |
+| ✔ [FineWiki][finewiki]        | MLM, pairs | parquet |      — |
+| ✔ [peS2o][pes2o]              | MLM        | parquet |      — |
+| ✔ [S2ORC][s2orc]              | MLM, pairs | parquet |      3 |
+| ✔ [arXiv][arxiv]              | pairs      | parquet |      — |
+| 🔜 [FineWeb-Edu][fineweb-edu] | MLM        | parquet |      — |
+| 🔜 [RedPajama-V2][redpajama]  | MLM        | parquet |      — |
+
+- FineWeb: English web, 100-billion-token slice
+- FineWeb-2: Multilingual web, 42 languages
+- FineWiki: Wikipedia, 325 languages ¹
+- peS2o: AI2 scientific full text
+- S2ORC: Abstracts; abstract → citation pairs
+- arXiv: Article → abstract
+- FineWeb-Edu: Quality-filtered web ²
+- RedPajama-V2: Alternative crawl ²
 
 > ¹ FineWiki globs every `<lang>wiki/` subdirectory — 325 languages including 3-letter codes.
 > ² FineWeb-Edu (quality-filtered) and RedPajama-V2 (different crawl and filtering) are wishlist diversifiers that add bias variety without re-downloading the same FineWeb pages.
@@ -200,22 +210,41 @@ The `finewiki_en` slice is English-only, and `finewiki_i18n` is the non-English 
 
 Query and passage pairs train the contrastive retrieval objectives, some with mined hard negatives.
 
-- ✔ [MS MARCO][msmarco]: pairs, triplets; parquet; query → passage; 1 or 50 BM25 hard negatives ¹
-- 🔜 [mMARCO][mmarco]: pairs; parquet; multilingual MS MARCO ²
-- ✔ [Mr. TyDi][mrtydi]: triplets; parquet; 11-language retrieval, multiple positives per query
-- ✔ [Natural Questions][nq]: pairs; parquet; query → answer
-- ✔ [HotpotQA][hotpotqa]: pairs; parquet; multi-hop question → passage
-- ✔ [ELI5][eli5]: pairs; parquet; question → long-form answer
-- ✔ [GooAQ][gooaq]: pairs; parquet; question → answer
-- ✔ [PAQ][paq]: pairs; parquet; 64M synthetic QA pairs
-- ✔ [AllNLI][allnli]: triplets; parquet; NLI anchor / positive / negative
-- ✔ [Quora][quora]: triplets; parquet; duplicate-question pairs
-- ✔ [WikiAnswers][wikianswers]: pairs; parquet; 27M paraphrase pairs
-- ✔ [StackExchange][stackexchange]: MLM, pairs; parquet; title → answer; duplicate pairs ³
-- ✔ [HackerNews][hackernews]: MLM, pairs; parquet; title → body
-- ✔ [WebInstruct][webinstruct]: pairs; parquet; 481K instruction Q → A ⁴
-- ✔ [OpenHermes 2.5][openhermes]: pairs; JSON → parquet; 1M conversational instructions ⁴
-- 🔜 [Infinity-Instruct][infinity]: pairs; parquet; 7M+ instructions ⁵
+| Dataset                          | Role            | Format         | Epochs |
+| -------------------------------- | --------------- | -------------- | -----: |
+| ✔ [MS MARCO][msmarco]            | pairs, triplets | parquet        |      3 |
+| 🔜 [mMARCO][mmarco]              | pairs           | parquet        |      1 |
+| ✔ [Mr. TyDi][mrtydi]             | triplets        | parquet        |      3 |
+| ✔ [Natural Questions][nq]        | pairs           | parquet        |      3 |
+| ✔ [HotpotQA][hotpotqa]           | pairs           | parquet        |      3 |
+| ✔ [ELI5][eli5]                   | pairs           | parquet        |      — |
+| ✔ [GooAQ][gooaq]                 | pairs           | parquet        |      1 |
+| ✔ [PAQ][paq]                     | pairs           | parquet        |      1 |
+| ✔ [AllNLI][allnli]               | triplets        | parquet        |      3 |
+| ✔ [Quora][quora]                 | triplets        | parquet        |      3 |
+| ✔ [WikiAnswers][wikianswers]     | pairs           | parquet        |      3 |
+| ✔ [StackExchange][stackexchange] | MLM, pairs      | parquet        |      3 |
+| ✔ [HackerNews][hackernews]       | MLM, pairs      | parquet        |      3 |
+| ✔ [WebInstruct][webinstruct]     | pairs           | parquet        |      — |
+| ✔ [OpenHermes 2.5][openhermes]   | pairs           | JSON → parquet |      — |
+| 🔜 [Infinity-Instruct][infinity] | pairs           | parquet        |      — |
+
+- MS MARCO: query → passage; 1 or 50 BM25 hard negatives ¹
+- mMARCO: multilingual MS MARCO ²
+- Mr. TyDi: 11-language retrieval, multiple positives per query
+- Natural Questions: query → answer
+- HotpotQA: multi-hop question → passage
+- ELI5: question → long-form answer
+- GooAQ: question → answer
+- PAQ: 64M synthetic QA pairs
+- AllNLI: NLI anchor / positive / negative
+- Quora: duplicate-question pairs
+- WikiAnswers: 27M paraphrase pairs
+- StackExchange: title → answer; duplicate pairs ³
+- HackerNews: title → body
+- WebInstruct: 481K instruction Q → A ⁴
+- OpenHermes 2.5: 1M conversational instructions ⁴
+- Infinity-Instruct: 7M+ instructions ⁵
 
 > ¹ Named `msmarco` (pairs), `msmarco_triplet` (one BM25 hard negative), and `msmarco_triplet50` (fifty negatives reshaped on device via `cudf.melt`).
 > ² Multilingual MS MARCO, staged but still awaiting a mixture entry and downloader.
@@ -246,12 +275,21 @@ The on-device local fuzzy-search use case — a short, typo-laden query against 
 Each entry slots into the mixture JSONs' `(positive_anchor / positive_target / negative_target)` field contract; hard negatives are BM25- or ANN-mined at pack time where the source ships none.
 The augmentation family supplies the _multi-positive_ side by construction: each query variant (reformatted date, regrouped digits, mixed case, injected typo) is an additional positive of the same target, which is also what satisfies the multi-positive/multi-negative CSR guard.
 
-- ✔ [Enron Email][enron]: pairs; tar → parquet; subject → body, the only large real email corpus ¹
-- ✔ [AESLC][aeslc]: pairs; parquet; email body → subject line (Annotated Enron Subject Line) ²
-- 🔜 [Ubuntu Dialogue][ubuntu]: pairs; parquet; multi-turn chat context → next turn, informal register
-- 🔜 [Taskmaster][taskmaster]: pairs; JSON → parquet; task-oriented dialog turn → response across 6 domains
-- 🔜 [MultiWOZ][multiwoz]: pairs; JSON → parquet; multi-domain goal-oriented dialog turn → response
-- 🔜 [WikiHow][wikihow]: pairs; parquet; step title → step body, a public proxy for note-like short docs ³
+| Dataset                      | Role  | Format         | Epochs |
+| ---------------------------- | ----- | -------------- | -----: |
+| ✔ [Enron Email][enron]       | pairs | tar → parquet  |      — |
+| ✔ [AESLC][aeslc]             | pairs | parquet        |      — |
+| 🔜 [Ubuntu Dialogue][ubuntu] | pairs | parquet        |      — |
+| 🔜 [Taskmaster][taskmaster]  | pairs | JSON → parquet |      — |
+| 🔜 [MultiWOZ][multiwoz]      | pairs | JSON → parquet |      — |
+| 🔜 [WikiHow][wikihow]        | pairs | parquet        |      — |
+
+- Enron Email: subject → body, the only large real email corpus ¹
+- AESLC: email body → subject line (Annotated Enron Subject Line) ²
+- Ubuntu Dialogue: multi-turn chat context → next turn, informal register
+- Taskmaster: task-oriented dialog turn → response across 6 domains
+- MultiWOZ: multi-domain goal-oriented dialog turn → response
+- WikiHow: step title → step body, a public proxy for note-like short docs ³
 
 > ¹ Public (FERC release); named `enron_email` and acquired via `uv run scripts/data/download_enron.py`.
 > Thread → reply pairs and cross-thread hard-negative mining remain future work.
@@ -273,18 +311,33 @@ For notes, WikiHow's title → body and the synthetic augmentation variants stan
 
 Code corpora pair docstrings with functions and group equivalent solutions.
 
-- ✔ [CodeSearchNet][codesearchnet]: MLM, pairs; parquet; docstring → function, 6 languages
-- ✔ [POJ-104][poj104]: pairs; parquet; 104 C++ problems × ~500 clone solutions; equivalence-class positives
-- ✔ [The Vault][thevault]: pairs; parquet; docstring → function, 10 languages, 11 docstring styles
-- ✔ [XLCoST][xlcost]: pairs; parquet; NL → code aligned across 7 languages
-- ✔ [CommitPackFT][commitpackft]: pairs; parquet; commit message → diff, 277 languages
-- ✔ [CodeContests][codecontests]: triplets; parquet; problem → solution; wrong solutions as hard negatives ¹
-- ✔ [ComPile-IR][compile-ir]: MLM; parquet; LLVM IR modules ²
-- ✔ [The Stack v2][thestack]: MLM, pairs; parquet; \~1T tokens, 86 languages ³
-- ✔ [CommitPackFT-apply][commitpackft]: denoise pair; parquet; `[old + subject] → new` fast-apply ⁴
-- 🔜 [the-Stack lint/format][thestack]: denoise pair; parquet (+ generated); deterministic ruff/black/gofmt before → after ³
-- 🔜 [CodeNet][codenet]: pairs; tar → parquet; 14M submissions, 50+ languages ⁵
-- 🔜 [AnghaBench / ExeBench][exebench]: pairs; parquet; C → LLVM IR pairs ⁶
+| Dataset                              | Role         | Format                | Epochs |
+| ------------------------------------ | ------------ | --------------------- | -----: |
+| ✔ [CodeSearchNet][codesearchnet]     | MLM, pairs   | parquet               |      — |
+| ✔ [POJ-104][poj104]                  | pairs        | parquet               |      — |
+| ✔ [The Vault][thevault]              | pairs        | parquet               |      1 |
+| ✔ [XLCoST][xlcost]                   | pairs        | parquet               |      3 |
+| ✔ [CommitPackFT][commitpackft]       | pairs        | parquet               |      — |
+| ✔ [CodeContests][codecontests]       | triplets     | parquet               |      — |
+| ✔ [ComPile-IR][compile-ir]           | MLM          | parquet               |      — |
+| ✔ [The Stack v2][thestack]           | MLM, pairs   | parquet               |      — |
+| ✔ [CommitPackFT-apply][commitpackft] | denoise pair | parquet               |      — |
+| 🔜 [the-Stack lint/format][thestack] | denoise pair | parquet (+ generated) |      — |
+| 🔜 [CodeNet][codenet]                | pairs        | tar → parquet         |      — |
+| 🔜 [AnghaBench / ExeBench][exebench] | pairs        | parquet               |      — |
+
+- CodeSearchNet: docstring → function, 6 languages
+- POJ-104: 104 C++ problems × ~500 clone solutions; equivalence-class positives
+- The Vault: docstring → function, 10 languages, 11 docstring styles
+- XLCoST: NL → code aligned across 7 languages
+- CommitPackFT: commit message → diff, 277 languages
+- CodeContests: problem → solution; wrong solutions as hard negatives ¹
+- ComPile-IR: LLVM IR modules ²
+- The Stack v2: \~1T tokens, 86 languages ³
+- CommitPackFT-apply: `[old + subject] → new` fast-apply ⁴
+- the-Stack lint/format: deterministic ruff/black/gofmt before → after ³
+- CodeNet: 14M submissions, 50+ languages ⁵
+- AnghaBench / ExeBench: C → LLVM IR pairs ⁶
 
 > ¹ Acquired via `uv run scripts/data/download_codecontests.py` (the `hf_snapshot` source kind).
 > ² Production LLVM IR from Rust / Julia / Swift / C-C++ (\~1.3T tokens).
@@ -316,11 +369,19 @@ ComPile-IR is staged as a capped shard count via `uv run scripts/data/download_c
 Paired `(corrupted → canonical)` transductions that pressure the uniform byte encoder toward surface-invariant semantics (the denoising-autoencoder regularizer in `NORMALIZATION_TASKS.md`).
 These now parse through the mixture JSONs' `(positive_anchor, positive_target)` contract on the standard `paired_loader_parquet_t` path, supplying the multi-positive surface-robustness side of the personal-search mixture; in-place corruption-MLM over the web corpora above remains a complementary cheap vehicle.
 
-- ✔ [C4\_200M][c4200m]: denoise pair; zip → parquet; 185M synthetic GEC pairs; permissive training bulk ¹
-- ✔ [Google Text Normalization][googletn]: denoise pair; CSV → parquet; written ↔ spoken hard classes; best non-AR fit ²
-- 🔜 [LogHub / LogHub-2.0][loghub]: denoise, extract; logs → parquet; `{time}{source}{priority}{message}` schema-fill
-- ✔ [PleIAs Post-OCR][pleias]: denoise pair; parquet; \~1B words permissive OCR → clean
-- ✔ [GitHub Typo Corpus][githubtypo]: denoise pair; parquet; real code-comment-register typos ³
+| Dataset                                 | Role             | Format         | Epochs |
+| --------------------------------------- | ---------------- | -------------- | -----: |
+| ✔ [C4\_200M][c4200m]                    | denoise pair     | zip → parquet  |      1 |
+| ✔ [Google Text Normalization][googletn] | denoise pair     | CSV → parquet  |      1 |
+| 🔜 [LogHub / LogHub-2.0][loghub]        | denoise, extract | logs → parquet |      — |
+| ✔ [PleIAs Post-OCR][pleias]             | denoise pair     | parquet        |      — |
+| ✔ [GitHub Typo Corpus][githubtypo]      | denoise pair     | parquet        |      3 |
+
+- C4\_200M: 185M synthetic GEC pairs; permissive training bulk ¹
+- Google Text Normalization: written ↔ spoken hard classes; best non-AR fit ²
+- LogHub / LogHub-2.0: `{time}{source}{priority}{message}` schema-fill
+- PleIAs Post-OCR: \~1B words permissive OCR → clean
+- GitHub Typo Corpus: real code-comment-register typos ³
 
 > ¹ Named `c4_200m` and acquired via `uv run scripts/data/download_c4_200m.py --max-shards N`.
 > The gold GEC sets (cLang-8, JFLEG, W\&I+LOCNESS, CoNLL-2014) stay as evals because they are non-commercial or gated.
@@ -344,11 +405,19 @@ For Google Text Normalization, the `text_jsonl` source kind repacks into `(writt
 A defensive content-moderation / safe-search track, mirroring the de-identification track: the model learns a robust toxic/benign boundary, never a generation target.
 CSAM is entirely out of scope.
 
-- ✔ [ToxiGen][toxigen]: safety; parquet; ~260K implicit toxic/benign statements over 13 groups; text+label ¹
-- ✔ [Civil Comments][civilcom]: safety; parquet; ~1.9M real comments with continuous toxicity scores; text+label, CC0 ²
-- 🔜 [Hateful Memes][hmemes]: safety; —; multimodal hate; Meta/DrivenData-gated, non-commercial — not HF-stageable ³
-- ✔ [XD-Violence][xdv]: safety; mp4 → parquet; weakly-labeled violence, listed under Video ⁴
-- ✔ [UCF-Crime][ucfc]: safety; zip → parquet; 13 real-crime surveillance classes, listed under Video ⁵
+| Dataset                      | Role   | Format        | Epochs |
+| ---------------------------- | ------ | ------------- | -----: |
+| ✔ [ToxiGen][toxigen]         | safety | parquet       |      — |
+| ✔ [Civil Comments][civilcom] | safety | parquet       |      — |
+| 🔜 [Hateful Memes][hmemes]   | safety | —             |      — |
+| ✔ [XD-Violence][xdv]         | safety | mp4 → parquet |      — |
+| ✔ [UCF-Crime][ucfc]          | safety | zip → parquet |      3 |
+
+- ToxiGen: ~260K implicit toxic/benign statements over 13 groups; text+label ¹
+- Civil Comments: ~1.9M real comments with continuous toxicity scores; text+label, CC0 ²
+- Hateful Memes: multimodal hate; Meta/DrivenData-gated, non-commercial — not HF-stageable ³
+- XD-Violence: weakly-labeled violence, listed under Video ⁴
+- UCF-Crime: 13 real-crime surveillance classes, listed under Video ⁵
 
 > ¹ `toxigen`, acquired via `uv run scripts/data/download_toxigen.py` (the `hf_snapshot` source kind; configs annotated+train → flat text/label/toxicity_score/target_group/corpus).
 > RESEARCH-USE: no SPDX license on HF — vet before commercial.
@@ -376,17 +445,31 @@ The image stack spans captioned pairs for contrastive training, grounding, instr
 
 Captioned images train the image-text contrastive objective.
 
-- ✔ [COCO Captions][coco]: image-text; parquet; human captions; 5 per image, 8 hard negatives ¹
-- ✔ [Conceptual 12M][cc12m]: image-text; WebDataset → parquet; 12M web alt-text pairs ²
-- ✔ [LAION-CC3M][cc3m]: image-text; WebDataset → parquet; \~3M web image-text pairs ²
-- 🔜 [DataComp-small][datacomp]: image-text; WebDataset → parquet; 12.8M CLIP-scored pairs ³
-- 🔜 [BLIP3-KALE][kale]: image-text; parquet (URLs); 171M synthetic captions ³
-- 🔜 [LAION-Aesthetics][laionaes]: image-text; parquet (URLs); aesthetic-filtered web ³
-- 🔜 [ImageNet][imagenet]: image; JPEG; pre-resized; linear-probe evaluation only
-- ✔ [DOCCI][docci]: image-text; parquet; \~15K images, one long dense human description each ⁴
-- ✔ [XM3600][xm3600]: image-text; parquet; 3,600 geo-diverse images, HUMAN captions in 36 languages ⁴
-- ✔ [RSICD][rsicd]: image-text; parquet; \~11K remote-sensing / aerial images, 5 captions each ⁴
-- ✔ [DocLayNet][doclaynet]: image-text; parquet; document pages; weak captions = layout class names ⁴
+| Dataset                         | Role       | Format               | Epochs |
+| ------------------------------- | ---------- | -------------------- | -----: |
+| ✔ [COCO Captions][coco]         | image-text | parquet              |      3 |
+| ✔ [Conceptual 12M][cc12m]       | image-text | WebDataset → parquet |      1 |
+| ✔ [LAION-CC3M][cc3m]            | image-text | WebDataset → parquet |      1 |
+| 🔜 [DataComp-small][datacomp]   | image-text | WebDataset → parquet |      1 |
+| 🔜 [BLIP3-KALE][kale]           | image-text | parquet (URLs)       |      — |
+| 🔜 [LAION-Aesthetics][laionaes] | image-text | parquet (URLs)       |      — |
+| 🔜 [ImageNet][imagenet]         | image      | JPEG                 |      — |
+| ✔ [DOCCI][docci]                | image-text | parquet              |      — |
+| ✔ [XM3600][xm3600]              | image-text | parquet              |      — |
+| ✔ [RSICD][rsicd]                | image-text | parquet              |      3 |
+| ✔ [DocLayNet][doclaynet]        | image-text | parquet              |      1 |
+
+- COCO Captions: human captions; 5 per image, 8 hard negatives ¹
+- Conceptual 12M: 12M web alt-text pairs ²
+- LAION-CC3M: \~3M web image-text pairs ²
+- DataComp-small: 12.8M CLIP-scored pairs ³
+- BLIP3-KALE: 171M synthetic captions ³
+- LAION-Aesthetics: aesthetic-filtered web ³
+- ImageNet: pre-resized; linear-probe evaluation only
+- DOCCI: \~15K images, one long dense human description each ⁴
+- XM3600: 3,600 geo-diverse images, HUMAN captions in 36 languages ⁴
+- RSICD: \~11K remote-sensing / aerial images, 5 captions each ⁴
+- DocLayNet: document pages; weak captions = layout class names ⁴
 
 > ¹ Hard negatives are mined offline by `mine_hard_negatives.py` (eight per row) and the first non-empty caption is the positive.
 > ² Repacked from WebDataset tars to parquet by the `webdataset` source kind and read zero-copy through `paired_loader_parquet_t`.
@@ -411,11 +494,19 @@ All ship decoded bytes (no URL fetch): DOCCI's dense human description, XM3600's
 
 Grounding corpora tie phrases and modifiers to regions or target images.
 
-- ✔ [Visual Genome][visualgenome]: image-text; parquet; \~108K images, dense region descriptions (≤16 per image, multi-positive) ²
-- ✔ [Flickr30k][flickr30k]: image-text; parquet; caption retrieval; Entities variant is phrase → bbox, gated ¹
-- ✔ [Fashion-IQ][fashioniq]: image-text; parquet; composed retrieval; SIMPLIFIED to (modifier caption, target image) ³
-- 🔜 [FineHARD][finehard]: region-text; URL/JSON → parquet; 12M images, 40M described boxes, 10M hard negatives; Apache-2.0 tag, source-image rights separate; images fetched with img2dataset
-- 🔜 [STRAP][strap]: region-text; annotation parquet; 2M images, 10.35M objects; no image bytes; CC BY 4.0 tag conflicts with research-only / no-redistribution access terms
+| Dataset                         | Role        | Format             | Epochs |
+| ------------------------------- | ----------- | ------------------ | -----: |
+| ✔ [Visual Genome][visualgenome] | image-text  | parquet            |      — |
+| ✔ [Flickr30k][flickr30k]        | image-text  | parquet            |      — |
+| ✔ [Fashion-IQ][fashioniq]       | image-text  | parquet            |      1 |
+| 🔜 [FineHARD][finehard]         | region-text | URL/JSON → parquet |      — |
+| 🔜 [STRAP][strap]               | region-text | annotation parquet |      — |
+
+- Visual Genome: \~108K images, dense region descriptions (≤16 per image, multi-positive) ²
+- Flickr30k: caption retrieval; Entities variant is phrase → bbox, gated ¹
+- Fashion-IQ: composed retrieval; SIMPLIFIED to (modifier caption, target image) ³
+- FineHARD: 12M images, 40M described boxes, 10M hard negatives; Apache-2.0 tag, source-image rights separate; images fetched with img2dataset
+- STRAP: 2M images, 10.35M objects; no image bytes; CC BY 4.0 tag conflicts with research-only / no-redistribution access terms
 
 > ¹ The plain `nlphuji/flickr30k` captions mirror is parquet; the Flickr30k-Entities grounding variant (276K phrase → bbox links) is a separate, gated artifact.
 > ² Acquired via `uv run scripts/data/download_visual_genome.py` (the `hf_snapshot` source kind, nirmalendu01/visual_genome mirror, image bytes inline).
@@ -436,11 +527,9 @@ The `royokong/fashioniq_val` mirror ships both images' bytes, but it is staged h
 
 Instruction corpora are staged for later vision-language tiers.
 
-| Dataset                      | Role       | Format         | Coverage                                 |
-| ---------------------------- | ---------- | -------------- | ---------------------------------------- |
-| 🔜 [LLaVA (Mix-665K)][llava] | image-text | JSON → parquet | single-image instruction SFT, Apache-2.0 |
-| 🔜 [ShareGPT4V][sharegpt4v]  | image-text | JSON → parquet | dense GPT-4V captions, CC BY 4.0         |
-| 🔜 [M4-Instruct][m4]         | image-text | ZIP → parquet  | multi-image instruction tuning ¹         |
+- 🔜 [LLaVA (Mix-665K)][llava]: image-text; JSON → parquet; single-image instruction SFT, Apache-2.0; epochs —
+- 🔜 [ShareGPT4V][sharegpt4v]: image-text; JSON → parquet; dense GPT-4V captions, CC BY 4.0; epochs —
+- 🔜 [M4-Instruct][m4]: image-text; ZIP → parquet; multi-image instruction tuning ¹; epochs —
 
 > ¹ Per-task ZIP archives with varied schemas; needs a repack to parquet plus an instruction loader before training can read it.
 
@@ -452,10 +541,8 @@ Instruction corpora are staged for later vision-language tiers.
 
 Scanned documents with words and boxes are staged for document understanding.
 
-| Dataset                         | Role     | Format  | Coverage                             |
-| ------------------------------- | -------- | ------- | ------------------------------------ |
-| 🔜 [FUNSD][funsd]               | document | parquet | Scanned forms; words + boxes + NER ¹ |
-| 🔜 [FUNSD-LayoutLMv3][funsd-v3] | document | parquet | LayoutLMv3 repackaging of FUNSD ¹    |
+- 🔜 [FUNSD][funsd]: document; parquet; Scanned forms; words + boxes + NER ¹; epochs —
+- 🔜 [FUNSD-LayoutLMv3][funsd-v3]: document; parquet; LayoutLMv3 repackaging of FUNSD ¹; epochs —
 
 > ¹ Form-understanding corpora (149 train + 50 test) whose image struct loads today but whose word / bbox / NER layout needs a layout-aware loader.
 
@@ -468,11 +555,19 @@ Form-understanding corpora can double as an OCR-region → normalization probe.
 
 Faces, persons and license plates with boxes train the redaction tasks.
 
-- 🔜 [WIDER FACE][widerface]: redact; imgs+boxes → parquet; face detection, 32K images / 393K faces; heavy scale, pose, occlusion variation
-- 🔜 [CrowdHuman][crowdhuman]: redact; imgs+boxes → parquet; dense persons in crowds; head, visible, and full-body boxes
-- 🔜 [CCPD][ccpd]: redact; imgs+quads → parquet; \~250K license plates with 4-corner polygons and plate strings (China)
-- 🔜 [RodoSol-ALPR][rodosol]: redact; imgs+quads → parquet; Brazilian car + motorcycle plates; geographic coverage beyond CCPD
-- 🔜 _synthetic composites_: redact; rendered → parquet; faces / plates / PII composited onto scenes → unlimited exact masks, no labeling
+| Dataset                     | Role   | Format               | Epochs |
+| --------------------------- | ------ | -------------------- | -----: |
+| 🔜 [WIDER FACE][widerface]  | redact | imgs+boxes → parquet |      — |
+| 🔜 [CrowdHuman][crowdhuman] | redact | imgs+boxes → parquet |      — |
+| 🔜 [CCPD][ccpd]             | redact | imgs+quads → parquet |      — |
+| 🔜 [RodoSol-ALPR][rodosol]  | redact | imgs+quads → parquet |      — |
+| 🔜 _synthetic composites_   | redact | rendered → parquet   |      — |
+
+- WIDER FACE: face detection, 32K images / 393K faces; heavy scale, pose, occlusion variation
+- CrowdHuman: dense persons in crowds; head, visible, and full-body boxes
+- CCPD: \~250K license plates with 4-corner polygons and plate strings (China)
+- RodoSol-ALPR: Brazilian car + motorcycle plates; geographic coverage beyond CCPD
+- synthetic composites: faces / plates / PII composited onto scenes → unlimited exact masks, no labeling
 
 > The training target is a per-pixel __redaction mask__ keyed by type (face / plate / person / PII), composited (blur / replace) _externally_ so the encoder never regenerates pixels.
 
@@ -487,11 +582,19 @@ The street corpora below (Cityscapes, Mapillary) and the on-disk DROID dashcam c
 
 Per-pixel labels train segmentation, and some double as redaction data.
 
-- 🔜 [ADE20K][ade20k]: seg; imgs+masks → parquet; scene parsing, 150 classes; the semantic-segmentation standard
-- 🔜 [COCO-Stuff][cocostuff]: seg; imgs+masks → parquet; things + stuff, 171 classes, \~120K images
-- 🔜 [Cityscapes][cityscapes]: seg, redact; imgs+masks → parquet; urban street, 19 classes; dual-use — in-frame faces + plates feed de-identification too
-- 🔜 [Mapillary Vistas][mapillary]: seg, redact; imgs+masks → parquet; global street-level, 66+ classes; geographic + de-identification overlap
-- 🔜 [SA-1B][sa1b]: masks; imgs+masks → parquet; 11M images / 1.1B class-agnostic masks; warm-starts the dense mask head
+| Dataset                          | Role        | Format               | Epochs |
+| -------------------------------- | ----------- | -------------------- | -----: |
+| 🔜 [ADE20K][ade20k]              | seg         | imgs+masks → parquet |      — |
+| 🔜 [COCO-Stuff][cocostuff]       | seg         | imgs+masks → parquet |      — |
+| 🔜 [Cityscapes][cityscapes]      | seg, redact | imgs+masks → parquet |      — |
+| 🔜 [Mapillary Vistas][mapillary] | seg, redact | imgs+masks → parquet |      — |
+| 🔜 [SA-1B][sa1b]                 | masks       | imgs+masks → parquet |      — |
+
+- ADE20K: scene parsing, 150 classes; the semantic-segmentation standard
+- COCO-Stuff: things + stuff, 171 classes, \~120K images
+- Cityscapes: urban street, 19 classes; dual-use — in-frame faces + plates feed de-identification too
+- Mapillary Vistas: global street-level, 66+ classes; geographic + de-identification overlap
+- SA-1B: 11M images / 1.1B class-agnostic masks; warm-starts the dense mask head
 
 > The target is a per-patch __class map__ aligned to the encoder output grid.
 > SA-1B is class-agnostic (mask-head pretraining, not semantics); the street corpora are shared with de-identification, so one download feeds both dense heads.
@@ -506,41 +609,79 @@ Per-pixel labels train segmentation, and some double as redaction data.
 
 Captioned clips train the video-text contrastive objective.
 
-- ✔ [MSR-VTT][msrvtt]: video-text; parquet; 9K clips, \~20 captions each, 8 hard negatives ¹ ⁸
-- ✔ [WebVid-10M][webvid]: video-text; WebDataset → parquet; 10M caption → clip pairs ²
-- ✔ [Panda-70M][panda70m]: video-text; WebDataset → parquet; captioned clips, testing split staged ²
-- ✔ [Kinetics-400][kinetics]: video, action; tar.gz → parquet; 400 action classes as captions ²
-- ✔ [DiDeMo][didemo]: video-text; tar → parquet; \~10K Flickr clips, \~4 ordered moment captions each ⁴
-- ✔ [MeViS][mevis]: video-text; frames → parquet; \~2K clips, \~33K referring motion expressions ⁵
-- ✔ [VATEX][vatex]: video-text; YouTube fetch → parquet; \~29K clips, 20 captions each (10 EN + 10 ZH) ⁶
-- ✔ [ActivityNet Captions][activitynet]: video-text; YouTube fetch → parquet; \~15K videos, \~3.65 dense captions each ⁶ ⁸
-- ✔ [MSVD][msvd]: video-text; zip → parquet; 1,300 train and validation clips, \~40 captions each ⁷
-- ✔ [TVPReid][tvpreid]: video-text, person re-identification; mp4 → parquet; 5,739 surveillance tracklets, 2 appearance-and-action descriptions each ⁷
-- ✔ [BodyCam-VQA][bodycam]: video-text; zip → parquet; 288 one-minute police body-camera videos, WhisperX utterances as captions ⁷
-- ✔ [AVA][ava]: video, action; S3 → parquet; 235 films, minutes 15 to 30 captioned by per-second atomic actions ⁷
-- ✔ [Real Life Violence][rlv]: safety, video; zip → parquet; 2,000 street clips, fight or non-violent ⁷
-- ✔ [UCF-Crime][ucfc]: safety, video-text; zip → parquet; 1,544 surveillance videos captioned by UCA's 19K time-stamped sentences ⁷
-- ✔ [Nexar][nexar]: safety, video; mp4 → parquet; 1,500 dashcam videos, collision or near-miss spans and driving conditions ⁷
-- ✔ [MRVS][mrvs]: safety, video-text; mp4 → parquet; 20 long public-safety recordings, 170 timed events ⁷
-- ✔ [HMDB-51][hmdb51]: video, action; avi → parquet; 6,766 clips over 51 actions, uncaptioned, the action and file-name tags as grounding ⁷ ⁸
-- ✔ [Shoplifting][shoplifting]: safety, video; zip → parquet; 855 store-camera clips, uncaptioned, no per-video label in the release ⁷
-- ✔ [CaReBench][carebench]: video-text; zip → parquet; 1,000 videos with detailed, spatial and temporal human captions, events and objects as grounding ⁷
-- ✔ [VideoDetailCaption][vdc]: video-text; zip → parquet; 499 ActivityNet videos with one detailed description each ⁷
-- ✔ [MEVID][mevid]: surveillance, video; S3 → parquet; 289 five-minute 1080p recordings, uncaptioned, site and camera as grounding ⁷
-- ✔ [MEVA][meva]: surveillance, video, activity; S3 → parquet; 3,956 five-minute 1080p recordings, uncaptioned, 37 ActEV activities on 1,456 of them as grounding ⁷
-- ✔ [Charades][charades]: video-text, action; zip → parquet; 7,985 training videos of indoor activity, crowd-written descriptions as captions, 157 timed actions, scene and objects as grounding ⁷
-- ✔ [XD-Violence][xdv]: safety, video; mp4 → parquet; 3,950 training videos, filename labels as captions and grounding ⁷
-- ✔ [RWF-2000][rwf2000]: safety, video; tar.gz → parquet; 1,600 five-second surveillance clips, fight or non-fight, Motion JPEG transcoded ⁷
-- ✔ [DiDeMo moments][didemo]: video-text; tar → parquet; 8,395 Flickr videos cut into clips captioned by the moments they show, via `download_didemo_clips.py` ⁷
-- ✔ [PE-Video][pevideo]: video-text; tar → parquet; 95K motion-centred stock videos, description captions and keyword grounding ⁷
-- ✔ [LoVR][lovr]: video-text; split tar.gz → parquet; 467 long videos as 40K captioned scenes ⁷
-- ✔ [FineVideo](https://huggingface.co/datasets/HuggingFaceFV/finevideo): video-text; parquet → parquet; 43K YouTube videos streamed a few Parquet files at a time, timed activity and scene captions, props and content categories as grounding ⁷
-- 🔜 [Something-Something v2][somethingv2]: video, action; webm → parquet; temporal action, 220K clips
-- ✔ [HowTo100M][howto100m]: video-text; YouTube fetch → parquet; \~136M narrated clips, per-clip ASR captions ³
-- 🔜 [HowToGround1M][howtoground1m] / [iGround][iground]: grounded video-text; JSONL → parquet; automatic / manual box supervision; media acquired separately; CC BY-NC-SA 4.0, non-commercial
-- 🔜 [ViCaS][vicas]: grounded video-text; JSON/masks → parquet; captions and tracked masks; official release excludes videos; repository CC0, dataset card CC variant and source-video terms need clarification
-- 🔜 [VideoRefer-700K][videorefer]: region-video-text; JSON/video archives → parquet; Panda media included, other source-media coverage unverified; Apache-2.0 tag conflicts with Panda-70M non-commercial research terms
-- 🔜 [BOSTVG][bostvg]: multi-object video grounding; video ZIP/JSON → parquet; 10,018 videos with tube annotations; research-only per paper, no explicit release license
+| Dataset                                                                | Role                                 | Format                        | Epochs |
+| ---------------------------------------------------------------------- | ------------------------------------ | ----------------------------- | -----: |
+| ✔ [MSR-VTT][msrvtt]                                                    | video-text                           | parquet                       |      3 |
+| ✔ [WebVid-10M][webvid]                                                 | video-text                           | WebDataset → parquet          |      — |
+| ✔ [Panda-70M][panda70m]                                                | video-text                           | WebDataset → parquet          |      — |
+| ✔ [Kinetics-400][kinetics]                                             | video, action                        | tar.gz → parquet              |      — |
+| ✔ [DiDeMo][didemo]                                                     | video-text                           | tar → parquet                 |      3 |
+| ✔ [MeViS][mevis]                                                       | video-text                           | frames → parquet              |      — |
+| ✔ [VATEX][vatex]                                                       | video-text                           | YouTube fetch → parquet       |      — |
+| ✔ [ActivityNet Captions][activitynet]                                  | video-text                           | YouTube fetch → parquet       |      3 |
+| ✔ [MSVD][msvd]                                                         | video-text                           | zip → parquet                 |      3 |
+| ✔ [TVPReid][tvpreid]                                                   | video-text, person re-identification | mp4 → parquet                 |      3 |
+| ✔ [BodyCam-VQA][bodycam]                                               | video-text                           | zip → parquet                 |      — |
+| ✔ [AVA][ava]                                                           | video, action                        | S3 → parquet                  |      3 |
+| ✔ [Real Life Violence][rlv]                                            | safety, video                        | zip → parquet                 |      — |
+| ✔ [UCF-Crime][ucfc]                                                    | safety, video-text                   | zip → parquet                 |      3 |
+| ✔ [Nexar][nexar]                                                       | safety, video                        | mp4 → parquet                 |      — |
+| ✔ [MRVS][mrvs]                                                         | safety, video-text                   | mp4 → parquet                 |      — |
+| ✔ [HMDB-51][hmdb51]                                                    | video, action                        | avi → parquet                 |      — |
+| ✔ [Shoplifting][shoplifting]                                           | safety, video                        | zip → parquet                 |      — |
+| ✔ [CaReBench][carebench]                                               | video-text                           | zip → parquet                 |      — |
+| ✔ [VideoDetailCaption][vdc]                                            | video-text                           | zip → parquet                 |      — |
+| ✔ [MEVID][mevid]                                                       | surveillance, video                  | S3 → parquet                  |      — |
+| ✔ [MEVA][meva]                                                         | surveillance, video, activity        | S3 → parquet                  |      — |
+| ✔ [Charades][charades]                                                 | video-text, action                   | zip → parquet                 |      3 |
+| ✔ [XD-Violence][xdv]                                                   | safety, video                        | mp4 → parquet                 |      — |
+| ✔ [RWF-2000][rwf2000]                                                  | safety, video                        | tar.gz → parquet              |      — |
+| ✔ [DiDeMo moments][didemo]                                             | video-text                           | tar → parquet                 |      3 |
+| ✔ [PE-Video][pevideo]                                                  | video-text                           | tar → parquet                 |      3 |
+| ✔ [LoVR][lovr]                                                         | video-text                           | split tar.gz → parquet        |      3 |
+| ✔ [FineVideo](https://huggingface.co/datasets/HuggingFaceFV/finevideo) | video-text                           | parquet → parquet             |      2 |
+| 🔜 [Something-Something v2][somethingv2]                               | video, action                        | webm → parquet                |      — |
+| ✔ [HowTo100M][howto100m]                                               | video-text                           | YouTube fetch → parquet       |      — |
+| 🔜 [HowToGround1M][howtoground1m] / [iGround][iground]                 | grounded video-text                  | JSONL → parquet               |      — |
+| 🔜 [ViCaS][vicas]                                                      | grounded video-text                  | JSON/masks → parquet          |      — |
+| 🔜 [VideoRefer-700K][videorefer]                                       | region-video-text                    | JSON/video archives → parquet |      — |
+| 🔜 [BOSTVG][bostvg]                                                    | multi-object video grounding         | video ZIP/JSON → parquet      |      — |
+
+- MSR-VTT: 9K clips, \~20 captions each, 8 hard negatives ¹ ⁸
+- WebVid-10M: 10M caption → clip pairs ²
+- Panda-70M: captioned clips, testing split staged ²
+- Kinetics-400: 400 action classes as captions ²
+- DiDeMo: \~10K Flickr clips, \~4 ordered moment captions each ⁴
+- MeViS: \~2K clips, \~33K referring motion expressions ⁵
+- VATEX: \~29K clips, 20 captions each (10 EN + 10 ZH) ⁶
+- ActivityNet Captions: \~15K videos, \~3.65 dense captions each ⁶ ⁸
+- MSVD: 1,300 train and validation clips, \~40 captions each ⁷
+- TVPReid: 5,739 surveillance tracklets, 2 appearance-and-action descriptions each ⁷
+- BodyCam-VQA: 288 one-minute police body-camera videos, WhisperX utterances as captions ⁷
+- AVA: 235 films, minutes 15 to 30 captioned by per-second atomic actions ⁷
+- Real Life Violence: 2,000 street clips, fight or non-violent ⁷
+- UCF-Crime: 1,544 surveillance videos captioned by UCA's 19K time-stamped sentences ⁷
+- Nexar: 1,500 dashcam videos, collision or near-miss spans and driving conditions ⁷
+- MRVS: 20 long public-safety recordings, 170 timed events ⁷
+- HMDB-51: 6,766 clips over 51 actions, uncaptioned, the action and file-name tags as grounding ⁷ ⁸
+- Shoplifting: 855 store-camera clips, uncaptioned, no per-video label in the release ⁷
+- CaReBench: 1,000 videos with detailed, spatial and temporal human captions, events and objects as grounding ⁷
+- VideoDetailCaption: 499 ActivityNet videos with one detailed description each ⁷
+- MEVID: 289 five-minute 1080p recordings, uncaptioned, site and camera as grounding ⁷
+- MEVA: 3,956 five-minute 1080p recordings, uncaptioned, 37 ActEV activities on 1,456 of them as grounding ⁷
+- Charades: 7,985 training videos of indoor activity, crowd-written descriptions as captions, 157 timed actions, scene and objects as grounding ⁷
+- XD-Violence: 3,950 training videos, filename labels as captions and grounding ⁷
+- RWF-2000: 1,600 five-second surveillance clips, fight or non-fight, Motion JPEG transcoded ⁷
+- DiDeMo moments: 8,395 Flickr videos cut into clips captioned by the moments they show, via `download_didemo_clips.py` ⁷
+- PE-Video: 95K motion-centred stock videos, description captions and keyword grounding ⁷
+- LoVR: 467 long videos as 40K captioned scenes ⁷
+- FineVideo: 43K YouTube videos streamed a few Parquet files at a time, timed activity and scene captions, props and content categories as grounding ⁷
+- Something-Something v2: temporal action, 220K clips
+- HowTo100M: \~136M narrated clips, per-clip ASR captions ³
+- HowToGround1M / iGround: automatic / manual box supervision; media acquired separately; CC BY-NC-SA 4.0, non-commercial
+- ViCaS: captions and tracked masks; official release excludes videos; repository CC0, dataset card CC variant and source-video terms need clarification
+- VideoRefer-700K: Panda media included, other source-media coverage unverified; Apache-2.0 tag conflicts with Panda-70M non-commercial research terms
+- BOSTVG: 10,018 videos with tube annotations; research-only per paper, no explicit release license
 
 > ¹ Fetched and repacked on demand via `uv run scripts/data/download_msrvtt.py` (its media-fetch downloader) because the license blocks redistribution.
 > ² Repacked to parquet by the `webdataset` source kind (Panda-70M's tars) or the `hf_snapshot` source kind (WebVid's snapshot parquet).
@@ -603,13 +744,19 @@ The HowTo100M downloader streams a bounded per-clip ASR-caption parquet index (`
 UForm carries no custom audio kernels, and no GPU audio codec exists across the NVIDIA, AMD, and Intel SDKs.
 Audio is decoded host-side to mono Float32 PCM via libav, resampled, and cut into raw frames of `chunk_samples` samples, one frame per token, since the spectral frontend is a learned first layer of the encoder.
 AudioCaps and AudioSet are read through `audio_loader_parquet_t`; VGGSound is on the roadmap.
-Each entry reads `corpus: modalities; format; scale; license`.
+| Dataset                  | Role                  | Format                  | Epochs |
+| ------------------------ | --------------------- | ----------------------- | -----: |
+| ✔ [AudioCaps][audiocaps] | audio + text          | parquet                 |      3 |
+| ✔ [Clotho v2][clotho]    | audio + text          | WAV → parquet           |      3 |
+| ✔ [Auto-ACD][autoacd]    | audio + text          | YouTube fetch → parquet |      — |
+| ✔ [AudioSet][audioset]   | audio + labels        | parquet                 |      — |
+| 🔜 [VGGSound][vggsound]  | video + audio + label | video → parquet         |      — |
 
-- ✔ [AudioCaps][audiocaps]: audio + text; parquet; 50K captioned clips ¹; research
-- ✔ [Clotho v2][clotho]: audio + text; WAV → parquet; 6,974 clips × 5 human captions ³; research
-- ✔ [Auto-ACD][autoacd]: audio + text; YouTube fetch → parquet; 1.9M captioned clips ⁴; research
-- ✔ [AudioSet][audioset]: audio + labels; parquet; 2M clips ²; CC BY 4.0
-- 🔜 [VGGSound][vggsound]: video + audio + label; video → parquet; clean audio-visual; CC BY 4.0
+- AudioCaps: 50K captioned clips ¹; research
+- Clotho v2: 6,974 clips × 5 human captions ³; research
+- Auto-ACD: 1.9M captioned clips ⁴; research
+- AudioSet: 2M clips ²; CC BY 4.0
+- VGGSound: clean audio-visual; CC BY 4.0
 
 > ¹ WAV/PCM payloads decoded by `AudioParquetLoader` → `AudioDecoderPool.decode_clip_tape_to_logmel`.
 > ² Parquet payloads with event labels joined into the contrastive text.
@@ -630,10 +777,10 @@ That is because the audio is not redistributable; ~60-80% yield, audited in `fet
 ## 3D Meshes
 
 A future modality with nothing staged yet, so the corpus and its loader will land together.
-The two text-richest options, each reading `corpus: format; text per object; license`:
+The two text-richest options:
 
-- 🔜 [Objaverse-XL][objaverse] + [Cap3D][cap3d]: mesh → parquet; \~10M meshes, \~660K with \~10-word captions ¹; mixed, Cap3D subset CC0 / CC BY
-- 🔜 [ABO][abo]: mesh → parquet; \~398K products with full e-commerce text ²; CC BY-NC 4.0
+- 🔜 [Objaverse-XL][objaverse] + [Cap3D][cap3d]: mesh → parquet; \~10M meshes, \~660K with \~10-word captions ¹; mixed, Cap3D subset CC0 / CC BY; epochs —
+- 🔜 [ABO][abo]: mesh → parquet; \~398K products with full e-commerce text ²; CC BY-NC 4.0; epochs —
 
 > ¹ Sketchfab / Thingiverse / Smithsonian descriptions of varied quality, plus the uniform Cap3D LLM-caption layer.
 > ² Title, multi-paragraph description, feature list, dimensions, brand, and category.
@@ -647,10 +794,8 @@ The two text-richest options, each reading `corpus: format; text per object; lic
 Vision-language-action trajectories, for which UForm has no trainer yet.
 Neither is staged; both need an RLDS → parquet repacker plus a trajectory loader.
 
-| Dataset                       | Role              | Format           | Coverage                                  |
-| ----------------------------- | ----------------- | ---------------- | ----------------------------------------- |
-| 🔜 [DROID][droid]             | image+text+action | RLDS → parquet ¹ | 1K-trajectory subset                      |
-| 🔜 [Open-X-Embodiment][openx] | image+text+action | RLDS → parquet   | umbrella robotics corpus DROID belongs to |
+- 🔜 [DROID][droid]: image+text+action; RLDS → parquet ¹; 1K-trajectory subset; epochs —
+- 🔜 [Open-X-Embodiment][openx]: image+text+action; RLDS → parquet; umbrella robotics corpus DROID belongs to; epochs —
 
 > ¹ The 1K subset is acquired via `uv run scripts/data/download_droid.py` (the `hf_snapshot` source kind).
 
@@ -664,12 +809,17 @@ Episodes ship as TFDS/RLDS TFRecord, so the repacker needs a `tensorflow`/`tfds`
 Video paired with audio, dialogue, narration, or sensor streams, for scene-level understanding and reconstruction — a future tier whose candidate set is below.
 VGGSound and AudioSet (see Audio) also serve here in their audio-visual role.
 
-Each entry reads `corpus: modalities; format; scale; license`.
+| Dataset                          | Role                                            | Format          | Epochs |
+| -------------------------------- | ----------------------------------------------- | --------------- | -----: |
+| 🔜 [HD-VILA-100M][hdvila]        | video + audio + ASR                             | video → parquet |      — |
+| 🔜 [Ego4D][ego4d]                | video + audio + speech + gaze + IMU + narration | video → parquet |      — |
+| 🔜 [LSMDC][lsmdc]                | video + audio + audio-description + dialogue    | video → parquet |      — |
+| 🔜 [Condensed Movies][condensed] | video + dialogue + plot summaries               | video → parquet |      — |
 
-- 🔜 [HD-VILA-100M][hdvila]: video + audio + ASR; video → parquet; 100M clips; MIT
-- 🔜 [Ego4D][ego4d]: video + audio + speech + gaze + IMU + narration; video → parquet; 3,670 hours; research
-- 🔜 [LSMDC][lsmdc]: video + audio + audio-description + dialogue; video → parquet; 200 movies, 128K clips; research
-- 🔜 [Condensed Movies][condensed]: video + dialogue + plot summaries; video → parquet; 33K clips, 3.6K movies; trailers public-domain
+- HD-VILA-100M: 100M clips; MIT
+- Ego4D: 3,670 hours; research
+- LSMDC: 200 movies, 128K clips; research
+- Condensed Movies: 33K clips, 3.6K movies; trailers public-domain
 
 [hdvila]: https://github.com/microsoft/XPretrain/tree/main/hd-vila-100m
 [ego4d]: https://ego4d-data.org/

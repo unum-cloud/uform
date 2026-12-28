@@ -41,11 +41,11 @@ column contract. `text` is the MLM document column; the others are the contrasti
 of which `positive_anchor`, `negative_anchor` and `shared` may name several, each taking one element of a list
 where its name ends in `[k]`."""
 
-#: Per-mixture (not per-dataset) keys, excluded from the cross-mixture agreement check in
-#: `dataset_spec`: the draw share, and the optional `epochs` cap, the most passes over the
-#: dataset's rows a run draws before the trainer retires it and spreads its weight over the live
-#: datasets of its modality.
 _per_mixture_dataset_keys = ("weight", "epochs")
+"""Per-mixture (not per-dataset) keys, excluded from the cross-mixture agreement check in
+`dataset_spec`: the draw share, and the optional `epochs` cap, the most times a run shows each of
+the dataset's rows on average, which the mixture's own `epochs` sets where an entry does not. The
+trainer spreads a capped dataset over the run and gives what it leaves to the rest of its modality."""
 
 
 _published_glob = re.compile(r"data/([^/]+)/([v*][^/]*)/train/")

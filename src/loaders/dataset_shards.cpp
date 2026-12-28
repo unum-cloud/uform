@@ -523,7 +523,8 @@ expected_t file_reader_ahead_t::read(st::basic_vector<file_range_t> ranges) noex
 
 status_code_t row_group_table_t::append_ranges(row_group_pick_t const& pick, media_place_t media_place,
                                                st::basic_vector<file_range_t>& ranges) const noexcept {
-    for (u32_t const group : pick.drawn) {
+    for (drawn_group_t const& drawn : pick.drawn) {
+        u32_t const group = drawn.group;
         std::size_t const shard = static_cast<std::size_t>(
             std::upper_bound(shard_offsets_.begin(), shard_offsets_.end(), group) - shard_offsets_.begin() - 1);
         status_code_t status = append_pieces_(paths_[shard].view(), columns_[group], ranges);
@@ -567,19 +568,29 @@ expected_t row_group_table_t::reserve(row_group_pick_t& pick) const noexcept {
     std::size_t const groups = drawable_groups_.size(), shards = paths_.size();
     if (st::failed(pick.drawn.reserve(groups)) || st::failed(pick.groups.reserve(groups)) ||
         st::failed(pick.shards.reserve(shards)) || st::failed(pick.paths.reserve(shards)) ||
-        st::failed(pick.offsets.reserve(shards + 1)))
+        st::failed(pick.offsets.reserve(shards + 1)) || st::failed(pick.prefix.reserve(shards + 1)))
         return expected_t::fail(status_code_t::out_of_memory_k, "pick storage allocation failed ({} groups)", groups);
     return {};
 }
 
 expected_t row_group_table_t::pick(fill_key_t const& key, std::size_t rows, std::size_t floor_shards,
-                                   subset_epochs_t const& epochs, row_group_pick_t& pick) const noexcept {
+                                   subset_weights_t const& weights, row_group_pick_t& pick) const noexcept {
     std::size_t const total_rows = this->rows();
     if (total_rows == 0) return expected_t::fail(status_code_t::invalid_argument_k, "No shard holds a complete row");
-    std::size_t groups = 0, shards = 0;
-    switch (epochs.draw_) {
-    case subset_draw_t::by_rows_k: groups = drawable_groups_.size(), shards = paths_.size(); break;
-    case subset_draw_t::by_square_root_k: groups = epochs.live_groups_, shards = epochs.live_shards_; break;
+    bool const balanced = weights.draw_ == subset_draw_t::by_square_root_k;
+    std::size_t const floor = fu::min_of(floor_shards, paths_.size());
+    // Picks that take as many rows each give a subset the pairs of its picks, however long its
+    // groups are, and one of shorter groups is picked more often by as much as it gives less.
+    std::size_t const reach = balanced ? divide_round_up(rows, floor) : total_rows;
+    std::size_t const wanted = fu::min_of(rows, balanced ? weights.live_rows_ : total_rows);
+    pick.prefix.clear();
+    if (balanced && st::failed(pick.prefix.resize(weights.size() + 1)))
+        return expected_t::fail(status_code_t::out_of_memory_k, "No room for {} subsets", weights.size());
+    for (std::size_t subset = 0; balanced && subset != weights.size(); ++subset) {
+        std::size_t const groups = weights.first_group_(*this, subset + 1) - weights.first_group_(*this, subset);
+        f64_t const group_rows = static_cast<f64_t>(weights.rows_[subset]) / static_cast<f64_t>(groups);
+        pick.prefix[subset + 1] = pick.prefix[subset] +
+                                  weights.pairs_[subset] / fu::min_of(group_rows, static_cast<f64_t>(reach));
     }
     auto const shard_of = [&](u32_t group) noexcept {
         return static_cast<std::size_t>(std::upper_bound(shard_offsets_.begin(), shard_offsets_.end(), group) -
@@ -590,42 +601,46 @@ expected_t row_group_table_t::pick(fill_key_t const& key, std::size_t rows, std:
     // Distinct groups accumulate until they hold the rows, then only a fresh shard's group
     // meets the floor.
     constexpr splitmix64_hash_t hash {};
-    std::size_t const floor = fu::min_of(floor_shards, shards);
     std::size_t pooled = 0, touched = 0;
-    for (std::size_t attempt = 0; (pooled < rows || touched < floor) && pick.drawn.size() != groups; ++attempt) {
+    for (std::size_t attempt = 0; pooled < wanted || (!balanced && touched < floor); ++attempt) {
         u64_t const drawn = hash(key.seed, key.step.ordinal, key.pool, file_draw_salt_k, attempt);
-        std::size_t position = 0;
-        switch (epochs.draw_) {
-        case subset_draw_t::by_rows_k: position = drawn % total_rows; break;
-        case subset_draw_t::by_square_root_k: {
-            f64_t const point = static_cast<f64_t>(drawn >> 11) * 0x1.0p-53 * epochs.prefix_.back();
-            std::size_t const subset = static_cast<std::size_t>(
-                std::upper_bound(epochs.prefix_.begin(), epochs.prefix_.end(), point) - epochs.prefix_.begin() - 1);
-            position = group_prefix_[epochs.first_group_(*this, subset)] + hash(drawn) % epochs.rows_[subset];
-            break;
-        }
+        std::size_t position = drawn % total_rows;
+        if (balanced) {
+            f64_t const point = static_cast<f64_t>(drawn >> 11) * 0x1.0p-53 * pick.prefix.back();
+            std::size_t const subset = fu::min_of<std::size_t>(
+                std::upper_bound(pick.prefix.begin(), pick.prefix.end(), point) - pick.prefix.begin() - 1,
+                weights.size() - 1);
+            position = group_prefix_[weights.first_group_(*this, subset)] + hash(drawn) % weights.rows_[subset];
         }
         u32_t const group = static_cast<u32_t>(std::upper_bound(group_prefix_.begin(), group_prefix_.end(), position) -
                                                group_prefix_.begin() - 1);
         std::size_t const shard = shard_of(group);
-        bool repeated = false, fresh = true;
-        for (u32_t const earlier : pick.drawn) {
-            repeated |= earlier == group;
-            fresh &= earlier < shard_offsets_[shard] || earlier >= shard_offsets_[shard + 1];
+        drawn_group_t* entry = nullptr;
+        bool fresh = true;
+        for (drawn_group_t& earlier : pick.drawn) {
+            if (earlier.group == group) entry = &earlier;
+            fresh &= earlier.group < shard_offsets_[shard] || earlier.group >= shard_offsets_[shard + 1];
         }
-        if (repeated || (!fresh && pooled >= rows)) continue;
-        if (pick.drawn.size() == pick.drawn.capacity())
-            return expected_t::fail(status_code_t::out_of_memory_k, "a draw outgrew its {} reserved row groups",
-                                    pick.drawn.size());
-        [[maybe_unused]] st::status_t const pushed_group = pick.drawn.push_back(st::assume_reserved, u32_t {group});
-        pooled += group_prefix_[group + 1] - group_prefix_[group];
+        std::size_t const left = group_prefix_[group + 1] - group_prefix_[group] - (entry ? entry->rows : 0);
+        std::size_t const taken = fu::min_of(left, reach);
+        if (taken == 0 || (!fresh && pooled >= wanted)) continue;
+        if (entry == nullptr) {
+            if (st::failed(pick.drawn.push_back(drawn_group_t {group, 0})))
+                return expected_t::fail(status_code_t::out_of_memory_k, "No room for {} row groups", pick.drawn.size());
+            entry = &pick.drawn.back();
+        }
+        entry->rows += taken;
+        pooled += taken;
         touched += fresh;
     }
 
     // Drawable groups number shard-major, so sorted IDs list the shards and each
     // shard's groups ascending.
-    std::sort(pick.drawn.begin(), pick.drawn.end());
-    for (u32_t const group : pick.drawn) {
+    std::sort(
+        pick.drawn.begin(), pick.drawn.end(),
+        [](drawn_group_t const& first, drawn_group_t const& second) noexcept { return first.group < second.group; });
+    for (drawn_group_t const& drawn : pick.drawn) {
+        u32_t const group = drawn.group;
         std::size_t const shard = shard_of(group);
         if (pick.shards.empty() || pick.shards.back() != shard) {
             [[maybe_unused]] st::status_t const pushed_shard = pick.shards.push_back(st::assume_reserved,
@@ -651,11 +666,10 @@ expected_t row_group_table_t::pick(fill_key_t const& key, std::size_t rows, std:
     return digits != end && digits != 0 && path[digits - 1] == '-' ? path.substr(0, digits - 1) : path.substr(0, end);
 }
 
-expected<subset_epochs_t> subset_epochs_t::make(row_group_table_t const& table, subset_draw_t draw,
-                                                std::size_t epochs) noexcept {
-    using result_t = expected<subset_epochs_t>;
-    subset_epochs_t subsets;
-    subsets.draw_ = draw, subsets.epochs_ = epochs;
+expected<subset_weights_t> subset_weights_t::make(row_group_table_t const& table, subset_draw_t draw) noexcept {
+    using result_t = expected<subset_weights_t>;
+    subset_weights_t subsets;
+    subsets.draw_ = draw;
     bool grown = true;
     switch (draw) {
     case subset_draw_t::by_rows_k: grown = !st::failed(subsets.first_shards_.push_back(std::size_t {0})); break;
@@ -666,27 +680,33 @@ expected<subset_epochs_t> subset_epochs_t::make(row_group_table_t const& table, 
         break;
     }
     std::size_t const count = subsets.first_shards_.size();
+    st::basic_vector<f64_t> roots;
     if (!grown || st::failed(subsets.first_shards_.push_back(table.paths_.size())) ||
         st::failed(subsets.rows_.resize(count)) || st::failed(subsets.pairs_.resize(count)) ||
-        st::failed(subsets.prefix_.resize(count + 1)))
+        st::failed(roots.resize(count)))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the subset table");
-    for (std::size_t subset = 0; subset != count; ++subset)
+    for (std::size_t subset = 0; subset != count; ++subset) {
         subsets.rows_[subset] = table.group_prefix_[subsets.first_group_(table, subset + 1)] -
                                 table.group_prefix_[subsets.first_group_(table, subset)];
-    subsets.retire(table);
+        roots[subset] = std::sqrt(static_cast<f64_t>(subsets.rows_[subset]));
+    }
+    subsets.weigh(roots);
     return result_t {std::move(subsets)};
 }
 
-void subset_epochs_t::retire(row_group_table_t const& table) noexcept {
-    bool const any_live = live();
-    live_groups_ = live_shards_ = 0;
-    for (std::size_t subset = 0; subset != rows_.size(); ++subset) {
-        bool const drawable = !any_live || live_(subset);
-        prefix_[subset + 1] = prefix_[subset] + (drawable ? std::sqrt(static_cast<f64_t>(rows_[subset])) : 0.0);
-        if (!drawable) continue;
-        live_groups_ += first_group_(table, subset + 1) - first_group_(table, subset);
-        live_shards_ += first_shards_[subset + 1] - first_shards_[subset];
-    }
+sz::string_view_t subset_weights_t::name(row_group_table_t const& table, std::size_t subset) const noexcept {
+    if (draw_ == subset_draw_t::by_rows_k) return {};
+    sz::string_view_t const path = subset_of_(table.paths_[first_shards_[subset]].view());
+    std::size_t begin = path.size();
+    while (begin != 0 && path[begin - 1] != '/') --begin;
+    return path.substr(begin);
+}
+
+void subset_weights_t::weigh(std::span<f64_t const> pairs) noexcept {
+    std::copy(pairs.begin(), pairs.end(), pairs_.begin());
+    live_rows_ = 0;
+    for (std::size_t subset = 0; subset != rows_.size(); ++subset)
+        if (pairs[subset] > 0.0) live_rows_ += rows_[subset];
 }
 
 expected<parquet_file_t> parquet_file_t::make(gpu_direct_storage_session_t const& storage, sz::string_view_t path,

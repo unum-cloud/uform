@@ -544,8 +544,11 @@ expected<paired_loader_parquet_t> paired_loader_parquet_t::make(gpu_direct_stora
         f64_t const bytes = static_cast<f64_t>(texts.bytes) / static_cast<f64_t>(texts.values);
         return std::clamp((static_cast<f64_t>(prefix_bytes_of(column)) + bytes) * texts.kept_share, 1.0, row_cells);
     };
-    // The mean cells of a clique over `rows` rows whose columns `totals_of` tells the totals of.
-    auto const mean_clique_cells = [&](auto&& totals_of, std::size_t rows) noexcept {
+    struct mean_clique_t_ {
+        f64_t cells = 0.0, shown_share = 1.0;
+    };
+    // The mean clique over `rows` rows whose columns `totals_of` tells the totals of.
+    auto const mean_clique = [&](auto&& totals_of, std::size_t rows) noexcept {
         f64_t positive_anchor_cells = 0.0, positive_anchor_texts = 0.0, negative_anchor_cells = 0.0,
               cells = media ? media_clique_cells : 0.0;
         for (std::size_t caption = 0; caption != loader.caption_columns_.size(); ++caption) {
@@ -559,18 +562,23 @@ expected<paired_loader_parquet_t> paired_loader_parquet_t::make(gpu_direct_stora
         }
         if (!media && totals_of(0).values != 0) cells = text_cells(0, totals_of(0));
         // A mean caption longer than the budget is its clique's only one.
-        cells += fu::min_of(
-                     positive_anchor_cells,
-                     fu::max_of(caption_budget, positive_anchor_cells / fu::max_of(positive_anchor_texts, 1.0))) +
-                 negative_anchor_cells;
+        f64_t const laid_cells = fu::min_of(
+            positive_anchor_cells,
+            fu::max_of(caption_budget, positive_anchor_cells / fu::max_of(positive_anchor_texts, 1.0)));
+        f64_t const shown_share = positive_anchor_cells > 0.0 ? laid_cells / positive_anchor_cells : 1.0;
+        cells += laid_cells + negative_anchor_cells;
         column_totals_t_ const& negatives = totals_of(negative_column);
-        if (loader.negative_targets_per_clique_ == 0 || negatives.values == 0) return cells;
+        if (loader.negative_targets_per_clique_ == 0 || negatives.values == 0)
+            return mean_clique_t_ {cells, shown_share};
         f64_t const holding = fu::min_of(static_cast<f64_t>(negatives.rows) / static_cast<f64_t>(rows), 1.0);
-        return cells + holding * static_cast<f64_t>(loader.negative_targets_per_clique_) *
-                           (media ? media_clique_cells : text_cells(negative_column, negatives));
+        cells += holding * static_cast<f64_t>(loader.negative_targets_per_clique_) *
+                 (media ? media_clique_cells : text_cells(negative_column, negatives));
+        return mean_clique_t_ {cells, shown_share};
     };
     auto const whole_column = [&](std::size_t column) noexcept -> column_totals_t_ const& { return totals[column]; };
-    loader.clique_cells_ = mean_clique_cells(whole_column, loader.rows());
+    mean_clique_t_ const mean = mean_clique(whole_column, loader.rows());
+    loader.clique_cells_ = mean.cells;
+    loader.shown_share_ = mean.shown_share;
     // As many negatives as fit one batch row beside the rest of a mean clique, which is
     // one for media.
     if (!config.negative_target.empty()) {
@@ -579,14 +587,16 @@ expected<paired_loader_parquet_t> paired_loader_parquet_t::make(gpu_direct_stora
                                                  text_cells(negative_column, totals[negative_column]));
         loader.negative_targets_per_clique_ = std::clamp(static_cast<std::size_t>(fitting), std::size_t {1},
                                                          list_length(negative_column));
-        loader.clique_cells_ = mean_clique_cells(whole_column, loader.rows());
+        loader.clique_cells_ = mean_clique(whole_column, loader.rows()).cells;
     }
     // One row group's texts may be longer than most, so it tells only how its cliques pack against
     // their own mean.
     auto [packed_cells, pack_status] = loader.pack_sample_(sample, columns, seed);
     if (!pack_status) return result_t::fail(std::move(pack_status));
-    f64_t const sampled_cells = mean_clique_cells(
-        [&](std::size_t column) noexcept -> column_totals_t_ const& { return sampled[column]; }, sample.rows);
+    f64_t const sampled_cells =
+        mean_clique([&](std::size_t column) noexcept -> column_totals_t_ const& { return sampled[column]; },
+                    sample.rows)
+            .cells;
     if (packed_cells != 0.0) loader.clique_cells_ *= packed_cells / sampled_cells;
     if (modality == modality_t::text_k) {
         if (sz::failed(loader.positive_.assign(config.positive_target)))
@@ -726,13 +736,14 @@ struct ul::pair_tables_on_gpu_t_ {
 };
 
 expected<pair_columns_on_gpu_t_> paired_loader_parquet_t::read_pool_(pair_request_t_ const& request,
-                                                                     subset_epochs_t const& epochs, pair_pool_t_& pool,
+                                                                     subset_weights_t const& weights,
+                                                                     pair_pool_t_& pool,
                                                                      executor_stream_t& stream) noexcept {
     using result_t = expected<pair_columns_on_gpu_t_>;
     bool const negatives = !negative_.empty(), media = modality_ != modality_t::text_k;
     // GPUs of one pool read the same groups and stride one row permutation, so no row lands on two.
     if (expected_t picked = table_.pick(request.key, request.batches * request.pairs * request.key.stripes,
-                                        floor_shards_k, epochs, pick_);
+                                        floor_shards_k, weights, pick_);
         !picked)
         return result_t::fail(std::move(picked));
     std::span<u32_t const> const picked_shards = pick_.shards;
@@ -740,18 +751,22 @@ expected<pair_columns_on_gpu_t_> paired_loader_parquet_t::read_pool_(pair_reques
 
     // Each read group's first reservoir row: the reservoir holds the picks in order and each pick's
     // groups ascending, so the reads index the picked tape's elements.
-    if (st::failed(pool.read_bases.resize(st::assume_uninitialized, picked_groups.elements.size() + 1)))
+    if (st::failed(pool.read_bases.resize(st::assume_uninitialized, picked_groups.elements.size() + 1)) ||
+        st::failed(pool.drawn_bases.resize(st::assume_uninitialized, picked_groups.elements.size() + 1)))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the read table");
-    std::size_t reservoir_rows = 0;
+    std::size_t reservoir_rows = 0, drawn_rows = 0;
     for (std::size_t pick = 0; pick != picked_groups.size(); ++pick) {
         std::span<std::size_t const> const starts = starts_of_(picked_shards[pick]);
         for (std::size_t read = picked_groups.offsets[pick]; read != picked_groups.offsets[pick + 1]; ++read) {
             u32_t const group = picked_groups.elements[read];
             pool.read_bases[read] = reservoir_rows;
+            pool.drawn_bases[read] = drawn_rows;
             reservoir_rows += starts[group + 1] - starts[group];
+            drawn_rows += pick_.drawn[read].rows;
         }
     }
     pool.read_bases[picked_groups.elements.size()] = reservoir_rows;
+    pool.drawn_bases[picked_groups.elements.size()] = drawn_rows;
 
     // The captions come last, as a shard may lack some of them.
     bool const stored_uuids = row_naming_ == row_naming_t::by_columns_k;
@@ -847,25 +862,31 @@ expected_t paired_loader_parquet_t::draw_pairs_(pair_request_t_ const& request, 
     // A keyed bijection over the pool picks the rows, and a key per draw the element of a list. A
     // row without a positive or a caption is passed over. A pool smaller than the fill's pairs
     // repeats in fresh keyed passes, and a pass that adds no pair ends the draw.
+    std::size_t const drawn_rows = pool.drawn_bases.back();
     u64_t const row_key = hash(key.seed, key.pool, row_draw_salt_k);
     bool const stored_uuids = row_naming_ == row_naming_t::by_columns_k;
     std::size_t found = 0, found_before_pass = 0, previous_pass = 0;
-    for (std::size_t draw = 0; pool.rows != 0 && found != total_pairs; ++draw) {
+    for (std::size_t draw = 0; drawn_rows != 0 && found != total_pairs; ++draw) {
         std::size_t const pooled_draw = draw * key.stripes + key.stripe;
-        std::size_t const pass = pooled_draw / pool.rows, position = pooled_draw % pool.rows;
+        std::size_t const pass = pooled_draw / drawn_rows, position = pooled_draw % drawn_rows;
         if (pass != previous_pass) {
             if (found == found_before_pass) break;
             found_before_pass = found, previous_pass = pass;
         }
         u64_t const pass_key = pass == 0 ? row_key : hash(row_key, pass);
-        u64_t const row = epoch_permutation(pass_key, key.step, position, pool.rows);
+        u64_t const drawn_row = epoch_permutation(pass_key, key.step, position, drawn_rows);
+        std::size_t const read = static_cast<std::size_t>(
+            std::upper_bound(pool.drawn_bases.begin(), pool.drawn_bases.end(), drawn_row) - pool.drawn_bases.begin() -
+            1);
+        // A group that gives a part of its rows gives any of them.
+        std::size_t const read_rows = pool.read_bases[read + 1] - pool.read_bases[read];
+        u64_t const row = pool.read_bases[read] + epoch_permutation(hash(pass_key, read), key.step,
+                                                                    drawn_row - pool.drawn_bases[read], read_rows);
         elements_t const positive_elements = elements_of_(pool.positive_groups, row);
         if (positive_elements.count == 0) continue;
         u64_t const positive = positive_elements.first +
                                hash(row_key, key.step.ordinal, draw, positive_draw_salt_k) % positive_elements.count;
         if (is_empty_(pool.positive_offsets, positive)) continue;
-        std::size_t const read = static_cast<std::size_t>(
-            std::upper_bound(pool.read_bases.begin(), pool.read_bases.end(), row) - pool.read_bases.begin() - 1);
         std::size_t const pick = static_cast<std::size_t>(
             std::upper_bound(picked_groups.offsets.begin(), picked_groups.offsets.end(), read) -
             picked_groups.offsets.begin() - 1);
@@ -1177,7 +1198,7 @@ expected_t paired_loader_parquet_t::pack_batch_(std::size_t batch, pair_request_
 
 template <a_media_decoder decode_type_>
 expected_t paired_loader_parquet_t::fill_(executor_stream_t& gpu_stream, fill_key_t const& key,
-                                          subset_epochs_t const& epochs, std::span<multimodal_batch_on_gpu_t> batches,
+                                          subset_weights_t const& weights, std::span<multimodal_batch_on_gpu_t> batches,
                                           decode_type_&& decode) noexcept {
     if (batches.empty()) return {};
     pair_request_t_ request {.batches = batches.size(), .key = key};
@@ -1189,7 +1210,7 @@ expected_t paired_loader_parquet_t::fill_(executor_stream_t& gpu_stream, fill_ke
     if (request.pairs == 0)
         return expected_t::fail(status_code_t::unsupported_k, "{} segments hold no pair", request.segments);
     // The columns read and the device tables free after every read this stream queued.
-    auto [read, read_status] = read_pool_(request, epochs, read_, gpu_stream);
+    auto [read, read_status] = read_pool_(request, weights, read_, gpu_stream);
     if (!read_status) return expected_t::fail(std::move(read_status));
     if (expected_t drawn = draw_pairs_(request, read_, drawn_); !drawn) return drawn;
     if (expected_t admitted = admit_pairs_(request, read_, drawn_, admitted_); !admitted) return admitted;
@@ -1204,11 +1225,11 @@ expected_t paired_loader_parquet_t::fill_(executor_stream_t& gpu_stream, fill_ke
 }
 
 expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvjpeg_session_t& decoder,
-                                         fill_key_t const& key, subset_epochs_t const& epochs,
+                                         fill_key_t const& key, subset_weights_t const& weights,
                                          std::span<multimodal_batch_on_gpu_t> batches) noexcept {
     if (modality_ != modality_t::image_k)
         return expected_t::fail(status_code_t::invalid_argument_k, "the {} column holds no images", positive_.view());
-    return fill_(gpu_stream, key, epochs, batches,
+    return fill_(gpu_stream, key, weights, batches,
                  [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
                      u64r1_view_t drawn, segment_shapes_span_t shapes, u32r1_span_t offsets, u32r1_span_t lengths,
                      modality_span_t modalities) noexcept {
@@ -1219,11 +1240,11 @@ expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvjpeg_s
 }
 
 expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_session_t& decoder, fill_key_t const& key,
-                                         subset_epochs_t const& epochs,
+                                         subset_weights_t const& weights,
                                          std::span<multimodal_batch_on_gpu_t> batches) noexcept {
     if (modality_ != modality_t::video_k)
         return expected_t::fail(status_code_t::invalid_argument_k, "the {} column holds no videos", positive_.view());
-    return fill_(gpu_stream, key, epochs, batches,
+    return fill_(gpu_stream, key, weights, batches,
                  [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
                      u64r1_view_t drawn, segment_shapes_span_t shapes, u32r1_span_t offsets, u32r1_span_t lengths,
                      modality_span_t modalities) noexcept {
@@ -1234,14 +1255,14 @@ expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_se
 }
 
 expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, fill_key_t const& key,
-                                         subset_epochs_t const& epochs,
+                                         subset_weights_t const& weights,
                                          std::span<multimodal_batch_on_gpu_t> batches) noexcept {
     if (modality_ != modality_t::audio_k && modality_ != modality_t::text_k)
         return expected_t::fail(status_code_t::invalid_argument_k, "the {} column holds no recordings or texts",
                                 positive_.view());
     // A text pair packs its positives in the fill itself and never calls the decode.
     return fill_(
-        gpu_stream, key, epochs, batches,
+        gpu_stream, key, weights, batches,
         [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
             u64r1_view_t drawn, segment_shapes_span_t, u32r1_span_t offsets, u32r1_span_t lengths,
             modality_span_t modalities) noexcept {

@@ -4,7 +4,7 @@
     {
       "name": "cc12m",
       "weight": 0.106584,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/cc12m/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -19,7 +19,7 @@
     {
       "name": "redcaps",
       "weight": 0.104969,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/redcaps/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -34,7 +34,7 @@
     {
       "name": "marqo-gs",
       "weight": 0.091614,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/marqo-gs/v4/train/*.parquet",
       "positive_anchor": [
         "qwen3vl8b_caption_english",
@@ -53,7 +53,7 @@
     {
       "name": "laion-cc3m",
       "weight": 0.044033,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/laion-cc3m/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -74,7 +74,7 @@
     {
       "name": "open-images",
       "weight": 0.038759,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/open-images/v4/train/*.parquet",
       "positive_anchor": [
         "qwen3vl8b_caption_english",
@@ -93,7 +93,7 @@
     {
       "name": "pop-memoire",
       "weight": 0.031108,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/pop-memoire/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -111,7 +111,7 @@
     {
       "name": "foodi-ml",
       "weight": 0.024302,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/foodi-ml/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -131,7 +131,7 @@
     {
       "name": "datacomp-small",
       "weight": 0.02354,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/datacomp-small/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -146,7 +146,7 @@
     {
       "name": "abo",
       "weight": 0.022053,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/abo/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -164,7 +164,7 @@
     {
       "name": "inat21",
       "weight": 0.020758,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/inat21/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -182,7 +182,7 @@
     {
       "name": "openfoodfacts",
       "weight": 0.019676,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/openfoodfacts/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -200,7 +200,6 @@
     {
       "name": "coco-captions",
       "weight": 0.092521,
-      "epochs": 6,
       "glob": "data/coco-captions/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -221,7 +220,7 @@
     {
       "name": "paris-musees",
       "weight": 0.014689,
-      "epochs": 4,
+      "epochs": 1.5,
       "glob": "data/paris-musees/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -239,7 +238,7 @@
     {
       "name": "deepfashion",
       "weight": 0.014668,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/deepfashion/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -257,7 +256,7 @@
     {
       "name": "inaturalist",
       "weight": 0.010169,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/inaturalist/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -275,7 +274,7 @@
     {
       "name": "facesynthetics",
       "weight": 0.009282,
-      "epochs": 4,
+      "epochs": 0.5,
       "glob": "data/facesynthetics/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -293,7 +292,6 @@
     {
       "name": "pa100k",
       "weight": 0.018565,
-      "epochs": 4,
       "glob": "data/pa100k/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -317,7 +315,7 @@
     {
       "name": "fairface",
       "weight": 0.009179,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/fairface/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -335,7 +333,7 @@
     {
       "name": "minc",
       "weight": 0.00856,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/minc/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -353,7 +351,6 @@
     {
       "name": "fitrs",
       "weight": 0.014994,
-      "epochs": 4,
       "glob": "data/fitrs/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -373,7 +370,6 @@
     {
       "name": "dota",
       "weight": 0.014737,
-      "epochs": 4,
       "glob": "data/dota/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -397,7 +393,6 @@
     {
       "name": "sardet",
       "weight": 0.013055,
-      "epochs": 4,
       "glob": "data/sardet/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -421,7 +416,7 @@
     {
       "name": "fashionpedia",
       "weight": 0.006349,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/fashionpedia/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -439,7 +434,7 @@
     {
       "name": "museum-furniture",
       "weight": 0.006342,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/museum-furniture/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -457,7 +452,6 @@
     {
       "name": "deepfashion-multimodal",
       "weight": 0.006163,
-      "epochs": 4,
       "glob": "data/deepfashion-multimodal/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -477,7 +471,7 @@
     {
       "name": "bundesarchiv",
       "weight": 0.006016,
-      "epochs": 4,
+      "epochs": 1.5,
       "glob": "data/bundesarchiv/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -495,7 +489,6 @@
     {
       "name": "detectiumfire",
       "weight": 0.010846,
-      "epochs": 4,
       "glob": "data/detectiumfire/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -513,7 +506,6 @@
     {
       "name": "resisc45",
       "weight": 0.010419,
-      "epochs": 4,
       "glob": "data/resisc45/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -537,7 +529,7 @@
     {
       "name": "opensurfaces",
       "weight": 0.005102,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/opensurfaces/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -555,7 +547,7 @@
     {
       "name": "celebamask",
       "weight": 0.005084,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/celebamask/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -573,7 +565,6 @@
     {
       "name": "firearm-cctv",
       "weight": 0.010094,
-      "epochs": 4,
       "glob": "data/firearm-cctv/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -597,7 +588,6 @@
     {
       "name": "vrsbench",
       "weight": 0.010094,
-      "epochs": 4,
       "glob": "data/vrsbench/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -623,7 +613,7 @@
     {
       "name": "doclaynet",
       "weight": 0.004547,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/doclaynet/v4/train/*.parquet",
       "positive_anchor": [
         "qwen3vl8b_caption_english",
@@ -642,7 +632,7 @@
     {
       "name": "ade20k",
       "weight": 0.004373,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/ade20k/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -660,7 +650,7 @@
     {
       "name": "semart",
       "weight": 0.004293,
-      "epochs": 4,
+      "epochs": 1.5,
       "glob": "data/semart/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -678,7 +668,6 @@
     {
       "name": "peta",
       "weight": 0.00809,
-      "epochs": 4,
       "glob": "data/peta/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -702,7 +691,7 @@
     {
       "name": "abo-native",
       "weight": 0.00328,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/abo-native/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -720,7 +709,6 @@
     {
       "name": "rsicd",
       "weight": 0.006427,
-      "epochs": 4,
       "glob": "data/rsicd/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -741,7 +729,7 @@
     {
       "name": "fashion-iq",
       "weight": 0.003209,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/fashion-iq/v4/train/*.parquet",
       "positive_anchor": [
         "qwen3vl8b_caption_english",
@@ -760,7 +748,6 @@
     {
       "name": "hod",
       "weight": 0.006019,
-      "epochs": 4,
       "glob": "data/hod/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -784,7 +771,7 @@
     {
       "name": "easyportrait",
       "weight": 0.002936,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/easyportrait/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -802,7 +789,6 @@
     {
       "name": "codrone",
       "weight": 0.005872,
-      "epochs": 4,
       "glob": "data/codrone/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -826,7 +812,6 @@
     {
       "name": "pidray",
       "weight": 0.005716,
-      "epochs": 4,
       "glob": "data/pidray/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -850,7 +835,7 @@
     {
       "name": "cuhk-avenue",
       "weight": 0.005606,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/cuhk-avenue/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -868,7 +853,7 @@
     {
       "name": "cmingre",
       "weight": 0.002624,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/cmingre/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -886,7 +871,6 @@
     {
       "name": "military-objects",
       "weight": 0.005244,
-      "epochs": 4,
       "glob": "data/military-objects/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -910,7 +894,7 @@
     {
       "name": "vulca",
       "weight": 0.002491,
-      "epochs": 4,
+      "epochs": 1.5,
       "glob": "data/vulca/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -928,7 +912,6 @@
     {
       "name": "cctv-accident",
       "weight": 0.004698,
-      "epochs": 4,
       "glob": "data/cctv-accident/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -952,7 +935,7 @@
     {
       "name": "dtd",
       "weight": 0.002202,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/dtd/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -970,7 +953,6 @@
     {
       "name": "sohas",
       "weight": 0.004153,
-      "epochs": 8,
       "glob": "data/sohas/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -994,7 +976,7 @@
     {
       "name": "nutrition5k",
       "weight": 0.001733,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/nutrition5k/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1012,7 +994,7 @@
     {
       "name": "ambientcg",
       "weight": 0.001302,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/ambientcg/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1030,7 +1012,6 @@
     {
       "name": "tattoos",
       "weight": 0.002585,
-      "epochs": 8,
       "glob": "data/tattoos/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1048,7 +1029,6 @@
     {
       "name": "chvg",
       "weight": 0.00242,
-      "epochs": 8,
       "glob": "data/chvg/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1072,7 +1052,6 @@
     {
       "name": "figaro",
       "weight": 0.000949,
-      "epochs": 8,
       "glob": "data/figaro/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1090,7 +1069,6 @@
     {
       "name": "sardet-rec",
       "weight": 0.000902,
-      "epochs": 8,
       "glob": "data/sardet-rec/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1114,7 +1092,6 @@
     {
       "name": "wildfire-smoke",
       "weight": 0.000916,
-      "epochs": 8,
       "glob": "data/wildfire-smoke/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1132,7 +1109,6 @@
     {
       "name": "cov-ctr",
       "weight": 0.000788,
-      "epochs": 8,
       "glob": "data/cov-ctr/v4/train/*.parquet",
       "positive_anchor": [
         "original_caption_chinese",
@@ -1151,7 +1127,6 @@
     {
       "name": "slake",
       "weight": 0.000665,
-      "epochs": 8,
       "glob": "data/slake/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1169,7 +1144,6 @@
     {
       "name": "construction-safety",
       "weight": 0.000438,
-      "epochs": 8,
       "glob": "data/construction-safety/v4/train/*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1193,7 +1167,7 @@
     {
       "name": "wit",
       "weight": 0.070972,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/wit/v4/train/all-*.parquet",
       "positive_anchor": [
         "original_caption_english",
@@ -1214,7 +1188,7 @@
     {
       "name": "magicbrush",
       "weight": 0.003463,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/magicbrush/v4/train/all-*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",
@@ -1233,7 +1207,7 @@
     {
       "name": "spot-the-diff",
       "weight": 0.006761,
-      "epochs": 4,
+      "epochs": 1,
       "glob": "data/spot-the-diff/v4/train/all-*.parquet",
       "positive_anchor": [
         "qwen35_caption_english",

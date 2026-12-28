@@ -214,8 +214,8 @@ struct caption_table_t_ {
 struct pair_pool_t_ {
     std::size_t rows = 0;
 
-    /** @b [groups+1] each read row group's first row of the pool. */
-    st::basic_vector<std::size_t> read_bases {};
+    /** @b [groups+1] each read row group's first row of the pool, and the rows drawn before it. */
+    st::basic_vector<std::size_t> read_bases {}, drawn_bases {};
     caption_table_t_ captions {};
     st::basic_vector<u64_t> positive_offsets {}, positive_groups {}, negative_offsets {}, negative_groups {};
     st::basic_vector<i32_t> negative_rows {};
@@ -312,7 +312,7 @@ struct paired_loader_parquet_t {
      *  @param[in,out] gpu_stream The stream the decode, the packing and the pairing run on.
      *  @param[in,out] decoder This GPU's nvJPEG session.
      *  @param[in] key The draw, and this GPU's stripe of its rows.
-     *  @param[in] epochs The subsets of @ref table the draw may take, and how it picks among them.
+     *  @param[in] weights How often the draw picks each subset of @ref table .
      *  @param[out] batches The batches whose segment table, cliques, tokens and
      *      images get populated.
      *
@@ -320,14 +320,15 @@ struct paired_loader_parquet_t {
      *  - @c status_code_t::invalid_argument_k The loader's media are not images.
      */
     [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, nvjpeg_session_t& decoder, fill_key_t const& key,
-                                  subset_epochs_t const& epochs, std::span<multimodal_batch_on_gpu_t> batches) noexcept;
+                                  subset_weights_t const& weights,
+                                  std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
     /**
      *  @brief Fill @p batches with caption-clip pairs on one GPU rank.
      *  @param[in,out] gpu_stream The stream the decode, the packing and the pairing run on.
      *  @param[in,out] decoder This GPU's NVDEC session.
      *  @param[in] key The draw, and this GPU's stripe of its rows.
-     *  @param[in] epochs The subsets of @ref table the draw may take, and how it picks among them.
+     *  @param[in] weights How often the draw picks each subset of @ref table .
      *  @param[out] batches The batches whose segment table, cliques, tokens and
      *      videos get populated.
      *
@@ -335,20 +336,21 @@ struct paired_loader_parquet_t {
      *  - @c status_code_t::invalid_argument_k The loader's media are not videos.
      */
     [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, nvdec_session_t& decoder, fill_key_t const& key,
-                                  subset_epochs_t const& epochs, std::span<multimodal_batch_on_gpu_t> batches) noexcept;
+                                  subset_weights_t const& weights,
+                                  std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
     /**
      *  @brief Fill @p batches with caption-recording or text-text pairs on one GPU rank.
      *  @param[in,out] gpu_stream The stream the decode, the packing and the pairing run on.
      *  @param[in] key The draw, and this GPU's stripe of its rows.
-     *  @param[in] epochs The subsets of @ref table the draw may take, and how it picks among them.
+     *  @param[in] weights How often the draw picks each subset of @ref table .
      *  @param[out] batches The batches whose segment table, cliques, tokens and audio
      *      samples get populated.
      *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k The loader's positives are images or videos.
      */
-    [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, fill_key_t const& key, subset_epochs_t const& epochs,
+    [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, fill_key_t const& key, subset_weights_t const& weights,
                                   std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
     /** The modality of the loader's positives. */
@@ -369,10 +371,13 @@ struct paired_loader_parquet_t {
         return fu::min_of(segments / clique_segments(), row_pairs);
     }
 
+    /** The share of a clique's true captions that one draw of it lays, by the mean clique. */
+    [[nodiscard]] f64_t shown_share() const noexcept { return shown_share_; }
+
     /** The rows holding a positive and a caption across the shards, the ones a fill draws. */
     [[nodiscard]] std::size_t rows() const noexcept { return table_.rows(); }
 
-    /** The shards' row groups, which the epochs of a fill count against. */
+    /** The shards' row groups, which the caps of a run count against. */
     [[nodiscard]] row_group_table_t const& table() const noexcept { return table_; }
 
     /** The most true captions a clique takes: its columns' mean list lengths, summed. */
@@ -411,7 +416,7 @@ struct paired_loader_parquet_t {
 
     /** Read the rows @p request draws from, their texts and names into @p pool . */
     [[nodiscard]] expected<pair_columns_on_gpu_t_> read_pool_(pair_request_t_ const& request,
-                                                              subset_epochs_t const& epochs, pair_pool_t_& pool,
+                                                              subset_weights_t const& weights, pair_pool_t_& pool,
                                                               executor_stream_t& stream) noexcept;
 
     /** Draw every pair of @p request from @p pool . */
@@ -441,8 +446,9 @@ struct paired_loader_parquet_t {
     /** Read and draw the pairs, decode the positives and negatives through @p decode , pack the
      *  texts, and pair the segments. */
     template <a_media_decoder decode_type_>
-    [[nodiscard]] expected_t fill_(executor_stream_t& gpu_stream, fill_key_t const& key, subset_epochs_t const& epochs,
-                                   std::span<multimodal_batch_on_gpu_t> batches, decode_type_&& decode) noexcept;
+    [[nodiscard]] expected_t fill_(executor_stream_t& gpu_stream, fill_key_t const& key,
+                                   subset_weights_t const& weights, std::span<multimodal_batch_on_gpu_t> batches,
+                                   decode_type_&& decode) noexcept;
 
     /** The configured KvikIO / GDS storage session the reader needs, owned by the composition
      *  root. */
@@ -491,6 +497,9 @@ struct paired_loader_parquet_t {
 
     /** The batch cells an admitted clique takes, its share of the ones left empty included. */
     f64_t clique_cells_ = 1.0;
+
+    /** The share of a mean clique's true captions that fit their room. */
+    f64_t shown_share_ = 1.0;
 
     /** The modality of the positive column. */
     modality_t modality_ = modality_t::image_k;

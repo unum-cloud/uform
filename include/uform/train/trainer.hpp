@@ -17,7 +17,8 @@
  */
 #pragma once
 
-#include <span> // `std::span` — devices and item columns as views
+#include <limits> // `std::numeric_limits` — a plan that no cap ends
+#include <span>   // `std::span` — devices and item columns as views
 
 #include "uform/train/contrastive_tokens.cuh"         // `distributed_contrastive_tokens_t`
 #include "uform/utilities/infiniband_collectives.cuh" // `colocated_domain_t`, `infiniband_all_reduce`
@@ -199,6 +200,39 @@ struct retrieval_t {
 };
 
 struct trainer_t;
+
+/** How often a run shows the rows of one subset of a dataset. A draw of a clique shows its row by
+ *  the share of its true captions that the batch lays. */
+struct subset_draws_t {
+
+    /** The dataset's name, and the subset's, empty where the draw is by rows. */
+    sz::string_t dataset {}, subset {};
+
+    /** The showings, summed over the rows, before the plan's first step. */
+    f64_t shown = 0.0;
+
+    /** The showings that a step adds on average. */
+    f64_t rate = 0.0;
+};
+
+/** The draws of a run's datasets, spread evenly from one step on. */
+struct draw_plan_t {
+
+    /** The step the rates hold from. */
+    u32_t first_step = 0;
+
+    /** The step at which every dataset is at its cap. */
+    u32_t last_step = (std::numeric_limits<u32_t>::max)();
+
+    /** The subsets of every dataset that the run has read. */
+    st::basic_vector<subset_draws_t> subsets {};
+
+    /** Write the showings before step @p completed_steps into the metadata of @p checkpoint . */
+    [[nodiscard]] expected_t save(checkpoint_to_save_t& checkpoint, u32_t completed_steps) const noexcept;
+
+    /** The showings that @p checkpoint holds, none for one that no plan drew, to plan from. */
+    [[nodiscard]] static expected<draw_plan_t> load(checkpoint_to_load_t const& checkpoint) noexcept;
+};
 
 /** The one place data enters a step: a fill and the state it is called with, which fills every
  *  replica's batch, and the relations when the objective contrasts, for one data step. The
@@ -445,6 +479,9 @@ struct trainer_t {
      *  restart. */
     u32_t read_steps = 0;
 
+    /** What the training datasets have shown, and what the coming steps add. */
+    draw_plan_t draws {};
+
     /** Declared last so it goes first: the sources free their batches before the arenas go. */
     attached_sources_t attached {};
 
@@ -508,7 +545,8 @@ struct trainer_t {
     [[nodiscard]] telemetry_t telemetry(optimizer_step_t optimizer_step) noexcept;
 
     /** Write the lead replica to @p path with @ref completed_steps : the @c model. weights, the
-     *  @c optimizer. state and the @c contrastive. temperatures; only host domain 0 writes. */
+     *  @c optimizer. state, the @c contrastive. temperatures and the showings of the datasets; only
+     *  host domain 0 writes. */
     [[nodiscard]] expected_t save(sz::string_view_t path) noexcept;
 
     /** Wait until every replica's stream drains. */

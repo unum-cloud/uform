@@ -68,6 +68,49 @@ download_aliases = {
     "msmarco_triplet50": "msmarco",
 }
 
+readme_names = {
+    "S2ORC": "s2orc",
+    "MS MARCO": "msmarco",
+    "mMARCO": "mmarco",
+    "Mr. TyDi": "mr-tydi",
+    "Natural Questions": "natural-questions",
+    "HotpotQA": "hotpotqa",
+    "GooAQ": "gooaq",
+    "PAQ": "paq",
+    "AllNLI": "all-nli",
+    "Quora": "quora-duplicates",
+    "WikiAnswers": "wikianswers-duplicates",
+    "StackExchange": "stackexchange",
+    "HackerNews": "hackernews",
+    "The Vault": "the-vault",
+    "XLCoST": "xlcost",
+    "C4\\_200M": "c4-200m",
+    "Google Text Normalization": "google-text-norm",
+    "GitHub Typo Corpus": "github-typo",
+    "COCO Captions": "coco-captions",
+    "Conceptual 12M": "cc12m",
+    "LAION-CC3M": "laion-cc3m",
+    "DataComp-small": "datacomp-small",
+    "RSICD": "rsicd",
+    "DocLayNet": "doclaynet",
+    "Fashion-IQ": "fashion-iq",
+    "MSR-VTT": "msr-vtt",
+    "DiDeMo": "didemo",
+    "DiDeMo moments": "didemo",
+    "ActivityNet Captions": "activitynet-captions",
+    "MSVD": "msvd",
+    "TVPReid": "tvpreid",
+    "UCF-Crime": "ucf-crime",
+    "AVA": "ava",
+    "Charades": "charades",
+    "PE-Video": "pe-video",
+    "LoVR": "lovr",
+    "FineVideo": "finevideo",
+    "AudioCaps": "audiocaps",
+    "Clotho v2": "clotho",
+}
+"""The entry of `omni_multilingual` that a corpus of `README.md` is; the README may describe others."""
+
 #: Relative tolerance when reporting how far a mixture's weights sum from 1.0
 #: (informational, not asserted).
 weight_sum_tolerance = 0.1
@@ -164,9 +207,22 @@ def test_dataset_entry_fields() -> None:
             captions = _named(entry, "positive_anchor") + _named(entry, "negative_anchor")
             assert set(_named(entry, "shared")) <= set(captions), f"{label}: 'shared' names no caption column"
             epochs = entry.get("epochs", 1)
-            assert isinstance(epochs, int), f"{label}: 'epochs' {epochs!r} not an integer"
+            assert isinstance(epochs, (int, float)), f"{label}: 'epochs' {epochs!r} not a number"
             assert not isinstance(epochs, bool), f"{label}: 'epochs' is a bool"
             assert epochs > 0, f"{label}: 'epochs' {epochs} not positive"
+
+
+def test_readme_epochs_match_mixture() -> None:
+    """The `Epochs` column of `README.md` holds the caps of `omni_multilingual`, and a dash for the corpora it lacks."""
+    mixture = _load_mixture("omni_multilingual")
+    default_epochs = mixture.get("epochs", 3)
+    caps = {entry["name"]: entry.get("epochs", default_epochs) for entry in mixture["datasets"]}
+    row = re.compile(r"^\| (?:✔|🔜) \[(.+?)\].*\| +([\d.]+|—) \|$", re.MULTILINE)
+    written = dict(row.findall((pkg_dir / "README.md").read_text()))
+    for corpus, epochs in written.items():
+        cap = f"{caps[readme_names[corpus]]:g}" if corpus in readme_names else "—"
+        assert epochs == cap, f"README.md caps {corpus} at {epochs} epochs, the mixture at {cap}"
+    assert readme_names.keys() <= written.keys(), f"README.md lacks {sorted(readme_names.keys() - written.keys())}"
 
 
 def test_column_consistency() -> None:
@@ -276,6 +332,7 @@ def main() -> int:
     checks = (
         test_mixture_files_load,
         test_dataset_entry_fields,
+        test_readme_epochs_match_mixture,
         test_column_consistency,
         test_entry_columns_flatten_captions,
         test_resolve_mixture_triples,

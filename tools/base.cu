@@ -78,6 +78,9 @@ struct base_options_t {
 
     /** Steps between telemetry lines; zero prints none. */
     u32_t report_every = 10;
+
+    /** The step the datasets' caps are spread up to, no earlier than the run's last. */
+    u32_t planned_steps = 0;
 };
 
 /** Step @p trainer from its completed steps to the last one of @p options over @p source , with
@@ -106,7 +109,10 @@ struct base_options_t {
     };
     step_report_t report;
     tools::verb_phase_t phase {.name = "train", .unit = "steps"};
-    for (u32_t ordinal = trainer.completed_steps; ordinal < config.steps; ++ordinal) {
+    u32_t const last_step = fu::min_of(config.steps, trainer.draws.last_step);
+    if (last_step != config.steps)
+        fmt::println("uform_base: the datasets reach their caps at step {}, where the run ends", last_step);
+    for (u32_t ordinal = trainer.completed_steps; ordinal < last_step; ++ordinal) {
         if (tools::stop_requested) break;
         if (expected_t stepped = trainer.step(source, optimizer_step_t {ordinal}, report); !stepped) {
             fmt::println(stderr, "uform_base: step {} failed", ordinal);
@@ -114,10 +120,10 @@ struct base_options_t {
         }
         u32_t const completed = ordinal + 1u;
         // The loop polls the flag itself, so the answer the handler gives the library goes unread.
-        [[maybe_unused]] uform_continuation_t const reported = tools::verb_progress(completed, config.steps, &phase);
+        [[maybe_unused]] uform_continuation_t const reported = tools::verb_progress(completed, last_step, &phase);
         if (options.report_every && completed % options.report_every == 0u)
             trainer.telemetry(optimizer_step_t {ordinal}).report();
-        if (completed == config.steps || (config.checkpoint_every && completed % config.checkpoint_every == 0u))
+        if (completed == last_step || (config.checkpoint_every && completed % config.checkpoint_every == 0u))
             if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
         if (config.eval_every && completed % config.eval_every == 0u) {
             // One key past the training steps, so every evaluation scores the same rows.
@@ -279,6 +285,9 @@ struct base_gpu_t {
                      config.cycle_start, trainer.completed_steps);
         return 1;
     }
+    if (!config.mixture.empty() && trainer.completed_steps < config.steps)
+        if (expected_t planned = datasets.plan(trainer, run.planned_steps); !planned)
+            return fail_out_(planned.description_.view());
     int const stepped = step_(trainer, run, training, evaluated);
     // No host tears its queue pairs down while a peer still awaits its last acknowledgement; a
     // stopped run is a single host's, so it has no peer to wait for.
@@ -352,7 +361,7 @@ static constexpr std::array<std::string_view, count_> names_of_(
         warmup_steps {config.warmup_steps, 0, u32_max_k}, cycle_start {config.cycle_start, 0, u32_max_k},
         video_frames {0, 0, u32_max_k}, batches_per_fill {config.batches_per_fill},
         checkpoint_every {config.checkpoint_every, 0, u32_max_k}, report_every {options.report_every, 0, u32_max_k},
-        eval_every {config.eval_every, 0, u32_max_k};
+        planned_steps {0, 0, u32_max_k}, eval_every {config.eval_every, 0, u32_max_k};
     // A negative rate is no value a flag parses to, so it stands for the tier's own.
     double learning_rate = -1, late_interaction_weight = config.late_interaction.weight,
            choices_weight = config.choices.weight, brier_weight = config.choices.brier_weight,
@@ -369,6 +378,7 @@ static constexpr std::array<std::string_view, count_> names_of_(
         {"--mixture", "path", "a mixture JSON, or the synthetic tokens or omni draw", &mixture},
         {"--objective", "name", "masked, contrastive or joint: which losses a step relaxes", &objective_choice},
         {"--steps", "count", "the run's length in optimizer steps, counted across resumes", &steps},
+        {"--planned-steps", "count", "the length the datasets' caps are spread over, zero for --steps", &planned_steps},
         {"--rows", "count", "rows per GPU, zero to measure them from free memory", &rows},
         {"--learning-rate", "real", "the peak learning rate, the tier's unless given", &learning_rate},
         {"--warmup-steps", "count", "linear warmup steps, zero for a tenth of the cycle up to 400", &warmup_steps},
@@ -458,6 +468,9 @@ static constexpr std::array<std::string_view, count_> names_of_(
     config.contrastive.inverse_temperature = contrastive_defaults.inverse_temperature;
     config.contrastive.bias = contrastive_defaults.bias;
     config.steps = static_cast<u32_t>(steps.value);
+    if (planned_steps.value != 0 && planned_steps.value < steps.value)
+        exit_unparsed_("--planned-steps", planned_steps.value, "zero or no fewer than --steps");
+    options.planned_steps = static_cast<u32_t>(planned_steps.value != 0 ? planned_steps.value : steps.value);
     config.batch.max_rows_per_gpu = static_cast<u32_t>(rows.value);
     config.warmup_steps = static_cast<u32_t>(warmup_steps.value);
     if (cycle_start.value > steps.value) exit_unparsed_("--cycle-start", cycle_start.value, "a step within --steps");

@@ -15,14 +15,15 @@
  *  relations are rebuilt over the vertices it holds, their ids rebased onto the vertices the
  *  referenced items landed on.
  */
-#include <cmath> // `std::sqrt` — the rows a curved footprint fits
+#include <cmath> // `std::sqrt` — the rows a curved footprint fits, `std::isfinite`
 #include <ctime> // `nanosleep` — the pause between two polls of the exchange directory
 
 #include <unistd.h> // `getpid`
 
-#include <algorithm> // `std::clamp`, `std::sort`
-#include <charconv>  // `std::from_chars` — the rows peers measured
-#include <limits>    // `std::numeric_limits`
+#include <algorithm>   // `std::clamp`, `std::sort`
+#include <charconv>    // `std::from_chars` — the rows peers measured
+#include <limits>      // `std::numeric_limits`
+#include <string_view> // `std::string_view` — the lines of the saved showings
 
 #include <cuda.h> // `cuInit`, `cuModuleGetLoadingMode`, `cuStreamSynchronize`
 #include <nvml.h> // `nvmlDeviceGetComputeRunningProcesses_v3` — the bytes this process holds
@@ -761,6 +762,47 @@ expected_t trainer_t::make(trainer_t& placed, mesh_t& mesh, cuda_executor_t& exe
                             committed_bytes, placed.envelope.free_bytes);
 }
 
+/** The metadata key of the showings: a line per subset, its three fields apart by tabs. */
+static constexpr char const* showings_key_k = "dataset_showings";
+
+expected_t draw_plan_t::save(checkpoint_to_save_t& checkpoint, u32_t completed_steps) const noexcept {
+    if (subsets.empty()) return {};
+    f64_t const steps = static_cast<f64_t>(completed_steps - first_step);
+    sz::string_t text;
+    for (subset_draws_t const& draws : subsets)
+        if (!format_into(text, "{}\t{}\t{}\n", draws.dataset.view(), draws.subset.view(),
+                         draws.shown + draws.rate * steps))
+            return expected_t::fail(status_code_t::out_of_memory_k, "No room for the datasets' showings");
+    return checkpoint.metadata(showings_key_k, text.view());
+}
+
+/** Read @p text whole into @p shown , a finite count of showings. */
+[[nodiscard]] static bool read_showings_(std::string_view text, f64_t& shown) noexcept {
+    auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), shown);
+    return error == std::errc {} && end == text.data() + text.size() && std::isfinite(shown) && shown >= 0.0;
+}
+
+expected<draw_plan_t> draw_plan_t::load(checkpoint_to_load_t const& checkpoint) noexcept {
+    using result_t = expected<draw_plan_t>;
+    draw_plan_t plan;
+    std::string_view text {checkpoint.metadata(showings_key_k)};
+    while (!text.empty()) {
+        std::string_view const line = text.substr(0, text.find('\n'));
+        std::size_t const dataset_end = line.find('\t'), subset_end = line.find('\t', dataset_end + 1);
+        subset_draws_t draws;
+        if (dataset_end == line.npos || subset_end == line.npos ||
+            !read_showings_(line.substr(subset_end + 1), draws.shown))
+            return result_t::fail(status_code_t::invalid_argument_k, "the checkpoint's {} hold a malformed line \"{}\"",
+                                  showings_key_k, line);
+        if (sz::failed(draws.dataset.assign(line.substr(0, dataset_end))) ||
+            sz::failed(draws.subset.assign(line.substr(dataset_end + 1, subset_end - dataset_end - 1))) ||
+            st::failed(plan.subsets.push_back(std::move(draws))))
+            return result_t::fail(status_code_t::out_of_memory_k, "No room for the datasets' showings");
+        text.remove_prefix(fu::min_of(line.size() + 1, text.size()));
+    }
+    return result_t {std::move(plan)};
+}
+
 expected_t trainer_t::resume(sz::string_view_t path) noexcept {
     [[maybe_unused]] status_t const lead_scope = (streams->stream(0)).bind();
     if (lead_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
@@ -768,6 +810,8 @@ expected_t trainer_t::resume(sz::string_view_t path) noexcept {
     if (!status) return expected_t::fail(std::move(status));
     auto [saved_groups, match_status] = match_temperature_groups(checkpoint, config);
     if (!match_status) return expected_t::fail(std::move(match_status));
+    auto [loaded, load_status] = draw_plan_t::load(checkpoint);
+    if (!load_status) return expected_t::fail(std::move(load_status));
     for (std::size_t member = 0; member != replicas.size(); ++member) {
         if (status_t const bound = streams->stream(member).bind(); bound.failed())
             return expected_t::fail(status_code_t::device_k, "Context entry failed");
@@ -784,6 +828,7 @@ expected_t trainer_t::resume(sz::string_view_t path) noexcept {
     if (expected_t restored = optimizer.load(checkpoint, *streams); !restored) return restored;
     if (expected_t drained = synchronize(); !drained) return drained; // the uploads read the payload `loaded` maps
     completed_steps = read_steps = static_cast<u32_t>(checkpoint.step());
+    draws = std::move(loaded);
     return {};
 }
 
@@ -1034,6 +1079,7 @@ expected_t trainer_t::save(sz::string_view_t path) noexcept {
     if (saved && config.contrasts()) saved = replicas[0].temperatures.save(checkpoint, streams->stream(0));
     if (saved && config.late_interacts()) saved = replicas[0].token_temperatures.save(checkpoint, streams->stream(0));
     if (saved) saved = save_weights(checkpoint, config, replicas[0].weights, completed_steps, streams->stream(0));
+    if (saved) saved = draws.save(checkpoint, completed_steps);
     if (saved) saved = checkpoint.save(path);
     return saved;
 }
