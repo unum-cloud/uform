@@ -806,6 +806,8 @@ expected<u32_t> dataset_source_t::fill(trainer_t& trainer, data_step_t step, u32
     using result_t = expected<u32_t>;
     std::size_t const gpus = trainer.replicas.size();
     u32_t const first_gpu = trainer.mesh->topology.first_gpu_index();
+    // Readers that are done sleep now, or they would spin beside the decode threads.
+    [[maybe_unused]] bool const idle = ahead_reader_.finished();
     for (std::size_t member = 0; member != gpus; ++member) {
         u32_t const gpu_index = first_gpu + static_cast<u32_t>(member);
         data_step_t const drawn_at = opened_.period.drawn_at(gpu_index, step);
