@@ -4,7 +4,7 @@ This directory holds the Slurm runners: the training launchers `base-4-8-16.sbat
 The point of this note is two things: how UForm's __gang-scheduled__ training jobs are laid out on a Slurm cluster, and how a small __2×HGX-H100 (Hopper)__ cluster is used to emulate the multi-tier NVLink-multicast topology of the future __GB200 Blackwell (NVL72)__ and __Rubin__ racks.
 It is grounded in a live 2×HGX-H100 run (driver 580, CUDA 13); the Hopper findings below are measured, not assumed.
 
-The __data-acquisition__ job `acquire.sbatch` shares the directory but none of this: documented in `scripts/data/README.md`, it is embarrassingly parallel, GPU-agnostic, and shape-_agnostic_ — the opposite of everything here.
+The __data-acquisition__ job `acquire.sbatch` shares the directory but none of this: documented in `scripts/README.md`, it is embarrassingly parallel, GPU-agnostic, and shape-_agnostic_ — the opposite of everything here.
 
 ## Mesh Shape
 

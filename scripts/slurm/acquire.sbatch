@@ -2,7 +2,7 @@
 #
 # acquire.sbatch — stage the whole training-data corpus in parallel across the Slurm cluster.
 #
-# A thin launcher over scripts/data/acquire_corpus.py. It grabs every idle node, spawns one worker per GPU
+# A thin launcher over scripts/datasets/acquire_corpus.py. It grabs every idle node, spawns one worker per GPU
 # (acquisition is CPU/IO-bound — the GPUs go unused, their count is just a convenient, hardware-matched
 # fan-out), splits each node's cores among its workers, and runs the driver once per worker. Each worker
 # reads its global rank ($SLURM_PROCID) and world ($SLURM_NTASKS) through sharding.resolve_rank_world, so
@@ -20,7 +20,7 @@
 #
 # Single-machine is the identical code path with no Slurm env:
 #
-#   uv run scripts/data/acquire_corpus.py --modality all
+#   uv run scripts/datasets/acquire_corpus.py --modality all
 #
 #SBATCH --job-name=uform-acquire
 #SBATCH --nodes=1-9999        # take every available node; the scheduler hands over what is idle
@@ -49,6 +49,6 @@ srun --ntasks-per-node="${gpus}" --cpus-per-task=$(( cores / gpus )) --cpu-bind=
 
     set -euo pipefail
     budget=(); [ -n "${BUDGET_GB}" ] && budget=(--budget-gb "${BUDGET_GB}")
-    uv run scripts/data/acquire_corpus.py --modality "${MODALITY}" "${budget[@]}"
+    uv run scripts/datasets/acquire_corpus.py --modality "${MODALITY}" "${budget[@]}"
 
 '

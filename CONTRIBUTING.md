@@ -76,7 +76,9 @@ Configuring CMake also arms the hooks in `.githooks/`; to arm them without a bui
 | `bench/`                   | the encoder and training-kernel benchmarks and their harness | `unum::uform::bench`     |
 | `test/`                    | one conformance suite per cell, the harness, Python suites   | `unum::uform::test`      |
 | `verification/`            | Promela models of the mesh protocols and their Spin runner   | none                     |
-| `scripts/data/`            | acquisition, repack and mining scripts, and their tests      | none                     |
+| `scripts/datasets/`        | acquisition, repack and mining scripts, and their tests      | none                     |
+| `scripts/tools/`           | the tools that shape, name and check training shards         | none                     |
+| `scripts/library/`         | the Rust modules that several tools share                    | none                     |
 | `scripts/mixtures/`        | the dataset mixture JSONs a run trains on                    | none                     |
 | `scripts/slurm/`           | the `.sbatch` runners and the cluster notes                  | none                     |
 | `cpp/uform/`               | the header-only C++ SDK over the C ABI                       | `unum::uform`            |
@@ -522,7 +524,7 @@ The CI runs them the same way:
 
 ```sh
 pip install --group test . && UFORM_TEST_CHECKPOINT=build_library/tiny.safetensors pytest -x test/python
-pip install --group test && pytest -x scripts/data
+pip install --group test && pytest -x scripts/datasets
 cargo test --features stub
 pixi run test
 npm install --ignore-scripts && npm run build-native-stub && npm run build-js && npm test
@@ -532,7 +534,7 @@ cmake --preset stub_library -D UFORM_WITH_CODECS=OFF && cmake --build --preset s
 CGO_LDFLAGS="-L$PWD/build_stub_library/stub" go test -race ./golang/...
 ```
 
-`test/python` and `scripts/data` run as separate pytest sessions, as each has a `conftest.py` and a `base.py` of its own.
+`test/python` and `scripts/datasets` run as separate pytest sessions, as each has a `conftest.py` and a `base.py` of its own.
 `npm run build-wasm` adds the WebAssembly module, whose tests then run in the same `npm test`.
 Swift formatting follows the `.swift-format` file at the root, applied with `swift-format . -i -r`.
 
@@ -733,11 +735,11 @@ The training configurations are the exception: a zero rate, span, ratio, tempera
 
 ## Data Scripts
 
-Every Python script in `scripts/data/` that runs on its own has a PEP 723 header, as in `uv run scripts/data/<name>.py`.
-The tools that shape, name and check training shards are in Rust, as the binaries of the one package `scripts/data/Cargo.toml`.
+Every Python script in `scripts/datasets/` that runs on its own has a PEP 723 header, as in `uv run scripts/datasets/<name>.py`.
+The tools that shape, name and check training shards are in Rust, as the binaries of the one package `scripts/Cargo.toml`.
 Run one from that folder, as in `cargo run --release --bin identities -- --help`; the first build needs CMake and a C++ compiler.
 Datasets land under `UFORM_DATA_ROOT`, or under the untracked `data/` at the repository root when it is unset.
-The Python tests run as [Test Suites](#test-suites) describes, in a pytest session of their own, and the Rust ones with `cargo test --release` in `scripts/data/`.
+The Python tests run as [Test Suites](#test-suites) describes, in a pytest session of their own, and the Rust ones with `cargo test --release` in `scripts/`.
 
 ## Bindings
 

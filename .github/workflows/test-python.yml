@@ -75,7 +75,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --group test
       - name: Test Data Scripts
-        run: python -X faulthandler -m pytest -x scripts/data
+        run: python -X faulthandler -m pytest -x scripts/datasets
 
   # The native Python builds fail in minutes, before the cibuildwheel jobs start.
   wheels:

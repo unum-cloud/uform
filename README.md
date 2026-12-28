@@ -204,7 +204,7 @@ The Base `i18n` mixture spans a superset of the 21 languages UForm 3 shipped, dr
 - __\~9% community Q\&A:__ StackExchange and Hacker News.
 - __\~4% code:__ CodeSearchNet, with StarCoder, CodeContests and ComPile-IR expanding the share.
 
-Reranker and Embedder variants then fine-tune on retrieval and QA pairs, such as MS MARCO, AllNLI, Mr. TyDi, Natural Questions and HotpotQA, which [`scripts/data/README.md`](https://github.com/unum-cloud/UForm/blob/main/scripts/data/README.md) catalogs.
+Reranker and Embedder variants then fine-tune on retrieval and QA pairs, such as MS MARCO, AllNLI, Mr. TyDi, Natural Questions and HotpotQA, which [`scripts/README.md`](https://github.com/unum-cloud/UForm/blob/main/scripts/README.md) catalogs.
 Retrieval benchmarks on COCO, MSR-VTT, Clotho and COCO-SM run in [EmbedEval](https://github.com/ashvardanian/EmbedEval), while `uform_eval` calibrates a checkpoint's choices, as [`tools/README.md`](https://github.com/unum-cloud/UForm/blob/main/tools/README.md#choice-calibration) describes.
 
 ## Differences & Limitations
@@ -267,7 +267,9 @@ uform/
 ├── test/             conformance suites, one file per cell, and the binding suites in python/
 ├── verification/     Promela models of the mesh protocols, checked with Spin
 ├── scripts/
-│   ├── data/         dataset acquisition, repacking and mining
+│   ├── datasets/     dataset acquisition, repacking and mining
+│   ├── tools/        the tools that shape, name and check training shards
+│   ├── library/      the Rust modules that several tools share
 │   ├── mixtures/     the dataset mixtures a run trains on
 │   └── slurm/        cluster runners for training, tests and acquisition
 ├── cpp/              the header-only C++ SDK over the C ABI

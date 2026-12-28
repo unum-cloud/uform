@@ -47,7 +47,7 @@ requires-python = ">=3.12"
 
 [project.optional-dependencies]
 # GPU training + data tooling
-# Everything a training run and the `scripts/data/` loaders / repack scripts need. The `cuda-toolkit`
+# Everything a training run and the `scripts/datasets/` loaders / repack scripts need. The `cuda-toolkit`
 # extras ship cudart / cublas / cufft / cufile / curand / cusparse / nvrtc / nvjitlink / nvcc / nvvm
 # as wheels so the native extension resolves them from inside `.venv` (via $ORIGIN RPATH) with no
 # system CUDA install; RAPIDS cuDF / RMM come from the [[tool.uv.index]] NVIDIA index below.
@@ -66,7 +66,7 @@ train = [
   "pytest>=8.0",
 ]
 
-# Offline dataset download / pre-processing extras — pulled in only when running the `scripts/data/`
+# Offline dataset download / pre-processing extras — pulled in only when running the `scripts/datasets/`
 # mining and repack scripts (video first-frame decode, tar -> parquet sweeps, hard-negative mining).
 mining = [
   "av>=17.0",
@@ -145,7 +145,7 @@ before-build = ["rd /s /q {project}\\build_python {project}\\.pytest_cache || ec
 # Groups rather than extras, so none of this reaches the published wheel's metadata.
 [dependency-groups]
 lint = ["clang-format==22.*", "cmakelang", "ruff>=0.15.8"]
-# The `scripts/data/test_*.py` suites import only the standard library and their sibling modules, and the
+# The `scripts/datasets/test_*.py` suites import only the standard library and their sibling modules, and the
 # `test/python` suites the extension, plus NumPy for the README quickstart.
 test = ["numpy>=1.21", "pytest>=8"]
 
@@ -155,8 +155,8 @@ addopts = ["-ra", "--showlocals", "--strict-markers", "--strict-config", "-p", "
 filterwarnings = ["error"]
 minversion = "8.0"
 python_files = ["test_*.py", "*/test/python/*.py"]
-# `scripts/data` brings its own `base` and `conftest`, which cannot share a session with these, so it
-# runs on its own as `pytest scripts/data`.
+# `scripts/datasets` brings its own `base` and `conftest`, which cannot share a session with these, so it
+# runs on its own as `pytest scripts/datasets`.
 testpaths = ["test/python"]
 xfail_strict = true
 

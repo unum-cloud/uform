@@ -62,7 +62,7 @@ settings(
     # "Private Surface Waivers"; adding one is a decision for review, so it lands with the include it waives.
     private_surface_tests = ["bench/core.cu", "test/base.cu", "test/contrastive.cu", "test/gradients.cu", "test/inference.cpp"],
     # The Python test files that are scaffolding, the only ones that may skip from inside a function.
-    python_test_scaffolding_paths = ["test/python/base.py", "test/python/conftest.py", "scripts/data/base.py", "scripts/data/conftest.py"],
+    python_test_scaffolding_paths = ["test/python/base.py", "test/python/conftest.py", "scripts/datasets/base.py", "scripts/datasets/conftest.py"],
     # The GPU vendors whose `<PREFIX>_ARCH_<VENDOR>_` switches one unit may carry together, empty without GPU code.
     gpu_vendor_switches = ["CUDA", "ROCM", "METAL"],
     # Whether the Shared Bindings checks, which only the engines with SDK bindings carry, judge this repository.
