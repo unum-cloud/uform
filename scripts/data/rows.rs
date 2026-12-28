@@ -12,10 +12,12 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use arrow::array::{Array, AsArray, BooleanArray};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Float64Type};
+use arrow::datatypes::{DataType, Float64Type, Schema};
 use arrow::util::display::array_value_to_string;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection};
+use parquet::file::reader::ChunkReader;
+use parquet::schema::types::SchemaDescriptor;
 use stringzilla::Sha256;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
@@ -31,6 +33,12 @@ fn holds_binary(kind: &DataType) -> bool {
         DataType::List(field) | DataType::LargeList(field) => holds_binary(field.data_type()),
         kind => kind.is_binary(),
     }
+}
+
+/// The columns that a fingerprint covers.
+pub fn printed_columns(schema: &Schema, parquet: &SchemaDescriptor) -> ProjectionMask {
+    let roots = (0..schema.fields().len()).filter(|&at| !holds_binary(schema.field(at).data_type()));
+    ProjectionMask::roots(parquet, roots)
 }
 
 /// The string as Python's `repr` prints it.
@@ -135,15 +143,31 @@ fn write_value(array: &dyn Array, row: usize, out: &mut String) -> Result<()> {
 /// The fingerprint is the start of the SHA-256 of what Python prints for `sorted(row.items())`
 /// without binary columns, so it equals the ones in the lists made before.
 pub fn name_rows(path: &Path, rows: &[usize]) -> Result<HashMap<usize, RowName>> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    name_rows_of(ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?, rows)
+}
+
+/// The same for an open shard. It reads the `printed_columns` of the row groups that hold a row.
+pub fn name_rows_of<T: ChunkReader + 'static>(
+    builder: ParquetRecordBatchReaderBuilder<T>,
+    rows: &[usize],
+) -> Result<HashMap<usize, RowName>> {
     let schema = builder.schema().clone();
-    let roots = (0..schema.fields().len()).filter(|&at| !holds_binary(schema.field(at).data_type()));
-    let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
-    let total = builder.metadata().file_metadata().num_rows() as usize;
-    let selection = RowSelection::from_consecutive_ranges(rows.iter().map(|&row| row..row + 1), total);
+    let mask = printed_columns(&schema, builder.parquet_schema());
+    let (mut groups, mut ranges, mut start, mut before) = (Vec::new(), Vec::new(), 0, 0);
+    for (group, metadata) in builder.metadata().row_groups().iter().enumerate() {
+        let end = start + metadata.num_rows() as usize;
+        let here = rows.partition_point(|&row| row < start)..rows.partition_point(|&row| row < end);
+        if !here.is_empty() {
+            groups.push(group);
+            ranges.extend(rows[here].iter().map(|row| row - start + before).map(|at| at..at + 1));
+            before += end - start;
+        }
+        start = end;
+    }
+    let selection = RowSelection::from_consecutive_ranges(ranges.into_iter(), before);
     let mut names = HashMap::with_capacity(rows.len());
     let mut places = rows.iter();
-    for batch in builder.with_projection(mask).with_row_selection(selection).build()? {
+    for batch in builder.with_projection(mask).with_row_groups(groups).with_row_selection(selection).build()? {
         let batch = batch?;
         let schema = batch.schema();
         let mut columns: Vec<_> = schema.fields().iter().map(|field| field.name()).zip(batch.columns()).collect();

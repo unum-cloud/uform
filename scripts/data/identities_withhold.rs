@@ -13,7 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use arrow::array::{BooleanArray, RecordBatch};
 use arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Schema};
 use bytes::Bytes;
 use corpus_tools::rows::name_rows;
 use parquet::arrow::ArrowWriter;
@@ -23,9 +23,10 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::column::writer::ColumnCloseResult;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use parquet::schema::types::{ColumnPath, SchemaDescPtr};
+use parquet::schema::types::ColumnPath;
 
 use crate::identities_append::{self, COLUMNS, RENAMED, Target};
+use crate::identities_captions::{self, Edits};
 use crate::identities_name::Names;
 
 /// The rows to withhold of each shard, with their fingerprints.
@@ -34,25 +35,26 @@ pub type Cuts = HashMap<String, BTreeMap<usize, String>>;
 /// Columns that count rows of their own shard, and would point past a removed one.
 const ROW_NUMBERS: [&str; 2] = ["partner_rows", "negative_indices"];
 
+/// The named columns of a tab-separated list with a header.
+pub fn read_list<const COUNT: usize>(list: &Path, names: [&str; COUNT]) -> Result<Vec<[String; COUNT]>> {
+    let mut reader = csv::ReaderBuilder::new().delimiter(b'\t').from_path(list)?;
+    let header = reader.headers()?.clone();
+    let mut places = [0; COUNT];
+    for (place, name) in places.iter_mut().zip(names) {
+        let column = header.iter().position(|column| column == name);
+        *place = column.with_context(|| format!("{} has no column {name}", list.display()))?;
+    }
+    reader.records().map(|line| Ok(line.map(|line| places.map(|place| line[place].into()))?)).collect()
+}
+
 pub fn read_cuts(lists: &[PathBuf]) -> Result<Cuts> {
     let mut cuts = Cuts::new();
     for list in lists {
-        let mut reader = csv::ReaderBuilder::new().delimiter(b'\t').from_path(list)?;
-        let header = reader.headers()?.clone();
-        let find = |name: &str| {
-            let column = header.iter().position(|column| column == name);
-            column.with_context(|| format!("{} has no column {name}", list.display()))
-        };
-        let (shard, row, fingerprint) = (find("shard")?, find("row")?, find("row_sha256")?);
-        for line in reader.records() {
-            let line = line?;
-            let row = line[row].parse().with_context(|| format!("{}: row {:?}", list.display(), &line[row]))?;
-            let old = cuts.entry(line[shard].into()).or_default().insert(row, line[fingerprint].into());
-            ensure!(
-                old.is_none_or(|old| old == line[fingerprint]),
-                "row {row} of {} has two fingerprints",
-                &line[shard]
-            );
+        for [shard, row, fingerprint] in read_list(list, ["shard", "row", "row_sha256"])? {
+            let row = row.parse().with_context(|| format!("{}: row {row:?}", list.display()))?;
+            let place = format!("row {row} of {shard}");
+            let old = cuts.entry(shard).or_default().insert(row, fingerprint.clone());
+            ensure!(old.is_none_or(|old| old == fingerprint), "{place} has two fingerprints");
         }
     }
     Ok(cuts)
@@ -65,7 +67,7 @@ pub fn record_key(key: &str) -> Result<String> {
     Ok(format!("{dataset}/{release}/test/excluded-overlap-{file}"))
 }
 
-fn properties(old: &ParquetMetaData) -> Result<WriterProperties> {
+pub fn properties(old: &ParquetMetaData) -> Result<WriterProperties> {
     let first = old.row_group(0);
     let compression = Compression::ZSTD(ZstdLevel::try_new(3)?);
     let row_bytes = old.row_groups().iter().map(|group| group.total_byte_size()).sum::<i64>()
@@ -99,6 +101,7 @@ pub struct Cut<'a> {
     pub bytes: Bytes,
     pub old: &'a ArrowReaderMetadata,
     pub rows: &'a BTreeMap<usize, String>,
+    pub edits: &'a Edits,
 }
 
 impl Cut<'_> {
@@ -128,19 +131,12 @@ impl Cut<'_> {
         Ok(batch)
     }
 
-    /// Writes the shard without the rows, and returns them as they stood. Row groups that lose none
-    /// keep their bytes.
-    pub fn write(&self, target: Option<&Target>, names: &Names, output: File) -> Result<RecordBatch> {
+    /// Writes the shard without the rows, and returns them as they stood. Row groups that change
+    /// nothing keep their bytes.
+    pub fn write(&self, target: &Target, names: &Names, output: File) -> Result<RecordBatch> {
         let old = self.old.metadata();
-        let (arrow, parquet, kept_columns): (SchemaRef, SchemaDescPtr, Vec<_>) = match target {
-            Some(target) => (target.arrow.clone(), target.parquet.clone(), target.kept.clone()),
-            None => {
-                let schema = self.old.schema().clone();
-                let columns = (0..schema.fields().len()).collect();
-                (schema, old.file_metadata().schema_descr_ptr(), columns)
-            }
-        };
-        let kept_leaves = identities_append::kept_leaves(old.file_metadata().schema_descr(), &kept_columns);
+        let (arrow, parquet) = (&target.arrow, &target.parquet);
+        let kept_leaves = identities_append::kept_leaves(old.file_metadata().schema_descr(), &target.kept);
         let options = ArrowWriterOptions::new()
             .with_properties(properties(old)?)
             .with_parquet_schema(parquet.as_ref().clone())
@@ -158,7 +154,8 @@ impl Cut<'_> {
             let mut leaves = writers.create_column_writers(file.flushed_row_groups().len())?.into_iter();
             let mut out = file.next_row_group()?;
             let mut columns = Vec::new();
-            if cut.is_empty() {
+            let edit = self.edits.get(&group);
+            if cut.is_empty() && edit.is_none() {
                 for (at, &leaf) in kept_leaves.iter().enumerate() {
                     let chunk = old.row_group(group).column(leaf);
                     let close = ColumnCloseResult {
@@ -176,9 +173,10 @@ impl Cut<'_> {
                 let batch = self.read_group(group)?;
                 let at = arrow::array::UInt32Array::from_iter_values(cut.iter().map(|&row| row as u32));
                 withheld.push(take_record_batch(&batch, &at)?);
-                columns.extend(batch.project(&kept_columns)?.columns().to_vec());
+                let batch = edit.map_or(Ok(batch.clone()), |changed| identities_captions::replace(&batch, changed))?;
+                columns.extend(batch.project(&target.kept)?.columns().to_vec());
             }
-            if target.is_some() {
+            if target.adds {
                 columns.extend(identities_append::arrays(names, rows.clone())?);
             }
             let fields = &arrow.fields()[arrow.fields().len() - columns.len()..];
@@ -311,12 +309,17 @@ mod tests {
             listed.iter().map(|&(row, like)| (row, fingerprints[&like].fingerprint.clone())).collect::<BTreeMap<_, _>>()
         };
         let (rows, wrong) = (cut(&[(2, 2), (4, 4)]), cut(&[(2, 4)]));
-        assert!(Cut { path: &path, bytes: bytes.clone(), old: &old, rows: &wrong }.check_rows().is_err());
-        let cut = Cut { path: &path, bytes, old: &old, rows: &rows };
+        assert!(
+            Cut { path: &path, bytes: bytes.clone(), old: &old, rows: &wrong, edits: &Edits::new() }
+                .check_rows()
+                .is_err()
+        );
+        let cut = Cut { path: &path, bytes, old: &old, rows: &rows, edits: &Edits::new() };
         cut.check_rows().unwrap();
+        let named = Target::same(&old);
 
         let new = folder.path().join("new");
-        let withheld = cut.write(None, &Names::default(), File::create(&new).unwrap()).unwrap();
+        let withheld = cut.write(&named, &Names::default(), File::create(&new).unwrap()).unwrap();
         assert_eq!(texts(crate::identities_store::map(&new).unwrap()), ["a", "b", "d"]);
 
         let known_path = folder.path().join("known");

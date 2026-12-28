@@ -9,6 +9,7 @@ mod overlap_check_tests;
 mod overlap_check_text;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -18,16 +19,18 @@ use arrow::array::{Array, ArrayRef, AsArray, LargeStringArray};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field};
 use clap::Parser;
-use corpus_tools::{rows, shards};
+use corpus_tools::{character_references, rows, shards};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use rayon::prelude::*;
 
-use overlap_check_index::{Index, Match};
+use overlap_check_index::{COPY_WITH_OTHER_NUMBERS, DOCSTRING, Index, Match, PHRASE_IN_LONGER_TEXT};
 use overlap_check_text::Folded;
 
-/// A function found in more rows than this is a template of a code generator.
-const TEMPLATE_ROWS: usize = 20;
+/// A text found in more rows than this is a stock phrase, or a template of a code generator.
+const RARE_ROWS: usize = 30;
+/// Copies when the text is rare.
+const WITHHELD_WHEN_RARE: [&str; 3] = [PHRASE_IN_LONGER_TEXT, DOCSTRING, COPY_WITH_OTHER_NUMBERS];
 const TEMPLATE: &str = "generated code shared by many rows";
 /// Tests of captions: such a sentence beside another picture, film or sound is no copy of the
 /// test's item.
@@ -47,12 +50,14 @@ const CAPTION_TESTS: [&str; 11] = [
 /// A row with one of these shows a picture, a film or a sound.
 const MEDIA_COLUMNS: [&str; 3] = ["tar_byte_offset", "mp4", "audio"];
 const REPEATED_CAPTION: &str = "caption beside other media";
+const PHRASE_BESIDE_MEDIA: &str = "phrase beside other media";
 
 const DEFAULT_TESTS: &str = "miracl-ar,miracl-bn,miracl-de,miracl-en,miracl-es,miracl-fa,miracl-fi,miracl-fr,\
 miracl-hi,miracl-id,miracl-ja,miracl-ko,miracl-ru,miracl-sw,miracl-te,miracl-th,miracl-yo,miracl-zh,code-c,\
 code-c_sharp,code-cpp,code-go,code-java,code-javascript,code-php,code-python,code-ruby,code-rust,tatoeba,wikimatrix,\
 scifact,nfcorpus,flores-map,flores-th-lo,whoops,aro-relation,aro-attribution,sugarcrepe,flickr30k,msr-vtt,\
-didemo-moments,clotho,audiocaps,xm3600,coco-sm-google";
+didemo-moments,clotho,audiocaps,xm3600,coco-sm-google,constructed-long-copies-en,constructed-long-copies-ru,\
+constructed-long-copies-th";
 
 #[derive(Parser)]
 #[command(about = "Finds the training rows that hold a text of a frozen test, near copies included")]
@@ -63,8 +68,8 @@ struct Arguments {
     /// Folder of the training sets, whose first level names the dataset
     #[arg(long)]
     root: PathBuf,
-    /// Folder for `<dataset>.tsv`, the rows to cut, and `weak/<dataset>.tsv`; a dataset that has
-    /// its file is left out
+    /// Folder for `<dataset>.tsv`, the rows to cut, `rare/<dataset>.tsv`, more of them once every
+    /// dataset is read, and `weak/<dataset>.tsv`; a dataset that has its file is left out
     #[arg(long)]
     output: PathBuf,
     #[arg(long, value_delimiter = ',', default_value = DEFAULT_TESTS)]
@@ -144,15 +149,29 @@ fn scan(path: &Path, metadata: &ArrowReaderMetadata, task: &Task, index: &Index)
     let mut folded = Folded::default();
     for batch in reader {
         let batch = batch?;
-        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-            let column = TextColumn::new(column)?;
+        let columns = batch.columns().iter().map(TextColumn::new).collect::<Result<Vec<_>>>()?;
+        let batch_matches = matches.len();
+        for (field, column) in batch.schema().fields().iter().zip(&columns) {
             let mut texts = Vec::new();
             for row in 0..batch.num_rows() {
                 column.row(row, &mut texts);
                 bytes += texts.iter().map(|text| text.len()).sum::<usize>();
+                let read: Vec<_> = texts.iter().map(|text| character_references::read(text)).collect();
+                let texts: Vec<_> =
+                    texts.iter().zip(&read).map(|(text, read)| read.as_deref().unwrap_or(text)).collect();
                 for found in index.matches(&texts, field.name() == "key", &mut folded) {
                     matches.push(RowMatch { row: first_row + row, role: field.name().clone(), found });
                 }
+            }
+        }
+        for RowMatch { row, found, .. } in &mut matches[batch_matches..] {
+            let holds_function = |column: &TextColumn| {
+                let mut texts = Vec::new();
+                column.row(*row - first_row, &mut texts);
+                index.holds_function(&found.label, &texts)
+            };
+            if found.weakness == Some(DOCSTRING) && columns.iter().any(holds_function) {
+                found.weakness = None;
             }
         }
         first_row += batch.num_rows();
@@ -188,13 +207,14 @@ fn check_dataset(arguments: &Arguments, dataset: &str, paths: &[PathBuf], index:
         found.entry(task.shard).or_default().extend(matches);
     }
     found.retain(|_, matches| !matches.is_empty());
+    let is_function = |label: &str| label.starts_with("code-") && label.contains(" item ");
     let mut functions = HashMap::<&str, HashSet<(usize, usize)>>::new();
     for (&shard, matches) in &found {
-        for RowMatch { row, found, .. } in matches.iter().filter(|each| each.found.label.starts_with("code-")) {
+        for RowMatch { row, found, .. } in matches.iter().filter(|each| is_function(&each.found.label)) {
             functions.entry(&found.label).or_default().insert((shard, *row));
         }
     }
-    let is_template = |label: &str| functions.get(label).is_some_and(|rows| rows.len() > TEMPLATE_ROWS);
+    let is_template = |label: &str| functions.get(label).is_some_and(|rows| rows.len() > RARE_ROWS);
     let is_caption = |label: &str| CAPTION_TESTS.contains(&label.split(' ').next().unwrap_or_default());
 
     let lists = found.par_iter().map(|(&shard, matches)| -> Result<_> {
@@ -205,6 +225,7 @@ fn check_dataset(arguments: &Arguments, dataset: &str, paths: &[PathBuf], index:
         let weakness = |found: &Match| match found.weakness {
             _ if is_template(&found.label) => Some(TEMPLATE),
             None if has_media && is_caption(&found.label) => Some(REPEATED_CAPTION),
+            Some(weakness) if has_media && WITHHELD_WHEN_RARE.contains(&weakness) => Some(PHRASE_BESIDE_MEDIA),
             weakness => weakness,
         };
         let real: HashSet<usize> =
@@ -258,6 +279,39 @@ fn check_dataset(arguments: &Arguments, dataset: &str, paths: &[PathBuf], index:
     Ok(())
 }
 
+/// Lists the weak matches of rare texts, counted over every dataset with a list in `output`.
+fn list_rare(output: &Path) -> Result<()> {
+    let lists = |folder: PathBuf| -> Result<Vec<(OsString, String)>> {
+        let mut lists = Vec::new();
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            if entry.path().is_file() {
+                lists.push((entry.file_name(), fs::read_to_string(entry.path())?));
+            }
+        }
+        Ok(lists)
+    };
+    let (real, weak) = (lists(output.to_path_buf())?, lists(output.join("weak"))?);
+    let mut rows = HashMap::<&str, HashSet<(&str, &str)>>::new();
+    for line in real.iter().chain(&weak).flat_map(|(_, list)| list.lines().skip(1)) {
+        let fields: Vec<_> = line.split('\t').collect();
+        let rows = rows.entry(fields[5]).or_default();
+        if rows.len() <= RARE_ROWS {
+            rows.insert((fields[1], fields[7]));
+        }
+    }
+    fs::create_dir_all(output.join("rare"))?;
+    for (name, list) in &weak {
+        let is_rare = |line: &&str| {
+            let fields: Vec<_> = line.split('\t').collect();
+            WITHHELD_WHEN_RARE.contains(&fields[8]) && rows[fields[5]].len() <= RARE_ROWS
+        };
+        let lines: Vec<_> = list.lines().take(1).chain(list.lines().skip(1).filter(is_rare)).collect();
+        fs::write(output.join("rare").join(name), lines.join("\n") + "\n")?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let start = Instant::now();
@@ -276,6 +330,7 @@ fn main() -> Result<()> {
     for (dataset, paths) in &datasets {
         check_dataset(&arguments, dataset, paths, &index).with_context(|| dataset.clone())?;
     }
+    list_rare(&arguments.output)?;
     println!("peak memory {}", shards::peak_memory()?);
     Ok(())
 }

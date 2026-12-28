@@ -51,6 +51,7 @@ csv = "1"
 flate2 = "1"
 futures = "0.3"
 glob = "0.3"
+html-escape = "0.2"
 memmap2 = "0.9"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 rayon = "1"

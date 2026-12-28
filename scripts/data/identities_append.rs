@@ -1,5 +1,5 @@
-//! Adds the two columns behind a shard's old bytes: their pages, then a footer that lists old and
-//! new chunks.
+//! Adds new columns, and changed ones anew, behind a shard's old bytes: their pages, then a footer
+//! that lists the chunks that count.
 //!
 //! File: scripts/data/identities_append.rs
 //! Author: Ash Vardanian
@@ -8,11 +8,12 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use arrow::array::{ArrayRef, AsArray, FixedSizeBinaryArray, RecordBatch};
-use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{ARROW_SCHEMA_META_KEY, ArrowSchemaConverter, ArrowWriter, ProjectionMask, encode_arrow_schema};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::{
@@ -21,8 +22,10 @@ use parquet::file::metadata::{
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::{ColumnDescPtr, SchemaDescPtr, SchemaDescriptor, Type};
 
+use crate::identities_captions::Edits;
 use crate::identities_name::{Names, ORIGINAL, Uuid};
 use crate::identities_store::Pieces;
+use crate::identities_withhold;
 
 pub const COLUMNS: [&str; 2] = ["item", "source"];
 /// The name of a corpus stood under `source` before the UUIDs did.
@@ -32,6 +35,8 @@ pub const RENAMED: (&str, &str) = ("source", "corpus");
 pub struct Target {
     pub arrow: SchemaRef,
     pub parquet: SchemaDescPtr,
+    /// Whether the shard gets the two columns, or has them already.
+    pub adds: bool,
     pub renames: bool,
     /// Which of the old columns stay, by their places at the top level.
     pub kept: Vec<usize>,
@@ -41,12 +46,21 @@ fn uuid_type() -> DataType {
     DataType::FixedSizeBinary(16)
 }
 
-/// The schema that the shard gets, or nothing if it has both columns already.
-pub fn target(old: &ArrowReaderMetadata) -> Result<Option<Target>> {
+impl Target {
+    /// The shard's own schema.
+    pub fn same(old: &ArrowReaderMetadata) -> Self {
+        let parquet = old.metadata().file_metadata().schema_descr_ptr();
+        let kept = (0..old.schema().fields().len()).collect();
+        Self { arrow: old.schema().clone(), parquet, adds: false, renames: false, kept }
+    }
+}
+
+/// The schema that the shard gets, which is its own if it has both columns already.
+pub fn target(old: &ArrowReaderMetadata) -> Result<Target> {
     let schema = old.schema();
     let kind = |name: &str| schema.column_with_name(name).map(|(_, field)| field.data_type());
     if COLUMNS.iter().all(|name| kind(name) == Some(&uuid_type())) {
-        return Ok(None);
+        return Ok(Target::same(old));
     }
     let renames = matches!(kind(RENAMED.0), Some(DataType::Utf8 | DataType::LargeUtf8));
     for name in COLUMNS {
@@ -86,7 +100,7 @@ pub fn target(old: &ArrowReaderMetadata) -> Result<Option<Target>> {
             == (new.physical_type(), new.max_def_level(), new.max_rep_level());
         ensure!(same, "its column {} would change", old.path());
     }
-    Ok(Some(Target { arrow, parquet, renames, kept }))
+    Ok(Target { arrow, parquet, adds: true, renames, kept })
 }
 
 /// The places of the chunks that belong to the kept columns.
@@ -149,45 +163,75 @@ pub fn groups(metadata: &ParquetMetaData) -> Vec<Range<usize>> {
     metadata.row_groups().iter().map(range).collect()
 }
 
-/// What follows the first `body` bytes of the old shard: the pages of the two columns and the new
-/// footer.
-pub fn tail(old: &ParquetMetaData, target: &Target, names: &Names, body: u64) -> Result<Bytes> {
-    let fields: Fields = COLUMNS.map(|name| Field::new(name, uuid_type(), false)).to_vec().into();
-    let schema = Arc::new(Schema::new(fields));
-    let mut tail = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut tail, schema.clone(), Some(uuid_properties()?))?;
-    let mut pages = 0;
-    for rows in groups(old) {
-        ensure!(!rows.is_empty(), "it has a row group without rows");
-        writer.write(&RecordBatch::try_new(schema.clone(), arrays(names, rows)?)?)?;
-        writer.flush()?;
-        pages = writer.bytes_written();
-    }
-    let added = writer.close()?;
+/// Appends the pages of one row group's columns to the tail, and returns their chunks and how far
+/// these moved.
+fn append(
+    batch: &RecordBatch,
+    options: ArrowWriterOptions,
+    tail: &mut Vec<u8>,
+    body: u64,
+) -> Result<(RowGroupMetaData, i64)> {
+    let mut file = Vec::new();
+    let mut writer = ArrowWriter::try_new_with_options(&mut file, batch.schema(), options)?;
+    writer.write(batch)?;
+    writer.flush()?;
+    let pages = writer.bytes_written();
+    let group = writer.close()?.row_group(0).clone();
     // The small file starts with four magic bytes, which are not carried over
-    tail.truncate(pages);
-    tail.drain(..4);
-    let shift = body as i64 - 4;
+    let shift = body as i64 + tail.len() as i64 - 4;
+    tail.extend_from_slice(&file[4..pages]);
+    Ok((group, shift))
+}
 
-    let descriptions = target.parquet.columns();
-    let mut groups = Vec::with_capacity(old.num_row_groups());
-    for (old, added) in old.row_groups().iter().zip(added.row_groups()) {
-        let old_chunks = old.columns().iter().map(|chunk| (chunk, 0));
-        let chunks = old_chunks.chain(added.columns().iter().map(|chunk| (chunk, shift)));
-        let chunks: Result<Vec<_>> =
-            chunks.zip(descriptions).map(|((chunk, shift), to)| describe(chunk, to.clone(), shift)).collect();
+/// What follows the first `body` bytes of the old shard: the pages of the changed columns and of
+/// the two new ones, and the new footer.
+pub fn tail(old: &ParquetMetaData, target: &Target, names: &Names, edits: &Edits, body: u64) -> Result<Bytes> {
+    let named = Arc::new(Schema::new(COLUMNS.map(|name| Field::new(name, uuid_type(), false)).to_vec()));
+    let (root, descriptions) = (target.parquet.root_schema(), target.parquet.columns());
+    let mut tail = Vec::new();
+    let mut new_groups = Vec::with_capacity(old.num_row_groups());
+    for (at, (old_group, rows)) in old.row_groups().iter().zip(groups(old)).enumerate() {
+        ensure!(!rows.is_empty(), "it has a row group without rows");
+        let mut bytes = old_group.total_byte_size();
+        let mut chunks: Vec<_> = old_group.columns().iter().map(|chunk| (chunk.clone(), 0)).collect();
+        if let Some(changed) = edits.get(&at) {
+            let schema = changed.schema();
+            let roots = schema.fields().iter().map(|field| target.arrow.index_of(field.name()));
+            let roots = roots.collect::<Result<Vec<_>, _>>()?;
+            let fields = roots.iter().map(|&root_at| root.get_fields()[root_at].clone()).collect();
+            let schema =
+                SchemaDescriptor::new(Type::group_type_builder(root.name()).with_fields(fields).build()?.into());
+            let options = ArrowWriterOptions::new()
+                .with_properties(identities_withhold::properties(old)?)
+                .with_parquet_schema(schema)
+                .with_schema_root(root.name().into());
+            let (added, shift) = append(changed, options, &mut tail, body)?;
+            for (&root_at, chunk) in roots.iter().zip(added.columns()) {
+                let [leaf] = kept_leaves(&target.parquet, &[root_at])[..] else { bail!("a changed column is nested") };
+                bytes += chunk.uncompressed_size() - chunks[leaf].0.uncompressed_size();
+                chunks[leaf] = (chunk.clone(), shift);
+            }
+        }
+        if target.adds {
+            let batch = RecordBatch::try_new(named.clone(), arrays(names, rows)?)?;
+            let options = ArrowWriterOptions::new().with_properties(uuid_properties()?);
+            let (added, shift) = append(&batch, options, &mut tail, body)?;
+            bytes += added.total_byte_size();
+            chunks.extend(added.columns().iter().map(|chunk| (chunk.clone(), shift)));
+        }
+        let chunks = chunks.iter().zip(descriptions).map(|((chunk, shift), to)| describe(chunk, to.clone(), *shift));
         let mut group = RowGroupMetaData::builder(target.parquet.clone())
-            .set_num_rows(old.num_rows())
-            .set_total_byte_size(old.total_byte_size() + added.total_byte_size())
-            .set_sorting_columns(old.sorting_columns().cloned())
-            .set_column_metadata(chunks?);
-        if let Some(at) = old.file_offset() {
+            .set_num_rows(old_group.num_rows())
+            .set_total_byte_size(bytes)
+            .set_sorting_columns(old_group.sorting_columns().cloned())
+            .set_column_metadata(chunks.collect::<Result<_>>()?);
+        if let Some(at) = old_group.file_offset() {
             group = group.set_file_offset(at);
         }
-        if let Some(ordinal) = old.ordinal() {
+        if let Some(ordinal) = old_group.ordinal() {
             group = group.set_ordinal(ordinal);
         }
-        groups.push(group.build()?);
+        new_groups.push(group.build()?);
     }
     let file = old.file_metadata();
     let kept = file.key_value_metadata().into_iter().flatten().filter(|pair| pair.key != ARROW_SCHEMA_META_KEY);
@@ -196,16 +240,32 @@ pub fn tail(old: &ParquetMetaData, target: &Target, names: &Names, body: u64) ->
     let created_by = file.created_by().map(String::from);
     let file =
         FileMetaData::new(file.version(), file.num_rows(), created_by, Some(pairs), target.parquet.clone(), None);
-    ParquetMetaDataWriter::new(&mut tail, &ParquetMetaData::new(file, groups)).finish()?;
+    ParquetMetaDataWriter::new(&mut tail, &ParquetMetaData::new(file, new_groups)).finish()?;
     Ok(tail.into())
 }
 
-/// Reads both columns back from a finished shard and compares them, before anything is replaced.
-pub fn check(pieces: Pieces, names: &Names, rows: usize) -> Result<()> {
-    let metadata = ArrowReaderMetadata::load(&pieces, ArrowReaderOptions::new())?;
-    let mask = ProjectionMask::columns(metadata.parquet_schema(), COLUMNS);
+/// Reads the new columns back from a finished shard and compares them, before anything is replaced.
+pub fn check(pieces: Pieces, names: &Names, edits: &Edits, rows: usize) -> Result<()> {
+    let footer = ArrowReaderMetadata::load(&pieces, ArrowReaderOptions::new())?;
+    let read = |columns: &[&str]| {
+        let mask = ProjectionMask::columns(footer.parquet_schema(), columns.iter().copied());
+        ParquetRecordBatchReaderBuilder::new_with_metadata(pieces.clone(), footer.clone()).with_projection(mask)
+    };
+    for (&group, changed) in edits {
+        let schema = changed.schema();
+        let columns: Vec<_> = schema.fields().iter().map(|field| field.name().as_str()).collect();
+        let mut found = read(&columns).with_row_groups(vec![group]).with_batch_size(changed.num_rows()).build()?;
+        let found = found.next().context("a row group is empty")??;
+        let same = columns.iter().all(|name| found.column_by_name(name) == changed.column_by_name(name));
+        ensure!(same, "the changed columns of row group {group} read differently from what was written");
+    }
+    let named = footer.metadata().file_metadata().num_rows() as usize;
+    ensure!(named == rows, "it has {named} rows, not {rows}");
     let mut at = 0;
-    for batch in ParquetRecordBatchReaderBuilder::new_with_metadata(pieces, metadata).with_projection(mask).build()? {
+    if names.items.is_empty() {
+        return Ok(());
+    }
+    for batch in read(&COLUMNS).build()? {
         let batch = batch?;
         for (name, uuids) in COLUMNS.iter().zip([&names.items, &names.sources]) {
             let column = batch.column_by_name(name).unwrap().as_fixed_size_binary();
@@ -243,17 +303,14 @@ mod tests {
         let mut names = Names::default();
         Kind::of(footer.schema(), None).unwrap().name(&batch, &mut names).unwrap();
         assert_eq!(names.items[0], names.items[2]);
-        let target = target(&footer).unwrap().unwrap();
-        let tail = tail(footer.metadata(), &target, &names, body as u64).unwrap();
+        let target = target(&footer).unwrap();
+        let tail = tail(footer.metadata(), &target, &names, &Edits::new(), body as u64).unwrap();
         let new = Bytes::from([&old[..body], &tail].concat());
-        check(Pieces { size: new.len() as u64, parts: vec![(0, new.clone())] }, &names, 3).unwrap();
+        check(Pieces { size: new.len() as u64, parts: vec![(0, new.clone())] }, &names, &Edits::new(), 3).unwrap();
 
         let reader = ParquetRecordBatchReaderBuilder::try_new(new).unwrap();
-        assert!(
-            super::target(&ArrowReaderMetadata::try_new(reader.metadata().clone(), Default::default()).unwrap())
-                .unwrap()
-                .is_none()
-        );
+        let new = ArrowReaderMetadata::try_new(reader.metadata().clone(), Default::default()).unwrap();
+        assert!(!super::target(&new).unwrap().adds);
         let read = reader.build().unwrap().next().unwrap().unwrap();
         assert_eq!(read.column_by_name("english"), batch.column_by_name("english"));
         assert_eq!(read.column_by_name("corpus"), batch.column_by_name("source"));

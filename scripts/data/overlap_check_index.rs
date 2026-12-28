@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::overlap_check_text::{Folded, count_letters, numbers};
 
 /// A piece is this many letters.
-const PIECE: usize = 30;
+pub const PIECE: usize = 30;
 /// A test text gives a piece at every fifth letter, and its last one.
 const STRIDE: usize = 5;
 /// Under this many letters a test text is weak evidence inside a text of over twice its letters.
@@ -19,7 +19,16 @@ const SHORT_PHRASE: usize = 100;
 pub const PHRASE_IN_LONGER_TEXT: &str = "short phrase in a longer text";
 /// Kept apart from the phrases, as in a set of single sentences these are copies.
 pub const COPY_OF_SHORT_TEXT: &str = "whole copy of a text under 30 letters";
+pub const DOCSTRING: &str = "docstring of a test function";
+pub const COPY_WITH_OTHER_NUMBERS: &str = "long run with other numbers";
+/// Most are one template about another subject.
+pub const OTHER_NUMBERS: &str = "other numbers";
+/// So many letters and digits in a row, or half of a shorter text's, are copied.
+const LONG_RUN: usize = 200;
+/// Functions are compared by runs of this many words.
+const WORDS: usize = 4;
 const WHOLE: &str = "1.00";
+const COPY: &str = "0.80";
 const FILTER_BITS: u32 = 30;
 const BUCKET_BITS: u32 = 24;
 
@@ -27,6 +36,11 @@ const BUCKET_BITS: u32 = 24;
 pub enum Kind {
     /// Found by its pieces, or whole when under 30 letters.
     Passage,
+    /// An abstract, which training sets cut short and spell differently: half of its pieces and a
+    /// long run are enough.
+    Paper,
+    /// As a passage, but many functions share one.
+    Docstring,
     /// Found whole, by letters and numbers.
     Question,
 }
@@ -38,6 +52,8 @@ pub struct TestText {
     pub kind: Kind,
     /// Longer training texts, in bytes, are not compared whole with this one.
     pub longest_whole: usize,
+    /// What a docstring describes.
+    pub function: Option<String>,
 }
 
 struct Entry {
@@ -65,6 +81,26 @@ pub struct Index {
     filter: Vec<u64>,
     whole: HashMap<Vec<u32>, Vec<u32>>,
     questions: HashMap<Vec<u32>, Vec<u32>>,
+    /// The runs of four words in the function beside a docstring, by the docstring's label.
+    functions: HashMap<String, HashSet<Vec<String>>>,
+}
+
+fn word_runs(code: &str) -> HashSet<Vec<String>> {
+    let is_mark = |character: char| !character.is_alphanumeric() && character != '_';
+    let words: Vec<_> = code.split(is_mark).filter(|word| !word.is_empty()).map(str::to_string).collect();
+    words.windows(WORDS.min(words.len()).max(1)).map(<[_]>::to_vec).collect()
+}
+
+/// The longest stretch that both hold.
+fn longest_run(left: &[u32], right: &[u32]) -> usize {
+    let (mut runs, mut longest) = (vec![0; left.len() + 1], 0);
+    for letter in right {
+        for at in (0..left.len()).rev() {
+            runs[at + 1] = if left[at] == *letter { runs[at] + 1 } else { 0 };
+            longest = longest.max(runs[at + 1]);
+        }
+    }
+    longest
 }
 
 /// Calls `visit` with the hash of the 30 letters at every position.
@@ -103,6 +139,8 @@ impl Index {
         let (mut whole, mut questions) = (HashMap::<_, Vec<u32>>::new(), HashMap::<_, Vec<u32>>::new());
         let mut pieces = Vec::new();
         let mut entries = Vec::with_capacity(tests.len());
+        let functions = tests.iter().filter_map(|test| Some((test.label.clone(), word_runs(test.function.as_ref()?))));
+        let functions = functions.collect();
         for (test, Folded { letters, letters_and_numbers }) in tests.into_iter().zip(folded) {
             let owner = entries.len() as u32;
             let before = pieces.len();
@@ -139,7 +177,7 @@ impl Index {
         for bucket in 1..buckets.len() {
             buckets[bucket] += buckets[bucket - 1];
         }
-        Self { entries, pieces, buckets, filter, whole, questions }
+        Self { entries, pieces, buckets, filter, whole, questions, functions }
     }
 
     pub fn piece_count(&self) -> usize {
@@ -182,10 +220,10 @@ impl Index {
         }
         owners.sort_unstable();
         for same in owners.chunk_by(|left, right| left == right) {
-            let pieces = self.entries[same[0] as usize].pieces;
+            let Entry { pieces, test, .. } = &self.entries[same[0] as usize];
             // The lists compare the share as they print it, so 79.5% passes for 80%.
-            let share = format!("{:.2}", same.len() as f64 / pieces as f64);
-            if share.as_str() >= "0.80" {
+            let share = format!("{:.2}", same.len() as f64 / *pieces as f64);
+            if share.as_str() >= if test.kind == Kind::Paper { "0.50" } else { COPY } {
                 held.push((same[0], share));
             }
         }
@@ -208,21 +246,38 @@ impl Index {
                 entry.numbers.iter().map(|(number, &count)| count.min(*present.get(number).unwrap_or(&0))).sum();
             5 * shared >= 4 * entry.numbers.values().sum::<usize>()
         };
+        let has_long_run = |entry: &Entry| {
+            let test = Folded::of(&entry.test.text).letters_and_numbers;
+            let run = |text: &&str| longest_run(&test, &Folded::of(text).letters_and_numbers);
+            texts.iter().map(run).max().unwrap_or(0) >= LONG_RUN.min(test.len().div_ceil(2))
+        };
+        // The first match wins; questions and papers lead, as other numbers do not clear them.
+        let weakness = |entry: &Entry, share: &str| match (entry.test.kind, entry.letters) {
+            (Kind::Question, _) => None,
+            (Kind::Paper, _) if has_long_run(entry) => None,
+            (Kind::Paper, _) if share < COPY => Some(OTHER_NUMBERS),
+            (_, letters) if !has_numbers(entry) => {
+                let is_copy = letters >= SHORT_PHRASE && has_long_run(entry);
+                Some(if is_copy { COPY_WITH_OTHER_NUMBERS } else { OTHER_NUMBERS })
+            }
+            (_, letters) if letters < PIECE => Some(COPY_OF_SHORT_TEXT),
+            (Kind::Docstring, _) => Some(DOCSTRING),
+            (_, letters) if letters < SHORT_PHRASE && longest > 2 * letters => Some(PHRASE_IN_LONGER_TEXT),
+            _ => None,
+        };
         held.into_iter()
-            .map(|(owner, share)| (&self.entries[owner as usize], share))
-            .filter(|(entry, _)| entry.test.kind == Kind::Question || has_numbers(entry))
-            .map(|(entry, share)| Match {
-                label: entry.test.label.clone(),
-                share,
-                weakness: match entry.letters {
-                    letters if entry.test.kind == Kind::Passage && letters < SHORT_PHRASE && longest > 2 * letters => {
-                        Some(PHRASE_IN_LONGER_TEXT)
-                    }
-                    letters if letters < PIECE => Some(COPY_OF_SHORT_TEXT),
-                    _ => None,
-                },
+            .map(|(owner, share)| {
+                let entry = &self.entries[owner as usize];
+                Match { label: entry.test.label.clone(), weakness: weakness(entry, &share), share }
             })
             .collect()
+    }
+
+    /// Whether the texts hold half of the function that the docstring with this label describes.
+    pub fn holds_function(&self, label: &str, texts: &[&str]) -> bool {
+        let Some(function) = self.functions.get(label) else { return false };
+        let held: HashSet<_> = texts.iter().flat_map(|text| word_runs(text)).collect();
+        2 * function.intersection(&held).count() >= function.len()
     }
 }
 
@@ -234,7 +289,11 @@ mod tests {
                          was opened, and it is crossed by a bridge of 1,287 metres.";
 
     fn find(test: &str, training: &str) -> Option<Match> {
-        let test = TestText { label: "test".into(), text: test.into(), kind: Kind::Passage, longest_whole: 700 };
+        find_kind(Kind::Passage, test, training)
+    }
+
+    fn find_kind(kind: Kind, test: &str, training: &str) -> Option<Match> {
+        let test = TestText { label: "test".into(), text: test.into(), kind, longest_whole: 700, function: None };
         Index::new(vec![test]).matches(&[training], false, &mut Folded::default()).into_iter().next()
     }
 
@@ -273,7 +332,16 @@ mod tests {
     }
 
     #[test]
-    fn other_numbers_make_another_text() {
-        assert_eq!(find(RIVER, &RIVER.replace("1887", "1978")), None);
+    fn other_numbers_are_a_copy_only_beside_a_long_run() {
+        let weakness = |training: &str| find(RIVER, training).unwrap().weakness;
+        assert_eq!(weakness(&RIVER.replace("1,287", "1,300")), Some(COPY_WITH_OTHER_NUMBERS));
+        assert_eq!(weakness(&RIVER.replace("Suffolk", "Suffolk 7").replace("1887", "1978")), Some(OTHER_NUMBERS));
+    }
+
+    #[test]
+    fn an_abstract_cut_short_is_a_copy() {
+        let short = &RIVER[..100];
+        assert_eq!(find(RIVER, short), None);
+        assert_eq!(find_kind(Kind::Paper, RIVER, short).unwrap().weakness, None);
     }
 }

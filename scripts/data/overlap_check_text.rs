@@ -17,12 +17,27 @@ const NUMBER: u32 = 1 << 22;
 /// NFKC may change the character or join it to the one before.
 const UNSTABLE: u32 = 1 << 23;
 const CODE_POINT: u32 = LETTER - 1;
+/// Capitals write it as two.
+const SHARP_S: u32 = 'ß' as u32 | LETTER;
+const SMALL_S: u32 = 's' as u32 | LETTER;
 
-/// The lower case of every code point and its flags.
+/// The lower case of every code point and its flags; small letters that share a capital are one.
 static FOLDED: LazyLock<Vec<u32>> = LazyLock::new(|| {
     let fold = |code_point| {
         let Some(character) = char::from_u32(code_point) else { return 0 };
-        let lower = character.to_lowercase().next().unwrap();
+        let lower = match character.to_lowercase().next().unwrap() {
+            'ı' => 'i',
+            'ς' => 'σ',
+            // Greek capitals drop the tonos, and move or keep the dialytika.
+            'ά' => 'α',
+            'έ' => 'ε',
+            'ή' => 'η',
+            'ί' | 'ϊ' | 'ΐ' => 'ι',
+            'ό' => 'ο',
+            'ύ' | 'ϋ' | 'ΰ' => 'υ',
+            'ώ' => 'ω',
+            lower => lower,
+        };
         let kind = match lower.general_category_group() {
             GeneralCategoryGroup::Letter => LETTER,
             GeneralCategoryGroup::Number => NUMBER,
@@ -78,6 +93,10 @@ impl Folded {
 
     #[inline]
     fn push(&mut self, entry: u32) {
+        if entry == SHARP_S {
+            self.push(SMALL_S);
+            return self.push(SMALL_S);
+        }
         if entry & LETTER != 0 {
             self.letters.push(entry & CODE_POINT);
         }
@@ -153,6 +172,20 @@ mod tests {
                 .map(u32::from)
                 .collect();
             assert_eq!(Folded::of(text).letters, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn capitals_and_small_letters_fold_alike() {
+        let pairs = [
+            ("ışık için", "IŞIK İÇİN"),
+            ("οδός", "ΟΔΌΣ"),
+            ("Μαΐου και ώρα", "ΜΑΪΟΥ ΚΑΙ ΩΡΑ"),
+            ("Μάιος", "ΜΑΪΟΣ"),
+            ("straße", "STRASSE"),
+        ];
+        for (small, capitals) in pairs {
+            assert_eq!(Folded::of(small).letters, Folded::of(capitals).letters, "{small}");
         }
     }
 

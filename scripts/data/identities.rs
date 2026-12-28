@@ -6,7 +6,9 @@
 //! Date: December 27, 2026
 
 mod identities_append;
+mod identities_captions;
 mod identities_name;
+mod identities_rename;
 mod identities_store;
 mod identities_withhold;
 
@@ -18,16 +20,20 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
-use arrow::array::RecordBatch;
+use arrow::array::{BooleanArray, RecordBatch};
+use arrow::compute::filter_record_batch;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use clap::Parser;
+use corpus_tools::rows::{name_rows_of, printed_columns};
 use corpus_tools::shards;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::file::metadata::ParquetMetaDataReader;
 use rayon::prelude::*;
 
+use crate::identities_captions::{Captions, Edits, Listed};
 use crate::identities_name::{Kind, Names};
+use crate::identities_rename::Renamed;
 use crate::identities_store::{Object, Pieces, Store, Stored};
 use crate::identities_withhold::{Cut, Cuts};
 
@@ -52,11 +58,19 @@ struct Arguments {
     #[arg(long)]
     output: Option<PathBuf>,
     /// One shard that is in no corpus yet, replaced where it is.
-    #[arg(long, conflicts_with_all = ["bucket", "input", "cuts", "state", "prefixes"])]
+    #[arg(long, conflicts_with_all = ["bucket", "input", "cuts", "captions", "character_references", "state", "prefixes"])]
     shard: Option<PathBuf>,
     /// Lists of rows to withhold: tab-separated, with the columns `shard`, `row` and `row_sha256`.
     #[arg(long, num_args = 1..)]
     cuts: Vec<PathBuf>,
+    /// Lists of captions to remove, each with its language, from rows that stay: as `--cuts`, with
+    /// the columns `model`, `language` and `text` besides.
+    #[arg(long, num_args = 1..)]
+    captions: Vec<PathBuf>,
+    /// Reads HTML character references, as `&#39;`, in the captions of pictures, films and sounds,
+    /// and in the columns given with a prefix. A row that is named by such a text gets a new name.
+    #[arg(long)]
+    character_references: bool,
     /// The column that names a text row, where the usual ones are not meant.
     #[arg(long)]
     text: Option<String>,
@@ -67,16 +81,30 @@ struct Arguments {
     /// Shards handled at once.
     #[arg(long, default_value_t = 16)]
     jobs: usize,
-    /// Reads footers only, prints what would be done and writes nothing to the store.
+    /// Prints what would be done and writes nothing to the store. It reads footers, and the
+    /// captions that may change.
     #[arg(long)]
     dry_run: bool,
-    /// Datasets, releases or shards; everything without one.
-    prefixes: Vec<String>,
+    /// Datasets, releases or shards; everything without one. Texts are read in the columns that
+    /// follow a colon, as in `gooaq/v1:question,answer`.
+    #[arg(value_parser = read_prefix)]
+    prefixes: Vec<(String, Vec<String>)>,
+}
+
+fn read_prefix(argument: &str) -> Result<(String, Vec<String>)> {
+    let Some((prefix, columns)) = argument.split_once(':') else { return Ok((argument.into(), Vec::new())) };
+    ensure!(columns.split(',').all(|name| !name.is_empty()), "a column has no name");
+    Ok((prefix.into(), columns.split(',').map(String::from).collect()))
 }
 
 struct Pass {
     store: Store,
     cuts: Cuts,
+    captions: Captions,
+    reads_references: bool,
+    /// The start of the keys, and the columns of texts to read under it.
+    prefixes: Vec<(String, Vec<String>)>,
+    renamed: Renamed,
     text: Option<String>,
     state: PathBuf,
     dry_run: bool,
@@ -91,6 +119,12 @@ struct Total {
     skipped: usize,
     rows: usize,
     withheld: usize,
+    /// Rows that lose captions, and the captions.
+    edited: usize,
+    captions: usize,
+    /// Texts in which character references are read, and the rows that get another name for it.
+    references: usize,
+    names: usize,
     extended: usize,
     renamed: usize,
     old_bytes: u64,
@@ -104,6 +138,10 @@ impl std::ops::AddAssign for Total {
         self.skipped += more.skipped;
         self.rows += more.rows;
         self.withheld += more.withheld;
+        self.edited += more.edited;
+        self.captions += more.captions;
+        self.references += more.references;
+        self.names += more.names;
         self.extended += more.extended;
         self.renamed += more.renamed;
         self.old_bytes += more.old_bytes;
@@ -120,6 +158,15 @@ fn can_enter_a_batch(key: &str) -> bool {
 }
 
 impl Pass {
+    fn list_shards(&self) -> Result<Vec<Object>> {
+        let mut shards = BTreeMap::new();
+        for (prefix, _) in &self.prefixes {
+            let objects = self.store.list(prefix)?.into_iter().filter(|object| can_enter_a_batch(&object.key));
+            shards.extend(objects.map(|object| (object.key.clone(), object)));
+        }
+        Ok(shards.into_values().collect())
+    }
+
     fn read_footer(&self, object: &Object) -> Result<(Pieces, ArrowReaderMetadata, u64)> {
         let mut length = if object.size <= WHOLE { object.size } else { FOOTER };
         ensure!(length >= 12, "it is no Parquet file");
@@ -142,18 +189,105 @@ impl Pass {
         }
     }
 
-    /// Reads the columns that name the rows, unless the object was read whole.
+    /// Reads these columns of these row groups, unless the object was read whole.
+    fn read_columns(
+        &self,
+        object: &Object,
+        pieces: Pieces,
+        old: &ArrowReaderMetadata,
+        mask: &ProjectionMask,
+        groups: &[usize],
+    ) -> Result<Pieces> {
+        if pieces.parts[0].0 == 0 {
+            return Ok(pieces);
+        }
+        let chunks = groups.iter().flat_map(|&group| old.metadata().row_group(group).columns().iter().enumerate());
+        let ranges = chunks.filter(|(at, _)| mask.leaf_included(*at)).map(|(_, chunk)| chunk.byte_range());
+        self.store.read(object, &ranges.map(|(start, length)| start..start + length).collect::<Vec<_>>())
+    }
+
+    /// The columns without the listed captions, once each row is found to be the listed one.
+    fn remove_captions(
+        &self,
+        object: &Object,
+        pieces: Pieces,
+        old: &ArrowReaderMetadata,
+        listed: &BTreeMap<usize, Listed>,
+    ) -> Result<Edits> {
+        let groups = identities_append::groups(old.metadata());
+        let end = groups.last().map_or(0, |rows| rows.end);
+        ensure!(listed.keys().all(|&row| row < end), "a listed caption is past its last row");
+        let is_edited = |group: &usize| listed.range(groups[*group].clone()).next().is_some();
+        let edited: Vec<_> = (0..groups.len()).filter(is_edited).collect();
+        let mask = printed_columns(old.schema(), old.parquet_schema());
+        let pieces = self.read_columns(object, pieces, old, &mask, &edited)?;
+
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(pieces.clone(), old.clone());
+        let names = name_rows_of(builder, &listed.keys().copied().collect::<Vec<_>>())?;
+        for (row, Listed { fingerprint, .. }) in listed {
+            let found = &names[row].fingerprint;
+            ensure!(found == fingerprint, "row {row} is {found} now, and {fingerprint} in the list");
+        }
+        let edit = |group: usize| {
+            let batch = read_group(&pieces, old, &mask, group)?;
+            Ok((group, identities_captions::remove(&batch, groups[group].start, listed)?))
+        };
+        edited.into_iter().map(edit).collect()
+    }
+
+    /// Reads the character references in the texts that stay, and returns how many had some.
+    fn read_references(
+        &self,
+        object: &Object,
+        pieces: Pieces,
+        old: &ArrowReaderMetadata,
+        cut: Option<&BTreeMap<usize, String>>,
+        edits: &mut Edits,
+    ) -> Result<usize> {
+        let groups = identities_append::groups(old.metadata());
+        let roots = match self.given_columns(&object.key) {
+            Some(columns) => columns.iter().map(|name| old.schema().index_of(name)).collect::<Result<Vec<_>, _>>()?,
+            None => {
+                let kind = Kind::of(old.schema(), self.text.as_deref())?;
+                let is_text = matches!(kind, Kind::Text(_) | Kind::Translation);
+                ensure!(
+                    !is_text,
+                    "its texts are read only in columns that are given, as in `gooaq/v1:question,answer`"
+                );
+                let fields = old.schema().fields().iter().enumerate();
+                fields.filter(|(_, field)| identities_captions::is_caption_column(field)).map(|(at, _)| at).collect()
+            }
+        };
+        let mask = ProjectionMask::roots(old.parquet_schema(), roots);
+        let pieces = self.read_columns(object, pieces, old, &mask, &(0..groups.len()).collect::<Vec<_>>())?;
+        let mut count = 0;
+        for (group, rows) in groups.into_iter().enumerate() {
+            let mut batch = read_group(&pieces, old, &mask, group)?;
+            if let Some(changed) = edits.get(&group) {
+                batch = identities_captions::replace(&batch, changed)?;
+            }
+            let kept: BooleanArray = rows.map(|row| Some(!cut.is_some_and(|cut| cut.contains_key(&row)))).collect();
+            let kept_count = identities_captions::read_references(&filter_record_batch(&batch, &kept)?)?.1;
+            if kept_count > 0 {
+                let (read, _) = identities_captions::read_references(&batch)?;
+                let edit = match edits.get(&group) {
+                    Some(changed) => identities_captions::merge(changed, &read)?,
+                    None => read,
+                };
+                edits.insert(group, edit);
+                count += kept_count;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Reads the columns that name the rows.
     fn name_rows(&self, object: &Object, kind: &Kind, pieces: Pieces, old: &ArrowReaderMetadata) -> Result<Names> {
         let schema = old.schema();
         let roots: Vec<_> = kind.columns().iter().map(|name| schema.index_of(name)).collect::<Result<_, _>>()?;
         let mask = ProjectionMask::roots(old.parquet_schema(), roots);
-        let pieces = if pieces.parts[0].0 == 0 {
-            pieces
-        } else {
-            let chunks = old.metadata().row_groups().iter().flat_map(|group| group.columns().iter().enumerate());
-            let ranges = chunks.filter(|(at, _)| mask.leaf_included(*at)).map(|(_, chunk)| chunk.byte_range());
-            self.store.read(object, &ranges.map(|(start, length)| start..start + length).collect::<Vec<_>>())?
-        };
+        let groups: Vec<_> = (0..old.metadata().num_row_groups()).collect();
+        let pieces = self.read_columns(object, pieces, old, &mask, &groups)?;
         let mut names = Names::default();
         for batch in
             ParquetRecordBatchReaderBuilder::new_with_metadata(pieces, old.clone()).with_projection(mask).build()?
@@ -169,15 +303,14 @@ impl Pass {
         &self,
         key: &str,
         kind: &str,
-        rows: usize,
-        withheld: usize,
+        [rows, withheld, captions, references, names]: [usize; 5],
         old: Option<&Object>,
         new: &Stored,
     ) -> Result<()> {
         let now = DateTime::from(SystemTime::now()).fmt(DateTimeFormat::DateTime)?;
         let (old_size, old_etag) = old.map_or((0, "-"), |old| (old.size, old.etag.as_str()));
         let line = format!(
-            "{now}\t{key}\t{kind}\t{rows}\t{withheld}\t{old_size}\t{old_etag}\t{}\t{}\t{}\t{}\n",
+            "{now}\t{key}\t{kind}\t{rows}\t{withheld}\t{old_size}\t{old_etag}\t{}\t{}\t{}\t{}\t{captions}\t{references}\t{names}\n",
             new.size, new.etag, new.checksum, new.sent
         );
         let mut journal = self.journal.lock().unwrap();
@@ -193,43 +326,58 @@ impl Pass {
         }
         let (pieces, old, body) = self.read_footer(object)?;
         let target = identities_append::target(&old)?;
-        let cut = self.cuts.get(key);
+        let (cut, listed) = (self.cuts.get(key), self.captions.get(key));
         let rows = old.metadata().file_metadata().num_rows() as usize;
         total.rows = rows;
-        if target.is_none() && cut.is_none() {
+        if !target.adds && cut.is_none() && listed.is_none() && !self.reads_references {
             return Ok(("has both columns".into(), Total { skipped: 1, ..total }));
         }
-        let kind = match &target {
-            Some(_) => Kind::of(old.schema(), self.text.as_deref())?.to_string(),
-            None => "named before".into(),
+        let kind = match target.adds {
+            true => Kind::of(old.schema(), self.text.as_deref())?.to_string(),
+            false => "named before".into(),
         };
         total.withheld = cut.map_or(0, |cut| cut.len());
-        let drops = target.as_ref().is_some_and(|target| target.kept.len() < old.schema().fields().len());
+        let mut edits = match listed {
+            Some(listed) => self.remove_captions(object, pieces.clone(), &old, listed)?,
+            None => Edits::new(),
+        };
+        for (_, row) in listed.into_iter().flatten().filter(|(row, _)| !cut.is_some_and(|cut| cut.contains_key(row))) {
+            total.edited += 1;
+            total.captions += row.captions.len();
+        }
+        if self.reads_references {
+            total.references = self.read_references(object, pieces.clone(), &old, cut, &mut edits)?;
+            total.names = self.rename(object, pieces.clone(), &old, cut, &mut edits)?;
+        }
+        if !target.adds && cut.is_none() && edits.is_empty() {
+            return Ok(("nothing to change".into(), Total { skipped: 1, ..total }));
+        }
+        let drops = target.kept.len() < old.schema().fields().len();
         let extends = cut.is_none() && !drops;
         total.extended = extends as usize;
-        total.renamed = target.as_ref().is_some_and(|target| target.renames) as usize;
+        total.renamed = target.renames as usize;
         if self.dry_run {
             return Ok((kind, total));
         }
 
         let footer = pieces.parts[0].1.slice((body - pieces.parts[0].0) as usize..);
         identities_store::write_whole(&self.state.join("footers").join(format!("{key}.footer")), &footer)?;
-        let named = match &target {
-            Some(_) => self.name_rows(object, &Kind::of(old.schema(), self.text.as_deref())?, pieces, &old)?,
-            None => Names::default(),
+        let named = match target.adds {
+            true => self.name_rows(object, &Kind::of(old.schema(), self.text.as_deref())?, pieces, &old)?,
+            false => Names::default(),
         };
-        let stored = match &target {
-            Some(target) if extends => {
-                let tail = identities_append::tail(old.metadata(), target, &named, body)?;
-                let size = body + tail.len() as u64;
-                identities_append::check(Pieces { size, parts: vec![(body, tail.clone())] }, &named, rows)?;
-                let stored = self.store.extend(object, body, tail.clone())?;
-                self.store.verify(key, &stored, &tail)?;
-                stored
-            }
-            target => self.rewrite(object, &old, target.as_ref(), named, cut.unwrap_or(&BTreeMap::new()))?,
+        let stored = if extends {
+            let tail = identities_append::tail(old.metadata(), &target, &named, &edits, body)?;
+            let size = body + tail.len() as u64;
+            identities_append::check(Pieces { size, parts: vec![(body, tail.clone())] }, &named, &edits, rows)?;
+            let stored = self.store.extend(object, body, tail.clone())?;
+            self.store.verify(key, &stored, &tail)?;
+            stored
+        } else {
+            self.rewrite(object, &old, &target, named, cut.unwrap_or(&BTreeMap::new()), &edits)?
         };
-        self.write_journal(key, &kind, rows - total.withheld, total.withheld, Some(object), &stored)?;
+        let counts = [rows - total.withheld, total.withheld, total.captions, total.references, total.names];
+        self.write_journal(key, &kind, counts, Some(object), &stored)?;
         Ok((kind, Total { new_bytes: stored.size, sent: stored.sent, ..total }))
     }
 
@@ -237,9 +385,10 @@ impl Pass {
         &self,
         object: &Object,
         old: &ArrowReaderMetadata,
-        target: Option<&identities_append::Target>,
+        target: &identities_append::Target,
         names: Names,
         rows: &BTreeMap<usize, String>,
+        edits: &Edits,
     ) -> Result<Stored> {
         let folder = tempfile::tempdir_in(&self.state)?;
         let fetch = |object: &Object, name: &str| -> Result<PathBuf> {
@@ -249,15 +398,15 @@ impl Pass {
             Ok(path)
         };
         let path = fetch(object, "old.parquet")?;
-        let cut = Cut { path: &path, bytes: identities_store::map(&path)?, old, rows };
+        let cut = Cut { path: &path, bytes: identities_store::map(&path)?, old, rows, edits };
         cut.check_rows()?;
         let new = folder.path().join("new.parquet");
         let withheld = cut.write(target, &names, File::create(&new)?)?;
         let new = identities_store::map(&new)?;
-        if target.is_some() {
+        if target.adds {
             let names = identities_withhold::keep(names, rows);
             let pieces = Pieces { size: new.len() as u64, parts: vec![(0, new.clone())] };
-            identities_append::check(pieces, &names, names.items.len())?;
+            identities_append::check(pieces, &names, &Edits::new(), names.items.len())?;
         }
 
         // The record goes first: a pass that stops here has copied rows, and not yet lost any
@@ -285,10 +434,20 @@ impl Pass {
         if let Some(record) = identities_withhold::record(withheld, rows.values().cloned(), known_file)? {
             let stored = self.store.put(&record_key, record.clone(), known.as_ref())?;
             self.store.verify(&record_key, &stored, &record)?;
-            self.write_journal(&record_key, "withheld", 0, rows.len(), known.as_ref(), &stored)?;
+            self.write_journal(&record_key, "withheld", [0, rows.len(), 0, 0, 0], known.as_ref(), &stored)?;
         }
         Ok(())
     }
+}
+
+/// These columns of a whole row group.
+fn read_group(pieces: &Pieces, old: &ArrowReaderMetadata, mask: &ProjectionMask, group: usize) -> Result<RecordBatch> {
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(pieces.clone(), old.clone());
+    let rows = old.metadata().row_group(group).num_rows() as usize;
+    let mut reader = reader.with_projection(mask.clone()).with_row_groups(vec![group]).with_batch_size(rows).build()?;
+    let batch = reader.next().context("a row group is empty")??;
+    ensure!(batch.num_rows() == rows, "a row group reads short");
+    Ok(batch)
 }
 
 fn read_finished(path: &Path) -> Result<HashMap<String, String>> {
@@ -307,6 +466,10 @@ fn name_shard(path: &Path, text: Option<String>) -> Result<()> {
     let pass = Pass {
         store: Store::Folder { input: folder.into(), output: folder.into() },
         cuts: Cuts::new(),
+        captions: Captions::new(),
+        reads_references: false,
+        prefixes: Vec::new(),
+        renamed: Renamed::new(),
         text,
         state: scratch.path().into(),
         dry_run: false,
@@ -333,36 +496,41 @@ fn main() -> Result<()> {
     let state = arguments.state.context("give a folder for the state")?;
     std::fs::create_dir_all(&state)?;
     let journal = state.join("journal.tsv");
-    let pass = Pass {
+    let mut pass = Pass {
         store,
         cuts: identities_withhold::read_cuts(&arguments.cuts)?,
+        captions: identities_captions::read_captions(&arguments.captions)?,
+        reads_references: arguments.character_references,
+        prefixes: if arguments.prefixes.is_empty() { vec![Default::default()] } else { arguments.prefixes },
+        renamed: Renamed::new(),
         text: arguments.text,
         finished: read_finished(&journal)?,
         journal: Mutex::new(OpenOptions::new().create(true).append(true).open(&journal)?),
         state,
         dry_run: arguments.dry_run,
     };
-    let prefixes = if arguments.prefixes.is_empty() { vec![String::new()] } else { arguments.prefixes };
-    let mut shards = BTreeMap::new();
-    for prefix in &prefixes {
-        let objects = pass.store.list(prefix)?.into_iter().filter(|object| can_enter_a_batch(&object.key));
-        shards.extend(objects.map(|object| (object.key.clone(), object)));
-    }
-    let shards: Vec<_> = shards.into_values().collect();
-    // A list that names a shard outside this pass is an error only when the pass covers everything
-    let unknown: Vec<_> = pass.cuts.keys().filter(|key| !shards.iter().any(|shard| &shard.key == *key)).collect();
-    if prefixes == [""] && !unknown.is_empty() {
+    let has_columns = pass.prefixes.iter().any(|(_, columns)| !columns.is_empty());
+    ensure!(pass.reads_references || !has_columns, "columns are given to read with `--character-references`");
+    let shards = pass.list_shards()?;
+    // A list may name shards outside this pass, but those that it covers have to be there
+    let is_covered = |key: &&String| pass.prefixes.iter().any(|(prefix, _)| key.starts_with(prefix));
+    let listed = pass.cuts.keys().chain(pass.captions.keys()).filter(is_covered);
+    let unknown: Vec<_> = listed.filter(|key| !shards.iter().any(|shard| &shard.key == *key)).collect();
+    if !unknown.is_empty() {
         bail!("the lists name {} shards that are not there, such as {}", unknown.len(), unknown[0]);
     }
 
     let pool = rayon::ThreadPoolBuilder::new().num_threads(arguments.jobs).build()?;
+    if has_columns {
+        pass.renamed = pool.install(|| pass.find_renamed(&shards))?;
+    }
     let handled: Vec<_> = pool.install(|| {
         let handle = |object: &Object| {
             let done = pass.handle(object);
             if let Err(error) = &done {
                 eprintln!("refused {}: {error:#}", object.key);
             }
-            (object.key.split('/').take(3).collect::<Vec<_>>().join("/"), done)
+            (object.key.clone(), done)
         };
         shards.par_iter().with_max_len(1).map(handle).collect()
     });
@@ -370,9 +538,16 @@ fn main() -> Result<()> {
     let mut table: BTreeMap<(String, String), Total> = BTreeMap::new();
     let mut renamed = BTreeSet::new();
     let (mut all, mut refused) = (Total::default(), 0);
-    for (set, done) in handled {
+    if !pass.captions.is_empty() || pass.reads_references {
+        println!("shard\trows edited\tcaptions removed\ttexts read\trows renamed");
+    }
+    for (key, done) in handled {
+        let set = key.split('/').take(3).collect::<Vec<_>>().join("/");
         match done {
             Ok((kind, total)) => {
+                if total.edited + total.references + total.names > 0 {
+                    println!("{key}\t{}\t{}\t{}\t{}", total.edited, total.captions, total.references, total.names);
+                }
                 all += total;
                 if total.renamed > 0 {
                     renamed.insert(set.clone());
@@ -382,11 +557,27 @@ fn main() -> Result<()> {
             Err(_) => refused += 1,
         }
     }
-    println!("set\tkind\tshards\tskipped\trows\twithheld\textended\trenamed\told bytes\tnew bytes\tsent bytes");
+    println!(
+        "set\tkind\tshards\tskipped\trows\twithheld\tedited\tcaptions\treferences\tnames\textended\trenamed\told bytes\tnew bytes\tsent bytes"
+    );
     let line = |set: &str, kind: &str, total: &Total| {
-        let Total { shards, skipped, rows, withheld, extended, renamed, old_bytes, new_bytes, sent } = total;
+        let Total {
+            shards,
+            skipped,
+            rows,
+            withheld,
+            edited,
+            captions,
+            references,
+            names,
+            extended,
+            renamed,
+            old_bytes,
+            new_bytes,
+            sent,
+        } = total;
         println!(
-            "{set}\t{kind}\t{shards}\t{skipped}\t{rows}\t{withheld}\t{extended}\t{renamed}\t{old_bytes}\t{new_bytes}\t{sent}"
+            "{set}\t{kind}\t{shards}\t{skipped}\t{rows}\t{withheld}\t{edited}\t{captions}\t{references}\t{names}\t{extended}\t{renamed}\t{old_bytes}\t{new_bytes}\t{sent}"
         );
     };
     table.iter().for_each(|((set, kind), total)| line(set, kind, total));
@@ -400,5 +591,9 @@ fn main() -> Result<()> {
         shards::peak_memory()?
     );
     ensure!(refused == 0, "{refused} shards were refused");
+    if has_columns && !pass.dry_run {
+        pass.store = pass.store.written();
+        pool.install(|| pass.check_renamed(&pass.list_shards()?))?;
+    }
     Ok(())
 }

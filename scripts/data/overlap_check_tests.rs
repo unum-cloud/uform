@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::datatypes::UInt64Type;
+use corpus_tools::character_references;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use crate::overlap_check_index::{Kind, TestText};
+use crate::overlap_check_index::{Kind, PIECE, TestText};
+use crate::overlap_check_text::count_letters;
 
 fn parquet_files(folder: &Path) -> Result<Vec<PathBuf>> {
     let entries = fs::read_dir(folder).with_context(|| folder.display().to_string())?;
@@ -53,12 +55,14 @@ fn untitled_passages(sources: &Path, language: &str) -> Result<HashMap<String, S
 
 /// Every text of the test in `<folder>/test`, named by the folder.
 ///
-/// A MIRACL passage is looked for without its title, and MIRACL's questions whole. Of a code test
-/// only the functions count, since docstrings repeat stock phrases.
+/// A MIRACL passage is looked for without its title. MIRACL's questions are looked for whole, and
+/// those of 30 letters or more also inside longer texts, which leaves out nearly all in Chinese,
+/// Japanese, Korean and Telugu.
 pub fn read_test(folder: &Path, miracl_sources: &Path) -> Result<Vec<TestText>> {
     let name = folder.file_name().and_then(|name| name.to_str()).context("the test has no name")?;
     let miracl_language = name.strip_prefix("miracl-");
     let bodies = miracl_language.map_or(Ok(HashMap::new()), |language| untitled_passages(miracl_sources, language))?;
+    let item_kind = if matches!(name, "scifact" | "nfcorpus") { Kind::Paper } else { Kind::Passage };
     let longest_whole = if miracl_language.is_some() { 700 } else { 400 };
     let (mut tests, mut questions, mut item) = (Vec::new(), HashSet::new(), 0);
     for path in parquet_files(&folder.join("test"))? {
@@ -69,8 +73,10 @@ pub fn read_test(folder: &Path, miracl_sources: &Path) -> Result<Vec<TestText>> 
             let offsets = column(&batch, "tar_byte_offset")?.as_primitive::<UInt64Type>();
             let lengths = column(&batch, "tar_byte_length")?.as_primitive::<UInt64Type>();
             for row in 0..batch.num_rows() {
-                let mut add = |label, text: &str, kind| {
-                    tests.push(TestText { label, text: text.to_string(), kind, longest_whole });
+                let mut function = None;
+                let mut add = |label, text: &str, kind, function| {
+                    let text = character_references::read(text).unwrap_or_else(|| text.to_string());
+                    tests.push(TestText { label, text, kind, longest_whole, function });
                 };
                 if matches!(modalities.value(row), "text" | "code") {
                     let mut text = vec![0; lengths.value(row) as usize];
@@ -79,24 +85,31 @@ pub fn read_test(folder: &Path, miracl_sources: &Path) -> Result<Vec<TestText>> 
                     match miracl_language {
                         Some(_) => {
                             let body = bodies.get(text).map_or(text, String::as_str);
-                            add(format!("{name} passage {item}"), body, Kind::Passage);
+                            add(format!("{name} passage {item}"), body, Kind::Passage, None);
                         }
-                        None => add(format!("{name} item {item}"), text, Kind::Passage),
+                        None => add(format!("{name} item {item}"), text, item_kind, None),
                     }
+                    function = name.starts_with("code-").then(|| text.to_string());
                 }
                 for (source, prefix) in [("texts", ""), ("negatives", "wrong ")] {
                     let queries = column(&batch, source)?.as_list::<i32>().value(row);
                     let queries = queries.as_struct();
                     let languages = queries.column_by_name("language").context("no language")?.as_string::<i32>();
                     let texts = queries.column_by_name("text").context("no text")?.as_string::<i32>();
-                    for (language, text) in languages.iter().zip(texts.iter()) {
+                    for (place, (language, text)) in languages.iter().zip(texts.iter()).enumerate() {
                         let (language, text) = (language.context("no language")?, text.context("no text")?);
                         if miracl_language.is_some() {
                             if prefix.is_empty() && questions.insert(text.to_string()) {
-                                add(format!("{name} question"), text, Kind::Question);
+                                add(format!("{name} question"), text, Kind::Question, None);
+                                if count_letters(text) >= PIECE {
+                                    add(format!("{name} question {item}"), text, Kind::Passage, None);
+                                }
                             }
-                        } else if !name.starts_with("code-") {
-                            add(format!("{name} {prefix}{language} query {item}"), text, Kind::Passage);
+                        } else if function.is_some() {
+                            let label = format!("{name} docstring {item} #{place}");
+                            add(label, text, Kind::Docstring, function.clone());
+                        } else {
+                            add(format!("{name} {prefix}{language} query {item} #{place}"), text, Kind::Passage, None);
                         }
                     }
                 }

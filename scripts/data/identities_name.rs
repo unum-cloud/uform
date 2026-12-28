@@ -224,7 +224,7 @@ impl Kind {
 }
 
 /// Names each row by its text, or by all of its texts where it has a list of them.
-fn name_texts(column: &ArrayRef) -> Result<Vec<Uuid>> {
+pub fn name_texts(column: &ArrayRef) -> Result<Vec<Uuid>> {
     let lists = column.as_list_opt::<i32>();
     let parts = texts(lists.map_or(column, |lists| lists.values()))?;
     let name = |row: usize| {

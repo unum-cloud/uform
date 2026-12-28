@@ -127,10 +127,19 @@ The first build needs CMake, a C++ compiler and `cargo`.
 `identities` adds the columns `item` and `source` to finished shards and leaves their other bytes as they are.
 With `--shard` it names one new shard where it is, which is how the builders call it.
 It can also withhold the rows that a list names, which go to a shard of excluded rows beside the dataset's tests.
+With `--captions` it removes listed captions, each with its language, from rows that stay.
+With `--character-references` it reads HTML references in the captions of pictures, films and sounds, so `d&#39;un` becomes `d'un`.
+Texts are read in the columns that follow their release, as in `mmarco/v2:query,positive,negative`.
+A row whose name was made of a text that changed gets a new `item`, and each row whose `source` was the old one follows it.
+A translation and its English passage are in different shards, so a run that leaves out a shard of a release, or in which a `source` names no row, is refused before it writes.
+The state folder keeps the names that changed, in `renamed.tsv`; use the same folder to continue a run, or to run again once a language is added.
 It refuses a listed row that has changed since the list was made.
 It also refuses to cut a shard whose rows list others by their position, in `partner_rows` or `negative_indices`, since a cut would shift them.
 
 Three tools list the training rows that hold a part of a frozen test, for `identities` to withhold: `overlap-check` compares texts, `picture-check` compares pictures, and `key-check` compares the keys of pictures within one dataset.
+`overlap-check` reads HTML references in rows and tests, so `A&amp;M` in one matches `A&M` in the other.
+Its `rare/` lists hold more rows to withhold: a short test sentence inside a longer text, the docstring of a test function, or a copy with other numbers, if the test text is in at most 30 rows.
+The rows are counted over every list in the output folder, so check all datasets into one folder before `rare/` is used.
 `append-keys` adds new lists to the record of all rows found so far.
 `picture-check` finds a picture that was resized, encoded again or lightly cropped, but not one that is mirrored, rotated or cropped by about 15% on each side.
 `key-check` misses a picture that was encoded again, as its key is another one.

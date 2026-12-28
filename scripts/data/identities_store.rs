@@ -50,6 +50,7 @@ pub enum Store {
 }
 
 /// Ranges of one object, at their places in it.
+#[derive(Clone)]
 pub struct Pieces {
     pub size: u64,
     pub parts: Vec<(u64, Bytes)>,
@@ -116,6 +117,14 @@ impl Store {
         let region = aws_config::Region::new(region);
         let config = runtime.block_on(aws_config::defaults(BehaviorVersion::latest()).region(region).load());
         Ok(Store::Bucket { client: Client::new(&config), name, runtime })
+    }
+
+    /// The store as a pass leaves it, which in a folder is only what was written.
+    pub fn written(self) -> Self {
+        match self {
+            Store::Folder { output, .. } => Store::Folder { input: output.clone(), output },
+            bucket => bucket,
+        }
     }
 
     /// Every object under the prefix.
