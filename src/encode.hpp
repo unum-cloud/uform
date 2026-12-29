@@ -163,8 +163,8 @@ struct ram_site_t {
     uform_arena_handle_t& arena;
 
     /** What only the host reads, and what the tower reads, both the call's arena on the host. */
-    chunked_arena_t& staging;
-    chunked_arena_t& transfers;
+    host_arena_t& staging;
+    host_arena_t& transfers;
 
     /** The variant the model's load picked, and its one host tower. */
     encoder_verbs<vendored_residency_t::ram_k> const& verbs;
@@ -198,15 +198,15 @@ struct ram_site_t {
         if (scratch_limit && bytes / threads + (bytes % threads != 0) > scratch_limit)
             return {uform_status_out_of_memory_k, "The executor's scratch limit is too low"};
         std::size_t const logits = segments * masked_vocabulary;
-        if (failure_t const reserved = reserve_staging(chunked_arena_t::footprint(bytes) +
-                                                       chunked_arena_t::footprint<f32_t>(logits) + transfer_bytes);
+        if (failure_t const reserved = reserve_staging(arena_footprint(bytes) + arena_footprint<f32_t>(logits) +
+                                                       transfer_bytes);
             reserved.message)
             return reserved;
-        b8_t* const data = static_cast<b8_t*>(staging.allocate(bytes));
+        b8_t* const data = allocate_values<b8_t>(staging, bytes);
         if (!data && bytes) return {uform_status_out_of_memory_k, "Failed to allocate the activations"};
         scratch = {data, bytes};
         if (!logits) return {};
-        f32_t* const rows = staging.template allocate<f32_t>(logits);
+        f32_t* const rows = allocate_values<f32_t>(staging, logits);
         if (!rows) return {uform_status_out_of_memory_k, "Failed to allocate the logits"};
         masked_logits = {rows, segments, masked_vocabulary};
         return {};
@@ -274,16 +274,16 @@ struct vram_site {
     static constexpr failure_t unbound_k {uform_status_device_k, "A device failed to become current"};
 
     fu::pool_t& pool;
-    chunked_arena_t& staging;
-    chunked_arena_t& transfers;
+    host_arena_t& staging;
+    typename executor_of<residency_>::scratch_t::transfers_t& transfers;
 
     /** The executor's first stream, whose device the call's arena and pinned pages belong to, and
      *  whose shard writes an arena in device memory directly. */
     stream_t& lead;
     encoder_verbs<residency_> const& verbs;
 
-    /** Where the call's arena lives: the lead's device memory or pages page-locked for it. */
-    uform_residency_t arena_residency;
+    /** The call's arena, in the lead's device memory or pages page-locked for it. */
+    uform_arena_handle_t& arena;
     per_gpu_array<shard_t> shards {};
     std::size_t cell_bytes = 0;
 
@@ -294,12 +294,12 @@ struct vram_site {
     /** Whether the shard on @p stream computes its outputs in its own memory, then copies them into
      *  the arena; a lead that shares the host's memory writes either arena in place. */
     bool copies_out(stream_t const& stream) const noexcept {
-        return &stream != &lead || (arena_residency == uform_residency_ram_k && !entries_kit_t::shares_host_memory_k);
+        return &stream != &lead || (arena.residency == uform_residency_ram_k && !entries_kit_t::shares_host_memory_k);
     }
 
     /** Makes room for @p bytes of host allocations in the executor's staging pages. */
     failure_t reserve_staging(std::size_t bytes) noexcept {
-        status_t const reserved = reserve_host_pages(staging, bytes);
+        status_t const reserved = staging.reserve(bytes);
         return reserved.failed() ? failure_of(reserved, "Failed to allocate the staging") : failure_t {};
     }
 
@@ -333,23 +333,22 @@ struct vram_site {
             std::size_t const bounce_bytes = !elsewhere && copied ? fu::max_of((segments + 1) * sizeof(std::size_t),
                                                                                staged_bytes(surfaces.embeddings, 1))
                                                                   : 0;
-            std::size_t const footprint =
-                chunked_arena_t::footprint(bytes) + chunked_arena_t::footprint(tokens * cell_bytes) +
-                chunked_arena_t::footprint(bounce_bytes) + chunked_arena_t::footprint<u16_t>(segments * 2) +
-                chunked_arena_t::footprint<u16_t>(segments * 3) +
-                chunked_arena_t::footprint(staged_bytes(surfaces.embeddings, segments)) +
-                chunked_arena_t::footprint(staged_bytes(surfaces.states, tokens)) +
-                chunked_arena_t::footprint(staged_bytes(surfaces.token_vectors, tokens)) +
-                chunked_arena_t::footprint<f32_t>(segments * masked_vocabulary) + chunked_arena_t::footprint(choices) +
-                chunked_arena_t::footprint<f32_t>(copied ? choices : 0);
+            std::size_t const footprint = arena_footprint(bytes) + arena_footprint(tokens * cell_bytes) +
+                                          arena_footprint(bounce_bytes) + arena_footprint<u16_t>(segments * 2) +
+                                          arena_footprint<u16_t>(segments * 3) +
+                                          arena_footprint(staged_bytes(surfaces.embeddings, segments)) +
+                                          arena_footprint(staged_bytes(surfaces.states, tokens)) +
+                                          arena_footprint(staged_bytes(surfaces.token_vectors, tokens)) +
+                                          arena_footprint<f32_t>(segments * masked_vocabulary) +
+                                          arena_footprint(choices) + arena_footprint<f32_t>(copied ? choices : 0);
             std::size_t const pinned = elsewhere ? 0 : transfer_bytes;
             if (status_t const reserved = stream.memory.reserve(stream, footprint, pinned); reserved.failed())
                 return failure_of(reserved, "The executor's scratch limit is too low");
             lead_reserved += !elsewhere;
-            chunked_arena_t& memory = stream.memory.activations;
+            auto& memory = stream.memory.activations;
             failure_t failure {};
             auto const allocate = [&](std::size_t size) noexcept {
-                b8_t* const data = static_cast<b8_t*>(memory.allocate(size));
+                b8_t* const data = allocate_values<b8_t>(memory, size);
                 if (!data && size) failure = {uform_status_out_of_memory_k, "The executor's scratch limit is too low"};
                 return bytes_span_t {data, data ? size : 0};
             };
@@ -484,7 +483,8 @@ struct vram_site {
     }
 
     /** Joins every other shard's stream onto the lead's, waits on the lead once, then binds the
-     *  lead's device, where later outputs grow. */
+     *  lead's device, where later outputs grow. A failed wait gives up the arena and the memory of
+     *  every stream it covered, as their devices may still use both. */
     failure_t finish() noexcept {
         failure_t failure {};
         for (shard_t const& shard : shards) {
@@ -492,11 +492,14 @@ struct vram_site {
             status_t const joined = lead.follow(*shard.stream);
             if (joined.succeeded()) continue;
             // A shard that never joined drains alone before the next call reuses its memory
-            static_cast<void>(shard.stream->wait());
+            if (shard.stream->wait().failed()) shard.stream->memory.abandon(), abandon_arena(arena);
             if (!failure.message) failure = failure_of(joined, "A device failed to join the lead stream");
         }
-        if (status_t const drained = lead.wait(); drained.failed() && !failure.message)
-            failure = failure_of(drained, "A device failed the work queued on it");
+        if (status_t const drained = lead.wait(); drained.failed()) {
+            for (shard_t const& shard : shards) shard.stream->memory.abandon();
+            lead.memory.abandon(), abandon_arena(arena);
+            if (!failure.message) failure = failure_of(drained, "A device failed the work queued on it");
+        }
         if (lead.bind().failed() && !failure.message) failure = unbound_k;
         return failure;
     }
@@ -580,9 +583,6 @@ template <typename arguments_type_>
 failure_t validate_call(arguments_type_ const& arguments, uform_tape_view_t const& tape,
                         uform_scalar_t element) noexcept {
     if (!arguments.model) return {uform_status_uninitialized_k, "The model is null or closed"};
-    // The router runs a completion it cannot name as a blocking one, so the body refuses it
-    if (past_last_enumerator(arguments.completion, uform_completion_deferred_k))
-        return {uform_status_invalid_argument_k, "The completion names no value"};
     // A value the enum never names is malformed; a named one no output lands as is unsupported
     if constexpr (!a_choice_call<arguments_type_>)
         if (!listed_in(scalars_k, arguments.outputs_scalar))
@@ -607,19 +607,19 @@ inline std::size_t choice_values(uform_text_choose_t const& arguments) noexcept 
 
 /** The footprint of the pages @ref stage_choices takes for @p count items and @p values bytes. */
 inline std::size_t choices_footprint(std::size_t count, std::size_t values) noexcept {
-    return chunked_arena_t::footprint<std::size_t>(count + 1) + chunked_arena_t::footprint(values + 1) +
-           chunked_arena_t::footprint<f32_t>(count + 1);
+    return arena_footprint<std::size_t>(count + 1) + arena_footprint(values + 1) + arena_footprint<f32_t>(count + 1);
 }
 
 /** Copies what every item of @p arguments offers, and its group's inverse temperature, into
  *  @p pages , for probabilities landing in @p probabilities ; empty when the pages are full. */
-inline choices_t stage_choices(uform_text_choose_t const& arguments, chunked_arena_t& pages,
-                               std::span<f32_t> probabilities) noexcept {
+template <an_arena arena_type_>
+choices_t stage_choices(uform_text_choose_t const& arguments, arena_type_& pages,
+                        std::span<f32_t> probabilities) noexcept {
     std::size_t const count = arguments.count, values = probabilities.size();
     tape_view<u8_t const> const tape = tape_of<u8_t const>(arguments.choices, count);
-    std::size_t* const offsets = pages.template allocate<std::size_t>(count + 1);
-    u8_t* const bytes = pages.template allocate<u8_t>(values + 1);
-    f32_t* const inverse_temperatures = pages.template allocate<f32_t>(count + 1);
+    std::size_t* const offsets = allocate_values<std::size_t>(pages, count + 1);
+    u8_t* const bytes = allocate_values<u8_t>(pages, values + 1);
+    f32_t* const inverse_temperatures = allocate_values<f32_t>(pages, count + 1);
     if (!offsets || !bytes || !inverse_temperatures) return {};
     for (std::size_t item = 0; item != count; ++item) {
         std::span<u8_t const> const offered = tape[item];
@@ -671,16 +671,16 @@ failure_t land_zero_rows(site_type_& site, ue::rows_span_t embeddings, slice_t s
 template <typename arguments_type_, typename packer_type_, typename site_type_>
 prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& site,
                              uform_arena_handle_t& arena) noexcept {
-    chunked_arena_t& memory = arena.chunks;
     ue::geometry_t const& geometry = arguments.model->geometry;
-    chunked_arena_t &staging = site.staging, &transfers = site.transfers;
+    auto& staging = site.staging;
+    auto& transfers = site.transfers;
     std::size_t const count = arguments.count, threads = site.pool.threads_count();
 
     if (failure_t const prepared = packer.prepare(site, threads, geometry); prepared.message) return {prepared};
-    if (failure_t const reserved = site.reserve_staging(chunked_arena_t::footprint<item_plan_t>(count ? count : 1));
+    if (failure_t const reserved = site.reserve_staging(arena_footprint<item_plan_t>(count ? count : 1));
         reserved.message)
         return {reserved};
-    item_plan_t* const plans = staging.template allocate<item_plan_t>(count ? count : 1);
+    item_plan_t* const plans = allocate_values<item_plan_t>(staging, count ? count : 1);
     if (!plans) return {{uform_status_out_of_memory_k, "Failed to allocate the plans"}};
     for (std::size_t item = 0; item != count; ++item) plans[item] = {};
     // Each item stages at its own stride of the grid, so its plan needs no dispatch of its own, and
@@ -702,26 +702,25 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     std::size_t values = 0; // the probabilities a choice lands
     if constexpr (a_choice_call<arguments_type_>) values = choice_values(arguments);
     // An output named lands at least one byte, as the outputs below take no less
-    auto const output_footprint = [](std::size_t bytes) noexcept {
-        return chunked_arena_t::footprint(bytes ? bytes : 1);
-    };
+    auto const output_footprint = [](std::size_t bytes) noexcept { return arena_footprint(bytes ? bytes : 1); };
     bool const lists = ragged || a_choice_call<arguments_type_>; // whether items land offsets
-    std::size_t const output_bytes = (lists ? chunked_arena_t::footprint<std::size_t>(count + 1) : 0) +
+    std::size_t const output_bytes = (lists ? arena_footprint<std::size_t>(count + 1) : 0) +
                                      (requested.embeddings ? output_footprint(count * row_bytes) : 0) +
                                      (requested.states ? output_footprint(bound * row_bytes) : 0) +
                                      (requested.token_vectors ? output_footprint(bound * token_row_bytes) : 0) +
                                      (a_choice_call<arguments_type_> ? output_footprint(values * sizeof(f32_t)) : 0);
     if (status_t const reserved = reserve_arena(arena, output_bytes); reserved.failed())
         return {failure_of(reserved, "Failed to allocate the outputs")};
-    std::size_t* const landed_offsets_memory = lists ? memory.template allocate<std::size_t>(count + 1) : nullptr;
-    auto const output = [&](void* requested_view, chunked_arena_t& into, std::size_t bytes) noexcept {
-        return requested_view ? static_cast<b8_t*>(into.allocate(bytes ? bytes : 1)) : nullptr;
+    std::size_t* const landed_offsets_memory = lists ? allocate_values<std::size_t>(arena.memory, count + 1) : nullptr;
+    auto const output = [&](void* requested_view, std::size_t bytes) noexcept {
+        return requested_view ? allocate_values<b8_t>(arena.memory, bytes ? bytes : 1) : nullptr;
     };
-    b8_t* const embeddings = output(requested.embeddings, memory, count * row_bytes);
-    b8_t* const states = output(requested.states, memory, bound * row_bytes);
-    b8_t* const token_vectors = output(requested.token_vectors, memory, bound * token_row_bytes);
-    f32_t* const probabilities = a_choice_call<arguments_type_> ? memory.template allocate<f32_t>(values ? values : 1)
-                                                                : nullptr;
+    b8_t* const embeddings = output(requested.embeddings, count * row_bytes);
+    b8_t* const states = output(requested.states, bound * row_bytes);
+    b8_t* const token_vectors = output(requested.token_vectors, bound * token_row_bytes);
+    f32_t* const probabilities = a_choice_call<arguments_type_>
+                                     ? allocate_values<f32_t>(arena.memory, values ? values : 1)
+                                     : nullptr;
     if ((lists && !landed_offsets_memory) || (requested.embeddings && !embeddings) || (requested.states && !states) ||
         (requested.token_vectors && !token_vectors) || (a_choice_call<arguments_type_> && !probabilities))
         return {{uform_status_out_of_memory_k, "Failed to allocate the outputs"}};
@@ -745,20 +744,17 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
         return {{uform_status_out_of_memory_k, "A slice's grid overflows its 32-bit segment offsets"}};
     // The pinned pages every slice packs into, and what a choice offers
     std::size_t const masked_vocabulary = a_choice_call<arguments_type_> ? geometry.masked_vocabulary : 0;
-    std::size_t const transfer_bytes = chunked_arena_t::footprint<std::size_t>(count + 1) +
-                                       chunked_arena_t::footprint<u32_t>(widest_items + 1) * 2 +
-                                       chunked_arena_t::footprint<modality_t>(widest_items + 1) +
-                                       chunked_arena_t::footprint<u16_t>(widest_items * 2 + 2) +
-                                       chunked_arena_t::footprint<u16_t>(widest_items * 3 + 3) +
-                                       chunked_arena_t::footprint(widest_tokens * cell_bytes + 1) +
-                                       chunked_arena_t::footprint(row_bytes) +
-                                       (a_choice_call<arguments_type_> ? choices_footprint(count, values) : 0);
+    std::size_t const transfer_bytes =
+        arena_footprint<std::size_t>(count + 1) + arena_footprint<u32_t>(widest_items + 1) * 2 +
+        arena_footprint<modality_t>(widest_items + 1) + arena_footprint<u16_t>(widest_items * 2 + 2) +
+        arena_footprint<u16_t>(widest_items * 3 + 3) + arena_footprint(widest_tokens * cell_bytes + 1) +
+        arena_footprint(row_bytes) + (a_choice_call<arguments_type_> ? choices_footprint(count, values) : 0);
     if (failure_t const reserved = site.reserve(widest_tokens, widest_items, cell_bytes, surfaces, masked_vocabulary,
                                                 values, transfer_bytes);
         reserved.message)
         return {reserved};
     // In pinned pages, as a copy of many pageable bytes holds the caller until its stream runs it
-    std::size_t* const offsets_memory = transfers.template allocate<std::size_t>(count + 1);
+    std::size_t* const offsets_memory = allocate_values<std::size_t>(transfers, count + 1);
     if (!offsets_memory) return {{uform_status_out_of_memory_k, "Failed to allocate the offsets"}};
     std::span<std::size_t> const offsets {offsets_memory, count + 1};
     offsets[0] = 0;
@@ -767,13 +763,13 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
         if (failure_t const landed = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(offsets));
             landed.message)
             return {landed};
-    u32_t* const segment_offsets = transfers.template allocate<u32_t>(widest_items + 1);
-    u32_t* const segment_lengths = transfers.template allocate<u32_t>(widest_items + 1);
-    modality_t* const segment_modality = transfers.template allocate<modality_t>(widest_items + 1);
-    u16_t* const image_shapes = transfers.template allocate<u16_t>(widest_items * 2 + 2);
-    u16_t* const video_shapes = transfers.template allocate<u16_t>(widest_items * 3 + 3);
-    b8_t* const cells_memory = static_cast<b8_t*>(transfers.allocate(widest_tokens * cell_bytes + 1));
-    b8_t* const zero_row_memory = static_cast<b8_t*>(transfers.allocate(row_bytes));
+    u32_t* const segment_offsets = allocate_values<u32_t>(transfers, widest_items + 1);
+    u32_t* const segment_lengths = allocate_values<u32_t>(transfers, widest_items + 1);
+    modality_t* const segment_modality = allocate_values<modality_t>(transfers, widest_items + 1);
+    u16_t* const image_shapes = allocate_values<u16_t>(transfers, widest_items * 2 + 2);
+    u16_t* const video_shapes = allocate_values<u16_t>(transfers, widest_items * 3 + 3);
+    b8_t* const cells_memory = allocate_values<b8_t>(transfers, widest_tokens * cell_bytes + 1);
+    b8_t* const zero_row_memory = allocate_values<b8_t>(transfers, row_bytes);
     if (!segment_offsets || !segment_lengths || !segment_modality || !image_shapes || !video_shapes || !cells_memory ||
         !zero_row_memory)
         return {{uform_status_out_of_memory_k, "Failed to allocate the batch"}};
@@ -889,11 +885,10 @@ prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& pack
                                   uform_arena_handle_t& arena, std::initializer_list<void const*> inputs) noexcept {
     [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), gpus);
     auto& lead = gpus.stream(0);
-    executor.staging.rewind();
+    executor.staging.clear();
     // The arena and the pinned pages live on the lead device, where the outputs grow first
     if (lead.bind().failed()) return {vram_site<residency_>::unbound_k};
-    vram_site<residency_> site {executor.threads, executor.staging, lead.memory.transfers, lead, verbs,
-                                arena.residency};
+    vram_site<residency_> site {executor.threads, executor.staging, lead.memory.transfers, lead, verbs, arena};
     for (std::size_t index = 0; index != gpus.size(); ++index) {
         auto& stream = gpus.stream(index);
         i32_t const ordinal = listed_ordinal_of<executor_of<residency_>>(stream);
@@ -926,17 +921,13 @@ prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uf
             if constexpr (residency_ == vendored_residency_t::ram_k) {
                 if (executor && !std::holds_alternative<std::monostate>(executor->device))
                     return {{uform_status_device_k, "A RAM model computes on a RAM executor or none"}};
-                if (arena->executor && !std::holds_alternative<std::monostate>(arena->executor->device))
-                    return {{uform_status_device_k, "The host cannot write a GPU executor's arena"}};
+                auto* const pages = std::get_if<host_arena_t>(&arena->memory);
+                if (!pages) return {{uform_status_device_k, "The host cannot write a GPU executor's arena"}};
                 if (failure_t const refused = rewind_arena(*arena, inputs); refused.message) return {refused};
                 fu::pool_t caller; // empty, so it runs every dispatch on the calling thread
-                ram_site_t site {executor ? executor->threads : caller,
-                                 *arena,
-                                 arena->chunks,
-                                 arena->chunks,
-                                 *verbs,
-                                 model.towers[0].tower,
-                                 executor ? executor->scratch_limit : 0};
+                ram_site_t site {
+                    executor ? executor->threads : caller, *arena, *pages, *pages, *verbs, model.towers[0].tower,
+                    executor ? executor->scratch_limit : 0};
                 return encode_items(arguments, packer, site, *arena);
             }
             else if constexpr (!gpu_vendor_compiled(vendor_of(residency_)))

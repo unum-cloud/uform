@@ -51,6 +51,12 @@ void uf::release_arena(uform_arena_t arena) noexcept {
         fu::standard_atomic_ref<call_claim_t> {arena->holder}.store(call_claim_t::free_k, std::memory_order_release);
 }
 
+void uf::abandon_arena(uform_arena_handle_t& arena) noexcept {
+    if (std::holds_alternative<host_arena_t>(arena.memory)) return;
+    std::visit([](auto& memory) noexcept { memory.abandon(); }, arena.memory);
+    arena.refused = {status_code_t::device_k, "A failed device may still write the arena"};
+}
+
 bool uf::take_call_claim(uform_executor_handle_t& executor) noexcept {
     fu::standard_atomic_ref<call_claim_t> claim {executor.holding_call.claim};
     return claim.exchange(call_claim_t::held_k, std::memory_order_acquire) == call_claim_t::free_k;
@@ -91,14 +97,15 @@ static void clear_held_outputs(holding_call_t& call) noexcept {
 }
 
 /** Finishes the call holding the executor at @p context once its stream ran everything submitted,
- *  clearing the outputs when @p device failed; atomic stores alone, as a stream callback may make
- *  no driver call. */
+ *  clearing the outputs and giving up the arena when @p device failed; it makes no driver call, as
+ *  a stream callback may make none, so the next call drains the streams. */
 static void finish_from_stream(void* context, status_t device) noexcept {
     uform_executor_handle_t& executor = *static_cast<uform_executor_handle_t*>(context);
     holding_call_t& call = executor.holding_call;
     if (device.failed()) {
         call.recorded = {uform_status_device_k, device.note ? device.note : "The device failed the call"};
         clear_held_outputs(call);
+        if (call.arena) abandon_arena(*call.arena);
     }
     end_call(executor);
 }
@@ -111,14 +118,18 @@ static void stream_callback(handle_type_, result_type_ result, void* executor) n
 }
 
 /** Attaches the callback finishing the call holding @p executor to @p lead , answering whether the
- *  stream took it. */
+ *  stream took it. The body gave the caller its device back, so the stream's is bound again. */
 static bool arm(cuda_executor_t::stream_t& lead, uform_executor_handle_t& executor) noexcept {
+    cuda_caller_context_t const caller {lead.handle.api()};
     auto const callback = &stream_callback<cuda_stream_handle_t, cuda_result_t, cuda_success_k>;
-    return lead.handle.api().stream_add_callback(lead.handle, callback, &executor, 0) == cuda_success_k;
+    return lead.bind().succeeded() &&
+           lead.handle.api().stream_add_callback(lead.handle, callback, &executor, 0) == cuda_success_k;
 }
 static bool arm(hip_executor_t::stream_t& lead, uform_executor_handle_t& executor) noexcept {
+    hip_caller_device_t const caller {lead.handle.api()};
     auto const callback = &stream_callback<hip_stream_handle_t, hip_result_t, hip_success_k>;
-    return lead.handle.api().stream_add_callback(lead.handle, callback, &executor, 0) == hip_success_k;
+    return lead.bind().succeeded() &&
+           lead.handle.api().stream_add_callback(lead.handle, callback, &executor, 0) == hip_success_k;
 }
 
 /** Commits the open command buffer of @p lead with the handler finishing the call; a build without
@@ -131,12 +142,22 @@ static bool arm(stream_type_& lead, uform_executor_handle_t& executor) noexcept 
     else return false;
 }
 
-/** Waits for everything queued on every stream of @p executor ; a RAM executor drives none. */
-static status_t drain_streams(uform_executor_handle_t& executor) noexcept {
+status_t uf::drain_streams(uform_executor_handle_t& executor) noexcept {
     return std::visit(
         []<typename executor_type_>(executor_type_& gpus) noexcept -> status_t {
             if constexpr (std::is_same_v<executor_type_, std::monostate>) return {};
-            else return gpus.wait();
+            else {
+                [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), gpus);
+                status_t first;
+                for (std::size_t position = 0; position != gpus.size(); ++position) {
+                    auto& stream = gpus.stream(position);
+                    status_t const waited = stream.wait();
+                    if (waited.succeeded()) continue;
+                    stream.memory.abandon();
+                    if (first.succeeded()) first = waited;
+                }
+                return first;
+            }
         },
         executor.device);
 }
@@ -152,6 +173,7 @@ uform_outcome_t uf::hand_to_stream(prepared_call_t const& prepared, uform_execut
                 if (arm(*lead, executor)) return handed_to_stream_k; // the last touch of the executor
                 if (status_t const waited = drain_streams(executor); waited.failed()) {
                     clear_held_outputs(call);
+                    if (call.arena) abandon_arena(*call.arena);
                     return {uform_status_device_k, waited.note ? waited.note : "The device failed the call"};
                 }
                 return prepared.outcome;
@@ -180,82 +202,54 @@ host_verbs_t const& uf::host_verbs() noexcept {
     return *picked;
 }
 
-/** Allocates @p bytes for an arena in @p residency on @p stream , whose device is bound: device
- *  memory in the stream's order, or host pages the driver allocates and page-locks. */
-static expected<std::uintptr_t> allocate_chunk(cuda_executor_t::stream_t& stream, uform_residency_t residency,
-                                               std::size_t bytes) noexcept {
-    if (residency == uform_residency_vram_k) return stream.allocate_async(bytes);
-    void* pages = nullptr;
-    if (stream.handle.api().allocate_host(&pages, bytes, cuda_host_portable_k) != cuda_success_k)
-        return {0, {status_code_t::out_of_memory_k, "The host refused page-locked pages"}};
-    return {reinterpret_cast<std::uintptr_t>(pages), status_code_t::success_k};
-}
-static expected<std::uintptr_t> allocate_chunk(hip_executor_t::stream_t& stream, uform_residency_t residency,
-                                               std::size_t bytes) noexcept {
-    if (residency == uform_residency_vram_k) return stream.allocate_async(bytes);
-    void* pages = nullptr;
-    if (stream.handle.api().host_malloc(&pages, bytes, hip_host_portable_k) != hip_success_k)
-        return {0, {status_code_t::out_of_memory_k, "The host refused page-locked pages"}};
-    return {reinterpret_cast<std::uintptr_t>(pages), status_code_t::success_k};
-}
-static expected<std::uintptr_t> allocate_chunk(metal_executor_t::stream_t& stream, uform_residency_t,
-                                               std::size_t bytes) noexcept {
-    return stream.allocate_async(bytes); // shared with the host in either residency
-}
-
-/** Frees @p chunk , which @ref allocate_chunk made on @p stream for an arena in @p residency :
- *  device memory in the stream's order, page-locked pages at once. False if the driver refuses. */
-static bool free_chunk(cuda_executor_t::stream_t& stream, uform_residency_t residency, bytes_span_t chunk) noexcept {
-    cuda_api_t const& api = stream.handle.api();
-    if (residency == uform_residency_ram_k) return api.free_host(chunk.data()) == cuda_success_k;
-    return api.free_async(reinterpret_cast<std::uintptr_t>(chunk.data()), stream.handle) == cuda_success_k;
-}
-static bool free_chunk(hip_executor_t::stream_t& stream, uform_residency_t residency, bytes_span_t chunk) noexcept {
-    hip_api_t const& api = stream.handle.api();
-    if (residency == uform_residency_ram_k) return api.host_free(chunk.data()) == hip_success_k;
-    return api.free_async(chunk.data(), stream.handle) == hip_success_k;
-}
-static bool free_chunk(metal_executor_t::stream_t& stream, uform_residency_t, bytes_span_t chunk) noexcept {
-    return stream.free_async(reinterpret_cast<std::uintptr_t>(chunk.data())), true;
-}
-
 uform_outcome_t uf::rewind_arena(uform_arena_handle_t& arena, std::initializer_list<void const*> inputs) noexcept {
     for (void const* input : inputs)
-        if (input && arena.chunks.contains(input))
+        if (input && std::visit([&](auto const& memory) noexcept { return memory.contains(input); }, arena.memory))
             return {uform_status_invalid_argument_k, "An input lies inside the arena it rewinds"};
-    arena.chunks.rewind();
+    std::visit([](auto& memory) noexcept { memory.clear(); }, arena.memory);
     // Relaxed, as the arena hold's release and the export handshake order it for readers
     fu::standard_atomic_ref<u64_t> {arena.generation}.fetch_add(1, std::memory_order_relaxed);
     return {uform_status_success_k, nullptr};
 }
 
+/** Waits out what every stream of @p gpus was given and leaves the first one's device bound, as the
+ *  driver frees an arena's memory at once, whatever still uses it; Metal's work keeps its buffers.
+ *  Records no event, since a running call or a follow may be using the stream's own. */
+template <typename executor_type_>
+static bool drained(executor_type_& gpus) noexcept {
+    if constexpr (std::is_same_v<typename executor_type_::scratch_t, metal_scratch_t>) return true;
+    else {
+        bool finished = true;
+        for (std::size_t position = 0; position != gpus.size(); ++position) {
+            auto& stream = gpus.stream(position);
+            finished = stream.bind().succeeded() &&
+                       static_cast<int>(stream.handle.api().stream_synchronize(stream.handle)) == 0 && finished;
+        }
+        return gpus.stream(0).bind().succeeded() && finished;
+    }
+}
+
 status_t uf::reserve_arena(uform_arena_handle_t& arena, std::size_t bytes) noexcept {
-    chunked_arena_t& chunks = arena.chunks;
-    if (chunks.room() >= bytes) return {};
-    if (!arena.executor || std::holds_alternative<std::monostate>(arena.executor->device))
-        return reserve_host_pages(chunks, bytes);
-    std::size_t const held = chunks.held(), width = held > bytes ? held : bytes;
+    if (auto* const host = std::get_if<host_arena_t>(&arena.memory)) return host->reserve(bytes);
+    auto const grow = [&](auto& gpus, auto& memory) noexcept -> status_t {
+        if (memory.capacity() >= bytes) return {};
+        if (status_t const bound = gpus.stream(0).bind(); bound.failed()) return bound;
+        if (memory.capacity() && !drained(gpus))
+            return abandon_arena(arena), status_t {status_code_t::device_k, "A device failed the work queued on it"};
+        return memory.reserve(bytes);
+    };
     return std::visit(
-        [&]<typename executor_type_>(executor_type_& gpus) noexcept -> status_t {
-            if constexpr (std::is_same_v<executor_type_, std::monostate>)
-                return {status_code_t::device_k, "The arena's executor drives no GPU"};
-            else {
-                auto& first = gpus.stream(0);
-                if (status_t const bound = first.bind(); bound.failed()) return bound;
-                auto [address, allocate_status] = allocate_chunk(first, arena.residency, width);
-                if (allocate_status.failed()) return allocate_status;
-                bytes_span_t const chunk {reinterpret_cast<b8_t*>(address), width};
-                if (status_t const appended = chunks.append(chunk); appended.failed())
-                    return free_chunk(first, arena.residency, chunk)
-                               ? appended
-                               : status_t {status_code_t::device_k, "The driver refused to free a chunk"};
-                if (arena.residency == uform_residency_ram_k) return {};
-                // Other streams copy into the arena and the trainer writes it synchronously, so the
-                // rare growth completes on the first stream before the memory leaves it
-                return first.wait();
-            }
+        [&]<typename memory_type_>(memory_type_& memory) noexcept -> status_t {
+            if (memory.size()) return {status_code_t::internal_k, "The arena was already reserved"};
+            return std::visit(
+                [&]<typename executor_type_>(executor_type_& gpus) noexcept -> status_t {
+                    if constexpr (std::is_same_v<executor_type_, std::monostate>)
+                        return {status_code_t::device_k, "The arena's executor drives no GPU"};
+                    else return grow(gpus, memory);
+                },
+                arena.executor->device);
         },
-        arena.executor->device);
+        arena.memory);
 }
 
 #pragma endregion Executor Calls
@@ -503,19 +497,26 @@ static uform_status_t read_name(uform_bytes_view_t name, value_type_ const (&val
     return uform_status_invalid_argument_k;
 }
 
-/** Frees every chunk of @p arena , which @p gpus made, through their first stream with that device
- *  bound. False when the driver refuses the device or a chunk, which it then leaks. */
+/** Picks the memory of @p arena , which @p gpus make in the arena's residency. */
 template <typename executor_type_>
-static bool release_device_chunks(executor_type_& gpus, uform_arena_handle_t& arena) noexcept {
-    bool released = true;
-    if constexpr (!std::is_same_v<executor_type_, std::monostate>) {
-        if (arena.chunks.chunks().empty()) return true;
-        [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), gpus);
-        auto& first = gpus.stream(0);
-        if (first.bind().failed()) return false;
-        for (bytes_span_t const chunk : arena.chunks.chunks()) released &= free_chunk(first, arena.residency, chunk);
-    }
-    return released;
+static void place_arena(uform_arena_handle_t& arena, executor_type_& gpus) noexcept {
+    using scratch_t = typename executor_type_::scratch_t;
+    auto& first = gpus.stream(0);
+    if constexpr (std::is_same_v<scratch_t, metal_scratch_t>)
+        arena.memory = typename scratch_t::activations_t {{first.handle.context()}};
+    else if (arena.residency == uform_residency_vram_k)
+        arena.memory = typename scratch_t::outputs_t {{&first.handle, &arena.refused}};
+    else arena.memory = typename scratch_t::transfers_t {{&first.handle, &arena.refused}};
+}
+
+/** Frees the memory of @p arena , which @p gpus made, once their devices drained, or else
+ *  leaves it to the driver, whose work may still use it. False when a driver refused. */
+template <typename executor_type_>
+static bool release_device_memory(executor_type_& gpus, uform_arena_handle_t& arena) noexcept {
+    [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), gpus);
+    bool const finished = drained(gpus);
+    std::visit([&](auto& memory) noexcept { finished ? memory.reset() : memory.abandon(); }, arena.memory);
+    return finished && arena.refused.succeeded();
 }
 
 /** Lets go of an arena of @p executor , releasing the executor under its claim, as a close does, if
@@ -531,14 +532,15 @@ static void leave_executor(uform_executor_handle_t& executor) noexcept {
 /** Frees the memory of @p arena , host pages or what its executor's devices made, leaving the
  *  shell. False when a driver refused. */
 static bool release_arena_memory(uform_arena_handle_t& arena) noexcept {
-    uform_executor_t const executor = arena.executor;
-    bool released = true;
-    if (!executor || std::holds_alternative<std::monostate>(executor->device)) release_host_pages(arena.chunks);
-    else
-        released = std::visit([&](auto& gpus) noexcept { return release_device_chunks(gpus, arena); },
-                              executor->device);
-    arena.chunks.forget();
-    return released;
+    if (auto* const host = std::get_if<host_arena_t>(&arena.memory)) return host->reset(), true;
+    if (!std::visit([](auto const& memory) noexcept { return memory.capacity(); }, arena.memory))
+        return arena.refused.succeeded();
+    return std::visit(
+        [&]<typename executor_type_>(executor_type_& gpus) noexcept {
+            if constexpr (std::is_same_v<executor_type_, std::monostate>) return true;
+            else return release_device_memory(gpus, arena);
+        },
+        arena.executor->device);
 }
 
 extern "C" {
@@ -876,16 +878,33 @@ UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments) {
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the arena"), void();
     }
     arena->executor = executor;
-    if (on_gpu) arena->residency = arguments->residency;
+    if (on_gpu) {
+        arena->residency = arguments->residency;
+        std::visit(
+            [&]<typename executor_type_>(executor_type_& gpus) noexcept {
+                if constexpr (!std::is_same_v<executor_type_, std::monostate>) place_arena(*arena, gpus);
+            },
+            executor->device);
+    }
     *arguments->arena = arena.release();
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
 
 UFORM_EXPORT uform_status_t uform_arena_close(uform_arena_t arena) {
-    if (!arena || !arena->lifetime.close<floor_waiter_t, floor_atomic_ref>()) return uform_status_success_k;
-    bool const released = release_arena_memory(*arena);
-    arena->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
-    return released ? uform_status_success_k : uform_status_device_k;
+    if (!arena) return uform_status_success_k;
+    // Held to the end, so a second close returns only once the memory is gone
+    fu::standard_atomic_ref<call_claim_t> const holder {arena->holder};
+    while (holder.exchange(call_claim_t::held_k, std::memory_order_seq_cst) == call_claim_t::held_k)
+        host_verbs().wait_while_claimed(&arena->holder);
+    uform_status_t answered = uform_status_success_k;
+    // Closed first, as an export backing out of a closed arena still counts for a moment
+    if (!closed(arena->lifetime) && exported(arena)) answered = uform_status_contended_k;
+    else if (arena->lifetime.close<floor_waiter_t, floor_atomic_ref>()) {
+        if (!release_arena_memory(*arena)) answered = uform_status_device_k;
+        arena->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
+    }
+    release_arena(arena);
+    return answered;
 }
 
 UFORM_EXPORT void uform_arena_free(uform_arena_t arena) {
@@ -896,15 +915,16 @@ UFORM_EXPORT void uform_arena_free(uform_arena_t arena) {
 }
 
 UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena) {
-    if (!arena || closed(arena->lifetime)) return uform_status_uninitialized_k;
+    if (!arena) return uform_status_uninitialized_k;
     fu::standard_atomic_ref<u64_t> exports {arena->exports};
     // Counted wider than the limit, so the add backed out past it never wraps to zero
     if (exports.fetch_add(1) >= (std::numeric_limits<u32_t>::max)())
         return exports.fetch_sub(1), uform_status_overflow_k;
-    // A call holding the arena may rewind it at any moment, so the count backs out
-    if (fu::standard_atomic_ref<call_claim_t> {arena->holder}.load() == call_claim_t::held_k)
-        return exports.fetch_sub(1), uform_status_contended_k;
-    return uform_status_success_k;
+    // Counted, then the hold, then the close, as a close drops the hold only once the arena closed
+    bool const held = fu::standard_atomic_ref<call_claim_t> {arena->holder}.load() == call_claim_t::held_k;
+    bool const was_closed = closed(arena->lifetime);
+    if (!held && !was_closed) return uform_status_success_k;
+    return exports.fetch_sub(1), was_closed ? uform_status_uninitialized_k : uform_status_contended_k;
 }
 
 UFORM_EXPORT void uform_arena_export_close(uform_arena_t arena) {

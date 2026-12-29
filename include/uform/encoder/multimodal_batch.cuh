@@ -15,7 +15,7 @@
 
 #include <span> // `std::span` — the mixer's views of the per-GPU tables the composition root owns
 
-#include "uform/utilities/vram_nvidia_memory.hpp"     // `gpu_arena_alloc_t`, `pinned_alloc_t`
+#include "uform/utilities/vram_nvidia_memory.hpp"     // `cuda_arena_allocator_t`, `cuda_pinned_allocator_t`
 #include "uform/utilities/infiniband_collectives.cuh" // `colocated_domain_t` — the cross-host_domain queues
 #include "uform/utilities/multimem_collectives.cuh"   // `multimem_domain_t` — the barrier the exchange brackets
 #include "uform/encoder/multimodal_batch.hpp"         // the shape, the batch template, the views, `modality_t`
@@ -25,10 +25,10 @@ namespace unum::uform::encoder {
 using namespace unum::uform::utilities;
 
 /** The device-resident batch the towers read and the mixer routes. */
-using multimodal_batch_on_gpu_t = multimodal_batch<gpu_arena_alloc_t>;
+using multimodal_batch_on_gpu_t = multimodal_batch<cuda_arena_allocator_t>;
 
 /** The pinned-host batch a host packer writes before one @ref upload to the device twin. */
-using multimodal_batch_on_cpu_t = multimodal_batch<pinned_alloc_t>;
+using multimodal_batch_on_cpu_t = multimodal_batch<cuda_pinned_allocator_t>;
 
 /**
  *  @brief Write every live segment's coordinate @c (t,h,w) into @p coords @b [tokens,3] , one
@@ -148,7 +148,7 @@ struct multimodal_batch_mixer_t {
      *      each all-gather wiring.
      */
     [[nodiscard]] static expected<multimodal_batch_mixer_t> make(
-        multimem_domain_t& multimem, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas,
+        multimem_domain_t& multimem, colocated_domain_t& colocated, std::span<cuda_arena_t> arenas,
         multimodal_batch_shape_t shape, u64_t seed, cuda_executor_t& streams,
         f64_t timeout_seconds = peer_timeout_seconds_k) noexcept;
 
@@ -234,12 +234,12 @@ struct multimodal_batch_mixer_t {
 
     /** Per-member @b [world_gpus,3,max_rows_per_gpu+1] scratch of the rows every world
      *  GPU's mix opens. */
-    per_gpu_array<nk::tensor<u32_t, gpu_arena_alloc<u32_t>, 3>> row_scratch_ {};
+    per_gpu_array<nk::tensor<u32_t, cuda_arena_allocator<u32_t>, 3>> row_scratch_ {};
 
     /** Per-member @b [world_gpus,max_segments_per_gpu] identities and modalities of every world
      *  GPU's mix, read through the sources once the world pass completes them. */
-    per_gpu_array<nk::tensor<segment_identity_t, gpu_arena_alloc<segment_identity_t>, 2>> world_identities_ {};
-    per_gpu_array<nk::tensor<modality_t, gpu_arena_alloc<modality_t>, 2>> world_modalities_ {};
+    per_gpu_array<nk::tensor<segment_identity_t, cuda_arena_allocator<segment_identity_t>, 2>> world_identities_ {};
+    per_gpu_array<nk::tensor<modality_t, cuda_arena_allocator<modality_t>, 2>> world_modalities_ {};
 
     /** How many multimem_domains the world spans; 1 is the single-NVLink-domain fast path. */
     u32_t domains_ = 1;

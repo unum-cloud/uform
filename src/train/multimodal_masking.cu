@@ -302,7 +302,7 @@ static __global__ void choices_scatter_kernel_(f32r2_view_t gathered_grad, multi
 /** Allocate off @p arena one linear head's NumKong packs and transients: its @b [outputs,hidden]
  *  weight packed both ways, the weight gradient's @c dYᵀ over @p rows states, the @c normalizedᵀ
  *  pack, and the Float32 products of all three products. */
-static expected_t allocate_head_products_(gpu_arena_t& arena, ut::gpu_numerics_t const& numerics, std::size_t outputs,
+static expected_t allocate_head_products_(cuda_arena_t& arena, ut::gpu_numerics_t const& numerics, std::size_t outputs,
                                           std::size_t hidden, std::size_t rows, b8r1_tensor_arena_t& packed_weight,
                                           b8r1_tensor_arena_t& packed_weight_transposed,
                                           bf16r1_tensor_arena_t& transposed_grad, b8r1_tensor_arena_t& packed_input,
@@ -317,18 +317,18 @@ static expected_t allocate_head_products_(gpu_arena_t& arena, ut::gpu_numerics_t
     packed_weight_transposed = std::move(backward);
     packed_input = std::move(input);
     std::size_t const padded_rows = round_up_to_multiple(rows, std::size_t {8});
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    bool const scratch_allocated = allocate_uninitialized(transposed_grad, {outputs * padded_rows}, bf16_alloc) &&
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    bool const scratch_allocated = allocate_uninitialized(transposed_grad, {outputs * padded_rows}, bf16_allocator) &&
                                    allocate_uninitialized(products,
                                                           {fu::max_of(rows, outputs) * fu::max_of(outputs, hidden)},
-                                                          gpu_arena_alloc<f32_t> {arena});
+                                                          cuda_arena_allocator<f32_t> {arena});
     if (!scratch_allocated)
         return expected_t::fail(status_code_t::out_of_memory_k,
                                 "head product scratch allocation failed (arena_used={})", arena.used());
     return {};
 }
 
-expected<masked_tokens_t> masked_tokens_t::make(gpu_arena_t& arena, masked_tokens_config_t config,
+expected<masked_tokens_t> masked_tokens_t::make(cuda_arena_t& arena, masked_tokens_config_t config,
                                                 ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = expected<masked_tokens_t>;
     if (config.vocabulary == 0 || config.hidden == 0 || config.max_tokens == 0)
@@ -339,16 +339,16 @@ expected<masked_tokens_t> masked_tokens_t::make(gpu_arena_t& arena, masked_token
     head.config_ = config;
     head.numerics_ = numerics;
 
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
     std::size_t const padded_vocabulary = round_up_to_multiple(config.vocabulary, std::size_t {8});
     bool const head_allocated =
-        allocate_uninitialized(head.decoder_weight_, {config.vocabulary, config.hidden}, bf16_alloc) &&
-        allocate_uninitialized(head.decoder_weight_grad_, {config.vocabulary, config.hidden}, bf16_alloc) &&
-        allocate_uninitialized(head.logits_, {config.max_tokens, config.vocabulary}, f32_alloc) &&
-        allocate_uninitialized(head.logit_grad_, {config.max_tokens, padded_vocabulary}, bf16_alloc) &&
-        allocate_uninitialized(head.position_loss_, {config.max_tokens}, f32_alloc) &&
-        allocate_uninitialized(head.gradient_scale_, {2}, f32_alloc);
+        allocate_uninitialized(head.decoder_weight_, {config.vocabulary, config.hidden}, bf16_allocator) &&
+        allocate_uninitialized(head.decoder_weight_grad_, {config.vocabulary, config.hidden}, bf16_allocator) &&
+        allocate_uninitialized(head.logits_, {config.max_tokens, config.vocabulary}, f32_allocator) &&
+        allocate_uninitialized(head.logit_grad_, {config.max_tokens, padded_vocabulary}, bf16_allocator) &&
+        allocate_uninitialized(head.position_loss_, {config.max_tokens}, f32_allocator) &&
+        allocate_uninitialized(head.gradient_scale_, {2}, f32_allocator);
     if (!head_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "masked head allocation failed (arena_used={})",
                               arena.used());
@@ -364,7 +364,7 @@ expected<masked_tokens_t> masked_tokens_t::make(gpu_arena_t& arena, masked_token
                               "choices need no more segments than tokens, and tokens past the width " //
                               "(segments={} tokens={} hidden={})",
                               config.max_segments, config.max_tokens, config.hidden);
-    if (!allocate_uninitialized(head.gathered_, {config.max_segments, config.hidden}, bf16_alloc))
+    if (!allocate_uninitialized(head.gathered_, {config.max_segments, config.hidden}, bf16_allocator))
         return result_t::fail(status_code_t::out_of_memory_k, "choice rows allocation failed (arena_used={})",
                               arena.used());
     return result_t {std::move(head)};
@@ -629,7 +629,7 @@ static __global__ void patch_mae_loss_kernel_(bf16r2_view_t predicted, bf16r2_vi
     position_loss[row] = live ? total_loss * inverse_pixels : 0.0f;
 }
 
-expected<masked_patches_t> masked_patches_t::make(gpu_arena_t& arena, masked_patches_config_t config,
+expected<masked_patches_t> masked_patches_t::make(cuda_arena_t& arena, masked_patches_config_t config,
                                                   ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = expected<masked_patches_t>;
     if (config.hidden == 0 || config.patch_pixels == 0 || config.max_patches == 0 || config.temporal_groups == 0 ||
@@ -641,22 +641,22 @@ expected<masked_patches_t> masked_patches_t::make(gpu_arena_t& arena, masked_pat
     head.config_ = config;
     head.numerics_ = numerics;
 
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<u32_t> u32_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<u32_t> u32_allocator {arena};
     bool const head_allocated =
-        allocate_uninitialized(head.recon_weight_, {config.patch_pixels, config.hidden}, bf16_alloc) &&
-        allocate_uninitialized(head.recon_weight_grad_, {config.patch_pixels, config.hidden}, bf16_alloc) &&
-        allocate_uninitialized(head.predicted_, {config.max_patches, config.patch_pixels}, bf16_alloc) &&
-        allocate_uninitialized(head.predicted_grad_, {config.max_patches, config.patch_pixels}, bf16_alloc) &&
-        allocate_uninitialized(head.mask_, {config.max_patches}, u32_alloc) &&
-        allocate_uninitialized(head.position_loss_, {config.max_patches}, f32_alloc) &&
-        allocate_uninitialized(head.gradient_scale_, {2}, f32_alloc);
+        allocate_uninitialized(head.recon_weight_, {config.patch_pixels, config.hidden}, bf16_allocator) &&
+        allocate_uninitialized(head.recon_weight_grad_, {config.patch_pixels, config.hidden}, bf16_allocator) &&
+        allocate_uninitialized(head.predicted_, {config.max_patches, config.patch_pixels}, bf16_allocator) &&
+        allocate_uninitialized(head.predicted_grad_, {config.max_patches, config.patch_pixels}, bf16_allocator) &&
+        allocate_uninitialized(head.mask_, {config.max_patches}, u32_allocator) &&
+        allocate_uninitialized(head.position_loss_, {config.max_patches}, f32_allocator) &&
+        allocate_uninitialized(head.gradient_scale_, {2}, f32_allocator);
     if (!head_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "patch head allocation failed (arena_used={})",
                               arena.used());
 
-    if (!allocate_uninitialized(head.widened_grad_, {config.max_patches * config.hidden}, f32_alloc))
+    if (!allocate_uninitialized(head.widened_grad_, {config.max_patches * config.hidden}, f32_allocator))
         return result_t::fail(status_code_t::out_of_memory_k, "patch head allocation failed (arena_used={})",
                               arena.used());
     if (expected_t allocated = allocate_head_products_(
@@ -832,7 +832,7 @@ static __global__ void frame_mae_loss_kernel_(bf16r2_view_t predicted, f32r2_vie
     position_loss[row] = live ? total_loss * inverse_samples : 0.0f;
 }
 
-expected<masked_frames_t> masked_frames_t::make(gpu_arena_t& arena, masked_frames_config_t config,
+expected<masked_frames_t> masked_frames_t::make(cuda_arena_t& arena, masked_frames_config_t config,
                                                 ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = expected<masked_frames_t>;
     if (config.hidden == 0 || config.chunk_samples == 0 || config.max_frames == 0)
@@ -843,22 +843,22 @@ expected<masked_frames_t> masked_frames_t::make(gpu_arena_t& arena, masked_frame
     head.config_ = config;
     head.numerics_ = numerics;
 
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<u32_t> u32_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<u32_t> u32_allocator {arena};
     bool const head_allocated =
-        allocate_uninitialized(head.recon_weight_, {config.chunk_samples, config.hidden}, bf16_alloc) &&
-        allocate_uninitialized(head.recon_weight_grad_, {config.chunk_samples, config.hidden}, bf16_alloc) &&
-        allocate_uninitialized(head.predicted_, {config.max_frames, config.chunk_samples}, bf16_alloc) &&
-        allocate_uninitialized(head.predicted_grad_, {config.max_frames, config.chunk_samples}, bf16_alloc) &&
-        allocate_uninitialized(head.mask_, {config.max_frames}, u32_alloc) &&
-        allocate_uninitialized(head.position_loss_, {config.max_frames}, f32_alloc) &&
-        allocate_uninitialized(head.gradient_scale_, {2}, f32_alloc);
+        allocate_uninitialized(head.recon_weight_, {config.chunk_samples, config.hidden}, bf16_allocator) &&
+        allocate_uninitialized(head.recon_weight_grad_, {config.chunk_samples, config.hidden}, bf16_allocator) &&
+        allocate_uninitialized(head.predicted_, {config.max_frames, config.chunk_samples}, bf16_allocator) &&
+        allocate_uninitialized(head.predicted_grad_, {config.max_frames, config.chunk_samples}, bf16_allocator) &&
+        allocate_uninitialized(head.mask_, {config.max_frames}, u32_allocator) &&
+        allocate_uninitialized(head.position_loss_, {config.max_frames}, f32_allocator) &&
+        allocate_uninitialized(head.gradient_scale_, {2}, f32_allocator);
     if (!head_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "frame head allocation failed (arena_used={})",
                               arena.used());
 
-    if (!allocate_uninitialized(head.widened_grad_, {config.max_frames * config.hidden}, f32_alloc))
+    if (!allocate_uninitialized(head.widened_grad_, {config.max_frames * config.hidden}, f32_allocator))
         return result_t::fail(status_code_t::out_of_memory_k, "frame head allocation failed (arena_used={})",
                               arena.used());
     if (expected_t allocated = allocate_head_products_(

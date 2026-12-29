@@ -162,7 +162,8 @@ expected_t choices_loader_parquet_t::fill(executor_stream_t& gpu_stream, u32_t g
     st::basic_vector<u64_t> sources;
     st::basic_vector<token_id_t> choices;
     st::basic_vector<f32_t> targets;
-    st::basic_vector<u64_t, gpu_alloc<u64_t>> sources_on_gpu {gpu_alloc<u64_t> {native_stream(gpu_stream)}};
+    st::basic_vector<u64_t, cuda_device_allocator<u64_t>> sources_on_gpu {
+        cuda_device_allocator<u64_t> {&gpu_stream.handle}};
     if (st::failed(offsets.resize(segments + 1)) || st::failed(lengths.resize(segments)) ||
         st::failed(modalities.resize(segments)) || st::failed(sources.resize(segments)) ||
         st::failed(choices.resize(segments * width)) || st::failed(targets.resize(segments * width)) ||

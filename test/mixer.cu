@@ -25,7 +25,7 @@
 
 #include <cuda.h> // `cuInit`, `cuDeviceGetCount`, `cuStreamSynchronize`
 
-#include "uform/utilities/vram_nvidia_memory.hpp"     // `gpu_arena_t`, `gpu_arena_alloc_t`, `pinned_alloc`
+#include "uform/utilities/vram_nvidia_memory.hpp" // `cuda_arena_t`, `cuda_arena_allocator_t`, `cuda_pinned_allocator`
 #include "uform/utilities/infiniband_collectives.cuh" // `colocated_domain_t`
 #include "uform/utilities/mesh.hpp"                   // `mesh_topology_t`, `host_domain_index_from_environment`
 #include "uform/utilities/multimem_collectives.cuh"   // `multimem_domain_t`
@@ -60,11 +60,11 @@ inline constexpr u32_t members_cap_k = 8u;
 /** A rank-1 pinned host tensor of @p value_type_ — the sanctioned host staging
  *  / readback buffer. */
 template <typename value_type_>
-using pinned1_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 1>;
+using pinned1_t = nk::tensor<value_type_, cuda_pinned_allocator<value_type_>, 1>;
 
 /** The rank-2 twin of @ref pinned1_t . */
 template <typename value_type_>
-using pinned2_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 2>;
+using pinned2_t = nk::tensor<value_type_, cuda_pinned_allocator<value_type_>, 2>;
 
 /** The modality of segment @p segment of every member's batch: one picture, and texts. */
 [[nodiscard]] static modality_t segment_modality_(u32_t segment) noexcept {
@@ -103,7 +103,7 @@ using pinned2_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 2>;
     pinned1_t<modality_t> modality = make_zeros<pinned1_t<modality_t>>({S});
     pinned1_t<token_id_t> tokens = make_zeros<pinned1_t<token_id_t>>({static_cast<std::size_t>(rows) * columns});
     if (!offsets || !lengths || !modality || !tokens)
-        return expected_t::fail(status_code_t::out_of_memory_k, "loaded fabrication scratch alloc failed");
+        return expected_t::fail(status_code_t::out_of_memory_k, "loaded fabrication scratch allocator failed");
 
     for (u32_t s = 0; s != S; ++s) {
         offsets[s] = s * L;
@@ -158,7 +158,7 @@ using pinned2_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 2>;
     pinned1_t<modality_t> world_modality = make_zeros<pinned1_t<modality_t>>({S});
     pinned1_t<token_id_t> tokens = make_zeros<pinned1_t<token_id_t>>({static_cast<std::size_t>(rows) * columns});
     if (!offsets || !lengths || !modality || !world_modality || !tokens)
-        return expected_t::fail(status_code_t::out_of_memory_k, "mixed readback scratch alloc failed");
+        return expected_t::fail(status_code_t::out_of_memory_k, "mixed readback scratch allocator failed");
 
     if (expected_t read = copy_device_to_host(mixed.segment_offsets.view(), offsets.span(), stream); !read) return read;
     if (expected_t read = copy_device_to_host(mixed.segment_lengths.view(), lengths.span(), stream); !read) return read;
@@ -201,7 +201,7 @@ using pinned2_t = nk::tensor<value_type_, pinned_alloc<value_type_>, 2>;
 static void routing_is_a_bijection(u32_t member_count, u64_t seed, data_step_t step) {
     std::size_t const world = static_cast<std::size_t>(segments_per_member_k) * member_count;
     st::basic_vector<u8_t> seen;
-    if (!expect_true(!st::failed(seen.resize(world)), "bijection scratch alloc failed")) return;
+    if (!expect_true(!st::failed(seen.resize(world)), "bijection scratch allocator failed")) return;
     for (std::size_t index = 0; index != world; ++index) seen[index] = 0u;
     bool bijection = true;
     for (std::size_t destination = 0; destination != world; ++destination) {
@@ -297,7 +297,7 @@ inline constexpr u32_t pattern_cliques_k = 3u, pattern_segments_k = 7u;
     pinned2_t<token_id_t> choices = make_zeros<pinned2_t<token_id_t>>({S, C});
     pinned2_t<f32_t> targets = make_zeros<pinned2_t<f32_t>>({S, C});
     if (!offsets || !lengths || !modality || !cliques || !roles || !tokens || !samples || !choices || !targets)
-        return expected_t::fail(status_code_t::out_of_memory_k, "clique staging scratch alloc failed");
+        return expected_t::fail(status_code_t::out_of_memory_k, "clique staging scratch allocator failed");
 
     u32_t end = 0;
     for (std::size_t index = 0; index != segments.size(); ++index) {
@@ -480,7 +480,7 @@ static void check_step_batch_(u32r1_view_t offsets, u32r1_view_t lengths, u32r1_
     pinned2_t<f32_t> targets = make_uninitialized<pinned2_t<f32_t>>({S, C});
     if (!offsets || !lengths || !cliques || !modality || !roles || !dropped || !tokens || !samples || !choices ||
         !targets)
-        return expected_t::fail(status_code_t::out_of_memory_k, "clique readback scratch alloc failed");
+        return expected_t::fail(status_code_t::out_of_memory_k, "clique readback scratch allocator failed");
 
     if (expected_t read = copy_device_to_host(mixed.segment_offsets.view(), offsets.span(), stream); !read) return read;
     if (expected_t read = copy_device_to_host(mixed.segment_lengths.view(), lengths.span(), stream); !read) return read;
@@ -551,7 +551,7 @@ struct mixer_members_t {
     cuda_executor_t streams {};
 
     /** One peer-visible arena per member — the batches and the mixer's scratch live off these. */
-    st::basic_vector<gpu_arena_t> arenas {};
+    st::basic_vector<cuda_arena_t> arenas {};
 
     /** Each member's loaded (source) batch. */
     st::basic_vector<multimodal_batch_on_gpu_t> loaded {};
@@ -567,7 +567,7 @@ struct mixer_members_t {
     using result_t = expected<mixer_members_t>;
     mixer_members_t members;
     if (st::failed(members.devices.resize(member_count)))
-        return result_t::fail(status_code_t::out_of_memory_k, "device table alloc failed");
+        return result_t::fail(status_code_t::out_of_memory_k, "device table allocator failed");
     for (u32_t member = 0; member != member_count; ++member) members.devices[member] = static_cast<i32_t>(member);
     auto [streams, spawn_status] = spawn_test_executor({members.devices.data(), member_count});
     if (!spawn_status) return result_t::fail(std::move(spawn_status));
@@ -577,17 +577,17 @@ struct mixer_members_t {
         return result_t::fail(status_code_t::out_of_memory_k, "per-member table reservation failed");
     for (u32_t member = 0; member != member_count; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (members.streams.stream(member)).bind();
-        auto [arena, make_arena_status] = gpu_arena_t::make(static_cast<int>(member), 512ull << 20, members.devices);
+        auto [arena, make_arena_status] = cuda_arena_t::make(static_cast<int>(member), 512ull << 20, members.devices);
         if (!make_arena_status) return result_t::fail(std::move(make_arena_status));
         if (st::failed(members.arenas.push_back(std::move(arena))))
             return result_t::fail(status_code_t::out_of_memory_k, "member {} arena append failed", member);
         auto [loaded_batch, make_loaded_batch_status] = multimodal_batch_on_gpu_t::make(
-            gpu_arena_alloc_t {members.arenas[member]}, shape);
+            cuda_arena_allocator_t {members.arenas[member]}, shape);
         if (!make_loaded_batch_status) return result_t::fail(std::move(make_loaded_batch_status));
         if (st::failed(members.loaded.push_back(std::move(loaded_batch))))
             return result_t::fail(status_code_t::out_of_memory_k, "member {} loaded batch append failed", member);
         auto [mixed_batch, make_mixed_batch_status] = multimodal_batch_on_gpu_t::make(
-            gpu_arena_alloc_t {members.arenas[member]}, shape);
+            cuda_arena_allocator_t {members.arenas[member]}, shape);
         if (!make_mixed_batch_status) return result_t::fail(std::move(make_mixed_batch_status));
         if (st::failed(members.mixed.push_back(std::move(mixed_batch))))
             return result_t::fail(status_code_t::out_of_memory_k, "member {} mixed batch append failed", member);
@@ -744,13 +744,13 @@ static case_result_t test_routes_cliques(u32_t rows, u32_t columns_per_row, u32_
 
     executor_stream_t& stream = members.streams.stream(0);
     [[maybe_unused]] status_t const gpu_scope = (stream).bind();
-    gpu_arena_alloc<u32_t> const alloc {members.arenas[0]};
+    cuda_arena_allocator<u32_t> const allocator {members.arenas[0]};
     u32r1_tensor_arena_t routes;
     u32r2_tensor_arena_t clique_cells, clique_first, row_scratch;
-    if (!expect_true(allocate_uninitialized(routes, {std::size_t {shape.max_segments_per_gpu}}, alloc) &&
-                         allocate_uninitialized(clique_cells, {std::size_t {2}, pad_clique}, alloc) &&
-                         allocate_uninitialized(clique_first, {std::size_t {2}, pad_clique}, alloc) &&
-                         allocate_uninitialized(row_scratch, {std::size_t {3}, std::size_t {rows} + 1u}, alloc),
+    if (!expect_true(allocate_uninitialized(routes, {std::size_t {shape.max_segments_per_gpu}}, allocator) &&
+                         allocate_uninitialized(clique_cells, {std::size_t {2}, pad_clique}, allocator) &&
+                         allocate_uninitialized(clique_first, {std::size_t {2}, pad_clique}, allocator) &&
+                         allocate_uninitialized(row_scratch, {std::size_t {3}, std::size_t {rows} + 1u}, allocator),
                      "the deal's scratch should allocate"))
         return {};
     auto [deals, make_deals_status] = stand_up_members_(1u, shape);

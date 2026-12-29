@@ -121,8 +121,11 @@ struct base_options_t {
         u32_t const completed = ordinal + 1u;
         // The loop polls the flag itself, so the answer the handler gives the library goes unread.
         [[maybe_unused]] uform_continuation_t const reported = tools::verb_progress(completed, last_step, &phase);
-        if (options.report_every && completed % options.report_every == 0u)
-            trainer.telemetry(optimizer_step_t {ordinal}).report();
+        if (options.report_every && completed % options.report_every == 0u) {
+            auto [telemetry, read_status] = trainer.telemetry(optimizer_step_t {ordinal});
+            if (!read_status) return fail_out_(to_string(read_status));
+            telemetry.report();
+        }
         if (completed == last_step || (config.checkpoint_every && completed % config.checkpoint_every == 0u))
             if (expected_t saved = checkpoint(); !saved) return fail_out_(to_string(saved));
         if (config.eval_every && completed % config.eval_every == 0u) {

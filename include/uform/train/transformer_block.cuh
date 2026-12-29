@@ -127,7 +127,7 @@ struct rope_angles_t {
     /** Precompute @c angle[position,pair] = position · base^(−2 · pair/denominator) per axis and
      *  upload — once, at setup, outside any capture. The temporal denominator is the whole head
      *  width (the shape's sum), so text-degenerate coordinates match 1-D RoPE bit for bit. */
-    [[nodiscard]] static expected<rope_angles_t> make(gpu_arena_t& arena, u32_t max_positions, rope_shape_t shape,
+    [[nodiscard]] static expected<rope_angles_t> make(cuda_arena_t& arena, u32_t max_positions, rope_shape_t shape,
                                                       f32_t base, executor_stream_t& stream) noexcept;
 
     /** The kernel-facing bundle every block reads, valid while these grids live. */
@@ -243,7 +243,7 @@ struct transformer_scratch_t {
      *  weight gradients of every entry projecting one of @p entry_inputs scalars per token, of the
      *  tower head over the segments, and of a token head of @p token_width outputs when nonzero;
      *  the NumKong pack and workspace sizes come from @p numerics on @p stream 's device. */
-    [[nodiscard]] static expected<transformer_scratch_t> make(gpu_arena_t& arena,
+    [[nodiscard]] static expected<transformer_scratch_t> make(cuda_arena_t& arena,
                                                               transformer_block_config_t const& config,
                                                               std::span<u32_t const> entry_inputs, u32_t token_width,
                                                               gpu_numerics_t const& numerics,
@@ -318,7 +318,7 @@ struct transformer_block_bf16_t {
     /** Allocate the weights and their gradients, every stash the backward reads, and the weight
      *  packs; construction validates the config, and every call after it is a pure enqueue,
      *  calling the kernels of @p numerics . */
-    [[nodiscard]] static expected<transformer_block_bf16_t> make(gpu_arena_t& arena, transformer_scratch_t& scratch,
+    [[nodiscard]] static expected<transformer_block_bf16_t> make(cuda_arena_t& arena, transformer_scratch_t& scratch,
                                                                  transformer_block_config_t config,
                                                                  gpu_numerics_t const& numerics) noexcept;
 
@@ -381,7 +381,7 @@ struct transformer_block_bf16_t {
     [[nodiscard]] bf16r1_view_t post_norm_scale_grad() const noexcept { return post_norm_scale_grad_.view(); }
 
     /** Quantize this block's weights into the E4M3 inference twin — the twin's only constructor. */
-    [[nodiscard]] expected<struct transformer_block_e4m3_t> quantize_weights(gpu_arena_t& arena,
+    [[nodiscard]] expected<struct transformer_block_e4m3_t> quantize_weights(cuda_arena_t& arena,
                                                                              executor_stream_t& stream) noexcept;
 
   private:

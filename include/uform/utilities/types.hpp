@@ -82,6 +82,11 @@ concept a_trivially_copyable = std::is_trivially_copyable_v<value_type_>;
 template <typename enum_type_>
 concept an_enumeration = std::is_enum_v<enum_type_>;
 
+/** The process-wide allocator, which a container takes by name when no arena, memory domain or
+ *  device owns its bytes. */
+struct global_allocator_t {};
+inline constexpr global_allocator_t global_allocator {};
+
 template <typename value_type_, typename allocator_type_>
     requires st::an_allocator<allocator_type_, typename allocator_type_::value_type>
 struct allocator_delete {
@@ -116,7 +121,7 @@ allocated_pointer<value_type_, allocator_type_> allocate_unique(allocator_type_ 
 /** The rank-tagged view vocabulary over the scalar dtypes — the view type of a dtype and rank
  *  reads, the span type writes, each pointing into memory owned elsewhere and valid while it lives.
  *  The owning @c *_tensor_arena_t / @c *_tensor_pinned_t counterparts live beside the allocator
- *  they bind in @c gpu_allocators.hpp , as do the CUDA-scalar @c bf16_t / @c e4m3_t views.
+ *  they bind in @c vram_nvidia_memory.hpp , as do the CUDA-scalar @c bf16_t / @c e4m3_t views.
  *  Concept-named views (a token rectangle, a pixel image) stay with their cell. */
 using b8r1_view_t = nk::tensor_view<b8_t, 1>;
 using b8r1_span_t = nk::tensor_span<b8_t, 1>;
@@ -180,6 +185,26 @@ constexpr bool past_last_enumerator(enum_type_ const& value, enum_type_ last) no
 
 /** One raw byte, as the Shared VRAM region spells it in every engine. */
 using byte_t = std::byte;
+
+/** The @p value_type_ stored @p bytes past @p address, on the host and in kernels alike. */
+template <typename value_type_>
+#if defined(__CUDACC__) || defined(__HIP__)
+__host__ __device__
+#endif
+    inline value_type_* advance_bytes(void* address, std::size_t bytes) noexcept {
+    byte_t* const stepped = static_cast<byte_t*>(address) + bytes;
+    return reinterpret_cast<value_type_*>(stepped);
+}
+
+/** The same over memory the caller only reads, which stays read-only. */
+template <typename value_type_>
+#if defined(__CUDACC__) || defined(__HIP__)
+__host__ __device__
+#endif
+    inline value_type_ const* advance_bytes(void const* address, std::size_t bytes) noexcept {
+    byte_t const* const stepped = static_cast<byte_t const*>(address) + bytes;
+    return reinterpret_cast<value_type_ const*>(stepped);
+}
 
 /** The UUID of a dataset entry, its sixteen bytes in stored order; the nil one names none. */
 struct alignas(16) uuid128_t {
@@ -428,6 +453,9 @@ enum class status_code_t : i32_t {
     /** An unclassified failure; prefer a specific code above when one fits. */
     internal_k = uform_status_internal_k,
 
+    /** A count or a rounded size would pass the largest value its type holds. */
+    overflow_k = uform_status_overflow_k,
+
     /** The object was used before it was opened or after it was emptied. */
     uninitialized_k = uform_status_uninitialized_k,
 
@@ -450,6 +478,9 @@ struct [[nodiscard]] status_t {
     }
 };
 
+/** Whether @p status is any failure. */
+constexpr bool failed(status_t const& status) noexcept { return status.failed(); }
+
 static_assert(sizeof(status_t) == 2 * sizeof(void*) && std::is_trivially_copyable_v<status_t>,
               "a status is a code and a note pointer, returned in two registers");
 
@@ -465,6 +496,7 @@ static_assert(sizeof(status_t) == 2 * sizeof(void*) && std::is_trivially_copyabl
     case status_code_t::io_k: return "io";
     case status_code_t::contended_k: return "contended";
     case status_code_t::internal_k: return "internal";
+    case status_code_t::overflow_k: return "overflow";
     case status_code_t::uninitialized_k: return "uninitialized";
     case status_code_t::config_mismatch_k: return "config_mismatch";
     }

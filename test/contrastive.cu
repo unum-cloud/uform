@@ -288,7 +288,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     if (!expect_true(make_stream_status, "stream: {}", make_stream_status.description_)) return {};
     auto& stream = stream_executor.stream(0);
     if ((stream).bind().failed()) return {};
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 1ull << 30);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
 
     contrastive_segments_config_t config;
@@ -690,7 +690,7 @@ static case_result_t test_two_gpu_cells() {
     if (!expect_true(make_stream_status, "stream: {}", make_stream_status.description_)) return {};
     auto& stream = stream_executor.stream(0);
     if ((stream).bind().failed()) return {};
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 64ull << 20);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 64ull << 20);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
     auto [relations, make_relations_status] = contrastive_relations_t::make(arena, rows_k, edges_k);
     auto [edges, make_edges_status] = host_edges_t::make(rows_k, edges_k);
@@ -765,7 +765,7 @@ static case_result_t test_negatives() {
     if (!expect_true(make_stream_status, "stream: {}", make_stream_status.description_)) return {};
     auto& stream = stream_executor.stream(0);
     if ((stream).bind().failed()) return {};
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 64ull << 20);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 64ull << 20);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
     auto [relations, make_relations_status] = contrastive_relations_t::make(arena, 4, 4);
     if (!expect_true(make_relations_status, "relations: {}", make_relations_status.description_)) return {};
@@ -829,7 +829,7 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     if (!expect_true(make_stream_status, "stream: {}", make_stream_status.description_)) return {};
     auto& stream = stream_executor.stream(0);
     if ((stream).bind().failed()) return {};
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 1ull << 30);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
 
     // Every rank ends in PAD rows, which the sharded loss leaves out, and every third one has one
@@ -1129,7 +1129,7 @@ static case_result_t test_distributed(contrastive_forces_t computed) {
 
     auto [streams, spawn_status] = spawn_test_executor({devices, gpus});
     if (!expect_true(spawn_status, "streams: {}", spawn_status.description_)) return {};
-    per_gpu_array<gpu_arena_t> arenas;
+    per_gpu_array<cuda_arena_t> arenas;
     contrastive_relations_t owners[max_gpus_per_host_k];
     gpu_segments_inputs_t inputs[max_gpus_per_host_k];
     bf16r2_view_t towers[max_gpus_per_host_k];
@@ -1144,7 +1144,7 @@ static case_result_t test_distributed(contrastive_forces_t computed) {
     // multimem domain → the ONE colocated domain → the consumer, which uses all of it.
     for (std::size_t rank = 0; rank != gpus; ++rank) {
         if ((streams.stream(rank)).bind().failed()) return {};
-        auto [arena, make_arena_status] = gpu_arena_t::make(devices[rank], 1ull << 30, {devices, gpus});
+        auto [arena, make_arena_status] = cuda_arena_t::make(devices[rank], 1ull << 30, {devices, gpus});
         if (!expect_true(make_arena_status && arenas.push_back(std::move(arena)) == status_code_t::success_k,
                          "distributed arena make"))
             return {};
@@ -1261,7 +1261,7 @@ static case_result_t test_cross_domain() {
     if (!expect_true(narrow_to_bf16(global_tower, staging), "tower rounding failed")) return {};
     bf16r2_span_t const staging_rows {staging.data(), world_gpus, scalars_k};
 
-    per_gpu_array<gpu_arena_t> arenas;
+    per_gpu_array<cuda_arena_t> arenas;
     std::vector<contrastive_relations_t> owners(gpus);
     std::vector<gpu_segments_inputs_t> inputs(gpus);
     std::vector<bf16r2_view_t> towers(gpus);
@@ -1277,7 +1277,7 @@ static case_result_t test_cross_domain() {
     if (!expect_true(spawn_status, "streams: {}", spawn_status.description_)) return {};
     for (u32_t rank = 0; rank != gpus; ++rank) {
         if ((streams.stream(rank)).bind().failed()) return {};
-        auto [arena, make_arena_status] = gpu_arena_t::make(i32_t(rank), 1ull << 30, {devices.data(), gpus});
+        auto [arena, make_arena_status] = cuda_arena_t::make(i32_t(rank), 1ull << 30, {devices.data(), gpus});
         if (!expect_true(make_arena_status && arenas.push_back(std::move(arena)) == status_code_t::success_k,
                          "cross-domain arena make on GPU {}", rank))
             return {};
@@ -1404,7 +1404,7 @@ static case_result_t test_pool_parity() {
         return {};
     ut::gpu_numerics_t const numerics = ut::gpu_numerics_of(capabilities);
     if ((stream).bind().failed()) return {};
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30, {});
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 1ull << 30, {});
     if (!make_arena_status) {
         expect_true(false, "pool-parity bring-up: {}", make_arena_status.description_);
         return {};
@@ -1462,7 +1462,7 @@ static case_result_t test_pool_parity() {
     // A fabricated ragged batch: three live text segments of lengths {8, 5, 2}, a gap token closing
     // the second row, and one PAD — the batch packer's contract (offsets repeat on PAD, lengths
     // hold the live counts).
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc<b8_t> {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator<b8_t> {arena}, shape);
     if (!make_batch_status) {
         expect_true(false, "pool-parity batch make: {}", make_batch_status.description_);
         return {};
@@ -1486,10 +1486,10 @@ static case_result_t test_pool_parity() {
 
     // Forward with vertices, then read back the tower's own final-norm states — the oracle's input,
     // so the parity isolates exactly the new pool + head math.
-    bf16r2_tensor_arena_t vertices_tensor = make_uninitialized<bf16r2_tensor_arena_t>({segments_k, hidden_k},
-                                                                                      gpu_arena_alloc<bf16_t> {arena});
+    bf16r2_tensor_arena_t vertices_tensor = make_uninitialized<bf16r2_tensor_arena_t>(
+        {segments_k, hidden_k}, cuda_arena_allocator<bf16_t> {arena});
     bf16r2_tensor_arena_t vertices_grad_tensor = make_uninitialized<bf16r2_tensor_arena_t>(
-        {segments_k, hidden_k}, gpu_arena_alloc<bf16_t> {arena});
+        {segments_k, hidden_k}, cuda_arena_allocator<bf16_t> {arena});
     if (!vertices_tensor || !vertices_grad_tensor) {
         expect_true(false, "pool-parity vertices alloc");
         return {};
@@ -1636,11 +1636,11 @@ static case_result_t test_pool_parity() {
     // spent vertices buffer.
     auto [pool, make_pool_status] = tower_pool_t::make(arena, config.block, numerics, stream);
     f32r2_tensor_arena_t states_grad = make_uninitialized<f32r2_tensor_arena_t>({tokens_k, hidden_k},
-                                                                                gpu_arena_alloc<f32_t> {arena});
+                                                                                cuda_arena_allocator<f32_t> {arena});
     f32r2_tensor_arena_t value_grad = make_uninitialized<f32r2_tensor_arena_t>({tokens_k, hidden_k},
-                                                                               gpu_arena_alloc<f32_t> {arena});
+                                                                               cuda_arena_allocator<f32_t> {arena});
     bf16r1_tensor_arena_t query_grad = make_uninitialized<bf16r1_tensor_arena_t>({hidden_k},
-                                                                                 gpu_arena_alloc<bf16_t> {arena});
+                                                                                 cuda_arena_allocator<bf16_t> {arena});
     if (!make_pool_status || !states_grad || !value_grad || !query_grad) {
         expect_true(false, "pool-parity pool make: {}", make_pool_status.description_);
         return {};
@@ -1707,7 +1707,7 @@ static case_result_t test_pool_parity() {
     expect_true(static_cast<bool>(quantize_status), "twin quantization: {}", quantize_status.description_);
     if (quantize_status) {
         bf16r2_tensor_arena_t twin_vertices = make_uninitialized<bf16r2_tensor_arena_t>(
-            {segments_k, hidden_k}, gpu_arena_alloc<bf16_t> {arena});
+            {segments_k, hidden_k}, cuda_arena_allocator<bf16_t> {arena});
         if (!twin_vertices) {
             expect_true(false, "twin vertices alloc");
             return {};
@@ -1808,10 +1808,10 @@ static case_result_t test_pool_parity() {
                          cuMemcpyHtoD(device_address(device_weights), narrow.data(), narrow.size()) == CUDA_SUCCESS &&
                          e4m3_kernels.pack_size(columns, hidden_k, &packed_bytes) == nk_success_k &&
                          allocate_uninitialized(fused_packs[product], {static_cast<std::size_t>(packed_bytes)},
-                                                gpu_arena_alloc<b8_t> {arena}) &&
+                                                cuda_arena_allocator<b8_t> {arena}) &&
                          e4m3_kernels.pack(device_weights, columns, hidden_k, hidden_k, fused_packs[product].data(), 0,
                                            columns, numkong_stream(stream)) == nk_success_k;
-        cuStreamSynchronize(native_stream(stream));
+        fused_uploaded = cuStreamSynchronize(native_stream(stream)) == CUDA_SUCCESS && fused_uploaded;
     }
     std::vector<f64_t> residual(fused_tokens_k * hidden_k);
     std::vector<bf16_t> residual_staging(residual.size());
@@ -2120,7 +2120,7 @@ struct device_tokens_inputs_t {
  *  @p staging , with their live head rows compacted the way the token head lays them out, and the
  *  matching relation rows of @p host into @p arena . */
 [[nodiscard]] static expected<device_tokens_inputs_t> stage_tokens_inputs(
-    gpu_arena_t& arena, std::vector<bf16_t> const& staging, std::size_t first, std::size_t copies,
+    cuda_arena_t& arena, std::vector<bf16_t> const& staging, std::size_t first, std::size_t copies,
     host_relations_t const& host, std::size_t world_segments, executor_stream_t& stream) {
     using layout_t = host_tokens_layout_t;
     using result_t = expected<device_tokens_inputs_t>;
@@ -2217,7 +2217,7 @@ static case_result_t test_tokens_oracle() {
     if (!expect_true(make_stream_status, "stream: {}", make_stream_status.description_)) return {};
     auto& stream = stream_executor.stream(0);
     if ((stream).bind().failed()) return {};
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 1ull << 30);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
 
     std::size_t const scalars = layout_t::head_rows_k * layout_t::width_k;
@@ -2312,7 +2312,7 @@ static case_result_t test_tokens_distributed() {
         if (!expect_true(make_stream_status, "stream: {}", make_stream_status.description_)) return {};
         auto& stream = stream_executor.stream(0);
         if ((stream).bind().failed()) return {};
-        auto [arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30);
+        auto [arena, make_arena_status] = cuda_arena_t::make(0, 1ull << 30);
         if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
         auto [inputs, stage_status] = stage_tokens_inputs(arena, staging, 0, gpus, host, world_segments, stream);
         auto [loss, make_loss_status] = stage_status
@@ -2333,11 +2333,11 @@ static case_result_t test_tokens_distributed() {
 
     auto [streams, spawn_status] = spawn_test_executor({devices, gpus});
     if (!expect_true(spawn_status, "streams: {}", spawn_status.description_)) return {};
-    per_gpu_array<gpu_arena_t> arenas;
+    per_gpu_array<cuda_arena_t> arenas;
     device_tokens_inputs_t inputs[max_gpus_per_host_k];
     for (std::size_t rank = 0; rank != gpus; ++rank) {
         if ((streams.stream(rank)).bind().failed()) return {};
-        auto [rank_arena, make_rank_arena_status] = gpu_arena_t::make(devices[rank], 1ull << 30, {devices, gpus});
+        auto [rank_arena, make_rank_arena_status] = cuda_arena_t::make(devices[rank], 1ull << 30, {devices, gpus});
         if (!expect_true(make_rank_arena_status && arenas.push_back(std::move(rank_arena)) == status_code_t::success_k,
                          "distributed arena make"))
             return {};
@@ -2452,7 +2452,7 @@ static case_result_t test_tokens_cross_domain() {
         if (!expect_true(make_stream_status, "stream: {}", make_stream_status.description_)) return {};
         auto& stream = stream_executor.stream(0);
         if ((stream).bind().failed()) return {};
-        auto [arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30);
+        auto [arena, make_arena_status] = cuda_arena_t::make(0, 1ull << 30);
         if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return {};
         auto [inputs, stage_status] = stage_tokens_inputs(arena, staging, 0, world_gpus, host, world_segments, stream);
         auto [loss, make_loss_status] = stage_status
@@ -2473,11 +2473,11 @@ static case_result_t test_tokens_cross_domain() {
 
     auto [streams, spawn_status] = spawn_test_executor({devices, gpus});
     if (!expect_true(spawn_status, "streams: {}", spawn_status.description_)) return {};
-    per_gpu_array<gpu_arena_t> arenas;
+    per_gpu_array<cuda_arena_t> arenas;
     device_tokens_inputs_t inputs[max_gpus_per_host_k];
     for (std::size_t rank = 0; rank != gpus; ++rank) {
         if ((streams.stream(rank)).bind().failed()) return {};
-        auto [rank_arena, make_rank_arena_status] = gpu_arena_t::make(devices[rank], 1ull << 30, {devices, gpus});
+        auto [rank_arena, make_rank_arena_status] = cuda_arena_t::make(devices[rank], 1ull << 30, {devices, gpus});
         if (!expect_true(make_rank_arena_status && arenas.push_back(std::move(rank_arena)) == status_code_t::success_k,
                          "cross-domain arena make on GPU {}", rank))
             return {};
@@ -2607,7 +2607,8 @@ static case_result_t test_items_sides() {
     if (expected_t stepped = trainer.step(ut::batch_source_of(source), optimizer_step_t {0}, report);
         !expect_true(stepped, "step: {}", stepped.description_))
         return {};
-    ut::telemetry_t const telemetry = trainer.telemetry(optimizer_step_t {0});
+    auto [telemetry, read_status] = trainer.telemetry(optimizer_step_t {0});
+    if (!expect_true(read_status, "telemetry: {}", read_status.description_)) return {};
     expect_true(std::isfinite(telemetry.late_interaction) && telemetry.late_interaction != 0.0f,
                 "the items' query sides reach late interaction: its term is {}", telemetry.late_interaction);
     return {};

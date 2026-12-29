@@ -31,8 +31,8 @@
 
 #include <span> // `std::span`
 
-#include "uform/utilities/vram_nvidia_memory.hpp"   // `gpu_alloc` — the per-fill scratch allocator
 #include "uform/encoder/multimodal_batch.cuh"       // `multimodal_batch_on_gpu_t`, `byte_pad_k`, `byte_mask_k`
+#include "uform/utilities/vram_nvidia_device.hpp"   // `cuda_device_allocator` — the per-fill scratch allocator
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/types.hpp"                // `expected`, `status_t`, `token_id_t`, `epoch_permutation`
 #include "uform/loaders/dataset_shards.hpp"         // `parquet_file_t`, `row_group_table_t`, `expand_glob`

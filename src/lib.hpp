@@ -1106,8 +1106,21 @@ class progress_ticks_t {
 
 #pragma region Memory
 
-/** Memory one call at a time rewinds and allocates from, whose owner reserves and frees its
- *  chunks. */
+/** The memory an arena's outputs land in: host pages, or one vendor's device memory or pages
+ *  page-locked for its devices, which on Apple are the same buffers. */
+using arena_memory_t = std::variant<host_arena_t,                //
+                                    cuda_scratch_t::outputs_t,   //
+                                    cuda_scratch_t::transfers_t, //
+                                    hip_scratch_t::outputs_t,    //
+                                    hip_scratch_t::transfers_t,  //
+                                    metal_scratch_t::activations_t>;
+
+/** Hands out @p count values of @p value_type_ from the reserved @p memory , or null when their
+ *  memory is refused. */
+template <a_trivially_copyable value_type_>
+[[nodiscard]] value_type_* allocate_values(arena_memory_t& memory, std::size_t count) noexcept {
+    return std::visit([&](auto& arena) noexcept { return allocate_values<value_type_>(arena, count); }, memory);
+}
 
 #pragma endregion Memory
 
@@ -1384,6 +1397,15 @@ struct holding_call_t {
 /** Lets go of @p arena , which the calling call holds. */
 void release_arena(uform_arena_t arena) noexcept;
 
+/** Gives up the memory of @p arena , unless on host pages, as a failed device may still write it,
+ *  which its close reports; no driver call is made, so a stream's callback may. */
+void abandon_arena(uform_arena_handle_t& arena) noexcept;
+
+/** Waits for everything queued on every stream of @p executor , whose claim the caller holds,
+ *  giving up the scratch of each whose wait failed, as its device may still use what the next call
+ *  would rewind; answers the first failure. A RAM executor drives none. */
+status_t drain_streams(uform_executor_handle_t& executor) noexcept;
+
 /** Whether an export of @p arena 's outputs is open; a null arena has none. */
 bool exported(uform_arena_t arena) noexcept;
 
@@ -1429,8 +1451,8 @@ void release_call_claim(uform_executor_handle_t& executor) noexcept;
  *  first thread. */
 bool delegates(uform_executor_handle_t& executor) noexcept;
 
-/** Finishes the call holding @p executor : the arena, the named counts, the executor's claim, then
- *  the status. */
+/** Finishes the call holding @p executor : the arena, the executor's claim, the status, then the
+ *  named counts. */
 void end_call(uform_executor_handle_t& executor) noexcept;
 
 /**
@@ -1480,12 +1502,16 @@ uform_outcome_t rewind_arena(uform_arena_handle_t& arena, std::initializer_list<
 
 /**
  *  @brief Makes room in @p arena for allocations of @p bytes , as their footprints sum: host
- *      pages, or on a VRAM executor device memory in the order of its first stream, or pages
- *      page-locked for that stream's device, binding the device before it allocates.
+ *      pages, or on a VRAM executor memory of its first device or pages page-locked for it, for
+ *      which it binds the device and drains every stream before outgrown memory is freed.
+ *
+ *  An arena of a VRAM executor is reserved once per rewind. So nothing in it is live when it grows,
+ *  and its rewind frees nothing and needs no device bound.
  *
  *  @par Statuses:
- *  - @c out_of_memory_k The host or the device refused a chunk, or the chunk table could not grow.
- *  - @c device_k The executor's first device could not be bound.
+ *  - @c out_of_memory_k The host or the device refused a chunk.
+ *  - @c device_k A device of the executor could not be bound or drained.
+ *  - @c internal_k A VRAM executor's arena was already reserved since its rewind.
  */
 status_t reserve_arena(uform_arena_handle_t& arena, std::size_t bytes) noexcept;
 
@@ -1531,19 +1557,6 @@ bool raise_named_calls(call_type_ const& call, std::array<fu::lifetime_t*, 4>& n
     return entered;
 }
 
-/** A copy of @p call naming none of its models, trainers or arenas that were closed, so the body
- *  refuses each as a null one; a verb whose mesh may be null refuses a closed one by itself. */
-template <typename call_type_>
-call_type_ without_closed_handles(call_type_ call) noexcept {
-    if constexpr (a_model_naming_call<call_type_>)
-        if (call.model && closed(call.model->lifetime)) call.model = nullptr;
-    if constexpr (a_trainer_naming_call<call_type_>)
-        if (call.trainer && closed(call.trainer->lifetime)) call.trainer = nullptr;
-    if constexpr (an_arena_naming_call<call_type_>)
-        if (call.arena && closed(call.arena->lifetime)) call.arena = nullptr;
-    return call;
-}
-
 /** Serves @p call through @p serve_ , clearing again what a failing body wrote before it failed. */
 template <auto serve_, a_routed_call call_type_>
 prepared_call_t serve_or_clear(call_type_& call) noexcept {
@@ -1560,14 +1573,11 @@ void run_alone(call_type_* call) noexcept {
     uform_outcome_t* const outcome = call->outcome;
     uform_arena_t const arena = arena_of(*call);
     std::array<fu::lifetime_t*, 4> named {};
-    if (!raise_named_calls(*call, named)) {
-        call_type_ refused = without_closed_handles(*call);
-        uform_outcome_t const answered = serve_(refused).outcome;
-        return propagate_error(answered.status, outcome, answered.message), void();
-    }
+    if (!raise_named_calls(*call, named))
+        return propagate_error(uform_status_uninitialized_k, outcome, "A handle the call names is closed"), void();
     if (uform_outcome_t const refused = hold_arena(arena); refused.status != uform_status_success_k) {
-        lower_named_calls(named);
-        return propagate_error(refused.status, outcome, refused.message), void();
+        propagate_error(refused.status, outcome, refused.message);
+        return lower_named_calls(named);
     }
     publish_deferred(outcome);
     uform_outcome_t const served = serve_or_clear<serve_>(*call).outcome;
@@ -1594,8 +1604,9 @@ void serve_delegated(fu_lambda_context_t context, std::size_t thread, std::size_
 }
 
 /**
- *  @brief Every verb's entry: clears the outputs of @p call , claims its executor and arena, then
- *      runs it inline, hands it to the pool, or hands it to the stream its body names.
+ *  @brief Every verb's entry: clears the outputs of @p call , refuses an unknown completion, claims
+ *      its executor, refuses a closed handle, holds its arena, then runs it inline, hands it to the
+ *      pool, or hands it to the stream its body names.
  *
  *  A blocking call, or one on an executor whose threads need their caller, runs its body on the
  *  submitting thread; a deferred one on a caller-exclusive pool is handed to the pool's first
@@ -1607,6 +1618,8 @@ template <auto serve_, a_routed_call call_type_,
 void route(call_type_* call) noexcept {
     if constexpr (a_call_clearing_outputs<call_type_>) clear_outputs(*call);
     uform_outcome_t* const outcome = call->outcome;
+    if (past_last_enumerator(call->completion, uform_completion_deferred_k))
+        return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
     uform_arena_t const arena = arena_of(*call);
     if (exported(arena))
         return propagate_error(uform_status_contended_k, outcome, "An export of the arena's outputs is open"), void();
@@ -1620,24 +1633,26 @@ void route(call_type_* call) noexcept {
         return propagate_error(uform_status_uninitialized_k, outcome, "The executor was closed"), void();
     }
     if (!raise_named_calls(*call, holding.named_calls)) {
-        call_type_ refused = without_closed_handles(*call);
-        uform_outcome_t const answered = serve_(refused).outcome;
         release_call_claim(*executor);
-        return propagate_error(answered.status, outcome, answered.message), void();
+        return propagate_error(uform_status_uninitialized_k, outcome, "A handle the call names is closed"), void();
     }
     if (uform_outcome_t const refused = hold_arena(arena); refused.status != uform_status_success_k) {
-        lower_named_calls(std::exchange(holding.named_calls, {}));
+        std::array<fu::lifetime_t*, 4> const named = std::exchange(holding.named_calls, {});
         release_call_claim(*executor);
-        return propagate_error(refused.status, outcome, refused.message), void();
+        propagate_error(refused.status, outcome, refused.message);
+        return lower_named_calls(named);
     }
     // The last call's first thread may still be leaving the slice it finished that call in
     if (delegates(*executor)) executor->threads.unsafe_join(0);
+    // A callback finishing a failed call could make no driver call, so its streams drain here
+    if (holding.recorded.status == uform_status_device_k) [[maybe_unused]]
+        status_t const drained = drain_streams(*executor);
     holding.outcome = outcome;
     holding.recorded = unreported_k;
     holding.arena = arena;
     publish_deferred(outcome); // before the body or the dispatch, never after
     // A call its stream finishes may be final, and its structure freed, once it is handed over
-    std::underlying_type_t<uform_completion_t> const completion = stored_enum_value(call->completion);
+    uform_completion_t const completion = call->completion;
     if (completion != uform_completion_deferred_k || !delegates(*executor)) {
         fu::standard_atomic_ref<u64_t>(holding.body_thread).store(fu::current_thread_id(), std::memory_order_relaxed);
         prepared_call_t const prepared = serve_or_clear<serve_>(*call);
@@ -1695,7 +1710,7 @@ struct uform_executor_handle_t {
 
     /** Host pages for what only a VRAM executor's decoders read: the plans and every thread's
      *  decode window, reserved before each call allocates them. */
-    chunked_arena_t staging;
+    host_arena_t staging {forkunion_allocator<> {}};
 
     /** A RAM executor's pool, or a VRAM executor's decoders, which the destructor joins before it
      *  frees the staging pages they write. */
@@ -1716,7 +1731,7 @@ struct uform_executor_handle_t {
     void release() noexcept {
         threads = uf::fu::pool_t {};
         device = std::monostate {};
-        release_host_pages(staging);
+        staging.reset();
     }
 
     /** Releases what no close released, as the destructor's body runs before any member dies. */
@@ -1727,29 +1742,34 @@ struct uform_executor_handle_t {
  *  on one device, and the call holding it. */
 struct uform_arena_handle_t {
 
-    /** Host pages, or for a VRAM @ref executor the memory of its first device or pages page-locked
-     *  for it, as @ref residency names. */
-    chunked_arena_t chunks;
+    /** A free the driver refused, which the close answers; declared first, as the allocators of
+     *  @ref memory write it. */
+    status_t refused;
 
-    /** Where @ref chunks live, RAM or VRAM, fixed at @c uform_arena_init . */
+    /** Host pages, or for a VRAM @ref executor the memory of its first device or pages page-locked
+     *  for it, as @ref residency names; picked once, at @c uform_arena_init . */
+    uf::arena_memory_t memory {host_arena_t {forkunion_allocator<> {}}};
+
+    /** Where @ref memory lives, RAM or VRAM, fixed at @c uform_arena_init . */
     uform_residency_t residency = uform_residency_ram_k;
 
     /** The executor the arena was made with, which counts it until its free. An arena of a VRAM one
      *  serves no other; host pages it did not make serve any host call. */
     uform_executor_t executor = nullptr;
 
-    /** Whether a call holds the arena, from its claim until just before its final store, read
-     *  through the standard reference since a call may end on a pool thread. */
+    /** Whether a call holds the arena, from its claim until just before its final store, or a close
+     *  until its memory is gone, read through the standard reference since the pool thread that ran
+     *  a call may end it. */
     uf::call_claim_t holder = uf::call_claim_t::free_k;
 
     /** Counts the executor calls naming the arena, which its free waits out. */
     uf::fu::lifetime_t lifetime;
 
-    /** Open exports of the outputs, which refuse every call naming the arena and its free; set
+    /** Open exports of the outputs, which refuse every call naming the arena and its close; set
      *  through the standard reference, as a consumer closes one from any thread. */
     u64_t exports = 0;
 
-    /** Rewinds of @ref chunks , each counted before its call writes, through the standard
+    /** Rewinds of @ref memory , each counted before its call writes, through the standard
      *  reference; @c uform_arena_generation reads it. */
     u64_t generation = 0;
 };

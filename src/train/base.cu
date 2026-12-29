@@ -240,8 +240,8 @@ multimodal_batch_shape_t ut::batch_capacity(multimodal_batch_shape_t shape, std:
     // across the stack.
     std::size_t const fan_in = writes_residual_(matrix) ? columns * residual_writers : columns;
     f32_t const deviation = 1.0f / std::sqrt(static_cast<f32_t>(fan_in));
-    nk::tensor<bf16_t, pinned_alloc<bf16_t>, 1> staging;
-    if (!allocate_uninitialized(staging, {rows * columns}, pinned_alloc<bf16_t> {}))
+    nk::tensor<bf16_t, cuda_pinned_allocator<bf16_t>, 1> staging;
+    if (!allocate_uninitialized(staging, {rows * columns}, cuda_pinned_allocator<bf16_t> {}))
         return expected_t::fail(status_code_t::out_of_memory_k, "weight staging failed (matrix={})", weight_index);
     bf16r1_span_t const host = staging.span();
     for (std::size_t index = 0; index != host.extent(0); ++index)
@@ -503,15 +503,15 @@ static __global__ void add_counts_kernel_(u32r1_view_t added, u32r1_span_t total
     if (threadIdx.x < totals.extent(0)) totals[threadIdx.x] += added[threadIdx.x];
 }
 
-expected<loss_window_t> loss_window_t::make(gpu_arena_t& arena, executor_stream_t& stream) noexcept {
+expected<loss_window_t> loss_window_t::make(cuda_arena_t& arena, executor_stream_t& stream) noexcept {
     using result_t = expected<loss_window_t>;
     loss_window_t window;
     for (f32r1_tensor_arena_t* pair : {&window.tokens, &window.image, &window.video, &window.audio, &window.choices}) {
-        if (!allocate_uninitialized(*pair, {2}, gpu_arena_alloc<f32_t> {arena}))
+        if (!allocate_uninitialized(*pair, {2}, cuda_arena_allocator<f32_t> {arena}))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the loss window");
         if (expected_t cleared = zero_async(pair->span(), stream); !cleared) return result_t::fail(std::move(cleared));
     }
-    if (!allocate_uninitialized(window.dropped, {3}, gpu_arena_alloc<u32_t> {arena}))
+    if (!allocate_uninitialized(window.dropped, {3}, cuda_arena_allocator<u32_t> {arena}))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the loss window");
     if (expected_t cleared = zero_async(window.dropped.span(), stream); !cleared)
         return result_t::fail(std::move(cleared));
@@ -540,7 +540,7 @@ expected<loss_reading_t> loss_window_t::read_window(executor_stream_t& stream) n
                                      counts[1], counts[2]}};
 }
 
-expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config_t const& config,
+expected<base_replica_t> base_replica_t::make(cuda_arena_t& arena, trainer_config_t const& config,
                                               std::size_t vertices_per_mesh, ut::gpu_numerics_t const& numerics,
                                               executor_stream_t& stream) noexcept {
     using result_t = expected<base_replica_t>;
@@ -557,13 +557,13 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
     auto [tower, make_tower_status] = encoder_tower_bf16_t::make(arena, tower_config, shape, numerics, stream);
     if (!make_tower_status) return result_t::fail(std::move(make_tower_status));
     replica.tower = std::move(tower);
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!make_batch_status) return result_t::fail(std::move(make_batch_status));
     replica.batch = std::move(batch);
-    gpu_arena_alloc<token_id_t> token_alloc {arena};
-    gpu_arena_alloc<u32_t> u32_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
+    cuda_arena_allocator<token_id_t> token_allocator {arena};
+    cuda_arena_allocator<u32_t> u32_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
 
     bool const reconstructs = config.reconstructs(), chooses = config.chooses();
     bool const image_live = reconstructs && shape.contains(modality_t::image_k);
@@ -580,12 +580,12 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         auto [tokens, make_tokens_status] = masked_tokens_t::make(arena, tokens_config, numerics);
         if (!make_tokens_status) return result_t::fail(std::move(make_tokens_status));
         replica.tokens = std::move(tokens);
-        if (!allocate_uninitialized(replica.normalized_grad, {max_tokens, config.hidden}, bf16_alloc))
+        if (!allocate_uninitialized(replica.normalized_grad, {max_tokens, config.hidden}, bf16_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the decoder scratch");
     }
     if (reconstructs) {
-        bool const allocated = allocate_uninitialized(replica.clean_tokens, {max_tokens}, token_alloc) &&
-                               allocate_uninitialized(replica.token_loss_weights, {max_tokens}, u32_alloc);
+        bool const allocated = allocate_uninitialized(replica.clean_tokens, {max_tokens}, token_allocator) &&
+                               allocate_uninitialized(replica.token_loss_weights, {max_tokens}, u32_allocator);
         if (!allocated) return result_t::fail(status_code_t::out_of_memory_k, "No room for the masked scratch");
     }
     auto [losses, make_losses_status] = loss_window_t::make(arena, stream);
@@ -604,7 +604,8 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         auto [head, make_head_status] = masked_patches_t::make(arena, head_config, numerics);
         if (!make_head_status) return result_t::fail(std::move(make_head_status));
         replica.image = std::move(head);
-        if (!allocate_uninitialized(replica.clean_image_patches, {max_tokens, head_config.patch_pixels}, bf16_alloc))
+        if (!allocate_uninitialized(replica.clean_image_patches, {max_tokens, head_config.patch_pixels},
+                                    bf16_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the image scratch");
     }
     if (video_live) {
@@ -619,7 +620,8 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         auto [head, make_head_status] = masked_patches_t::make(arena, head_config, numerics);
         if (!make_head_status) return result_t::fail(std::move(make_head_status));
         replica.video = std::move(head);
-        if (!allocate_uninitialized(replica.clean_video_patches, {max_tokens, head_config.patch_pixels}, bf16_alloc))
+        if (!allocate_uninitialized(replica.clean_video_patches, {max_tokens, head_config.patch_pixels},
+                                    bf16_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the video scratch");
     }
     if (audio_live) {
@@ -632,7 +634,7 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         auto [head, make_head_status] = masked_frames_t::make(arena, head_config, numerics);
         if (!make_head_status) return result_t::fail(std::move(make_head_status));
         replica.audio = std::move(head);
-        if (!allocate_uninitialized(replica.clean_audio, {max_tokens, shape.audio.chunk_samples}, f32_alloc))
+        if (!allocate_uninitialized(replica.clean_audio, {max_tokens, shape.audio.chunk_samples}, f32_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the audio scratch");
     }
 
@@ -643,18 +645,19 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
         u32_t const edges = config.contrastive.max_edges_per_gpu
                                 ? config.contrastive.max_edges_per_gpu
                                 : relation_edges_capacity(step_segments, shape.max_clique_segments);
-        bool allocated = allocate_uninitialized(replica.vertices, {segments, config.hidden}, bf16_alloc) &&
-                         allocate_uninitialized(replica.vertices_grad, {segments, config.hidden}, bf16_alloc) &&
+        bool allocated = allocate_uninitialized(replica.vertices, {segments, config.hidden}, bf16_allocator) &&
+                         allocate_uninitialized(replica.vertices_grad, {segments, config.hidden}, bf16_allocator) &&
                          allocate_uninitialized(replica.temperature_groups, {step_segments},
-                                                gpu_arena_alloc<temperature_group_t> {arena}) &&
-                         allocate_uninitialized(replica.to_vertex_lengths, {vertices_per_mesh}, u32_alloc);
+                                                cuda_arena_allocator<temperature_group_t> {arena}) &&
+                         allocate_uninitialized(replica.to_vertex_lengths, {vertices_per_mesh}, u32_allocator);
         if (config.batches_per_step > 1u)
             allocated = allocated &&
-                        allocate_uninitialized(replica.step_vertices, {step_segments, config.hidden}, bf16_alloc) &&
-                        allocate_uninitialized(replica.step_vertices_grad, {step_segments, config.hidden}, bf16_alloc);
+                        allocate_uninitialized(replica.step_vertices, {step_segments, config.hidden}, bf16_allocator) &&
+                        allocate_uninitialized(replica.step_vertices_grad, {step_segments, config.hidden},
+                                               bf16_allocator);
         if (!allocated) return result_t::fail(status_code_t::out_of_memory_k, "No room for the contrastive scratch");
         for (u32_t kept = 1; kept != config.batches_per_step; ++kept) {
-            auto [kept_batch, make_kept_status] = multimodal_batch_on_cpu_t::make(pinned_alloc_t {}, shape);
+            auto [kept_batch, make_kept_status] = multimodal_batch_on_cpu_t::make(cuda_pinned_allocator_t {}, shape);
             if (!make_kept_status) return result_t::fail(std::move(make_kept_status));
             if (st::failed(replica.kept_batches.push_back(std::move(kept_batch))))
                 return result_t::fail(status_code_t::out_of_memory_k, "No room for {} kept batches", kept);
@@ -673,7 +676,7 @@ expected<base_replica_t> base_replica_t::make(gpu_arena_t& arena, trainer_config
             return result_t::fail(status_code_t::invalid_argument_k,
                                   "Late interaction reads the contrastive relations");
         if (!allocate_uninitialized(replica.token_vectors_grad, {max_tokens, config.late_interaction.width},
-                                    bf16_alloc))
+                                    bf16_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the late-interaction scratch");
         auto [temperatures, make_temperatures_status] = learnable_temperatures_t::make(
             arena, fu::max_of(config.contrastive.temperature_groups, 1u), config.late_interaction.inverse_temperature,

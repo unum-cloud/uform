@@ -549,26 +549,113 @@ static case_result_t test_tower_names_device_causes() {
     return {};
 }
 
-/** An arena hands out only what its owner reserved: an allocation past the reservation answers
- *  null, which every call reports as out of memory, never growing the arena behind its owner. */
-static case_result_t test_arena_refuses_past_reserve() {
-    chunked_arena_t arena;
-    expect_true(!arena.allocate(1), "an arena with nothing reserved allocates nothing");
-    std::size_t const reserved = chunked_arena_t::footprint(100);
-    if (!expect_true(reserve_host_pages(arena, reserved).succeeded(), "host pages: reserved")) return {};
-    expect_true(arena.allocate(100) != nullptr, "an allocation within the reservation lands");
-    expect_true(!arena.allocate(1), "an allocation past the reservation answers null");
-    arena.rewind();
-    expect_true(arena.allocate(reserved) != nullptr, "a rewind reuses the reservation");
-    // The cursor only moves forward, so what one reservation counted is allocated before the next
-    // reservation's: a later one appends a chunk the cursor moves into, leaving the earlier room
-    arena.rewind();
-    expect_true(arena.allocate(reserved / 2) != nullptr, "the first reservation's first half lands");
-    std::size_t const later = 4 * reserved;
-    if (!expect_true(reserve_host_pages(arena, later).succeeded(), "host pages: reserved again")) return {};
-    expect_true(arena.allocate(later) != nullptr, "the later reservation's allocation lands");
-    expect_true(!arena.allocate(reserved / 2), "the first reservation's late half answers null");
-    release_host_pages(arena);
+/** Counts what an arena holds, refusing to hold more than @c most bytes. */
+struct counted_pages_t {
+    std::size_t held = 0, most = 0, allocations = 0;
+};
+
+/** Heap pages counted by a @ref counted_pages_t , as a device's memory runs out. */
+struct counting_allocator_t {
+    using value_type = std::byte;
+    template <typename>
+    struct rebind {
+        using other = counting_allocator_t;
+    };
+    counted_pages_t* pages = nullptr;
+
+    std::byte* allocate(std::size_t count) noexcept {
+        if (count > pages->most - pages->held) return nullptr;
+        pages->held += count, ++pages->allocations;
+        return forkunion_allocator<> {}.allocate(count);
+    }
+    void deallocate(std::byte* pointer, std::size_t count) noexcept {
+        pages->held -= count;
+        forkunion_allocator<> {}.deallocate(pointer, count);
+    }
+};
+
+/** A reservation takes exactly its bytes and up to its limit, moves nothing already handed out, and
+ *  a call repeated with several reservations allocates in its first run alone. */
+static case_result_t test_arena_reserves() {
+    using arena_t = growing_arena<counting_allocator_t>;
+    counted_pages_t pages {.most = 4096};
+    arena_t limited {counting_allocator_t {&pages}, 1024};
+    expect_true(limited.reserve(1024).succeeded() && limited.allocate(1024, 64), "exactly the limit lands");
+    expect_true(limited.reserve(64).failed() && limited.capacity() == 1024, "a refusal keeps the live chunk");
+    limited.clear();
+    expect_true(limited.reserve(2048).failed() && limited.capacity() == 1024, "the limit refuses before it frees");
+    limited.reset();
+    expect_true(!pages.held, "a reset frees every page");
+
+    arena_t arena {counting_allocator_t {&pages}};
+    std::size_t const plans = arena_footprint(40);
+    pages.allocations = 0;
+    for (std::size_t call = 0; call != 4; ++call) {
+        arena.clear();
+        if (!expect_true(arena.reserve(plans).succeeded(), "the plans fit")) return {};
+        std::byte* const first = allocate_values<std::byte>(arena, 40);
+        if (!expect_true(arena.reserve(1024).succeeded(), "the outputs fit")) return {};
+        expect_true(arena.contains(first) && allocate_values<std::byte>(arena, 1024),
+                    "a second reservation keeps the first");
+    }
+    expect_true(pages.allocations == 2 && pages.held == plans + 1024,
+                "only the first call allocates, whatever it pads");
+    arena.clear();
+    expect_true(arena.reserve(8192).failed() && !pages.held, "a refused growth already freed the old chunk");
+    return {};
+}
+
+/** An arena of a GPU executor refuses a second reservation between two rewinds, as growing under
+ *  live outputs would free pages a stream still reads. */
+static case_result_t test_gpu_arena_reserved_once() {
+    cuda_api_t api;
+    api.allocate_host = [](void** pages, std::size_t bytes, unsigned) noexcept {
+        *pages = forkunion_allocator<> {}.allocate(bytes);
+        return cuda_success_k;
+    };
+    api.free_host = [](void* pages) noexcept {
+        forkunion_allocator<> {}.deallocate(static_cast<std::byte*>(pages), 0);
+        return cuda_result_t {1};
+    };
+    cuda_stream_t const stream {api, nullptr};
+    uform_arena_handle_t arena;
+    auto& pages = arena.memory.emplace<cuda_scratch_t::transfers_t>(
+        cuda_allocators_t::pinned_allocator<> {&stream, &arena.refused});
+    if (!expect_true(pages.reserve(64).succeeded() && pages.allocate(64, 64), "the outputs land")) return {};
+    expect_true(reserve_arena(arena, 64) == status_code_t::internal_k, "a second reservation is refused");
+    pages.reset();
+    expect_true(arena.refused == status_code_t::device_k, "a refused free reaches the arena");
+    return {};
+}
+
+/** Pages of the first memory domain that @p allocator 's driver refuses to unpin stay mapped, and
+ *  are freed once it lets go of them. */
+template <typename allocator_type_>
+static void check_refused_unpin_keeps_pages(allocator_type_ allocator, status_t& refused,
+                                            std::size_t const& unpins) noexcept {
+    std::byte* const page = allocator.allocate(4096);
+    if (!expect_true(page != nullptr, "the pages pin")) return;
+    allocator.deallocate(page, 4096);
+    expect_true(refused == status_code_t::device_k && unpins == 1, "the refusal is reported");
+    page[0] = std::byte {1};
+    allocator.deallocate(page, 4096);
+    expect_true(unpins == 2, "the pages unpin once the driver allows it");
+}
+
+static case_result_t test_refused_unpin_keeps_pages() {
+    static std::size_t unpins = 0;
+    cuda_api_t cuda;
+    cuda.register_host = [](void const*, std::size_t, unsigned) noexcept { return cuda_success_k; };
+    cuda.unregister_host = [](void const*) noexcept { return unpins++ ? cuda_success_k : cuda_result_t {1}; };
+    hip_api_t hip;
+    hip.host_register = [](void*, std::size_t, unsigned) noexcept { return hip_success_k; };
+    hip.host_unregister = [](void*) noexcept { return unpins++ ? hip_success_k : hip_result_t {1}; };
+    cuda_stream_t const cuda_stream {cuda, nullptr};
+    hip_stream_t const hip_stream {hip, nullptr};
+    status_t refused;
+    check_refused_unpin_keeps_pages(cuda_allocators_t::pinned_allocator<> {&cuda_stream, &refused, 0}, refused, unpins);
+    unpins = 0, refused = {};
+    check_refused_unpin_keeps_pages(hip_pinned_allocator<> {&hip_stream, &refused, 0}, refused, unpins);
     return {};
 }
 
@@ -1312,7 +1399,9 @@ int main(int argc, char** argv) {
     run_test_case("test_checkpoint_rejects_malformed_headers", test_checkpoint_rejects_malformed_headers);
     run_test_case("test_checkpoint_bounds", test_checkpoint_bounds);
     run_test_case("test_large_file_offsets", test_large_file_offsets, std::string {path} + ".sparse");
-    run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
+    run_test_case("test_arena_reserves", test_arena_reserves);
+    run_test_case("test_gpu_arena_reserved_once", test_gpu_arena_reserved_once);
+    run_test_case("test_refused_unpin_keeps_pages", test_refused_unpin_keeps_pages);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
     run_test_case("test_failed_step_leaves_no_stats", test_failed_step_leaves_no_stats);
     run_test_case("test_checkup", test_checkup, path, setting_text(argc, argv, "UFORM_TEST_CPU_CLASS", "--cpu-class"));

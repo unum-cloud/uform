@@ -6,8 +6,8 @@
  *      through @c multimem PTX over one shared multicast object — the level-1 transport of the
  *      two-level contrastive step and the distributed optimizer.
  *
- *  The domain's replicas live in one @c gpu_symmetric_arena_t : a single contiguous VA range whose
- *  slices reside on their member's device. A peer's address is @c base+member · stride .
+ *  The domain's replicas live in one @c cuda_symmetric_arena_t : a single contiguous VA range
+ *  whose slices reside on their member's device. A peer's address is @c base+member · stride .
  *  Every member binds its slice into one multicast object, and one address reaches all replicas.
  *  The loss and optimizer steps use one @b reduce-scatter instruction per element. A member issues
  *  @c multimem.ld_reduce.add.f32 over its shard of the multicast range, and the NVSwitch returns
@@ -40,7 +40,7 @@
 
 #include <cuda.h> // `cuMulticastCreate`, `cuMulticastBindMem`, `cuMemMap`, `cuMemSetAccess`
 
-#include "uform/utilities/vram_nvidia_memory.hpp" // `gpu_arena_t` conventions
+#include "uform/utilities/vram_nvidia_memory.hpp" // `cuda_arena_t` conventions
 #include "uform/utilities/mesh.hpp" // `mesh_topology_t` — the multimem_domain may span processes; the fabric
                                     //     handles ride the mesh rendezvous
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`, `current_context_t`, the rank-1 aliases
@@ -71,20 +71,20 @@ namespace unum::uform::utilities {
  *  them. Every local device is granted access to the whole range, so the peer-read tier reads every
  *  replica straight through it.
  */
-struct gpu_symmetric_arena_t {
+struct cuda_symmetric_arena_t {
 
-    gpu_symmetric_arena_t() noexcept = default;
-    gpu_symmetric_arena_t(gpu_symmetric_arena_t const&) = delete;
-    gpu_symmetric_arena_t& operator=(gpu_symmetric_arena_t const&) = delete;
-    gpu_symmetric_arena_t(gpu_symmetric_arena_t&& other) noexcept { swap_(other); }
-    gpu_symmetric_arena_t& operator=(gpu_symmetric_arena_t&& other) noexcept {
+    cuda_symmetric_arena_t() noexcept = default;
+    cuda_symmetric_arena_t(cuda_symmetric_arena_t const&) = delete;
+    cuda_symmetric_arena_t& operator=(cuda_symmetric_arena_t const&) = delete;
+    cuda_symmetric_arena_t(cuda_symmetric_arena_t&& other) noexcept { swap_(other); }
+    cuda_symmetric_arena_t& operator=(cuda_symmetric_arena_t&& other) noexcept {
         if (this != &other) {
             destroy_();
             swap_(other);
         }
         return *this;
     }
-    ~gpu_symmetric_arena_t() noexcept { destroy_(); }
+    ~cuda_symmetric_arena_t() noexcept { destroy_(); }
 
     /**
      *  @brief Reserve the whole @c member_count · stride symmetric range and create @b this
@@ -102,9 +102,9 @@ struct gpu_symmetric_arena_t {
      *      multicast granularity the caller queried); the stride also honors every local
      *      device's physical granularity.
      */
-    [[nodiscard]] static expected<gpu_symmetric_arena_t> make(std::span<i32_t const> local_devices, u32_t member_count,
-                                                              u32_t member_offset, std::size_t bytes_per_member,
-                                                              std::size_t alignment_granularity = 1) noexcept;
+    [[nodiscard]] static expected<cuda_symmetric_arena_t> make(std::span<i32_t const> local_devices, u32_t member_count,
+                                                               u32_t member_offset, std::size_t bytes_per_member,
+                                                               std::size_t alignment_granularity = 1) noexcept;
 
     /** The shareable handle a domain of @p member_count members over @p local_devices creates its
      *  slices with: none within one process, else fabric handles where every local device exports
@@ -167,7 +167,7 @@ struct gpu_symmetric_arena_t {
         return properties;
     }
 
-    void swap_(gpu_symmetric_arena_t& other) noexcept {
+    void swap_(cuda_symmetric_arena_t& other) noexcept {
         std::swap(base_, other.base_);
         std::swap(bytes_per_member_, other.bytes_per_member_);
         std::swap(member_stride_, other.member_stride_);
@@ -381,7 +381,7 @@ struct multimem_window_t {
 
 /**
  *  @brief One multimem_domain's collective surface: every member's same-sized Float32 replica
- *      inside one @c gpu_symmetric_arena_t , bound into one multicast object — the replicas
+ *      inside one @c cuda_symmetric_arena_t , bound into one multicast object — the replicas
  *      @b are whatever force or gradient surface the consumers reduce over.
  *
  *  Created @b once in main, sized for every consumer's window (each exposes a
@@ -584,7 +584,7 @@ struct multimem_domain_t {
     }
 
     /** The one contiguous replica range — every member's slice, peer-addressable by arithmetic. */
-    gpu_symmetric_arena_t replicas_ {};
+    cuda_symmetric_arena_t replicas_ {};
 
     /** The tier chosen at @ref make , with the switch modules it loaded. */
     multimem_tier_choice_t tier_ {};

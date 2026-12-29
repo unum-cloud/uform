@@ -319,7 +319,7 @@ struct contrastive_pair_loss_t {
     /** Allocate the @b [3,rows] accumulator, and under @c ranked_k the
      *  @b [scores_per_tile] gradient stash the positives' scores must outlive. Zero
      *  @p scores_per_tile makes one tile of all the rows. */
-    [[nodiscard]] static expected<contrastive_pair_loss_t> make(gpu_arena_t& arena, u32_t rows,
+    [[nodiscard]] static expected<contrastive_pair_loss_t> make(cuda_arena_t& arena, u32_t rows,
                                                                 u32_t candidates_per_row,
                                                                 contrastive_pair_loss_form_t form,
                                                                 std::size_t scores_per_tile = 0) noexcept;
@@ -425,7 +425,8 @@ struct contrastive_segments_t {
      *      on NumKong's 16-byte boundary.
      *  @param[in] numerics The NumKong kernels every product calls.
      */
-    [[nodiscard]] static expected<contrastive_segments_t> make(gpu_arena_t& arena, contrastive_segments_config_t config,
+    [[nodiscard]] static expected<contrastive_segments_t> make(cuda_arena_t& arena,
+                                                               contrastive_segments_config_t config,
                                                                u32r1_view_t prefix_dims,
                                                                gpu_numerics_t const& numerics) noexcept;
 
@@ -649,7 +650,7 @@ struct distributed_contrastive_segments_t {
      *  @param[in] numerics The NumKong kernels every rank's products call.
      */
     [[nodiscard]] static expected<distributed_contrastive_segments_t> make(
-        multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas,
+        multimem_domain_t& domain, colocated_domain_t& colocated, std::span<cuda_arena_t> arenas,
         cuda_executor_t& streams, std::span<bf16r2_view_t const> towers,
         std::span<bf16r2_span_t const> from_vertices_grads, contrastive_segments_config_t config,
         u32r1_view_t prefix_dims, gpu_numerics_t const& numerics,

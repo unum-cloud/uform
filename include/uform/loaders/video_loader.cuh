@@ -69,7 +69,7 @@
 
 #include <span> // `std::span`
 
-#include "uform/utilities/vram_nvidia_memory.hpp"   // `pinned_alloc`
+#include "uform/utilities/vram_nvidia_memory.hpp"   // `cuda_pinned_allocator`
 #include "uform/encoder/multimodal_batch.cuh"       // `multimodal_batch_on_gpu_t`
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/ram_device.hpp"           // `fu_pool_t` — the root-owned CPU demux / decode-drive pool

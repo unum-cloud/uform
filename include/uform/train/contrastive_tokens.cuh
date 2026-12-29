@@ -123,7 +123,7 @@ struct contrastive_tokens_t {
 
     /** Validate @p config and allocate every tile, pack and scratch tensor off @p arena ,
      *  calling the kernels of @p numerics . */
-    [[nodiscard]] static expected<contrastive_tokens_t> make(gpu_arena_t& arena, contrastive_tokens_config_t config,
+    [[nodiscard]] static expected<contrastive_tokens_t> make(cuda_arena_t& arena, contrastive_tokens_config_t config,
                                                              gpu_numerics_t const& numerics) noexcept;
 
     /**
@@ -337,7 +337,7 @@ struct distributed_contrastive_tokens_t {
      *  @param[in] numerics The NumKong kernels every GPU's products call.
      */
     [[nodiscard]] static expected<distributed_contrastive_tokens_t> make(
-        multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas,
+        multimem_domain_t& domain, colocated_domain_t& colocated, std::span<cuda_arena_t> arenas,
         cuda_executor_t& streams, contrastive_tokens_config_t config, gpu_numerics_t const& numerics,
         f64_t timeout_seconds = peer_timeout_seconds_k) noexcept;
 

@@ -69,7 +69,7 @@
 #include <numkong/tensor.hpp>     // `nk::tensor_view`, `nk::tensor_span` for the typed transfer helpers
 
 #include "uform/utilities/vram_nvidia_device.hpp" // `cuda_executor_t` - the streams every step queues on
-#include "uform/utilities/vram_nvidia_memory.hpp" // `gpu_arena_alloc`, `bf16_t`, `cuda_failure`
+#include "uform/utilities/vram_nvidia_memory.hpp" // `cuda_arena_allocator`, `bf16_t`, `cuda_failure`
 #include "uform/utilities/types.hpp" // `expected`, `expected_t`, `status_t`, `st::basic_vector` for the node-guard walk
 
 namespace unum::uform::utilities {
@@ -95,8 +95,8 @@ using tokens_view_t = nk::tensor_view<token_id_t, 1>;
 /** Rank-1 token-id mutable device / host span — the batch's token currency. */
 using tokens_span_t = nk::tensor_span<token_id_t, 1>;
 
-/** Rank-1 token-id device-only buffer owned through a @ref gpu_arena_t — the token tape. */
-using tokens_tensor_arena_t = nk::tensor<token_id_t, gpu_arena_alloc<token_id_t>, 1>;
+/** Rank-1 token-ID device-only buffer owned through a @ref cuda_arena_t — the token tape. */
+using tokens_tensor_arena_t = nk::tensor<token_id_t, cuda_arena_allocator<token_id_t>, 1>;
 
 /** One named weight matrix with its gradient — what models publish and optimizers consume.
  *  Vector parameters (norm scales, biases) are @b [1,cols] . The optimizer reads the gradient and

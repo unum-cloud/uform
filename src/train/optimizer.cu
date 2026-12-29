@@ -233,7 +233,7 @@ static __global__ void adafactor_reduce_gradient_peer_kernel_(multimem_member_t 
                           "master seeding");
 }
 
-expected<adafactor_t> adafactor_t::make(gpu_arena_t& arena, std::span<differentiable_weights_t const> weights,
+expected<adafactor_t> adafactor_t::make(cuda_arena_t& arena, std::span<differentiable_weights_t const> weights,
                                         adafactor_config_t config, ut::gpu_numerics_t const& numerics,
                                         executor_stream_t& stream) noexcept {
     using result_t = expected<adafactor_t>;
@@ -267,13 +267,13 @@ expected<adafactor_t> adafactor_t::make(gpu_arena_t& arena, std::span<differenti
             master_scalars += cols;
         }
     }
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    bool const state_allocated = allocate_uninitialized(optimizer.moments_, {moment_scalars}, f32_alloc) &&
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    bool const state_allocated = allocate_uninitialized(optimizer.moments_, {moment_scalars}, f32_allocator) &&
                                  allocate_uninitialized(optimizer.masters_, {master_scalars != 0 ? master_scalars : 1},
-                                                        f32_alloc) &&
-                                 allocate_uninitialized(optimizer.row_energies_, {moment_scalars}, f32_alloc);
+                                                        f32_allocator) &&
+                                 allocate_uninitialized(optimizer.row_energies_, {moment_scalars}, f32_allocator);
     if (config.beta1 != 0.0f) {
-        if (!allocate_uninitialized(optimizer.first_moments_, {gradient_scalars}, f32_alloc))
+        if (!allocate_uninitialized(optimizer.first_moments_, {gradient_scalars}, f32_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "first moment allocation failed ({} scalars)",
                                   gradient_scalars);
         if (expected_t zeroed = zero_async(optimizer.first_moments_.span(), stream); !zeroed)
@@ -390,7 +390,7 @@ expected_t adafactor_t::step(optimizer_step_t optimizer_step, f32_t learning_rat
 }
 
 expected<distributed_adafactor_t> distributed_adafactor_t::make(
-    multimem_domain_t& domain, infiniband_all_reduce<f32_t>& world_reduce, std::span<gpu_arena_t> arenas,
+    multimem_domain_t& domain, infiniband_all_reduce<f32_t>& world_reduce, std::span<cuda_arena_t> arenas,
     std::span<differentiable_weights_t const> weights, std::size_t weights_per_rank, adafactor_config_t config,
     ut::gpu_numerics_t const& numerics, cuda_executor_t& streams, telemetry_ledger_t& ledger) noexcept {
     using result_t = expected<distributed_adafactor_t>;
@@ -420,9 +420,9 @@ expected<distributed_adafactor_t> distributed_adafactor_t::make(
         if (!make_status) return result_t::fail(std::move(make_status));
         optimizer.ranks_[rank].state = std::move(state);
         if (single_domain) {
-            gpu_arena_alloc<f32_t> f32_alloc {arenas[rank]};
+            cuda_arena_allocator<f32_t> f32_allocator {arenas[rank]};
             std::size_t const scalars = optimizer.ranks_[rank].state.gradient_scalars();
-            if (!allocate_uninitialized(optimizer.ranks_[rank].reduced, {scalars}, f32_alloc))
+            if (!allocate_uninitialized(optimizer.ranks_[rank].reduced, {scalars}, f32_allocator))
                 return result_t::fail(status_code_t::out_of_memory_k, "reduced-gradient allocation failed (rank={})",
                                       rank);
         }
@@ -641,7 +641,7 @@ static __global__ void adafactor_temperatures_kernel_(f32r1_span_t inverse_tempe
     return checkpoint.insert(name.view(), f32r2_view_t {staging.data(), 1, staging.size()});
 }
 
-expected<learnable_temperatures_t> learnable_temperatures_t::make(gpu_arena_t& arena, u32_t groups,
+expected<learnable_temperatures_t> learnable_temperatures_t::make(cuda_arena_t& arena, u32_t groups,
                                                                   f32_t inverse_temperature, f32_t bias,
                                                                   adafactor_config_t config, sz::string_view_t prefix,
                                                                   executor_stream_t& stream) noexcept {
@@ -649,11 +649,11 @@ expected<learnable_temperatures_t> learnable_temperatures_t::make(gpu_arena_t& a
     learnable_temperatures_t temperatures;
     temperatures.inverse_temperature_ = inverse_temperature, temperatures.bias_ = bias;
     temperatures.config_ = config;
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
     if (groups == 0 || !format_into(temperatures.prefix_, "{}", prefix) ||
-        !allocate_uninitialized(temperatures.inverse_temperatures_, {groups}, f32_alloc) ||
-        !allocate_uninitialized(temperatures.biases_, {groups}, f32_alloc) ||
-        !allocate_uninitialized(temperatures.moments_, {2u * std::size_t {groups}}, f32_alloc))
+        !allocate_uninitialized(temperatures.inverse_temperatures_, {groups}, f32_allocator) ||
+        !allocate_uninitialized(temperatures.biases_, {groups}, f32_allocator) ||
+        !allocate_uninitialized(temperatures.moments_, {2u * std::size_t {groups}}, f32_allocator))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the {} temperatures of {} groups", prefix,
                               groups);
     if (expected_t seeded = temperatures.seed(stream); !seeded) return result_t::fail(std::move(seeded));

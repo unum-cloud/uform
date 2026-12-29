@@ -275,10 +275,10 @@ static void warn_dropped_image_(u64_t row, sz::string_view_t stage, sz::string_v
     // start-of-frame lies past its window stays pending at the marker its walk reached, a round
     // per EXIF or ICC segment.
     st::basic_vector<gather_entry_t> host_entries;
-    st::basic_vector<gather_entry_t, gpu_alloc<gather_entry_t>> device_entries {
-        gpu_alloc<gather_entry_t> {native_stream(stream)}};
-    st::basic_vector<b8_t, gpu_alloc<b8_t>> staging {gpu_alloc<b8_t> {native_stream(stream)}};
-    st::basic_vector<b8_t, pinned_alloc<b8_t>> probe;
+    st::basic_vector<gather_entry_t, cuda_device_allocator<gather_entry_t>> device_entries {
+        cuda_device_allocator<gather_entry_t> {&stream.handle}};
+    st::basic_vector<b8_t, cuda_device_allocator<b8_t>> staging {cuda_device_allocator<b8_t> {&stream.handle}};
+    st::basic_vector<b8_t, cuda_pinned_allocator<b8_t>> probe;
     st::basic_vector<um::image_probe_t> probes;
     st::basic_vector<std::size_t> pending;
     if (st::failed(host_entries.resize(images)) ||
@@ -416,7 +416,7 @@ static __global__ void rgb_to_rgba_kernel_(rgba_expand_entry_t const* entries, u
 
     // The nvJPEG batch lands packed RGB into this temporary; the widen kernel then fills each
     // RGBA scratch region.
-    st::basic_vector<u8_t, gpu_alloc<u8_t>> rgb_scratch {gpu_alloc<u8_t> {native_stream(stream)}};
+    st::basic_vector<u8_t, cuda_device_allocator<u8_t>> rgb_scratch {cuda_device_allocator<u8_t> {&stream.handle}};
     if (st::failed(rgb_scratch.resize(st::assume_uninitialized, rgb_bytes)))
         return expected_t::fail(status_code_t::out_of_memory_k, "JPEG RGB scratch allocation failed ({} bytes)",
                                 rgb_bytes);
@@ -440,8 +440,8 @@ static __global__ void rgb_to_rgba_kernel_(rgba_expand_entry_t const* entries, u
     // Widen the packed RGB into the RGBA scratch (alpha 255) — one descriptor per decoded
     // entry, uploaded once.
     st::basic_vector<rgba_expand_entry_t> host_expand;
-    st::basic_vector<rgba_expand_entry_t, gpu_alloc<rgba_expand_entry_t>> device_expand {
-        gpu_alloc<rgba_expand_entry_t> {native_stream(stream)}};
+    st::basic_vector<rgba_expand_entry_t, cuda_device_allocator<rgba_expand_entry_t>> device_expand {
+        cuda_device_allocator<rgba_expand_entry_t> {&stream.handle}};
     if (st::failed(host_expand.resize(entries.size())) ||
         st::failed(device_expand.resize(st::assume_uninitialized, entries.size())))
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the RGBA expansion descriptor");
@@ -502,8 +502,8 @@ static __global__ void rgb_to_rgba_kernel_(rgba_expand_entry_t const* entries, u
     }
     if (tasks.empty()) return {};
 
-    st::basic_vector<b8_t, pinned_alloc<b8_t>> blobs;
-    st::basic_vector<pixel_t, pinned_alloc<pixel_t>> decoded;
+    st::basic_vector<b8_t, cuda_pinned_allocator<b8_t>> blobs;
+    st::basic_vector<pixel_t, cuda_pinned_allocator<pixel_t>> decoded;
     st::basic_vector<status_t> results;
     if (st::failed(blobs.resize(st::assume_uninitialized, blob_bytes)) ||
         st::failed(decoded.resize(st::assume_uninitialized, pixel_bytes)) || st::failed(results.resize(tasks.size())))
@@ -640,7 +640,7 @@ static __global__ void tile_patches_kernel_(pixel_patches_span_t images, pixel_t
     // The batched resize lands each image contiguously in a scratch tape; a tile kernel then
     // scatters it into the patch grid, since a resized image's row-major pixels are not the
     // batch's [columns,P,P,C] order.
-    st::basic_vector<u8_t, gpu_alloc<u8_t>> resized {gpu_alloc<u8_t> {native_stream(stream)}};
+    st::basic_vector<u8_t, cuda_device_allocator<u8_t>> resized {cuda_device_allocator<u8_t> {&stream.handle}};
     if (st::failed(resized.resize(st::assume_uninitialized, resized_elements)))
         return expected_t::fail(status_code_t::out_of_memory_k, "resized pixel scratch allocation failed ({} bytes)",
                                 resized_elements);
@@ -671,7 +671,8 @@ static __global__ void tile_patches_kernel_(pixel_patches_span_t images, pixel_t
     // The per-image resized bases must be device-resident for the tile kernel — owning. It
     // reads each segment's column count straight from the device-side `image_shapes`, no
     // second copy here.
-    st::basic_vector<u32_t, gpu_alloc<u32_t>> device_resized_offsets {gpu_alloc<u32_t> {native_stream(stream)}};
+    st::basic_vector<u32_t, cuda_device_allocator<u32_t>> device_resized_offsets {
+        cuda_device_allocator<u32_t> {&stream.handle}};
     if (st::failed(device_resized_offsets.resize(st::assume_uninitialized, images)))
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the device resize offsets");
     if (expected_t uploaded = copy_host_to_device<u32_t>(std::span<u32_t const> {host_resized_offsets},
@@ -728,7 +729,7 @@ expected_t ul::decode_images(nvjpeg_session_t& jpeg, fu_pool_t pool, column_view
 
     // One native-sized RGBA device scratch holds every image's decoded pixels, laid out by drawn
     // order — owning, so it frees itself after the resize's sync.
-    st::basic_vector<u8_t, gpu_alloc<u8_t>> scratch {gpu_alloc<u8_t> {native_stream(stream)}};
+    st::basic_vector<u8_t, cuda_device_allocator<u8_t>> scratch {cuda_device_allocator<u8_t> {&stream.handle}};
     if (st::failed(scratch.resize(st::assume_uninitialized, scratch_bytes)))
         return expected_t::fail(status_code_t::out_of_memory_k, "decoded pixel scratch allocation failed ({} bytes)",
                                 scratch_bytes);
@@ -741,8 +742,8 @@ expected_t ul::decode_images(nvjpeg_session_t& jpeg, fu_pool_t pool, column_view
     // image_shapes , segment_offsets / lengths , and segment_modality , so the resize/tile then
     // read placement off the device.
     st::basic_vector<patch_grid_t> host_grids;
-    st::basic_vector<patch_grid_t, gpu_alloc<patch_grid_t>> device_grids {
-        gpu_alloc<patch_grid_t> {native_stream(stream)}};
+    st::basic_vector<patch_grid_t, cuda_device_allocator<patch_grid_t>> device_grids {
+        cuda_device_allocator<patch_grid_t> {&stream.handle}};
     if (st::failed(host_grids.resize(images)) || st::failed(device_grids.resize(st::assume_uninitialized, images)))
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the segment grid staging");
     for (std::size_t index = 0; index != images; ++index) host_grids[index] = plans[index].grid;

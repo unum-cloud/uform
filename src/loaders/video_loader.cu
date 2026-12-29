@@ -1173,8 +1173,9 @@ struct engine_cursor_t {
                                                std::span<u64_t const> prefix, executor_stream_t& stream) noexcept {
     std::size_t const job_count = jobs.size();
     u64_t const output_elements = prefix[job_count]; // the tile's total output-element count, the grid's extent
-    st::basic_vector<tile_job_t, gpu_alloc<tile_job_t>> device_jobs {gpu_alloc<tile_job_t> {native_stream(stream)}};
-    st::basic_vector<u64_t, gpu_alloc<u64_t>> device_prefix {gpu_alloc<u64_t> {native_stream(stream)}};
+    st::basic_vector<tile_job_t, cuda_device_allocator<tile_job_t>> device_jobs {
+        cuda_device_allocator<tile_job_t> {&stream.handle}};
+    st::basic_vector<u64_t, cuda_device_allocator<u64_t>> device_prefix {cuda_device_allocator<u64_t> {&stream.handle}};
     if (st::failed(device_jobs.resize(st::assume_uninitialized, job_count)) ||
         st::failed(device_prefix.resize(st::assume_uninitialized, job_count + 1u)))
         return expected_t::fail(status_code_t::out_of_memory_k, "No room for the tile job device");
@@ -1272,7 +1273,7 @@ expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clips,
     // Shared frame scratch: one contiguous [frames_to_decode,pr·P,pc·P,C] block per decode
     // group, at `plan.groups[g].frames_offset`. Zeroed so a short clip's missing frames stay
     // PAD-zero once tiled.
-    st::basic_vector<u8_t, gpu_alloc<u8_t>> frames {gpu_alloc<u8_t> {native_stream(stream)}};
+    st::basic_vector<u8_t, cuda_device_allocator<u8_t>> frames {cuda_device_allocator<u8_t> {&stream.handle}};
     std::size_t const frames_bytes = static_cast<std::size_t>(plan.frame_prefix);
     if (st::failed(frames.resize(st::assume_uninitialized, frames_bytes == 0 ? 1u : frames_bytes)))
         return expected_t::fail(status_code_t::out_of_memory_k, "frame scratch allocation failed ({} bytes)",
@@ -1321,7 +1322,7 @@ expected_t ul::decode_videos(nvdec_session_t& nvdec, fu_pool_t pool, column_view
     // offsets, so `tape[i]` is exactly the clip's bytes) — the demuxer's host-side source, one tape
     // type end to end rather than a caller-built table of spans. The demuxer reads by size, so no
     // clip needs a delimiter.
-    st::basic_vector<b8_t, pinned_alloc<b8_t>> encoded;
+    st::basic_vector<b8_t, cuda_pinned_allocator<b8_t>> encoded;
     st::basic_vector<u64_t> offsets;
     std::size_t total_bytes = 0;
     for (std::size_t index = 0; index != clips; ++index) total_bytes += tape[drawn_rows[index]].size();

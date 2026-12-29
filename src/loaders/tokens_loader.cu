@@ -154,7 +154,8 @@ expected_t ul::pack_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view
     std::size_t const total_segments = unroll * documents;
 
     // Per-fill device index buffer, drawn on the GPU by the keyed permutation of the whole pool.
-    st::basic_vector<u64_t, gpu_alloc<u64_t>> record_indices {gpu_alloc<u64_t> {native_stream(gpu_stream)}};
+    st::basic_vector<u64_t, cuda_device_allocator<u64_t>> record_indices {
+        cuda_device_allocator<u64_t> {&gpu_stream.handle}};
     if (st::failed(record_indices.resize(st::assume_uninitialized, total_segments)))
         return expected_t::fail(status_code_t::out_of_memory_k, "row index allocation failed ({} draws)",
                                 total_segments);

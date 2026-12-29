@@ -212,8 +212,8 @@ inline constexpr char const* world_unhealthy_k = "needs a healthy world";
     st::basic_vector<bf16_t> host;
     if (st::failed(host.resize(st::assume_uninitialized, total)))
         return result_t::fail(status_code_t::out_of_memory_k, "snapshot allocation failed");
-    nk::tensor<bf16_t, pinned_alloc<bf16_t>, 1> staging =
-        make_uninitialized<nk::tensor<bf16_t, pinned_alloc<bf16_t>, 1>>({largest});
+    nk::tensor<bf16_t, cuda_pinned_allocator<bf16_t>, 1> staging =
+        make_uninitialized<nk::tensor<bf16_t, cuda_pinned_allocator<bf16_t>, 1>>({largest});
     if (!staging) return result_t::fail(status_code_t::out_of_memory_k, "pinned staging allocation failed");
     std::size_t cursor = 0;
     for (differentiable_weights_t const& matrix : list) {
@@ -223,7 +223,8 @@ inline constexpr char const* world_unhealthy_k = "needs a healthy world";
         nk::tensor_view<bf16_t, 1> const source = matrix.weights.flatten<1>();
         if (expected_t copied = copy_device_to_host(source, staging.span(), stream); !copied)
             return result_t::fail(std::move(copied));
-        cuStreamSynchronize(native_stream(stream));
+        if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
+            return cuda_failure<st::basic_vector<bf16_t>>(result, "snapshot drain failed");
         std::memcpy(host.data() + cursor, staging.data(), scalars * sizeof(bf16_t));
         cursor += scalars;
     }
@@ -239,12 +240,13 @@ inline constexpr char const* world_unhealthy_k = "needs a healthy world";
     if (gpu_scope.failed()) return result_t::fail(status_code_t::device_k, "context entry failed");
     bf16r2_view_t const view = replica.normalized_grad.view();
     std::size_t const scalars = static_cast<std::size_t>(view.extent(0)) * view.extent(1);
-    nk::tensor<bf16_t, pinned_alloc<bf16_t>, 1> staging =
-        make_uninitialized<nk::tensor<bf16_t, pinned_alloc<bf16_t>, 1>>({scalars});
+    nk::tensor<bf16_t, cuda_pinned_allocator<bf16_t>, 1> staging =
+        make_uninitialized<nk::tensor<bf16_t, cuda_pinned_allocator<bf16_t>, 1>>({scalars});
     if (!staging) return result_t::fail(status_code_t::out_of_memory_k, "pinned staging allocation failed");
     if (expected_t copied = copy_device_to_host(view.flatten<1>(), staging.span(), stream); !copied)
         return result_t::fail(std::move(copied));
-    cuStreamSynchronize(native_stream(stream));
+    if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
+        return cuda_failure<st::basic_vector<bf16_t>>(result, "snapshot drain failed");
     st::basic_vector<bf16_t> host;
     if (st::failed(host.resize(st::assume_uninitialized, scalars)))
         return result_t::fail(status_code_t::out_of_memory_k, "snapshot allocation failed");
@@ -405,7 +407,9 @@ static case_result_t test_base_conformance(world_health_t& health, char const* l
             if (expected_t ran = trainer.step(batch_source_of(source), optimizer_step_t {ordinal}, report);
                 !expect_true(ran, "[{}] captured step {}: {}", label, ordinal, ran.description_))
                 return {};
-            [[maybe_unused]] telemetry_t const drained = trainer.telemetry(optimizer_step_t {ordinal});
+            if (auto const drained = trainer.telemetry(optimizer_step_t {ordinal});
+                !expect_true(drained, "[{}] telemetry {}: {}", label, ordinal, drained.description_))
+                return {};
             if (ordinal + 1u == config.steps / 2u)
                 for (u32_t head = 0; head != 4u; ++head) mid_stats[head] = trainer.ledger.losses(head_probes[head]);
         }
@@ -568,14 +572,18 @@ static case_result_t test_sweep_cell(world_health_t& health, tier_t tier, sz::st
     if (expected_t ran = run_steps_(trainer, 0u, 2u);
         !expect_true(ran, "[{}] eager steps: {}", label, ran.description_))
         return {};
-    f32_t const eager_loss = trainer.telemetry(optimizer_step_t {1u}).composite();
+    auto const eager_telemetry = trainer.telemetry(optimizer_step_t {1u});
+    if (!expect_true(eager_telemetry, "eager telemetry: {}", eager_telemetry.description_)) return {};
+    f32_t const eager_loss = eager_telemetry->composite();
     if (expected_t captured = trainer.capture();
         !expect_true(captured, "[{}] capture: {}", label, captured.description_))
         return {};
     if (expected_t ran = run_steps_(trainer, 2u, 4u);
         !expect_true(ran, "[{}] replayed steps: {}", label, ran.description_))
         return {};
-    f32_t const replayed_loss = trainer.telemetry(optimizer_step_t {3u}).composite();
+    auto const replayed_telemetry = trainer.telemetry(optimizer_step_t {3u});
+    if (!expect_true(replayed_telemetry, "replayed telemetry: {}", replayed_telemetry.description_)) return {};
+    f32_t const replayed_loss = replayed_telemetry->composite();
 
     expect_true(std::isfinite(eager_loss) && std::isfinite(replayed_loss),
                 "[{}] losses finite through both modes: eager {} replayed {}", label, eager_loss, replayed_loss);
@@ -713,7 +721,9 @@ static case_result_t test_packed_rows(world_health_t& health, tier_t tier) {
     expect_true(covered, "{} rows of {} columns cut into three segments each, in order", rows, columns);
     if (expected_t ran = run_steps_(trainer, 0u, 2u); !expect_true(ran, "packed steps: {}", ran.description_))
         return {};
-    f32_t const loss = trainer.telemetry(optimizer_step_t {1u}).composite();
+    auto const telemetry = trainer.telemetry(optimizer_step_t {1u});
+    if (!expect_true(telemetry, "packed telemetry: {}", telemetry.description_)) return {};
+    f32_t const loss = telemetry->composite();
     expect_true(std::isfinite(loss), "packed rows train finitely: loss {}", loss);
     if (expected_t drained = trainer.synchronize(); !drained)
         expect_true(false, "packed end-of-case drain: {}", drained.description_);
@@ -1031,7 +1041,7 @@ static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t
 
     std::vector<multimodal_batch_on_cpu_t> halves, joined;
     for (u32_t half = 0; half != 2u; ++half) {
-        auto [batch, status] = multimodal_batch_on_cpu_t::make(pinned_alloc_t {}, config.batch);
+        auto [batch, status] = multimodal_batch_on_cpu_t::make(cuda_pinned_allocator_t {}, config.batch);
         expected_t drawn = status ? lead.draw(config, 0u, data_step_t {half}, split_stream)
                                   : expected_t::fail(std::move(status));
         if (drawn) drawn = download(lead.batch, batch, split_stream);
@@ -1040,7 +1050,7 @@ static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t
         halves.push_back(std::move(batch));
     }
     halves[0].segment_lengths[1] = 0u;
-    auto [both, both_status] = multimodal_batch_on_cpu_t::make(pinned_alloc_t {}, whole_config.batch);
+    auto [both, both_status] = multimodal_batch_on_cpu_t::make(cuda_pinned_allocator_t {}, whole_config.batch);
     if (!expect_true(both_status, "whole batch: {}", both_status.description_)) return {};
     join_batches_(halves[0], halves[1], both);
     joined.push_back(std::move(both));
@@ -1056,8 +1066,12 @@ static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t
     std::vector<f32_t> const whole_temperatures = read_floats_(whole.contrastive.temperature_grads(0), whole_stream);
     std::vector<f32_t> const split_gradients = read_floats_(split.optimizer.accumulated(0), split_stream);
     std::vector<f32_t> const whole_gradients = read_floats_(whole.optimizer.accumulated(0), whole_stream);
-    f32_t const split_loss = split.telemetry(optimizer_step_t {0u}).composite();
-    f32_t const whole_loss = whole.telemetry(optimizer_step_t {0u}).composite();
+    auto const split_telemetry = split.telemetry(optimizer_step_t {0u});
+    if (!expect_true(split_telemetry, "split telemetry: {}", split_telemetry.description_)) return {};
+    f32_t const split_loss = split_telemetry->composite();
+    auto const whole_telemetry = whole.telemetry(optimizer_step_t {0u});
+    if (!expect_true(whole_telemetry, "whole telemetry: {}", whole_telemetry.description_)) return {};
+    f32_t const whole_loss = whole_telemetry->composite();
     // Each backward rounds its gradients to BFloat16, so two of them round once more than one.
     expect_true(std::fabs(split_loss - whole_loss) <= 1.0e-5f * std::fabs(whole_loss), "the loss {} against {}",
                 split_loss, whole_loss);
@@ -1078,8 +1092,8 @@ static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t
     }
 
     std::size_t const scalars = lead.vertices.numel();
-    nk::tensor<bf16_t, pinned_alloc<bf16_t>, 2> encoded =
-        make_uninitialized<nk::tensor<bf16_t, pinned_alloc<bf16_t>, 2>>({2u, scalars});
+    nk::tensor<bf16_t, cuda_pinned_allocator<bf16_t>, 2> encoded =
+        make_uninitialized<nk::tensor<bf16_t, cuda_pinned_allocator<bf16_t>, 2>>({2u, scalars});
     u32_t const segments = config.batch.max_segments_per_gpu;
     bf16r2_view_t const scored = lead.scored_vertices();
     expected_t copied = copy_device_to_host(scored[nk::range(0u, segments), nk::slice].flatten<1>(),
@@ -1202,7 +1216,8 @@ static case_result_t test_choices_replay(world_health_t& health, tier_t tier) {
         if (expected_t stepped = trainer.step(batch_source_of(source), optimizer_step_t {ordinal}, report);
             !expect_true(stepped, "choices step {}: {}", ordinal, stepped.description_))
             return {};
-        telemetry_t const telemetry = trainer.telemetry(optimizer_step_t {ordinal});
+        auto [telemetry, read_status] = trainer.telemetry(optimizer_step_t {ordinal});
+        if (!expect_true(read_status, "choices telemetry {}: {}", ordinal, read_status.description_)) return {};
         if (ordinal == 0u) first = telemetry.choices;
         last = telemetry.choices;
         token = fu::max_of(token, std::fabs(telemetry.token_ce));
@@ -1284,19 +1299,19 @@ static case_result_t test_spectrum_world(world_health_t& health, tier_t wide, ti
         config.coding_rate_weight = 1.0f;
         auto [streams, spawn_status] = spawn_test_executor(devices);
         if (!spawn_status) return expected_t::fail(std::move(spawn_status));
-        per_gpu_array<gpu_arena_t> arenas;
+        per_gpu_array<cuda_arena_t> arenas;
         per_gpu_array<bf16r2_tensor_arena_t> pooled, pooled_grad;
         for (std::size_t rank = 0; rank != devices.size(); ++rank) {
             [[maybe_unused]] status_t const gpu_scope = (streams.stream(rank)).bind();
-            auto [arena, make_arena_status] = gpu_arena_t::make(devices[rank], 1ull << 28, devices);
+            auto [arena, make_arena_status] = cuda_arena_t::make(devices[rank], 1ull << 28, devices);
             if (!make_arena_status) return expected_t::fail(std::move(make_arena_status));
             if (arenas.push_back(std::move(arena)) != status_code_t::success_k)
                 return expected_t::fail(status_code_t::out_of_memory_k, "arena table full");
-            gpu_arena_alloc<bf16_t> bf16_alloc {arenas[rank]};
-            if (pooled.push_back(make_uninitialized<bf16r2_tensor_arena_t>({rows_per_gpu, hidden}, bf16_alloc)) !=
+            cuda_arena_allocator<bf16_t> bf16_allocator {arenas[rank]};
+            if (pooled.push_back(make_uninitialized<bf16r2_tensor_arena_t>({rows_per_gpu, hidden}, bf16_allocator)) !=
                     status_code_t::success_k ||
-                pooled_grad.push_back(make_uninitialized<bf16r2_tensor_arena_t>({rows_per_gpu, hidden}, bf16_alloc)) !=
-                    status_code_t::success_k ||
+                pooled_grad.push_back(make_uninitialized<bf16r2_tensor_arena_t>(
+                    {rows_per_gpu, hidden}, bf16_allocator)) != status_code_t::success_k ||
                 !pooled[rank] || !pooled_grad[rank])
                 return expected_t::fail(status_code_t::out_of_memory_k, "pooled rows allocation failed");
             std::size_t const begin = (first_row + rank * rows_per_gpu) * hidden;

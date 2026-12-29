@@ -41,7 +41,7 @@
 
 #include <span> // `std::span`
 
-#include "uform/utilities/vram_nvidia_memory.hpp"   // `pinned_alloc` — the decode's host tapes
+#include "uform/utilities/vram_nvidia_memory.hpp"   // `cuda_pinned_allocator` — the decode's host tapes
 #include "uform/encoder/multimodal_batch.cuh"       // `multimodal_batch_on_gpu_t` — the decode target
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/ram_device.hpp"           // `fu_pool_t` — the CPU-decode pool the composition root owns

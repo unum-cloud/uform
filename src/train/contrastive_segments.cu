@@ -837,7 +837,7 @@ static __global__ void contrastive_retrieval_kernel_(f32r4_view_t logits, f32r2_
     return {};
 }
 
-expected<contrastive_pair_loss_t> contrastive_pair_loss_t::make(gpu_arena_t& arena, u32_t rows,
+expected<contrastive_pair_loss_t> contrastive_pair_loss_t::make(cuda_arena_t& arena, u32_t rows,
                                                                 u32_t candidates_per_row,
                                                                 contrastive_pair_loss_form_t form,
                                                                 std::size_t scores_per_tile) noexcept {
@@ -848,13 +848,13 @@ expected<contrastive_pair_loss_t> contrastive_pair_loss_t::make(gpu_arena_t& are
     contrastive_pair_loss_t loss;
     loss.candidates_per_row_ = candidates_per_row;
     loss.form_ = form;
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    bool allocated = allocate_uninitialized(loss.from_vertex_accumulator_, {3u, rows}, f32_alloc);
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    bool allocated = allocate_uninitialized(loss.from_vertex_accumulator_, {3u, rows}, f32_allocator);
     if (form == contrastive_pair_loss_form_t::ranked_k)
         allocated = allocated &&
                     allocate_uninitialized(
                         loss.ranked_grad_,
-                        {scores_per_tile ? scores_per_tile : std::size_t {rows} * candidates_per_row}, f32_alloc);
+                        {scores_per_tile ? scores_per_tile : std::size_t {rows} * candidates_per_row}, f32_allocator);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k,
                               "pair loss scratch allocation failed ({}x{}, arena_used={})", rows, candidates_per_row,
@@ -935,7 +935,7 @@ expected_t contrastive_pair_loss_t::finalize(contrastive_recipe_t recipe, f32r1_
                          loss_out, bias_grad, log_inverse_temperature_grad);
 }
 
-expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena, contrastive_segments_config_t config,
+expected<contrastive_segments_t> contrastive_segments_t::make(cuda_arena_t& arena, contrastive_segments_config_t config,
                                                               u32r1_view_t prefix_dims,
                                                               ut::gpu_numerics_t const& numerics) noexcept {
     if (config.from_vertices_per_gpu == 0 || config.hidden == 0)
@@ -985,33 +985,34 @@ expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena
     // line that the trainer's row fit extrapolates.
     std::size_t const pairs = hidden * padded_neighbors / config.batches_per_step;
     loss.pairs_per_tile_ = pairs;
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<b8_t> byte_alloc {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<b8_t> byte_allocator {arena};
     bool scratch_allocated =
-        allocate_uninitialized(loss.from_vertex_norms_, {prefix_count, rows}, f32_alloc) &&
-        allocate_uninitialized(loss.to_vertex_norms_, {subgraphs, prefix_count, to_vertices_per_gpu}, f32_alloc) &&
-        allocate_uninitialized(loss.raw_dot_, {prefix_count, subgraphs, 1, pairs}, f32_alloc) &&
-        allocate_uninitialized(loss.logits_, {prefix_count, subgraphs, 1, pairs}, f32_alloc) &&
-        allocate_uninitialized(loss.raw_dot_grad_, {prefix_count, 1, pairs}, f32_alloc) &&
-        allocate_uninitialized(loss.raw_dot_grad_bf16_, {prefix_count, 1, pairs}, bf16_alloc) &&
-        allocate_uninitialized(loss.live_vertices_, {1}, f32_alloc) &&
-        allocate_uninitialized(loss.from_vertex_self_coefficients_, {prefix_count, hidden}, f32_alloc) &&
-        allocate_uninitialized(loss.from_vertices_grad_f32_, {rows, hidden}, f32_alloc) &&
-        allocate_uninitialized(loss.from_vertices_grad_products_, {hidden, hidden}, f32_alloc);
+        allocate_uninitialized(loss.from_vertex_norms_, {prefix_count, rows}, f32_allocator) &&
+        allocate_uninitialized(loss.to_vertex_norms_, {subgraphs, prefix_count, to_vertices_per_gpu}, f32_allocator) &&
+        allocate_uninitialized(loss.raw_dot_, {prefix_count, subgraphs, 1, pairs}, f32_allocator) &&
+        allocate_uninitialized(loss.logits_, {prefix_count, subgraphs, 1, pairs}, f32_allocator) &&
+        allocate_uninitialized(loss.raw_dot_grad_, {prefix_count, 1, pairs}, f32_allocator) &&
+        allocate_uninitialized(loss.raw_dot_grad_bf16_, {prefix_count, 1, pairs}, bf16_allocator) &&
+        allocate_uninitialized(loss.live_vertices_, {1}, f32_allocator) &&
+        allocate_uninitialized(loss.from_vertex_self_coefficients_, {prefix_count, hidden}, f32_allocator) &&
+        allocate_uninitialized(loss.from_vertices_grad_f32_, {rows, hidden}, f32_allocator) &&
+        allocate_uninitialized(loss.from_vertices_grad_products_, {hidden, hidden}, f32_allocator);
     switch (config.forces) {
     case contrastive_forces_t::rows_and_columns_k:
-        scratch_allocated =
-            scratch_allocated &&
-            allocate_uninitialized(loss.to_vertex_self_coefficients_, {prefix_count, to_vertices_per_gpu}, f32_alloc) &&
-            allocate_uninitialized(loss.to_vertices_grad_products_, {to_vertices_per_gpu, hidden}, f32_alloc) &&
-            allocate_uninitialized(loss.gradient_transposed_, {pairs}, bf16_alloc);
+        scratch_allocated = scratch_allocated &&
+                            allocate_uninitialized(loss.to_vertex_self_coefficients_,
+                                                   {prefix_count, to_vertices_per_gpu}, f32_allocator) &&
+                            allocate_uninitialized(loss.to_vertices_grad_products_, {to_vertices_per_gpu, hidden},
+                                                   f32_allocator) &&
+                            allocate_uninitialized(loss.gradient_transposed_, {pairs}, bf16_allocator);
         break;
     case contrastive_forces_t::whole_rows_k:
         scratch_allocated = scratch_allocated &&
                             allocate_uninitialized(loss.row_terms_,
                                                    {subgraphs * to_vertices_per_gpu, std::size_t(row_term_t::count_k)},
-                                                   f32_alloc);
+                                                   f32_allocator);
         break;
     }
     if (!scratch_allocated)
@@ -1019,10 +1020,10 @@ expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena
                                                       "loss scratch allocation failed ({} pairs a tile, arena_used={})",
                                                       subgraphs * pairs, arena.used());
     bool const retrieval_allocated =
-        allocate_uninitialized(loss.retrieval_, {rows, std::size_t(retrieval_column_t::count_k)}, f32_alloc) &&
-        allocate_uninitialized(loss.world_centre_, {hidden}, f32_alloc) &&
-        allocate_uninitialized(loss.from_vertex_alignment_, {rows}, f32_alloc) &&
-        allocate_uninitialized(loss.to_vertex_alignment_, {subgraphs, to_vertices_per_gpu}, f32_alloc);
+        allocate_uninitialized(loss.retrieval_, {rows, std::size_t(retrieval_column_t::count_k)}, f32_allocator) &&
+        allocate_uninitialized(loss.world_centre_, {hidden}, f32_allocator) &&
+        allocate_uninitialized(loss.from_vertex_alignment_, {rows}, f32_allocator) &&
+        allocate_uninitialized(loss.to_vertex_alignment_, {subgraphs, to_vertices_per_gpu}, f32_allocator);
     if (!retrieval_allocated)
         return expected<contrastive_segments_t>::fail(status_code_t::out_of_memory_k,
                                                       "No room for the retrieval table");
@@ -1044,7 +1045,7 @@ expected<contrastive_segments_t> contrastive_segments_t::make(gpu_arena_t& arena
             packed_bytes = fu::max_of(packed_bytes, shape_bytes);
         }
     }
-    if (!allocate_uninitialized(loss.packed_, {packed_bytes}, byte_alloc))
+    if (!allocate_uninitialized(loss.packed_, {packed_bytes}, byte_allocator))
         return expected<contrastive_segments_t>::fail(status_code_t::out_of_memory_k,
                                                       "product pack allocation failed ({} bytes)", packed_bytes);
     return expected<contrastive_segments_t> {std::move(loss)};
@@ -1384,7 +1385,7 @@ static __global__ void contrastive_column_fold_kernel_(bf16r1_span_t destination
 }
 
 expected<distributed_contrastive_segments_t> distributed_contrastive_segments_t::make(
-    multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas, cuda_executor_t& streams,
+    multimem_domain_t& domain, colocated_domain_t& colocated, std::span<cuda_arena_t> arenas, cuda_executor_t& streams,
     std::span<bf16r2_view_t const> towers, std::span<bf16r2_span_t const> from_vertices_grads,
     contrastive_segments_config_t config, u32r1_view_t prefix_dims, ut::gpu_numerics_t const& numerics,
     f64_t timeout_seconds) noexcept {
@@ -1465,7 +1466,7 @@ expected<distributed_contrastive_segments_t> distributed_contrastive_segments_t:
         if (!make_loss_status) return result_t::fail(std::move(make_loss_status));
         distributed.losses_[rank] = std::move(loss);
         if (!allocate_uninitialized(distributed.world_scalars_[rank], {world_scalars},
-                                    gpu_arena_alloc<f32_t> {arenas[rank]}))
+                                    cuda_arena_allocator<f32_t> {arenas[rank]}))
             return result_t::fail(status_code_t::out_of_memory_k, "world scalars allocation failed (rank={})", rank);
         u32_t const member = static_cast<u32_t>(domain.member_offset() + rank);
         auto [reduce_buffer, make_reduce_buffer_status] = infiniband_all_reduce<f32_t>::make(
@@ -1484,8 +1485,8 @@ expected<distributed_contrastive_segments_t> distributed_contrastive_segments_t:
             colocated, 0, arenas[0], members * tower_scalars, streams.stream(0), timeout_seconds);
         if (!make_status) return result_t::fail(std::move(make_status));
         distributed.gather_buffer_ = std::move(gather_buffer);
-        gpu_arena_alloc<f32_t> f32_alloc {arenas[0]};
-        if (!allocate_uninitialized(distributed.loss_outs_, {gpus}, f32_alloc))
+        cuda_arena_allocator<f32_t> f32_allocator {arenas[0]};
+        if (!allocate_uninitialized(distributed.loss_outs_, {gpus}, f32_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the scalar bookkeeping");
     }
 

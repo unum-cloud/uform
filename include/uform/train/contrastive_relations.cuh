@@ -44,11 +44,11 @@
  *  invariant host-side, where the data still is, and fails @b loudly (capacity overflow included:
  *  an overflowing graph is an error, never a silent fallback to the self-edge default).
  *
- *  The device columns are NumKong rank-1 tensors owning memory through @c gpu_arena_alloc —
- *  allocated @b once at fixed capacity, so device addresses never change; only per-step
- *  @b contents are re-uploaded, and a captured graph replays against fresh edges. One loud
- *  exception: the view a kernel took @b by value at capture bakes in where the positives come
- *  from — flipping between them requires a @b recapture; contents-only changes never do.
+ *  The device columns are NumKong rank-1 tensors owning memory through @c cuda_arena_allocator —
+ *  allocated @b once at fixed capacity, so device addresses never change;
+ *  only per-step @b contents are re-uploaded, and a captured graph replays against fresh edges.
+ *  One loud exception: the view a kernel took @b by value at capture bakes in where the
+ *  positives come from — flipping them requires a @b recapture; contents-only changes never do.
  */
 #pragma once
 
@@ -66,7 +66,7 @@
 
 #include <numkong/tensor.hpp> // `nk::tensor`, `nk::tensor_view` — owning columns and views into memory owned elsewhere
 
-#include "uform/utilities/vram_nvidia_memory.hpp"   // `gpu_arena_t`, `gpu_arena_alloc` backing the owning tensors
+#include "uform/utilities/vram_nvidia_memory.hpp"   // `cuda_arena_t`, `cuda_arena_allocator` backing the owning tensors
 #include "uform/encoder/multimodal_batch.hpp"       // `segment_role_t`, the roles the builder reads
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t` ordering the uploads
 #include "uform/utilities/types.hpp"                // `expected`, `expected_t`, `status_t`
@@ -380,20 +380,20 @@ enum class segment_relation_t : u32_t {
  *  Each set's live edge count is the last entry of its offsets row, so nothing beside the
  *  columns counts it.
  *
- *  @tparam alloc_type_ A byte-typed host allocator handle, @c pinned_alloc_t for staging and
- *      @c nk::aligned_allocator for host-only use, rebound per element type inside.
+ *  @tparam allocator_type_ A byte-typed host allocator handle, @c cuda_pinned_allocator_t for
+ *      staging and @c nk::aligned_allocator for host-only use, rebound per element type inside.
  */
-template <st::an_allocator<b8_t> alloc_type_>
+template <st::an_allocator<b8_t> allocator_type_>
 struct contrastive_edges {
 
-    /** @p alloc_type_ rebound to @p value_type_ , every column's allocator spelling. */
+    /** @p allocator_type_ rebound to @p value_type_ , every column's allocator spelling. */
     template <typename value_type_>
-    using rebound = typename std::allocator_traits<alloc_type_>::template rebind_alloc<value_type_>;
+    using rebound = typename std::allocator_traits<allocator_type_>::template rebind_alloc<value_type_>;
 
     /** Allocate @b [3,rows+1] offsets, @b [3,max_edges] IDs and @b [2,max_edges] weights,
      *  every set empty. */
     [[nodiscard]] static expected<contrastive_edges> make(u32_t rows, u32_t max_edges,
-                                                          alloc_type_ allocator = {}) noexcept {
+                                                          allocator_type_ allocator = {}) noexcept {
         using result_t = expected<contrastive_edges>;
         contrastive_edges edges;
         edges.offsets_ = nk::tensor<u32_t, rebound<u32_t>, 2>::zeros({3u, rows + 1u}, rebound<u32_t> {allocator}).value;
@@ -459,7 +459,7 @@ struct contrastive_edges {
 };
 
 /** The pinned owner the trainer stages from. */
-using contrastive_edges_pinned_t = contrastive_edges<pinned_alloc_t>;
+using contrastive_edges_pinned_t = contrastive_edges<cuda_pinned_allocator_t>;
 
 /** Edges one GPU's relations hold per set: inside a clique a row names at most one partner
  *  per other segment of the clique, and a row may have one explicit edge when no loader
@@ -515,10 +515,10 @@ static_assert(
  *  - @c status_code_t::invalid_argument_k Columns of other extents, a live segment's clique past
  *    the rows, or more edges than a set holds.
  */
-template <st::an_allocator<b8_t> alloc_type_>
+template <st::an_allocator<b8_t> allocator_type_>
 [[nodiscard]] expected_t relate_roles(u32r1_view_t cliques, nk::tensor_view<segment_role_t, 1> roles,
                                       u32r1_view_t lengths, f32r1_view_t weights, u32_t vertex_base,
-                                      contrastive_edges<alloc_type_>& edges) noexcept {
+                                      contrastive_edges<allocator_type_>& edges) noexcept {
     using set_t = contrastive_edge_set_t;
     u32_t const segments = static_cast<u32_t>(lengths.extent(0));
     if (cliques.extent(0) != segments || roles.extent(0) != segments || edges.rows() != segments ||
@@ -595,8 +595,8 @@ template <st::an_allocator<b8_t> alloc_type_>
 
 /**
  *  @brief The host owner of the relation graph — one memory-owning NumKong tensor per column,
- *      allocated through @c gpu_arena_alloc at fixed capacity, re-uploaded per step, and viewed
- *      by kernels through @ref contrastive_relations_view_t windows over the live extents.
+ *      allocated through @c cuda_arena_allocator at fixed capacity, re-uploaded per step, and
+ *      viewed by kernels through @ref contrastive_relations_view_t windows over the live extents.
  *
  *  Each edge set owns an offsets row @b [max_vertices+1] and an ID run @b [max_edges] , and all but
  *  the ignore set a weight run @b [max_edges] . Addresses never change after @ref make — the
@@ -619,22 +619,22 @@ struct contrastive_relations_t {
      *  @param[in] max_vertices Most local vertex rows any step will hold.
      *  @param[in] max_edges Most explicit edges any step will hold, per edge set.
      */
-    [[nodiscard]] static expected<contrastive_relations_t> make(gpu_arena_t& arena, u32_t max_vertices,
+    [[nodiscard]] static expected<contrastive_relations_t> make(cuda_arena_t& arena, u32_t max_vertices,
                                                                 u32_t max_edges) noexcept {
         if (max_vertices == 0)
             return expected<contrastive_relations_t>::fail(status_code_t::invalid_argument_k,
                                                            "Relations need at least one vertex row");
         contrastive_relations_t relations;
-        gpu_arena_alloc<u32_t> index_alloc {arena};
-        gpu_arena_alloc<f32_t> weight_alloc {arena};
+        cuda_arena_allocator<u32_t> index_allocator {arena};
+        cuda_arena_allocator<f32_t> weight_allocator {arena};
         std::size_t const offsets_count = max_vertices + 1u;
         bool allocated = true;
         for (edges_t* set : {&relations.attract_, &relations.repel_, &relations.ignore_}) {
-            allocated = allocated && allocate_uninitialized(set->offsets, {offsets_count}, index_alloc);
+            allocated = allocated && allocate_uninitialized(set->offsets, {offsets_count}, index_allocator);
             if (max_edges == 0) continue;
-            allocated = allocated && allocate_uninitialized(set->ids, {max_edges}, index_alloc);
+            allocated = allocated && allocate_uninitialized(set->ids, {max_edges}, index_allocator);
             if (set == &relations.ignore_) continue;
-            allocated = allocated && allocate_uninitialized(set->weights, {max_edges}, weight_alloc);
+            allocated = allocated && allocate_uninitialized(set->weights, {max_edges}, weight_allocator);
         }
         if (!allocated)
             return expected<contrastive_relations_t>::fail(

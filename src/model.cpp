@@ -42,25 +42,25 @@ void uform_model_handle_t::release() noexcept {
 }
 
 /** What a load was doing when the engine failed, which picks the message a malformed file gets. */
-enum class load_stage_t : u8_t {
+enum class load_phase_t : u8_t {
     reading_k,
     measuring_k,
     packing_k,
 };
 
-/** The failure of a checkpoint read, geometry read or tower pack at @p stage with the engine's
+/** The failure of a checkpoint read, geometry read or tower pack at @p phase with the engine's
  *  note, else a static message per engine @p status , reporting a bad file as malformed rather
  *  than as an invalid argument. */
-static failure_t load_failure(status_t status, load_stage_t stage) noexcept {
+static failure_t load_failure(status_t status, load_phase_t phase) noexcept {
     auto const fail = [&](uform_status_t code, char const* message) noexcept -> failure_t {
         return {code, status.note ? status.note : message};
     };
     switch (status.code) {
     case status_code_t::invalid_argument_k:
-        switch (stage) {
-        case load_stage_t::reading_k: return fail(uform_status_malformed_k, "The checkpoint is not a safetensors file");
-        case load_stage_t::measuring_k: return fail(uform_status_malformed_k, "The checkpoint has no usable geometry");
-        case load_stage_t::packing_k:
+        switch (phase) {
+        case load_phase_t::reading_k: return fail(uform_status_malformed_k, "The checkpoint is not a safetensors file");
+        case load_phase_t::measuring_k: return fail(uform_status_malformed_k, "The checkpoint has no usable geometry");
+        case load_phase_t::packing_k:
             return fail(uform_status_malformed_k, "The checkpoint misses or misshapes a tensor");
         }
         break;
@@ -111,9 +111,9 @@ static std::size_t tower_bytes(ue::geometry_t const& geometry, uform_scalar_t qu
  *  towers still to be packed. */
 static failure_t start_model(expected<checkpoint_to_load_t> const& loaded, uform_scalar_t quantization,
                              allocated_pointer<uform_model_handle_t, st::default_allocator_t>& model) noexcept {
-    if (!loaded) return load_failure(loaded.status_, load_stage_t::reading_k);
+    if (!loaded) return load_failure(loaded.status_, load_phase_t::reading_k);
     auto [geometry, status] = ue::geometry_t::from(*loaded);
-    if (!status) return load_failure(status.status_, load_stage_t::measuring_k);
+    if (!status) return load_failure(status.status_, load_phase_t::measuring_k);
     model = allocate_unique<uform_model_handle_t>(st::default_allocator_t {});
     if (!model) return {uform_status_out_of_memory_k, "Failed to allocate the model"};
     model->geometry = geometry;
@@ -164,7 +164,7 @@ static failure_t load_ram(uform_model_t* output, uform_executor_t executor, ufor
     if (failure_t const refused = start_model(loaded, quantization, model); refused.message) return refused;
     model->tables = verbs;
     auto [tower, pack_status] = verbs->create(*loaded, model->geometry, std::move(placement));
-    if (!pack_status) return load_failure(pack_status.status_, load_stage_t::packing_k);
+    if (!pack_status) return load_failure(pack_status.status_, load_phase_t::packing_k);
     model->memory_usage += tower_bytes(model->geometry, quantization, copies);
     if (model->towers.push_back(vram_replica_t {-1, tower}) != status_code_t::success_k)
         return verbs->destroy(tower), failure_t {uform_status_out_of_memory_k, "Failed to list the tower"};
@@ -198,7 +198,7 @@ static failure_t load_replicas(uform_model_handle_t& model, checkpoint_to_load_t
         if (!named) continue;
         if (stream.bind().failed()) return {uform_status_device_k, "A device failed to become current"};
         auto [tower, pack_status] = verbs->create(checkpoint, model.geometry, stream);
-        if (!pack_status) return load_failure(pack_status.status_, load_stage_t::packing_k);
+        if (!pack_status) return load_failure(pack_status.status_, load_phase_t::packing_k);
         model.memory_usage += tower_bytes(model.geometry, model.quantization);
         if (model.towers.push_back(vram_replica_t {ordinal, tower}) != status_code_t::success_k)
             return verbs->destroy(tower), failure_t {uform_status_out_of_memory_k, "Failed to list the replicas"};
@@ -286,8 +286,6 @@ concept a_load_call = requires(arguments_type_ const& arguments) {
 template <a_load_call arguments_type_>
 static failure_t validate_load(arguments_type_ const& arguments, uform_bytes_view_t source) noexcept {
     if (!arguments.model) return {uform_status_invalid_argument_k, "The model output must not be null"};
-    if (past_last_enumerator(arguments.completion, uform_completion_deferred_k))
-        return {uform_status_invalid_argument_k, "The completion names no value"};
     if (!source.data || !source.length) return {uform_status_invalid_argument_k, "The checkpoint must not be empty"};
     if constexpr (a_path_naming_load<arguments_type_>) // a NUL inside the path names another file
         if (std::memchr(source.data, 0, source.length))
@@ -324,8 +322,6 @@ static prepared_call_t serve_model_load_vram_buffer(uform_model_load_vram_buffer
 
 static prepared_call_t serve_model_describe(uform_model_describe_t& arguments) noexcept {
     if (!arguments.model) return {{uform_status_uninitialized_k, "The model is null or closed"}};
-    if (past_last_enumerator(arguments.completion, uform_completion_deferred_k))
-        return {{uform_status_invalid_argument_k, "The completion names no value"}};
     if (!arguments.description) return {{uform_status_invalid_argument_k, "The description must not be null"}};
     uform_model_handle_t const& model = *arguments.model;
     cpu_class_t picked_cpu = cpu_class_t::unknown_k;

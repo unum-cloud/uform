@@ -39,7 +39,7 @@
 #include "uform/utilities/safetensors_format.hpp" // `checkpoint_to_load_t`
 #include "uform/train/contrastive_segments.cuh"   // `max_matryoshka_prefixes_k`, `contrastive_relations_t`
 #include "uform/train/encoder_tower.hpp"          // `encoder_tower_bf16_t`
-#include "uform/utilities/vram_nvidia_memory.hpp" // `gpu_arena_t`
+#include "uform/utilities/vram_nvidia_memory.hpp" // `cuda_arena_t`
 #include "uform/train/introspect.cuh"             // `telemetry_losses_k` and the other ledger channels
 #include "uform/encoder/multimodal_batch.cuh" // `multimodal_batch_shape_t`, `multimodal_batch_on_gpu_t`, `modality_t`
 #include "uform/train/multimodal_masking.hpp" // `masking_recipe_t`, the masked heads
@@ -331,7 +331,7 @@ struct loss_window_t {
 
     /** Allocate all six off @p arena and clear them on @p stream ; a head that never runs keeps a
      *  zero count. */
-    [[nodiscard]] static expected<loss_window_t> make(gpu_arena_t& arena, executor_stream_t& stream) noexcept;
+    [[nodiscard]] static expected<loss_window_t> make(cuda_arena_t& arena, executor_stream_t& stream) noexcept;
 
     /** Add the @b [3] counts one trained batch dropped. */
     [[nodiscard]] expected_t add_dropped(u32r1_view_t batch_dropped, executor_stream_t& stream) noexcept;
@@ -409,7 +409,7 @@ struct base_replica_t {
     learnable_temperatures_t temperatures {}, token_temperatures {};
 
     /** The @b [max_step_segments] temperature group of every vertex row. */
-    nk::tensor<temperature_group_t, gpu_arena_alloc<temperature_group_t>, 1> temperature_groups {};
+    nk::tensor<temperature_group_t, cuda_arena_allocator<temperature_group_t>, 1> temperature_groups {};
 
     /** The @b [vertices_per_mesh] live length of every vertex of the mesh by global id, zero for PAD. */
     u32r1_tensor_arena_t to_vertex_lengths {};
@@ -432,7 +432,7 @@ struct base_replica_t {
      *  @ref weights in the same order on every replica. @p vertices_per_mesh sizes the contrastive
      *  to-vertex column, and every component calls the kernels of @p numerics , sized for
      *  @p stream 's device. Constructs no stream or arena, and seeds nothing. */
-    [[nodiscard]] static expected<base_replica_t> make(gpu_arena_t& arena, trainer_config_t const& config,
+    [[nodiscard]] static expected<base_replica_t> make(cuda_arena_t& arena, trainer_config_t const& config,
                                                        std::size_t vertices_per_mesh, gpu_numerics_t const& numerics,
                                                        executor_stream_t& stream) noexcept;
 

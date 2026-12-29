@@ -658,24 +658,24 @@ std::size_t mixture_loaders_t::reservoir_bytes(multimodal_batch_shape_t const& s
 
 /** Room on one GPU for a fill of @p steps batches of @p shape and the scratch that mixes them into
  *  steps, or none for one batch, which lands in the step's own. */
-[[nodiscard]] static expected<gpu_fill_t> make_fill_(gpu_arena_t& arena, multimodal_batch_shape_t const& shape,
+[[nodiscard]] static expected<gpu_fill_t> make_fill_(cuda_arena_t& arena, multimodal_batch_shape_t const& shape,
                                                      std::size_t steps) noexcept {
     using result_t = expected<gpu_fill_t>;
     gpu_fill_t fill;
     if (steps == 1) return result_t {std::move(fill)};
     for (std::size_t made = 0; made != steps; ++made) {
-        auto [batch, status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+        auto [batch, status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
         if (!status) return result_t::fail(std::move(status));
         if (st::failed(fill.batches.push_back(std::move(batch))))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the batch table");
     }
-    gpu_arena_alloc<u32_t> const alloc {arena};
+    cuda_arena_allocator<u32_t> const allocator {arena};
     std::size_t const cliques = shape.max_cliques_per_gpu != 0u ? shape.max_cliques_per_gpu : 1u;
     std::size_t const segments = shape.max_segments_per_gpu, rows = shape.max_rows_per_gpu;
-    if (!allocate_uninitialized(fill.routes, {segments}, alloc) ||
-        !allocate_uninitialized(fill.clique_cells, {steps, cliques}, alloc) ||
-        !allocate_uninitialized(fill.clique_first, {steps, cliques}, alloc) ||
-        !allocate_uninitialized(fill.row_scratch, {std::size_t {3}, rows + 1u}, alloc))
+    if (!allocate_uninitialized(fill.routes, {segments}, allocator) ||
+        !allocate_uninitialized(fill.clique_cells, {steps, cliques}, allocator) ||
+        !allocate_uninitialized(fill.clique_first, {steps, cliques}, allocator) ||
+        !allocate_uninitialized(fill.row_scratch, {std::size_t {3}, rows + 1u}, allocator))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the mix routes");
     return result_t {std::move(fill)};
 }
@@ -702,7 +702,7 @@ expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
         auto [fill, make_fill_status] = make_fill_(trainer.arenas[member], shape, opened_.period.steps);
         if (!make_fill_status) return expected_t::fail(std::move(make_fill_status));
         auto [step_batch, make_batch_status] = multimodal_batch_on_gpu_t::make(
-            gpu_arena_alloc_t {trainer.arenas[member]}, shape);
+            cuda_arena_allocator_t {trainer.arenas[member]}, shape);
         if (!make_batch_status) return expected_t::fail(std::move(make_batch_status));
         if (fills_.push_back(std::move(fill)) != status_code_t::success_k ||
             step_batches_.push_back(std::move(step_batch)) != status_code_t::success_k)
@@ -751,11 +751,12 @@ expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
     std::size_t const world_gpus = trainer.mesh->topology.shape.gpus_per_colocated_domain;
     u32_t const capacity = config.max_step_segments_per_gpu();
     for (std::size_t member = 0; member != gpus && opened_.mixture.pairs(); ++member) {
-        gpu_arena_t& arena = trainer.arenas[member];
-        nk::tensor<segment_identity_t, gpu_arena_alloc<segment_identity_t>, 2> identities;
-        nk::tensor<modality_t, gpu_arena_alloc<modality_t>, 2> modalities;
-        if (!allocate_uninitialized(identities, {world_gpus, capacity}, gpu_arena_alloc<segment_identity_t> {arena}) ||
-            !allocate_uninitialized(modalities, {world_gpus, capacity}, gpu_arena_alloc<modality_t> {arena}) ||
+        cuda_arena_t& arena = trainer.arenas[member];
+        nk::tensor<segment_identity_t, cuda_arena_allocator<segment_identity_t>, 2> identities;
+        nk::tensor<modality_t, cuda_arena_allocator<modality_t>, 2> modalities;
+        if (!allocate_uninitialized(identities, {world_gpus, capacity},
+                                    cuda_arena_allocator<segment_identity_t> {arena}) ||
+            !allocate_uninitialized(modalities, {world_gpus, capacity}, cuda_arena_allocator<modality_t> {arena}) ||
             world_identities_.push_back(std::move(identities)) != status_code_t::success_k ||
             world_modalities_.push_back(std::move(modalities)) != status_code_t::success_k)
             return expected_t::fail(status_code_t::out_of_memory_k, "No room for the segments of the world");
@@ -763,12 +764,13 @@ expected_t dataset_source_t::attach(trainer_t& trainer) noexcept {
     u32_t const edges = config.contrastive.max_edges_per_gpu
                             ? config.contrastive.max_edges_per_gpu
                             : relation_edges_capacity(capacity, shape.max_clique_segments);
-    bool const allocated = allocate_uninitialized(cliques_, {gpus, capacity}, pinned_alloc<u32_t> {}) &&
-                           allocate_uninitialized(lengths_, {world_gpus, capacity}, pinned_alloc<u32_t> {}) &&
-                           allocate_uninitialized(roles_, {gpus, capacity}, pinned_alloc<segment_role_t> {}) &&
-                           allocate_uninitialized(modalities_, {gpus, capacity}, pinned_alloc<modality_t> {}) &&
-                           allocate_uninitialized(groups_, {gpus, capacity}, pinned_alloc<temperature_group_t> {}) &&
-                           !st::failed(clique_groups_.resize(capacity));
+    bool const allocated =
+        allocate_uninitialized(cliques_, {gpus, capacity}, cuda_pinned_allocator<u32_t> {}) &&
+        allocate_uninitialized(lengths_, {world_gpus, capacity}, cuda_pinned_allocator<u32_t> {}) &&
+        allocate_uninitialized(roles_, {gpus, capacity}, cuda_pinned_allocator<segment_role_t> {}) &&
+        allocate_uninitialized(modalities_, {gpus, capacity}, cuda_pinned_allocator<modality_t> {}) &&
+        allocate_uninitialized(groups_, {gpus, capacity}, cuda_pinned_allocator<temperature_group_t> {}) &&
+        !st::failed(clique_groups_.resize(capacity));
     if (!allocated) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the relation scratch");
     auto [edge_sets, make_edge_sets_status] = contrastive_edges_pinned_t::make(capacity, edges);
     if (!make_edge_sets_status) return expected_t::fail(std::move(make_edge_sets_status));

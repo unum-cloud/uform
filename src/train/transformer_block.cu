@@ -154,18 +154,18 @@ __global__ void ut::dropout_kernel(bf16r1_span_t values, u32r1_view_t data_step,
     }
 }
 
-expected<rope_angles_t> rope_angles_t::make(gpu_arena_t& arena, u32_t max_positions, rope_shape_t shape, f32_t base,
+expected<rope_angles_t> rope_angles_t::make(cuda_arena_t& arena, u32_t max_positions, rope_shape_t shape, f32_t base,
                                             executor_stream_t& stream) noexcept {
     using result_t = expected<rope_angles_t>;
     rope_angles_t angles;
     angles.shape_ = shape;
     angles.max_positions_ = max_positions;
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
     u32_t const pair_counts[3] = {shape.temporal / 2u, shape.height / 2u, shape.width / 2u};
     u32_t const denominators[3] = {shape.temporal + shape.height + shape.width, shape.height, shape.width};
     std::size_t total = 0;
     for (u32_t axis = 0; axis != 3; ++axis) total += static_cast<std::size_t>(max_positions) * pair_counts[axis];
-    bool const angles_allocated = allocate_uninitialized(angles.angles_, {total}, f32_alloc);
+    bool const angles_allocated = allocate_uninitialized(angles.angles_, {total}, f32_allocator);
     st::basic_vector<f32_t> host_angles {};
     if (!angles_allocated || st::failed(host_angles.resize(total)))
         return result_t::fail(status_code_t::out_of_memory_k, "angle grid allocation failed ({} scalars)", total);
@@ -454,7 +454,7 @@ static __global__ void transformer_token_rescale_kernel_(f32r2_view_t products, 
                          static_cast<std::size_t>(gridDim.x) * blockDim.x, tower_scalars_t {});
 }
 
-expected<transformer_scratch_t> transformer_scratch_t::make(gpu_arena_t& arena,
+expected<transformer_scratch_t> transformer_scratch_t::make(cuda_arena_t& arena,
                                                             transformer_block_config_t const& config,
                                                             std::span<u32_t const> entry_inputs, u32_t token_width,
                                                             ut::gpu_numerics_t const& numerics,
@@ -472,9 +472,9 @@ expected<transformer_scratch_t> transformer_scratch_t::make(gpu_arena_t& arena,
     std::size_t widest_entry = 0;
     for (u32_t const entry : entry_inputs) widest_entry = fu::max_of<std::size_t>(widest_entry, entry);
     std::size_t const inputs = fu::max_of(fu::max_of(hidden, ffn), widest_entry);
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<b8_t> b8_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<b8_t> b8_allocator {arena};
 
     std::size_t const pack_shapes[][2] = {{hidden, tokens},
                                           {ffn, tokens},
@@ -519,29 +519,29 @@ expected<transformer_scratch_t> transformer_scratch_t::make(gpu_arena_t& arena,
         allocate_uninitialized(
             scratch.products,
             {tokens * (precision_kernels.swiglu_product && precision_kernels.swiglu_backward_product ? hidden : ffn)},
-            f32_alloc) &&
-        allocate_uninitialized(scratch.residual_grad, {tokens, hidden}, f32_alloc) &&
-        allocate_uninitialized(scratch.narrowed_grad, {tokens * widest}, bf16_alloc) &&
-        allocate_uninitialized(scratch.transposed_grad, {widest * padded_tokens}, bf16_alloc) &&
-        allocate_uninitialized(scratch.packed_qkv, {tokens, 3 * hidden}, bf16_alloc) &&
-        allocate_uninitialized(scratch.qkv_grad, {tokens, 3 * hidden}, f32_alloc) &&
+            f32_allocator) &&
+        allocate_uninitialized(scratch.residual_grad, {tokens, hidden}, f32_allocator) &&
+        allocate_uninitialized(scratch.narrowed_grad, {tokens * widest}, bf16_allocator) &&
+        allocate_uninitialized(scratch.transposed_grad, {widest * padded_tokens}, bf16_allocator) &&
+        allocate_uninitialized(scratch.packed_qkv, {tokens, 3 * hidden}, bf16_allocator) &&
+        allocate_uninitialized(scratch.qkv_grad, {tokens, 3 * hidden}, f32_allocator) &&
         allocate_uninitialized(scratch.packed_keys_values, {static_cast<std::size_t>(packed_keys_values_bytes)},
-                               b8_alloc) &&
-        allocate_uninitialized(scratch.weight_grad_products, {fu::max_of(widest, inputs) * hidden}, f32_alloc) &&
-        allocate_uninitialized(scratch.packed_input, {packed_bytes}, b8_alloc) &&
-        (allocate_uninitialized(scratch.product_workspace, {workspace_bytes}, b8_alloc) || workspace_bytes == 0) &&
+                               b8_allocator) &&
+        allocate_uninitialized(scratch.weight_grad_products, {fu::max_of(widest, inputs) * hidden}, f32_allocator) &&
+        allocate_uninitialized(scratch.packed_input, {packed_bytes}, b8_allocator) &&
+        (allocate_uninitialized(scratch.product_workspace, {workspace_bytes}, b8_allocator) || workspace_bytes == 0) &&
         (precision_kernels.qk_norm_rope_product
-             ? allocate_uninitialized(scratch.inverse_rms, {tokens, 2 * heads}, f32_alloc)
-             : allocate_uninitialized(scratch.qkv_products, {tokens, 3 * hidden}, f32_alloc)) &&
-        allocate_uninitialized(scratch.attn_residual, {tokens, hidden}, f32_alloc) &&
-        allocate_uninitialized(scratch.gate_up_products, {tokens, 2 * ffn}, f32_alloc) &&
-        allocate_uninitialized(scratch.attention_products, {tokens, hidden}, f32_alloc) &&
-        allocate_uninitialized(scratch.normalized, {tokens, hidden}, bf16_alloc) &&
-        allocate_uninitialized(scratch.attn_output, {tokens, hidden}, bf16_alloc) &&
-        allocate_uninitialized(scratch.mlp_normalized, {tokens, hidden}, bf16_alloc) &&
-        allocate_uninitialized(scratch.silu_up, {tokens, ffn}, bf16_alloc) &&
-        allocate_uninitialized(scratch.qkv, {tokens, 3 * hidden}, bf16_alloc) &&
-        allocate_uninitialized(scratch.softmax_log_sum_exp, {tokens * heads}, f32_alloc);
+             ? allocate_uninitialized(scratch.inverse_rms, {tokens, 2 * heads}, f32_allocator)
+             : allocate_uninitialized(scratch.qkv_products, {tokens, 3 * hidden}, f32_allocator)) &&
+        allocate_uninitialized(scratch.attn_residual, {tokens, hidden}, f32_allocator) &&
+        allocate_uninitialized(scratch.gate_up_products, {tokens, 2 * ffn}, f32_allocator) &&
+        allocate_uninitialized(scratch.attention_products, {tokens, hidden}, f32_allocator) &&
+        allocate_uninitialized(scratch.normalized, {tokens, hidden}, bf16_allocator) &&
+        allocate_uninitialized(scratch.attn_output, {tokens, hidden}, bf16_allocator) &&
+        allocate_uninitialized(scratch.mlp_normalized, {tokens, hidden}, bf16_allocator) &&
+        allocate_uninitialized(scratch.silu_up, {tokens, ffn}, bf16_allocator) &&
+        allocate_uninitialized(scratch.qkv, {tokens, 3 * hidden}, bf16_allocator) &&
+        allocate_uninitialized(scratch.softmax_log_sum_exp, {tokens * heads}, f32_allocator);
     if (!scratch_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "scratch allocation failed (arena_used={})",
                               arena.used());
@@ -553,7 +553,7 @@ expected<transformer_scratch_t> transformer_scratch_t::make(gpu_arena_t& arena,
     return result_t {std::move(scratch)};
 }
 
-expected<transformer_block_bf16_t> transformer_block_bf16_t::make(gpu_arena_t& arena, transformer_scratch_t& scratch,
+expected<transformer_block_bf16_t> transformer_block_bf16_t::make(cuda_arena_t& arena, transformer_scratch_t& scratch,
                                                                   transformer_block_config_t config,
                                                                   ut::gpu_numerics_t const& numerics) noexcept {
     if (config.hidden == 0 || config.hidden % transformer_head_dim_k != 0)
@@ -572,30 +572,31 @@ expected<transformer_block_bf16_t> transformer_block_bf16_t::make(gpu_arena_t& a
     std::size_t const hidden = config.hidden;
     std::size_t const ffn = static_cast<std::size_t>(config.ffn_expansion) * hidden;
     std::size_t const tokens = config.max_tokens;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
     // Plain `uninitialized` allocations, checked in named groups so a failure names
     // the arena pressure.
 
     // Weights and their per-block gradient buffers, `[out,in]` row-major.
-    bool const weights_allocated = allocate_uninitialized(block.qkv_weight_, {3 * hidden, hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.out_weight_, {hidden, hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.gate_up_weight_, {2 * ffn, hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.down_weight_, {hidden, ffn}, bf16_alloc) &&
-                                   allocate_uninitialized(block.pre_norm_scale_, {hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.post_norm_scale_, {hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.widened_norm_scales_, {2 * hidden}, f32_alloc) &&
-                                   allocate_uninitialized(block.qkv_weight_grad_, {3 * hidden, hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.out_weight_grad_, {hidden, hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.gate_up_weight_grad_, {2 * ffn, hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.down_weight_grad_, {hidden, ffn}, bf16_alloc) &&
-                                   allocate_uninitialized(block.pre_norm_scale_grad_, {hidden}, bf16_alloc) &&
-                                   allocate_uninitialized(block.post_norm_scale_grad_, {hidden}, bf16_alloc);
+    bool const weights_allocated =
+        allocate_uninitialized(block.qkv_weight_, {3 * hidden, hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.out_weight_, {hidden, hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.gate_up_weight_, {2 * ffn, hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.down_weight_, {hidden, ffn}, bf16_allocator) &&
+        allocate_uninitialized(block.pre_norm_scale_, {hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.post_norm_scale_, {hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.widened_norm_scales_, {2 * hidden}, f32_allocator) &&
+        allocate_uninitialized(block.qkv_weight_grad_, {3 * hidden, hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.out_weight_grad_, {hidden, hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.gate_up_weight_grad_, {2 * ffn, hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.down_weight_grad_, {hidden, ffn}, bf16_allocator) &&
+        allocate_uninitialized(block.pre_norm_scale_grad_, {hidden}, bf16_allocator) &&
+        allocate_uninitialized(block.post_norm_scale_grad_, {hidden}, bf16_allocator);
     if (!weights_allocated)
         return expected<transformer_block_bf16_t>::fail(status_code_t::out_of_memory_k,
                                                         "weights allocation failed (arena_used={})", arena.used());
     // The input the backward and its forward replay start from; other stashes are the scratch's.
-    if (!allocate_uninitialized(block.input_stash_, {tokens, hidden}, f32_alloc))
+    if (!allocate_uninitialized(block.input_stash_, {tokens, hidden}, f32_allocator))
         return expected<transformer_block_bf16_t>::fail(status_code_t::out_of_memory_k,
                                                         "input stash allocation failed (arena_used={})", arena.used());
 
@@ -1178,7 +1179,7 @@ expected_t transformer_block_e4m3_t::project_(std::size_t product, e4m3r2_view_t
                          products_.view(), token_scales, weight_descale, residual, values);
 }
 
-expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weights(gpu_arena_t& arena,
+expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weights(cuda_arena_t& arena,
                                                                               executor_stream_t& stream) noexcept {
     using result_t = expected<transformer_block_e4m3_t>;
     transformer_block_e4m3_t block;
@@ -1192,34 +1193,35 @@ expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weights(gp
     ut::precision_numerics<transformer_block_e4m3_t::precision_t> const& precision_kernels =
         numerics_.of<transformer_block_e4m3_t::precision_t>();
     bool const fused_qkv = precision_kernels.qk_norm_rope_product, fused_gate_up = precision_kernels.swiglu_product;
-    gpu_arena_alloc<e4m3_t> e4m3_alloc {arena};
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<u32_t> u32_alloc {arena};
-    gpu_arena_alloc<b8_t> b8_alloc {arena};
+    cuda_arena_allocator<e4m3_t> e4m3_allocator {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<u32_t> u32_allocator {arena};
+    cuda_arena_allocator<b8_t> b8_allocator {arena};
     // Plain `uninitialized` allocations, checked in named groups so a failure names
     // the arena pressure.
 
     // Static FP8 weights, their descales, and the Float32 norm scales.
     u32r1_tensor_arena_t max_bits {};
-    bool const weights_allocated = allocate_uninitialized(block.qkv_weight_e4m3_, {3 * hidden, hidden}, e4m3_alloc) &&
-                                   allocate_uninitialized(block.out_weight_e4m3_, {hidden, hidden}, e4m3_alloc) &&
-                                   allocate_uninitialized(block.gate_up_weight_e4m3_, {2 * ffn, hidden}, e4m3_alloc) &&
-                                   allocate_uninitialized(block.down_weight_e4m3_, {hidden, ffn}, e4m3_alloc) &&
-                                   allocate_uninitialized(block.weight_descales_, {4}, f32_alloc) &&
-                                   allocate_uninitialized(block.pre_norm_scale_, {hidden}, f32_alloc) &&
-                                   allocate_uninitialized(block.post_norm_scale_, {hidden}, f32_alloc);
+    bool const weights_allocated =
+        allocate_uninitialized(block.qkv_weight_e4m3_, {3 * hidden, hidden}, e4m3_allocator) &&
+        allocate_uninitialized(block.out_weight_e4m3_, {hidden, hidden}, e4m3_allocator) &&
+        allocate_uninitialized(block.gate_up_weight_e4m3_, {2 * ffn, hidden}, e4m3_allocator) &&
+        allocate_uninitialized(block.down_weight_e4m3_, {hidden, ffn}, e4m3_allocator) &&
+        allocate_uninitialized(block.weight_descales_, {4}, f32_allocator) &&
+        allocate_uninitialized(block.pre_norm_scale_, {hidden}, f32_allocator) &&
+        allocate_uninitialized(block.post_norm_scale_, {hidden}, f32_allocator);
     if (!weights_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "weights allocation failed (arena_used={})",
                               arena.used());
     // BFloat16 activation stashes shared with the BFloat16 arm's layout.
     bool const stashes_allocated =
-        allocate_uninitialized(block.normalized_, {tokens, hidden}, bf16_alloc) &&
-        (fused_qkv || allocate_uninitialized(block.qkv_, {tokens, 3 * hidden}, bf16_alloc)) &&
-        allocate_uninitialized(block.attn_output_e4m3_, {tokens, hidden}, e4m3_alloc) &&
-        allocate_uninitialized(block.attn_residual_, {tokens, hidden}, bf16_alloc) &&
-        (fused_gate_up || allocate_uninitialized(block.gate_up_, {tokens, 2 * ffn}, bf16_alloc)) &&
-        allocate_uninitialized(block.silu_up_, {tokens, ffn}, bf16_alloc);
+        allocate_uninitialized(block.normalized_, {tokens, hidden}, bf16_allocator) &&
+        (fused_qkv || allocate_uninitialized(block.qkv_, {tokens, 3 * hidden}, bf16_allocator)) &&
+        allocate_uninitialized(block.attn_output_e4m3_, {tokens, hidden}, e4m3_allocator) &&
+        allocate_uninitialized(block.attn_residual_, {tokens, hidden}, bf16_allocator) &&
+        (fused_gate_up || allocate_uninitialized(block.gate_up_, {tokens, 2 * ffn}, bf16_allocator)) &&
+        allocate_uninitialized(block.silu_up_, {tokens, ffn}, bf16_allocator);
     if (!stashes_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "stashes allocation failed (arena_used={})",
                               arena.used());
@@ -1230,16 +1232,16 @@ expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weights(gp
         status != nk_success_k)
         return result_t::fail(status_code_t::device_k, "E4M3 attention pack sizing failed: {}", nk_status_name(status));
     bool const operands_allocated =
-        allocate_uninitialized(block.normalized_e4m3_, {tokens, hidden}, e4m3_alloc) &&
-        allocate_uninitialized(block.qkv_e4m3_, {tokens, 3 * hidden}, e4m3_alloc) &&
+        allocate_uninitialized(block.normalized_e4m3_, {tokens, hidden}, e4m3_allocator) &&
+        allocate_uninitialized(block.qkv_e4m3_, {tokens, 3 * hidden}, e4m3_allocator) &&
         allocate_uninitialized(block.packed_keys_values_, {static_cast<std::size_t>(packed_keys_values_bytes)},
-                               b8_alloc) &&
-        allocate_uninitialized(block.silu_up_e4m3_, {tokens, ffn}, e4m3_alloc) &&
+                               b8_allocator) &&
+        allocate_uninitialized(block.silu_up_e4m3_, {tokens, ffn}, e4m3_allocator) &&
         allocate_uninitialized(block.products_,
                                {tokens, fu::max_of(fused_qkv ? hidden : 3 * hidden, fused_gate_up ? hidden : 2 * ffn)},
-                               f32_alloc) &&
-        allocate_uninitialized(block.token_scales_, {tokens}, f32_alloc) &&
-        allocate_uninitialized(max_bits, {1}, u32_alloc);
+                               f32_allocator) &&
+        allocate_uninitialized(block.token_scales_, {tokens}, f32_allocator) &&
+        allocate_uninitialized(max_bits, {1}, u32_allocator);
     if (!operands_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "quantized operands allocation failed (arena_used={})",
                               arena.used());
@@ -1308,7 +1310,7 @@ expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weights(gp
             status != nk_success_k)
             return result_t::fail(status_code_t::device_k, "E4M3 pack sizing failed: {}", nk_status_name(status));
         b8r1_tensor_arena_t& packed = block.packed_weights_[job.product];
-        if (!allocate_uninitialized(packed, {static_cast<std::size_t>(packed_bytes)}, b8_alloc))
+        if (!allocate_uninitialized(packed, {static_cast<std::size_t>(packed_bytes)}, b8_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "packed weight allocation failed ({} bytes)",
                                   packed_bytes);
         if (nk_status_t const status = precision_kernels.pack(

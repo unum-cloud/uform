@@ -428,7 +428,7 @@ struct items_source_t {
     /** The decode window of one recording, and the @b [gpus,segments,hidden] pooled vertices
      *  downloaded for the embeddings. */
     st::basic_vector<f32_t> window_ {};
-    nk::tensor<bf16_t, pinned_alloc<bf16_t>, 3> pooled_ {};
+    nk::tensor<bf16_t, cuda_pinned_allocator<bf16_t>, 3> pooled_ {};
 };
 
 /** Everything one run owns on this process's devices, in wire order, placed and never moved
@@ -456,7 +456,7 @@ struct trainer_t {
 
     /** One owning arena per GPU, visible to every local peer — the allocation budget its
      *  replica draws from. */
-    per_gpu_array<gpu_arena_t> arenas {};
+    per_gpu_array<cuda_arena_t> arenas {};
 
     /** The run's one telemetry ledger, its rows in the lead arena. */
     telemetry_ledger_t ledger {};
@@ -578,8 +578,9 @@ struct trainer_t {
     [[nodiscard]] expected_t reseed() noexcept;
 
     /** Drain every replica and read and clear its loss window into one @ref telemetry_t , feeding
-     *  the ledger's loss rows and one round probe per member. */
-    [[nodiscard]] telemetry_t telemetry(optimizer_step_t optimizer_step) noexcept;
+     *  the ledger's loss rows and one round probe per member; a device failing a drain or a
+     *  readback answers @c device_k . */
+    [[nodiscard]] expected<telemetry_t> telemetry(optimizer_step_t optimizer_step) noexcept;
 
     /** Write the lead replica to @p path with @ref completed_steps : the @c model. weights, the
      *  @c optimizer. state, the @c contrastive. temperatures and the showings of the datasets; only

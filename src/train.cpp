@@ -380,10 +380,10 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
     return {{{view.ids, edges}, {view.offsets, count + 1}}, {view.weights, view.weights ? edges : 0}};
 }
 
-/** Land the pooled vertex of every item of the last step in @p memory as rows of a @p scalar that
+/** Land the pooled vertex of every item of the last step in @p arena as rows of a @p scalar that
  *  @ref output_bytes sizes, zero for items without tokens. */
 [[nodiscard]] static failure_t land_embeddings(trainer_contents_t& held, std::size_t count, uform_scalar_t scalar,
-                                               uform_arena_handle_t& memory, uform_rows_view_t& rows) noexcept {
+                                               uform_arena_handle_t& arena, uform_rows_view_t& rows) noexcept {
     std::size_t const bytes_per_value = output_bytes(scalar);
     auto [vertices, status] = held.items.pooled(held.run);
     if (!status) return failure_of(status.status_, "The pooled vertices could not be read");
@@ -403,17 +403,17 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
         }
     }
     std::size_t const wanted = bytes ? bytes : 1;
-    if (status_t const reserved = reserve_arena(memory, chunked_arena_t::footprint(wanted)); reserved.failed())
+    if (status_t const reserved = reserve_arena(arena, arena_footprint(wanted)); reserved.failed())
         return failure_of(reserved, "Failed to allocate the embeddings");
-    void* const landed = memory.chunks.allocate(wanted);
+    void* const landed = allocate_values<b8_t>(arena.memory, wanted);
     if (!landed) return {uform_status_out_of_memory_k, "Failed to allocate the embeddings"};
     executor_stream_t& stream = held.run.streams->stream(0);
-    [[maybe_unused]] status_t const gpu_scope = stream.bind();
+    failure_t const refused {uform_status_device_k, "The embeddings could not land in the arena"};
+    if (stream.bind().failed() ||
+        cuMemcpyAsync(device_address(landed), device_address(staging), bytes, native_stream(stream)) != CUDA_SUCCESS)
+        return refused;
     // The caller reads the rows as soon as this returns, so the copy must land first.
-    if (gpu_scope.failed() ||
-        cuMemcpyAsync(device_address(landed), device_address(staging), bytes, native_stream(stream)) != CUDA_SUCCESS ||
-        cuStreamSynchronize(native_stream(stream)) != CUDA_SUCCESS)
-        return {uform_status_device_k, "The embeddings could not land in the arena"};
+    if (cuStreamSynchronize(native_stream(stream)) != CUDA_SUCCESS) return abandon_arena(arena), refused;
     rows = {landed, hidden * bytes_per_value, hidden, scalar};
     return {};
 }
@@ -421,8 +421,6 @@ static failure_t train_failure(expected_t const& failure, uform_mesh_handle_t* m
 /** The body of @c uform_mesh_bootstrap , which its entry runs inside the caller's context. */
 static prepared_call_t mesh_bootstrap_(uform_mesh_bootstrap_t* arguments) noexcept {
     if (!arguments->mesh) return {{uform_status_invalid_argument_k, "The mesh output must not be null"}};
-    if (past_last_enumerator(arguments->completion, uform_completion_deferred_k))
-        return {{uform_status_invalid_argument_k, "The completion names no value"}};
     if (!drives_vram(arguments->executor)) return {{uform_status_device_k, "The verb needs a VRAM executor"}};
     allocated_pointer<uform_mesh_handle_t, st::default_allocator_t> mesh = allocate_unique<uform_mesh_handle_t>(
         st::default_allocator_t {});
@@ -436,11 +434,6 @@ static prepared_call_t mesh_bootstrap_(uform_mesh_bootstrap_t* arguments) noexce
 /** The body of @c uform_trainer_init_vram , which its entry runs inside the caller's context. */
 static prepared_call_t trainer_init_vram_(uform_trainer_init_vram_t* arguments) noexcept {
     if (!arguments->trainer) return {{uform_status_invalid_argument_k, "The trainer output must not be null"}};
-    // The router nulls no closed mesh, as a null one asks for a mesh of the trainer's own
-    if (arguments->mesh && closed(arguments->mesh->lifetime))
-        return {{uform_status_uninitialized_k, "The mesh was closed"}};
-    if (past_last_enumerator(arguments->completion, uform_completion_deferred_k))
-        return {{uform_status_invalid_argument_k, "The completion names no value"}};
     uform_executor_t const executor = arguments->executor;
     if (!drives_vram(executor)) return {{uform_status_device_k, "The verb needs a VRAM executor"}};
     ut::trainer_config_t config;
@@ -487,12 +480,7 @@ static prepared_call_t trainer_init_vram_(uform_trainer_init_vram_t* arguments) 
 /** The body of @c uform_trainer_step , which its entry runs inside the caller's context. */
 static prepared_call_t trainer_step_(uform_trainer_step_t* arguments) noexcept {
     if (!arguments->trainer) return {{uform_status_uninitialized_k, "The trainer is null or closed"}};
-    if (past_last_enumerator(arguments->completion, uform_completion_deferred_k))
-        return {{uform_status_invalid_argument_k, "The completion names no value"}};
     if (!drives_vram(arguments->executor)) return {{uform_status_device_k, "The verb needs a VRAM executor"}};
-    // The router enters no handle's lifetime when one of them was closed
-    if (!arguments->executor->holding_call.named_calls[0])
-        return {{uform_status_uninitialized_k, "The arena was closed"}};
     trainer_contents_t* const held = arguments->trainer->contents.get();
     ut::trainer_t& trainer = held->run;
     ut::trainer_config_t const& config = trainer.config;
@@ -573,7 +561,8 @@ static prepared_call_t trainer_step_(uform_trainer_step_t* arguments) noexcept {
     if (expected_t const stepped = trainer.step(ut::batch_source_of(source), optimizer_step, report); !stepped) {
         // Recorded before the drain, in which a GPU waiting for the failed one may trap
         failure_t const failed = train_failure(stepped, held->mesh, step_failures_k);
-        // Copies queued before the failure still read the pinned batch, which a close frees
+        // Copies queued before the failure still read the pinned batch, which the next step and the
+        // close each wait for again before they reuse or free it
         [[maybe_unused]] expected_t const drained = trainer.synchronize();
         return {failed};
     }
@@ -584,7 +573,8 @@ static prepared_call_t trainer_step_(uform_trainer_step_t* arguments) noexcept {
     if (expected_t const drained = trainer.synchronize(); !drained)
         return {train_failure(drained, held->mesh, step_failures_k)};
     if (arguments->stats) {
-        ut::telemetry_t const telemetry = trainer.telemetry(optimizer_step);
+        auto [telemetry, read_status] = trainer.telemetry(optimizer_step);
+        if (!read_status) return {train_failure(read_status, held->mesh, step_failures_k)};
         auto const unweighted = [](f32_t loss, f32_t weight) noexcept { return weight != 0.0f ? loss / weight : 0.0f; };
         *arguments->stats = {optimizer_step.ordinal + 1u,
                              report.learning_rate,
@@ -607,8 +597,6 @@ static prepared_call_t trainer_step_(uform_trainer_step_t* arguments) noexcept {
 /** The body of @c uform_trainer_save , which its entry runs inside the caller's context. */
 static prepared_call_t trainer_save_(uform_trainer_save_t* arguments) noexcept {
     if (!arguments->trainer) return {{uform_status_uninitialized_k, "The trainer is null or closed"}};
-    if (past_last_enumerator(arguments->completion, uform_completion_deferred_k))
-        return {{uform_status_invalid_argument_k, "The completion names no value"}};
     trainer_contents_t* const held = arguments->trainer->contents.get();
     if (!arguments->path.length) return {{uform_status_invalid_argument_k, "The trainer saves to a path"}};
     if (holds_nul(arguments->path)) return {{uform_status_invalid_argument_k, "The path holds a NUL byte"}};
@@ -627,6 +615,16 @@ template <auto body_, a_routed_call arguments_type_>
 static prepared_call_t serve_in_callers_context(arguments_type_& arguments) noexcept {
     cuda_caller_context_t const caller {gpu_drivers().cuda};
     return body_(&arguments);
+}
+
+/** Releases what @p trainer holds, the run before a mesh of its own, once every GPU finished with
+ *  it; where one cannot be drained, its contents stay allocated for good. */
+static void release_contents(uform_trainer_handle_t& trainer) noexcept {
+    if (!trainer.contents) return;
+    lifetime_call_t const call {trainer.contents->mesh->executor->lifetime};
+    if (call.entered() && !trainer.contents->run.synchronize()) [[maybe_unused]]
+        trainer_contents_t* const abandoned = trainer.contents.release();
+    trainer.contents.reset();
 }
 
 extern "C" {
@@ -688,14 +686,14 @@ UFORM_EXPORT void uform_trainer_save(uform_trainer_save_t* arguments) {
 UFORM_EXPORT void uform_trainer_close(uform_trainer_t trainer) {
     if (!trainer || !trainer->lifetime.close<floor_waiter_t, floor_atomic_ref>()) return;
     cuda_caller_context_t const caller {gpu_drivers().cuda};
-    trainer->contents.reset(); // the run before a mesh of its own
+    release_contents(*trainer);
     trainer->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
 }
 
 UFORM_EXPORT void uform_trainer_free(uform_trainer_t trainer) {
     if (!trainer) return;
     cuda_caller_context_t const caller {gpu_drivers().cuda};
-    if (trainer->lifetime.close<floor_waiter_t, floor_atomic_ref>()) trainer->contents.reset();
+    if (trainer->lifetime.close<floor_waiter_t, floor_atomic_ref>()) release_contents(*trainer);
     allocated_pointer<uform_trainer_handle_t, st::default_allocator_t> {trainer}.reset();
 }
 

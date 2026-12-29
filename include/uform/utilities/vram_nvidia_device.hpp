@@ -17,13 +17,15 @@
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uintptr_t` - the driver's default stream handles
 
+#include <limits>  // `std::numeric_limits` - no ceiling on activations
 #include <span>    // `std::span` - the devices an executor opens over, a fatbin's bytes
+#include <type_traits> // `std::true_type`
 #include <utility> // `std::exchange`, `std::swap`, `std::move`
 
 #include <forkunion/atomics.hpp> // `fu::standard_atomic_ref` - the executor's claim word
 
 #include "uform/utilities/blocking_files.hpp" // `shared_library_t` - the driver opened at first use
-#include "uform/utilities/ram_device.hpp"     // `memory_domain_of_pci` - pinned placement
+#include "uform/utilities/ram_device.hpp"     // `growing_arena`, `forkunion_allocator` - pinned placement
 #include "uform/utilities/types.hpp"          // `status_t`, `byte_t`, `gpu_vendor_t`, `gpu_devices_capacity_k`
 
 namespace unum::uform::utilities {
@@ -562,28 +564,122 @@ inline std::size_t list_nvidia_gpu_devices(cuda_api_t const& api, std::span<gpu_
  *  per device, which the GPU runtime owns. */
 using cuda_kernels_t = kernel_tables<cuda_module_t>*;
 
+/** Allocates device memory in the order of one stream, whose device is bound. */
+template <typename value_type_ = byte_t>
+struct cuda_device_allocator {
+    using value_type = value_type_;
+
+    /** A block returns to the pool in the order of its own stream, so the allocator follows it. */
+    using propagate_on_container_move_assignment = std::true_type;
+
+    /** The record's handle, which an adopted stream reaches only after the record opened. */
+    cuda_stream_t const* stream = nullptr;
+
+    value_type_* allocate(std::size_t count) noexcept {
+        cuda_device_address_t address = {};
+        if (!stream || stream->api().allocate_async(&address, count * sizeof(value_type_), *stream) != cuda_success_k)
+            return nullptr;
+        return reinterpret_cast<value_type_*>(address);
+    }
+
+    void deallocate(value_type_* pointer, std::size_t) noexcept {
+        stream->api().free_async(reinterpret_cast<cuda_device_address_t>(pointer), *stream);
+    }
+
+    constexpr bool operator==(cuda_device_allocator const&) const noexcept = default;
+};
+
+/** Allocates device memory that belongs to no stream, which other devices may copy into where
+ *  the pool behind @ref cuda_device_allocator admits its own device alone. The owner drains the
+ *  stream before it frees. */
+template <typename value_type_ = byte_t>
+struct cuda_driver_allocator {
+    using value_type = value_type_;
+
+    /** The record's handle, whose device is bound. */
+    cuda_stream_t const* stream = nullptr;
+
+    /** Where a refused free is reported; null for nowhere. */
+    status_t* refused = nullptr;
+
+    value_type_* allocate(std::size_t count) noexcept {
+        cuda_device_address_t address = {};
+        if (!stream || stream->api().allocate(&address, count * sizeof(value_type_)) != cuda_success_k) return nullptr;
+        return reinterpret_cast<value_type_*>(address);
+    }
+
+    void deallocate(value_type_* pointer, std::size_t) noexcept {
+        if (stream->api().free(reinterpret_cast<cuda_device_address_t>(pointer)) != cuda_success_k && refused)
+            *refused = {status_code_t::device_k, "The driver refused to free a chunk"};
+    }
+};
+
+/** Apart from the @c cuda_pinned_allocator the trainer takes through the linked toolkit. */
+struct cuda_allocators_t {
+
+    /** The executor's page-locked pages, through its driver table; the trainer's is
+     *  @c cuda_pinned_allocator . */
+    template <typename value_type_ = byte_t>
+    struct pinned_allocator {
+        using value_type = value_type_;
+
+        /** The record's handle, whose driver locks the pages. */
+        cuda_stream_t const* stream = nullptr;
+
+        /** Where a refused free is reported; null for nowhere. */
+        status_t* refused = nullptr;
+
+        /** The domain the pages are placed on before they are locked, or none for the driver to
+         *  place them. */
+        fu_memory_domain_id_t memory_domain = no_memory_domain_k;
+
+        value_type_* allocate(std::size_t count) noexcept {
+            if (!stream) return nullptr;
+            std::size_t const bytes = count * sizeof(value_type_);
+            void* pages = nullptr;
+            if (memory_domain == no_memory_domain_k) {
+                if (stream->api().allocate_host(&pages, bytes, cuda_host_portable_k) != cuda_success_k) return nullptr;
+                return static_cast<value_type_*>(pages);
+            }
+            forkunion_allocator<value_type_> placed {memory_domain};
+            value_type_* const pointer = placed.allocate(count);
+            if (!pointer || stream->api().register_host(pointer, bytes, cuda_host_portable_k) == cuda_success_k)
+                return pointer;
+            return placed.deallocate(pointer, count), nullptr;
+        }
+
+        void deallocate(value_type_* pointer, std::size_t count) noexcept {
+            cuda_api_t const& api = stream->api();
+            bool const placed = memory_domain != no_memory_domain_k;
+            if ((placed ? api.unregister_host(pointer) : api.free_host(pointer)) != cuda_success_k) {
+                if (refused) *refused = {status_code_t::device_k, "The driver refused to free a chunk"};
+                return;
+            }
+            if (placed) forkunion_allocator<value_type_> {memory_domain}.deallocate(pointer, count);
+        }
+    };
+};
+
 /**
  *  @brief UForm's queue-ordered memory on one CUDA stream: the activations a call computes in, on
  *      the device, and the pinned transfers it packs what the device reads into.
  *
  *  Both only hand out what @ref reserve grew them by, with the stream's device bound, before a call
- *  allocates, and @ref release frees them after the stream drained, each chunk through the verb
- *  that made it.
+ *  allocates, and free their chunks as they die, after the stream drained.
  */
 struct cuda_scratch_t {
+    using activations_t = growing_arena<cuda_device_allocator<>>;
+    using transfers_t = growing_arena<cuda_allocators_t::pinned_allocator<>>;
 
-    /** Device memory the call's layers compute in, grown in the stream's order. */
-    chunked_arena_t activations;
+    /** The memory of an arena whose outputs stay on the device. */
+    using outputs_t = growing_arena<cuda_driver_allocator<>>;
 
-    /** Pinned host pages on the memory domain nearest the device, which both the host and the
-     *  device address, where a call packs what the device reads. */
-    chunked_arena_t transfers;
+    /** Device memory the call's layers compute in, never past the executor's ceiling. */
+    activations_t activations {cuda_device_allocator<> {}};
 
-    /** How the @ref transfers chunk was made, which its free follows. */
-    pinned_origin_t transfers_origin = pinned_origin_t::runtime_k;
-
-    /** The ceiling on @ref activations , zero for none, which every @ref reserve checks. */
-    std::size_t limit = 0;
+    /** Pinned host pages on the memory domain nearest the device, where a call packs what the
+     *  device reads. */
+    transfers_t transfers {cuda_allocators_t::pinned_allocator<> {}};
 
     /** Points @p record at the bundle table of @p runtime its launches find their functions in,
      *  and takes the executor's ceiling on activations, zero for none; the arenas start empty and
@@ -591,96 +687,38 @@ struct cuda_scratch_t {
     template <typename record_type_, typename runtime_type_>
     status_t open(record_type_& record, runtime_type_& runtime, std::size_t& scratch_limit) noexcept {
         record.kernels = &runtime.cuda_kernels;
-        limit = scratch_limit;
+        std::size_t const limit = scratch_limit ? scratch_limit : (std::numeric_limits<std::size_t>::max)();
+        activations = activations_t {cuda_device_allocator<> {&record.handle}, limit};
+        transfers = transfers_t {cuda_allocators_t::pinned_allocator<> {
+            &record.handle, nullptr, record.handle.api().memory_domains[record.ordinal]}};
         return {};
     }
 
     /**
      *  @brief Rewinds both arenas and makes each hold a call's @p activation_bytes and
-     *      @p transfer_bytes , as the allocations' @ref chunked_arena_t::footprint values sum.
+     *      @p transfer_bytes , as the allocations' @ref arena_footprint values sum.
      *
-     *  After the rewind nothing either arena holds is live, so one that falls short frees its
-     *  chunks and takes one chunk sized to the call: the activations never hold more than the
-     *  @ref limit .
+     *  After the rewind nothing either arena holds is live, so one that falls short frees its chunk
+     *  before it takes one sized to the call. Once the nearest domain refuses the transfers, the
+     *  driver places them from then on.
      *
      *  @par Statuses:
-     *  - @c out_of_memory_k The activations pass the @ref limit , the device or the host refused a
-     *    chunk, or a chunk table could not grow.
+     *  - @c out_of_memory_k The activations pass the executor's ceiling, or the device or the host
+     *    refused a chunk.
      */
     template <typename stream_type_>
     status_t reserve(stream_type_& stream, std::size_t activation_bytes, std::size_t transfer_bytes = 0) noexcept {
-        if (limit && activation_bytes > limit)
-            return {status_code_t::out_of_memory_k, "The executor's scratch limit is too low"};
-        activations.rewind(), transfers.rewind();
-        if (activations.room() < activation_bytes) {
-            free_activations_(stream);
-            auto [address, allocate_status] = stream.allocate_async(activation_bytes);
-            if (allocate_status.failed()) return allocate_status;
-            if (status_t const appended = activations.append({reinterpret_cast<b8_t*>(address), activation_bytes});
-                appended.failed())
-                return stream.free_async(address), appended;
-        }
-        if (transfers.room() < transfer_bytes) {
-            free_transfers_(stream);
-            bytes_span_t const pages = allocate_pinned_(stream, transfer_bytes);
-            if (pages.empty()) return {status_code_t::out_of_memory_k, "The host refused pinned pages"};
-            if (status_t const appended = transfers.append(pages); appended.failed())
-                return free_pinned_(stream, pages), appended;
-        }
-        return {};
+        activations.clear(), transfers.clear();
+        if (status_t const reserved = activations.reserve(activation_bytes); reserved.failed())
+            return reserved.note ? reserved : status_t {reserved.code, "The device refused an allocation"};
+        if (transfers.reserve(transfer_bytes).succeeded()) return {};
+        transfers = transfers_t {cuda_allocators_t::pinned_allocator<> {&stream.handle}};
+        if (transfers.reserve(transfer_bytes).succeeded()) return {};
+        return {status_code_t::out_of_memory_k, "The host refused pinned pages"};
     }
 
-    /** Frees every chunk of both arenas once @p stream drained, with its device bound. */
-    template <typename stream_type_>
-    void release(stream_type_& stream) noexcept {
-        if (stream.bind().failed()) return activations.forget(), transfers.forget();
-        free_activations_(stream), free_transfers_(stream);
-    }
-
-  private:
-    /** Frees the activations in @p stream 's order, which drained what read them. */
-    template <typename stream_type_>
-    void free_activations_(stream_type_& stream) noexcept {
-        for (bytes_span_t const chunk : activations.chunks())
-            stream.free_async(reinterpret_cast<std::uintptr_t>(chunk.data()));
-        activations.forget();
-    }
-
-    /** Frees the pinned transfers, which the last call's wait left unread. */
-    template <typename stream_type_>
-    void free_transfers_(stream_type_& stream) noexcept {
-        for (bytes_span_t const chunk : transfers.chunks()) free_pinned_(stream, chunk);
-        transfers.forget();
-    }
-
-    /** Page-locks @p bytes on the memory domain nearest @p stream 's device, as the runtime found
-     *  it at load, or wherever the runtime picks when it found none or that domain refused them,
-     *  noting which in @ref transfers_origin ; empty when every way was refused. */
-    template <typename stream_type_>
-    bytes_span_t allocate_pinned_(stream_type_& stream, std::size_t bytes) noexcept {
-        auto const& api = stream.handle.api();
-        fu_memory_domain_id_t const domain = api.memory_domains[stream.ordinal];
-        if (domain != no_memory_domain_k) {
-            bytes_span_t const pages = allocate_on_memory_domain(domain, bytes);
-            if (!pages.empty() && api.register_host(pages.data(), bytes, cuda_host_portable_k) == cuda_success_k)
-                return transfers_origin = pinned_origin_t::memory_domain_k, pages;
-            if (!pages.empty()) free_on_memory_domain(domain, pages);
-        }
-        void* pages = nullptr;
-        if (api.allocate_host(&pages, bytes, cuda_host_portable_k) != cuda_success_k) return {};
-        transfers_origin = pinned_origin_t::runtime_k;
-        return {static_cast<b8_t*>(pages), bytes};
-    }
-
-    /** Frees @p pages , which @ref allocate_pinned_ took for @p stream 's device, through the verb
-     *  @ref transfers_origin names. */
-    template <typename stream_type_>
-    void free_pinned_(stream_type_& stream, bytes_span_t pages) noexcept {
-        auto const& api = stream.handle.api();
-        if (transfers_origin == pinned_origin_t::runtime_k) return void(api.free_host(pages.data()));
-        api.unregister_host(pages.data());
-        free_on_memory_domain(api.memory_domains[stream.ordinal], pages);
-    }
+    /** Leaves both arenas to the driver of a device that failed, whose work may still use them. */
+    void abandon() noexcept { activations.abandon(), transfers.abandon(); }
 };
 
 #pragma endregion Listing and Scratch
@@ -751,12 +789,11 @@ struct cuda_executor_t {
         stream_t(stream_t const&) = delete;
         stream_t& operator=(stream_t const&) = delete;
 
-        /** Drains an owned stream, then releases the memory in its order with the device bound;
-         *  the event and the stream close after. A record owning none, a placeholder or the
-         *  device's legacy stream, has nothing of its own to drain. */
+        /** Drains an owned stream, giving up its memory when that fails; the memory then dies with
+         *  the device bound, before the event and the stream. A record owning none, a placeholder
+         *  or the device's legacy stream, has nothing of its own to drain. */
         ~stream_t() noexcept {
-            [[maybe_unused]] status_t const ready = handle ? wait() : bind();
-            memory.release(*this);
+            if (status_t const ready = handle ? wait() : bind(); ready.failed()) memory.abandon();
         }
 
         /**
@@ -925,19 +962,16 @@ struct cuda_executor_t {
         return {std::move(executor), status_code_t::success_k};
     }
 
-    /** Waits for everything queued on every stream - the fleet's completion - marking each stream
-     *  with its device bound, then sleeping on each mark in turn. */
+    /** Waits for everything queued on every stream - the fleet's completion - keeping the first
+     *  failure while every stream drains. */
     status_t wait() noexcept {
         if (!streams_count_) return {};
         cuda_caller_context_t const caller {streams_[0]->handle.api()};
-        for (std::size_t index = 0; index != streams_count_; ++index) {
-            stream_t& opened = *streams_[index];
-            if (status_t const bound = opened.bind(); bound.failed()) return bound;
-            if (status_t const recorded = opened.event.record(opened.handle); recorded.failed()) return recorded;
-        }
+        status_t first;
         for (std::size_t index = 0; index != streams_count_; ++index)
-            if (status_t const drained = streams_[index]->event.wait(); drained.failed()) return drained;
-        return {};
+            if (status_t const drained = streams_[index]->wait(); drained.failed() && first.succeeded())
+                first = drained;
+        return first;
     }
 
     /** The stream at @p index, in the order the devices were named. */

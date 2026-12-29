@@ -33,7 +33,7 @@
 
 #include <numkong/tensor.hpp> // `nk::tensor`, `nk::tensor_span` — the device row table
 
-#include "uform/utilities/vram_nvidia_memory.hpp"   // `gpu_arena_t`, `gpu_arena_alloc`
+#include "uform/utilities/vram_nvidia_memory.hpp"   // `cuda_arena_t`, `cuda_arena_allocator`
 #include "uform/utilities/multimem_collectives.cuh" // `multimem_member_t` — the round probe's subject
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`
 #include "uform/utilities/types.hpp" // `expected`, `expected_t`, `status_t`, the scalar aliases, `st::basic_vector`
@@ -147,7 +147,7 @@ struct telemetry_ledger_t {
      *  @p max_probes registrations. @p stream orders the table's zeroing (a transient bring-up
      *  stream is fine — nothing is retained). @p channels is final — no toggle exists, so a capture
      *  can never bake a mix of armed and unarmed enqueues. */
-    [[nodiscard]] static expected<telemetry_ledger_t> make(gpu_arena_t& arena, u32_t channels, u32_t max_probes,
+    [[nodiscard]] static expected<telemetry_ledger_t> make(cuda_arena_t& arena, u32_t channels, u32_t max_probes,
                                                            executor_stream_t& stream) noexcept;
 
     /** Whether @p channel was armed at construction. */
@@ -196,7 +196,7 @@ struct telemetry_ledger_t {
     u32_t registered_ = 0;
 
     /** The device row table, @b [max_probes+1] , zeroed at make. */
-    nk::tensor<telemetry_row_t, gpu_arena_alloc<telemetry_row_t>, 1> rows_ {};
+    nk::tensor<telemetry_row_t, cuda_arena_allocator<telemetry_row_t>, 1> rows_ {};
 
     /** Owned per-probe labels, row order. */
     st::basic_vector<sz::string_t> names_ {};

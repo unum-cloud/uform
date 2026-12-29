@@ -566,7 +566,7 @@ attached_sources_t::~attached_sources_t() noexcept {
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (placed.streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
-        auto [arena, status] = gpu_arena_t::make(devices[member], reserve_bytes, devices);
+        auto [arena, status] = cuda_arena_t::make(devices[member], reserve_bytes, devices);
         if (!status) return expected_t::fail(std::move(status));
         if (placed.arenas.push_back(std::move(arena)) != status_code_t::success_k)
             return expected_t::fail(status_code_t::out_of_memory_k, "Arena table full");
@@ -772,7 +772,8 @@ expected_t trainer_t::make(trainer_t& placed, mesh_t& mesh, cuda_executor_t& exe
     expected_t assembled = assemble_(placed, mesh, placed.envelope.reserve_bytes, training, held_out);
     if (assembled || assembled.status_ != status_code_t::out_of_memory_k) return assembled;
     std::size_t committed_bytes = 0;
-    for (gpu_arena_t const& arena : placed.arenas.view()) committed_bytes = fu::max_of(committed_bytes, arena.mapped());
+    for (cuda_arena_t const& arena : placed.arenas.view())
+        committed_bytes = fu::max_of(committed_bytes, arena.mapped());
     return expected_t::fail(status_code_t::out_of_memory_k,
                             "{}: {} rows of {} columns per GPU outgrew the device, its arena committed {} of the {} " //
                             "bytes free",
@@ -1023,8 +1024,8 @@ expected<retrieval_t> trainer_t::evaluate(batch_source_t source, data_step_t dat
     if (expected_t scored = contrastive.evaluate(inputs.view(), *streams); !scored)
         return result_t::fail(std::move(scored));
     std::size_t const rows = segments;
-    nk::tensor<f32_t, pinned_alloc<f32_t>, 3> tables;
-    if (!allocate_uninitialized(tables, {gpus, rows, columns}, pinned_alloc<f32_t> {}))
+    nk::tensor<f32_t, cuda_pinned_allocator<f32_t>, 3> tables;
+    if (!allocate_uninitialized(tables, {gpus, rows, columns}, cuda_pinned_allocator<f32_t> {}))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the retrieval staging");
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (streams->stream(member)).bind();
@@ -1078,13 +1079,35 @@ expected_t trainer_t::reseed() noexcept {
     return {};
 }
 
-telemetry_t trainer_t::telemetry(optimizer_step_t optimizer_step) noexcept {
+/** Reads the one scalar of @p source once @p stream drained, through a page-locked landing that
+ *  stays allocated where the drain fails, as the device may still write it. */
+template <typename value_type_>
+[[nodiscard]] static expected<value_type_> read_scalar_(nk::tensor_view<value_type_, 1> source,
+                                                        executor_stream_t& stream) noexcept {
+    using result_t = expected<value_type_>;
+    cuda_pinned_allocator<value_type_> pages;
+    value_type_* const landing = pages.allocate(1);
+    if (!landing) return result_t::fail(status_code_t::out_of_memory_k, "No room for a scalar's landing");
+    if (expected_t copied = copy_device_to_host(source, nk::tensor_span<value_type_, 1> {landing, 1}, stream);
+        !copied) {
+        pages.deallocate(landing, 1);
+        return result_t::fail(std::move(copied));
+    }
+    if (CUresult result = cuStreamSynchronize(native_stream(stream)); result != CUDA_SUCCESS)
+        return cuda_failure<value_type_>(result, "scalar readback failed");
+    value_type_ const value = *landing;
+    pages.deallocate(landing, 1);
+    return result_t {value};
+}
+
+expected<telemetry_t> trainer_t::telemetry(optimizer_step_t optimizer_step) noexcept {
+    using result_t = expected<telemetry_t>;
     telemetry_t telemetry;
     telemetry.optimizer_step = optimizer_step;
     telemetry.steps = completed_steps - read_steps;
     read_steps = completed_steps;
     std::size_t const gpus = replicas.size();
-    if (gpus == 0) return telemetry;
+    if (gpus == 0) return result_t {telemetry};
     // Accumulate every member's summands before the fold — at wide worlds a lead-only
     // reading is a coin flip, not a statistic. The all-member pairs are also what the
     // ledger's loss rows accumulate.
@@ -1095,8 +1118,9 @@ telemetry_t trainer_t::telemetry(optimizer_step_t optimizer_step) noexcept {
     };
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] status_t const gpu_scope = (streams->stream(member)).bind();
-        if (gpu_scope.failed()) continue;
-        cuStreamSynchronize(native_stream(streams->stream(member)));
+        if (gpu_scope.failed()) return result_t::fail(status_code_t::device_k, "Context entry failed");
+        if (CUresult result = cuStreamSynchronize(native_stream(streams->stream(member))); result != CUDA_SUCCESS)
+            return cuda_failure<telemetry_t>(result, "telemetry drain failed (member={})", member);
         base_replica_t& replica = replicas[member];
         telemetry.cells += telemetry.steps * config.batches_per_step * config.batch.max_rows_per_gpu *
                            config.batch.max_columns_per_row;
@@ -1121,35 +1145,25 @@ telemetry_t trainer_t::telemetry(optimizer_step_t optimizer_step) noexcept {
     ledger.scalar(probes.choices, choices.sum, choices.count);
 
     [[maybe_unused]] status_t const gpu_scope = (streams->stream(0)).bind();
-    if (gpu_scope.failed()) return telemetry;
+    if (gpu_scope.failed()) return result_t::fail(status_code_t::device_k, "Context entry failed");
     if (config.contrasts()) {
-        f32r1_tensor_pinned_t staging;
-        bool const allocated = allocate_uninitialized(staging, {1}, pinned_alloc<f32_t> {});
-        if (allocated && copy_device_to_host(contrastive.world_loss(0), staging.span(), streams->stream(0))) {
-            cuStreamSynchronize(native_stream(streams->stream(0)));
-            telemetry.contrastive = staging[0];
-            ledger.scalar(probes.contrastive, staging[0], 1.0);
-        }
+        auto [loss, read_status] = read_scalar_(contrastive.world_loss(0), streams->stream(0));
+        if (!read_status) return result_t::fail(std::move(read_status));
+        telemetry.contrastive = loss;
+        ledger.scalar(probes.contrastive, loss, 1.0);
     }
     if (config.late_interacts()) {
-        f32r1_tensor_pinned_t staging;
-        bool const allocated = allocate_uninitialized(staging, {1}, pinned_alloc<f32_t> {});
-        if (allocated && copy_device_to_host(late_interaction.world_loss(0), staging.span(), streams->stream(0))) {
-            cuStreamSynchronize(native_stream(streams->stream(0)));
-            telemetry.late_interaction = staging[0];
-            ledger.scalar(probes.late_interaction, staging[0], 1.0);
-        }
+        auto [loss, read_status] = read_scalar_(late_interaction.world_loss(0), streams->stream(0));
+        if (!read_status) return result_t::fail(std::move(read_status));
+        telemetry.late_interaction = loss;
+        ledger.scalar(probes.late_interaction, loss, 1.0);
     }
     if (u32_t const* const round = domain.member(domain.member_offset()).round; round != nullptr) {
-        u32r1_tensor_pinned_t staging;
-        bool const allocated = allocate_uninitialized(staging, {1}, pinned_alloc<u32_t> {});
-        nk::tensor_view<u32_t, 1> const source {round, 1};
-        if (allocated && copy_device_to_host(source, staging.span(), streams->stream(0))) {
-            cuStreamSynchronize(native_stream(streams->stream(0)));
-            telemetry.concurrency_round = concurrency_round_t {staging[0]};
-        }
+        auto [ordinal, read_status] = read_scalar_(nk::tensor_view<u32_t, 1> {round, 1}, streams->stream(0));
+        if (!read_status) return result_t::fail(std::move(read_status));
+        telemetry.concurrency_round = concurrency_round_t {ordinal};
     }
-    return telemetry;
+    return result_t {telemetry};
 }
 
 expected_t trainer_t::save(sz::string_view_t path) noexcept {
@@ -1175,14 +1189,16 @@ expected_t trainer_t::save(sz::string_view_t path) noexcept {
 }
 
 expected_t trainer_t::synchronize() noexcept {
+    expected_t first;
     for (std::size_t member = 0; member != streams->size(); ++member) {
-        [[maybe_unused]] status_t const gpu_scope = (streams->stream(member)).bind();
-        if (gpu_scope.failed())
-            return expected_t::fail(status_code_t::device_k, "context entry failed (member={})", member);
-        if (CUresult result = cuStreamSynchronize(native_stream(streams->stream(member))); result != CUDA_SUCCESS)
-            return cuda_failure(result, "stream drain failed (member={})", member);
+        expected_t drained;
+        if (streams->stream(member).bind().failed())
+            drained = expected_t::fail(status_code_t::device_k, "context entry failed (member={})", member);
+        else if (CUresult result = cuStreamSynchronize(native_stream(streams->stream(member))); result != CUDA_SUCCESS)
+            drained = cuda_failure(result, "stream drain failed (member={})", member);
+        if (!drained && first) first = std::move(drained);
     }
-    return {};
+    return first;
 }
 
 void telemetry_t::report() const noexcept {
@@ -1373,9 +1389,9 @@ expected_t items_source_t::attach(trainer_t& trainer) noexcept {
         [[maybe_unused]] status_t const gpu_scope = (trainer.streams->stream(member)).bind();
         if (gpu_scope.failed()) return expected_t::fail(status_code_t::device_k, "Context entry failed");
         auto [gpu_batch, make_gpu_batch_status] = multimodal_batch_on_gpu_t::make(
-            gpu_arena_alloc_t {trainer.arenas[member]}, shape);
+            cuda_arena_allocator_t {trainer.arenas[member]}, shape);
         if (!make_gpu_batch_status) return expected_t::fail(std::move(make_gpu_batch_status));
-        auto [cpu_batch, make_cpu_batch_status] = multimodal_batch_on_cpu_t::make(pinned_alloc_t {}, shape);
+        auto [cpu_batch, make_cpu_batch_status] = multimodal_batch_on_cpu_t::make(cuda_pinned_allocator_t {}, shape);
         if (!make_cpu_batch_status) return expected_t::fail(std::move(make_cpu_batch_status));
         if (loaded_.push_back(std::move(gpu_batch)) != status_code_t::success_k ||
             staged_.push_back(std::move(cpu_batch)) != status_code_t::success_k)
@@ -1397,7 +1413,7 @@ expected_t items_source_t::attach(trainer_t& trainer) noexcept {
                                   : relation_edges_capacity(static_cast<u32_t>(segments), shape.max_clique_segments);
     bool allocated = !st::failed(tokens_.resize(total_segments)) && !st::failed(destinations_.resize(total_segments)) &&
                      !st::failed(order_.resize(total_segments));
-    allocated = allocated && allocate_uninitialized(packed_items_, {gpus, segments}, pinned_alloc<u32_t> {});
+    allocated = allocated && allocate_uninitialized(packed_items_, {gpus, segments}, cuda_pinned_allocator<u32_t> {});
     if (shape.contains(modality_t::audio_k))
         allocated = allocated && !st::failed(window_.resize(
                                      std::size_t {media_cells(modality_t::audio_k, shape.max_columns_per_row)} *
@@ -1407,8 +1423,9 @@ expected_t items_source_t::attach(trainer_t& trainer) noexcept {
                                                                                    static_cast<u32_t>(edges));
         if (!make_edge_sets_status) return expected_t::fail(std::move(make_edge_sets_status));
         edges_ = std::move(edge_sets);
-        allocated = allocated && allocate_uninitialized(sources_, {gpus, segments}, pinned_alloc<u32_t> {}) &&
-                    allocate_uninitialized(pooled_, {gpus, segments, config.hidden}, pinned_alloc<bf16_t> {}) &&
+        allocated = allocated && allocate_uninitialized(sources_, {gpus, segments}, cuda_pinned_allocator<u32_t> {}) &&
+                    allocate_uninitialized(pooled_, {gpus, segments, config.hidden},
+                                           cuda_pinned_allocator<bf16_t> {}) &&
                     !st::failed(lengths_.resize(total_segments)) && !st::failed(groups_.resize(segments));
     }
     if (!allocated) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the item routing scratch");

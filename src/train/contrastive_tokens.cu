@@ -461,7 +461,7 @@ static __global__ void contrastive_tokens_weigh_kernel_(f32r1_span_t loss_out,
     for (std::size_t group = threadIdx.x; group < bias_grad.extent(0); group += blockDim.x) bias_grad[group] *= weight;
 }
 
-expected<contrastive_tokens_t> contrastive_tokens_t::make(gpu_arena_t& arena, contrastive_tokens_config_t config,
+expected<contrastive_tokens_t> contrastive_tokens_t::make(cuda_arena_t& arena, contrastive_tokens_config_t config,
                                                           ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = expected<contrastive_tokens_t>;
     if (config.segments_per_gpu == 0 || config.head_tokens_per_gpu == 0 || config.query_tokens_per_gpu == 0 ||
@@ -487,33 +487,33 @@ expected<contrastive_tokens_t> contrastive_tokens_t::make(gpu_arena_t& arena, co
     std::size_t const queries = config.query_tokens_per_gpu, documents = config.documents_per_gpu;
     std::size_t const document_rows = config.document_tokens_per_gpu, band = config.band_tokens;
     std::size_t const bands = document_rows / band;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<u32_t> u32_alloc {arena};
-    gpu_arena_alloc<b8_t> byte_alloc {arena};
-    bool const tiles_allocated = allocate_uninitialized(loss.query_tile_, {queries, width}, bf16_alloc) &&
-                                 allocate_uninitialized(loss.query_segments_, {queries}, u32_alloc) &&
-                                 allocate_uninitialized(loss.query_offsets_, {segments + 1u}, u32_alloc) &&
-                                 allocate_uninitialized(loss.query_lengths_, {segments}, u32_alloc) &&
-                                 allocate_uninitialized(loss.document_tile_, {document_rows, width}, bf16_alloc) &&
-                                 allocate_uninitialized(loss.document_of_row_, {document_rows}, u32_alloc) &&
-                                 allocate_uninitialized(loss.document_offsets_, {documents + 1u}, u32_alloc) &&
-                                 allocate_uninitialized(loss.document_segments_, {documents}, u32_alloc) &&
-                                 allocate_uninitialized(loss.document_lengths_, {segments}, u32_alloc) &&
-                                 allocate_uninitialized(loss.document_of_segment_, {segments}, u32_alloc) &&
-                                 allocate_uninitialized(loss.live_queries_, {1}, f32_alloc) &&
-                                 allocate_uninitialized(loss.overflow_, {1}, u32_alloc) &&
-                                 allocate_uninitialized(loss.query_tile_staged_, {queries, width}, bf16_alloc) &&
-                                 allocate_uninitialized(
-                                     loss.maxima_, {config.gpu_subgraphs_per_step, queries, documents}, f32_alloc) &&
-                                 allocate_uninitialized(loss.band_products_, {queries, band}, f32_alloc) &&
-                                 allocate_uninitialized(loss.band_grad_, {queries, band}, bf16_alloc) &&
-                                 allocate_uninitialized(loss.band_grad_transposed_, {band, queries}, bf16_alloc) &&
-                                 allocate_uninitialized(loss.query_grad_products_, {queries, width}, f32_alloc) &&
-                                 allocate_uninitialized(loss.document_grad_products_, {band, width}, f32_alloc) &&
-                                 allocate_uninitialized(loss.document_grad_, {document_rows, width}, f32_alloc) &&
-                                 allocate_uninitialized(loss.query_grad_, {queries, width}, f32_alloc) &&
-                                 allocate_uninitialized(loss.scores_, {segments * segments}, f32_alloc);
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<u32_t> u32_allocator {arena};
+    cuda_arena_allocator<b8_t> byte_allocator {arena};
+    bool const tiles_allocated =
+        allocate_uninitialized(loss.query_tile_, {queries, width}, bf16_allocator) &&
+        allocate_uninitialized(loss.query_segments_, {queries}, u32_allocator) &&
+        allocate_uninitialized(loss.query_offsets_, {segments + 1u}, u32_allocator) &&
+        allocate_uninitialized(loss.query_lengths_, {segments}, u32_allocator) &&
+        allocate_uninitialized(loss.document_tile_, {document_rows, width}, bf16_allocator) &&
+        allocate_uninitialized(loss.document_of_row_, {document_rows}, u32_allocator) &&
+        allocate_uninitialized(loss.document_offsets_, {documents + 1u}, u32_allocator) &&
+        allocate_uninitialized(loss.document_segments_, {documents}, u32_allocator) &&
+        allocate_uninitialized(loss.document_lengths_, {segments}, u32_allocator) &&
+        allocate_uninitialized(loss.document_of_segment_, {segments}, u32_allocator) &&
+        allocate_uninitialized(loss.live_queries_, {1}, f32_allocator) &&
+        allocate_uninitialized(loss.overflow_, {1}, u32_allocator) &&
+        allocate_uninitialized(loss.query_tile_staged_, {queries, width}, bf16_allocator) &&
+        allocate_uninitialized(loss.maxima_, {config.gpu_subgraphs_per_step, queries, documents}, f32_allocator) &&
+        allocate_uninitialized(loss.band_products_, {queries, band}, f32_allocator) &&
+        allocate_uninitialized(loss.band_grad_, {queries, band}, bf16_allocator) &&
+        allocate_uninitialized(loss.band_grad_transposed_, {band, queries}, bf16_allocator) &&
+        allocate_uninitialized(loss.query_grad_products_, {queries, width}, f32_allocator) &&
+        allocate_uninitialized(loss.document_grad_products_, {band, width}, f32_allocator) &&
+        allocate_uninitialized(loss.document_grad_, {document_rows, width}, f32_allocator) &&
+        allocate_uninitialized(loss.query_grad_, {queries, width}, f32_allocator) &&
+        allocate_uninitialized(loss.scores_, {segments * segments}, f32_allocator);
     if (!tiles_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "tokens loss allocation failed (arena_used={})",
                               arena.used());
@@ -530,10 +530,10 @@ expected<contrastive_tokens_t> contrastive_tokens_t::make(gpu_arena_t& arena, co
     loss.band_pack_bytes_ = band_bytes;
     loss.band_pack_transposed_bytes_ = band_transposed_bytes;
     bool const packs_allocated =
-        allocate_uninitialized(loss.packed_documents_, {bands * loss.band_pack_bytes_}, byte_alloc) &&
+        allocate_uninitialized(loss.packed_documents_, {bands * loss.band_pack_bytes_}, byte_allocator) &&
         allocate_uninitialized(loss.packed_documents_transposed_, {bands * loss.band_pack_transposed_bytes_},
-                               byte_alloc) &&
-        allocate_uninitialized(loss.packed_queries_transposed_, {queries_transposed_bytes}, byte_alloc);
+                               byte_allocator) &&
+        allocate_uninitialized(loss.packed_queries_transposed_, {queries_transposed_bytes}, byte_allocator);
     if (!packs_allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "tokens loss pack allocation failed ({} bands)", bands);
     return result_t {std::move(loss)};
@@ -709,7 +709,7 @@ expected_t contrastive_tokens_t::operator()(bf16r2_view_t token_vectors, u32r1_v
 }
 
 expected<distributed_contrastive_tokens_t> distributed_contrastive_tokens_t::make(
-    multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas, cuda_executor_t& streams,
+    multimem_domain_t& domain, colocated_domain_t& colocated, std::span<cuda_arena_t> arenas, cuda_executor_t& streams,
     contrastive_tokens_config_t config, ut::gpu_numerics_t const& numerics, f64_t timeout_seconds) noexcept {
     using result_t = expected<distributed_contrastive_tokens_t>;
     std::size_t const gpus = arenas.size();
@@ -759,14 +759,14 @@ expected<distributed_contrastive_tokens_t> distributed_contrastive_tokens_t::mak
         auto [loss, make_loss_status] = contrastive_tokens_t::make(arenas[rank], config, numerics);
         if (!make_loss_status) return result_t::fail(std::move(make_loss_status));
         distributed.losses_[rank] = std::move(loss);
-        gpu_arena_alloc<f32_t> f32_alloc {arenas[rank]};
+        cuda_arena_allocator<f32_t> f32_allocator {arenas[rank]};
         bool const scratch_allocated =
-            allocate_uninitialized(distributed.home_scores_[rank], {score_scalars}, f32_alloc) &&
+            allocate_uninitialized(distributed.home_scores_[rank], {score_scalars}, f32_allocator) &&
             allocate_uninitialized(distributed.world_document_lengths_[rank], {subgraphs * segments},
-                                   gpu_arena_alloc<u32_t> {arenas[rank]}) &&
+                                   cuda_arena_allocator<u32_t> {arenas[rank]}) &&
             allocate_uninitialized(distributed.query_grads_[rank], {config.query_tokens_per_gpu, config.width},
-                                   f32_alloc) &&
-            allocate_uninitialized(distributed.world_scalars_[rank], {world_scalar_count_(config)}, f32_alloc);
+                                   f32_allocator) &&
+            allocate_uninitialized(distributed.world_scalars_[rank], {world_scalar_count_(config)}, f32_allocator);
         if (!scratch_allocated)
             return result_t::fail(status_code_t::out_of_memory_k, "tokens rank scratch allocation failed (rank={})",
                                   rank);

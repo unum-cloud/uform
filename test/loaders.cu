@@ -50,7 +50,7 @@
 #include <stringzilla/hash.hpp>    // `sz::hash` — a caption's text name
 
 #include "uform/utilities/array.hpp"              // `stack_array` — the host-oracle and staging scratch
-#include "uform/utilities/vram_nvidia_memory.hpp" // `gpu_arena_t`, `gpu_arena_alloc_t`, `pinned_alloc`, the tensor aliases
+#include "uform/utilities/vram_nvidia_memory.hpp" // `cuda_arena_t`, `cuda_arena_allocator_t`, `cuda_pinned_allocator`, the tensor aliases
 #include "uform/utilities/mesh.hpp"               // `mesh_topology_t`, `host_domain_index_from_environment`
 #include "uform/encoder/multimodal_batch.cuh"     // `multimodal_batch_on_gpu_t`, the shape, `fill_coords`, `modality_t`
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `copy_host_to_device`, `copy_device_to_host`
@@ -86,12 +86,12 @@ namespace ut = unum::uform::train;
 static_assert(file_draw_salt_k == 0x9E3779B97F4A7C15ull && row_draw_salt_k == 0xD1B54A32D192ED03ull,
               "a loader draw salt changed, which reshuffles every seeded draw");
 
-using i16r2_tensor_pinned_t = nk::tensor<i16_t, pinned_alloc<i16_t>, 2>;
-using u16r2_tensor_pinned_t = nk::tensor<u16_t, pinned_alloc<u16_t>, 2>;
-using f32r2_tensor_pinned_t = nk::tensor<f32_t, pinned_alloc<f32_t>, 2>;
-using modr1_tensor_pinned_t = nk::tensor<modality_t, pinned_alloc<modality_t>, 1>;
-using pixelr2_tensor_pinned_t = nk::tensor<pixel_t, pinned_alloc<pixel_t>, 2>;
-using pixelr1_tensor_pinned_t = nk::tensor<pixel_t, pinned_alloc<pixel_t>, 1>;
+using i16r2_tensor_pinned_t = nk::tensor<i16_t, cuda_pinned_allocator<i16_t>, 2>;
+using u16r2_tensor_pinned_t = nk::tensor<u16_t, cuda_pinned_allocator<u16_t>, 2>;
+using f32r2_tensor_pinned_t = nk::tensor<f32_t, cuda_pinned_allocator<f32_t>, 2>;
+using modr1_tensor_pinned_t = nk::tensor<modality_t, cuda_pinned_allocator<modality_t>, 1>;
+using pixelr2_tensor_pinned_t = nk::tensor<pixel_t, cuda_pinned_allocator<pixel_t>, 2>;
+using pixelr1_tensor_pinned_t = nk::tensor<pixel_t, cuda_pinned_allocator<pixel_t>, 1>;
 
 // Fixtures: a fabricated device tape and the environment-variable media reader.
 
@@ -128,7 +128,7 @@ struct fabricated_tape_t {
      *      synchronized before returning.
      *  @param[in] blobs The blobs to pack back to back, one Arrow element each.
      */
-    [[nodiscard]] static expected<fabricated_tape_t> make(gpu_arena_t& arena, executor_stream_t& stream,
+    [[nodiscard]] static expected<fabricated_tape_t> make(cuda_arena_t& arena, executor_stream_t& stream,
                                                           std::span<bytes_view_t const> blobs) noexcept {
         using result_t = expected<fabricated_tape_t>;
         fabricated_tape_t tape;
@@ -148,7 +148,7 @@ struct fabricated_tape_t {
         std::size_t const total = fu::max_of<std::size_t>(host.size(), 1u);
         // Device memory: `uninitialized` + explicit memset — `zeros` writes through
         // the host pointer.
-        tape.device_bytes = make_uninitialized<b8r1_tensor_arena_t>({total}, gpu_arena_alloc<b8_t> {arena});
+        tape.device_bytes = make_uninitialized<b8r1_tensor_arena_t>({total}, cuda_arena_allocator<b8_t> {arena});
         if (!tape.device_bytes)
             return result_t::fail(status_code_t::out_of_memory_k, "tape device buffer alloc failed");
         if (CUresult reset = cuMemsetD8Async(device_address(tape.device_bytes.data()), 0, total, native_stream(stream));
@@ -885,14 +885,14 @@ static void test_visits_favour_no_position() {
  *  @param[in,out] arena The device arena the batch and coordinate scratch are allocated from.
  *  @param[in,out] stream The stream every stage enqueues on.
  */
-static void test_fill_coords_routes_every_modality(gpu_arena_t& arena, executor_stream_t& stream) {
+static void test_fill_coords_routes_every_modality(cuda_arena_t& arena, executor_stream_t& stream) {
     u32_t const columns = 32u, max_segments = 8u, tube_frames = 2u;
     multimodal_batch_shape_t shape {};
     shape.max_rows_per_gpu = 1u;
     shape.max_segments_per_gpu = max_segments;
     shape.max_columns_per_row = columns;
     shape.video.tube_frames = tube_frames; // image/video patch sides stay 0 — fill_coords reads only descriptors
-    auto [batch, status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(status, "coords batch make: {}", to_string(status.status_))) return;
 
     // Four packed segments in one row: text(3), image(6 = 2×3), video(8 = tg2·pr2·pc2), audio(4).
@@ -931,7 +931,7 @@ static void test_fill_coords_routes_every_modality(gpu_arena_t& arena, executor_
     std::size_t const tokens = columns; // one row
     // Device memory: `uninitialized` + explicit memset — `zeros` writes through the host pointer.
     i16r2_tensor_arena_t coords = make_uninitialized<i16r2_tensor_arena_t>({tokens, 3u},
-                                                                           gpu_arena_alloc<i16_t> {arena});
+                                                                           cuda_arena_allocator<i16_t> {arena});
     if (!expect_true(coords, "coords scratch alloc failed")) return;
     if (!expect_true(cuMemsetD8(device_address(coords.data()), 0, tokens * 3u * sizeof(i16_t)) == CUDA_SUCCESS,
                      "coords scratch reset failed"))
@@ -979,23 +979,23 @@ static void test_fill_coords_routes_every_modality(gpu_arena_t& arena, executor_
 }
 
 /** `pack_tokens` writes the prefix, then the text, and counts both in the segment's length. */
-static void test_pack_tokens_starts_with_prefix(gpu_arena_t& arena, executor_stream_t& stream) {
+static void test_pack_tokens_starts_with_prefix(cuda_arena_t& arena, executor_stream_t& stream) {
     char const text[] = "abcde", prefix_text[] = "q:";
     u64_t const host_offsets[] = {0, 3, 5}, host_elements[] = {1, 0};
-    using bytes_t = nk::tensor<b8_t, gpu_arena_alloc<b8_t>, 1>;
-    using u64s_t = nk::tensor<u64_t, gpu_arena_alloc<u64_t>, 1>;
-    using u32s_t = nk::tensor<u32_t, gpu_arena_alloc<u32_t>, 1>;
-    using tokens_t = nk::tensor<token_id_t, gpu_arena_alloc<token_id_t>, 2>;
-    using modalities_t = nk::tensor<modality_t, gpu_arena_alloc<modality_t>, 1>;
-    bytes_t payload = make_uninitialized<bytes_t>({5u}, gpu_arena_alloc<b8_t> {arena});
-    bytes_t prefix = make_uninitialized<bytes_t>({2u}, gpu_arena_alloc<b8_t> {arena});
-    u64s_t offsets = make_uninitialized<u64s_t>({3u}, gpu_arena_alloc<u64_t> {arena});
-    u64s_t elements = make_uninitialized<u64s_t>({2u}, gpu_arena_alloc<u64_t> {arena});
-    tokens_t tokens = make_uninitialized<tokens_t>({1u, 16u}, gpu_arena_alloc<token_id_t> {arena});
-    u32s_t segment_offsets = make_uninitialized<u32s_t>({3u}, gpu_arena_alloc<u32_t> {arena});
-    u32s_t segment_lengths = make_uninitialized<u32s_t>({2u}, gpu_arena_alloc<u32_t> {arena});
-    modalities_t segment_modality = make_uninitialized<modalities_t>({2u}, gpu_arena_alloc<modality_t> {arena});
-    u32s_t dropped = make_uninitialized<u32s_t>({1u}, gpu_arena_alloc<u32_t> {arena});
+    using bytes_t = nk::tensor<b8_t, cuda_arena_allocator<b8_t>, 1>;
+    using u64s_t = nk::tensor<u64_t, cuda_arena_allocator<u64_t>, 1>;
+    using u32s_t = nk::tensor<u32_t, cuda_arena_allocator<u32_t>, 1>;
+    using tokens_t = nk::tensor<token_id_t, cuda_arena_allocator<token_id_t>, 2>;
+    using modalities_t = nk::tensor<modality_t, cuda_arena_allocator<modality_t>, 1>;
+    bytes_t payload = make_uninitialized<bytes_t>({5u}, cuda_arena_allocator<b8_t> {arena});
+    bytes_t prefix = make_uninitialized<bytes_t>({2u}, cuda_arena_allocator<b8_t> {arena});
+    u64s_t offsets = make_uninitialized<u64s_t>({3u}, cuda_arena_allocator<u64_t> {arena});
+    u64s_t elements = make_uninitialized<u64s_t>({2u}, cuda_arena_allocator<u64_t> {arena});
+    tokens_t tokens = make_uninitialized<tokens_t>({1u, 16u}, cuda_arena_allocator<token_id_t> {arena});
+    u32s_t segment_offsets = make_uninitialized<u32s_t>({3u}, cuda_arena_allocator<u32_t> {arena});
+    u32s_t segment_lengths = make_uninitialized<u32s_t>({2u}, cuda_arena_allocator<u32_t> {arena});
+    modalities_t segment_modality = make_uninitialized<modalities_t>({2u}, cuda_arena_allocator<modality_t> {arena});
+    u32s_t dropped = make_uninitialized<u32s_t>({1u}, cuda_arena_allocator<u32_t> {arena});
     if (!expect_true(payload && prefix && offsets && elements && tokens && segment_offsets && segment_lengths &&
                          segment_modality && dropped,
                      "pack scratch alloc failed"))
@@ -1035,7 +1035,7 @@ static void test_pack_tokens_starts_with_prefix(gpu_arena_t& arena, executor_str
  *  @param[in,out] stream The stream every stage enqueues on.
  *  @param[in,out] pool The CPU-decode worker pool.
  */
-static case_result_t test_audio_decode(sz::string_view_t label, st::basic_vector<b8_t> const& clip, gpu_arena_t& arena,
+static case_result_t test_audio_decode(sz::string_view_t label, st::basic_vector<b8_t> const& clip, cuda_arena_t& arena,
                                        executor_stream_t& stream, fu::pool_t& pool) {
     if (clip.empty()) return case_result_t::skipped("needs a readable UFORM_TEST_AUDIO fixture");
     u32_t const columns = 24u, chunk = 400u, max_segments = 4u, sample_rate = 16000u;
@@ -1045,7 +1045,7 @@ static case_result_t test_audio_decode(sz::string_view_t label, st::basic_vector
     shape.max_columns_per_row = columns;
     shape.audio.chunk_samples = chunk;
     shape.audio.sample_rate = sample_rate;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "[{}] audio batch make: {}", label, to_string(make_batch_status.status_)))
         return {};
 
@@ -1104,7 +1104,7 @@ static case_result_t test_audio_decode(sz::string_view_t label, st::basic_vector
  *  @param[in,out] pool The CPU-decode worker pool.
  *  @param[in] clip The real env audio clip; an empty clip skips the case.
  */
-static case_result_t test_audio_fault_isolation(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool,
+static case_result_t test_audio_fault_isolation(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool,
                                                 st::basic_vector<b8_t> const& clip) {
     if (clip.empty()) return case_result_t::skipped("needs a UFORM_TEST_AUDIO fixture");
     u32_t const columns = 16u, chunk = 400u, max_segments = 4u, sample_rate = 16000u;
@@ -1118,7 +1118,7 @@ static case_result_t test_audio_fault_isolation(gpu_arena_t& arena, executor_str
     shape.max_columns_per_row = columns;
     shape.audio.chunk_samples = chunk;
     shape.audio.sample_rate = sample_rate;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "isolation batch make: {}", to_string(make_batch_status.status_))) return {};
 
     stack_array<bytes_view_t, 2> blobs;
@@ -1171,7 +1171,7 @@ static case_result_t test_audio_fault_isolation(gpu_arena_t& arena, executor_str
  *  @param[in,out] pool The CPU-decode worker pool.
  *  @param[in,out] jpeg This GPU's nvJPEG session.
  */
-static case_result_t test_image_decode(sz::string_view_t label, st::basic_vector<b8_t> const& blob, gpu_arena_t& arena,
+static case_result_t test_image_decode(sz::string_view_t label, st::basic_vector<b8_t> const& blob, cuda_arena_t& arena,
                                        executor_stream_t& stream, fu::pool_t& pool, nvjpeg_session_t& jpeg) {
     if (blob.empty()) return case_result_t::skipped("needs a readable UFORM_TEST_IMAGE fixture");
     u32_t const columns = 64u, patch = 16u, channels = 4u, max_segments = 4u;
@@ -1181,7 +1181,7 @@ static case_result_t test_image_decode(sz::string_view_t label, st::basic_vector
     shape.max_columns_per_row = columns;
     shape.image.patch_side = patch;
     shape.image.channels = channels;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "[{}] image batch make: {}", label, to_string(make_batch_status.status_)))
         return {};
 
@@ -1237,7 +1237,7 @@ static case_result_t test_image_decode(sz::string_view_t label, st::basic_vector
 
 /** Decode every @p blobs image in one batch, then each alone with the same shape, and require each
  *  image's patches to match bit for bit, so no image's decode writes into another's region. */
-static case_result_t test_image_batch_matches_single(std::span<st::basic_vector<b8_t> const> blobs, gpu_arena_t& arena,
+static case_result_t test_image_batch_matches_single(std::span<st::basic_vector<b8_t> const> blobs, cuda_arena_t& arena,
                                                      executor_stream_t& stream, fu::pool_t& pool,
                                                      nvjpeg_session_t& jpeg) {
     if (blobs.size() < 2) return case_result_t::skipped("needs at least two UFORM_TEST_IMAGE fixtures");
@@ -1262,7 +1262,7 @@ static case_result_t test_image_batch_matches_single(std::span<st::basic_vector<
         pixelr1_tensor_pinned_t pixels;
     };
     auto decode = [&](std::span<u64_t const> drawn, landed_t& landed) -> bool {
-        auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+        auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
         if (!make_batch_status) return false;
         if (!decode_images(jpeg, pool.get(), tape.view(), drawn, {&representation, 1}, batch.images.span(),
                            batch.image_shapes.span(), batch.segment_offsets.span(), batch.segment_lengths.span(),
@@ -1333,7 +1333,7 @@ static case_result_t test_image_batch_matches_single(std::span<st::basic_vector<
  *  @param[in,out] nvdec A one-engine NVDEC session, so every clip meets its predecessor's decoder.
  */
 static case_result_t test_video_decode(sz::string_view_t label, st::basic_vector<b8_t> const& clip,
-                                       std::span<u32_t const> frame_strides, gpu_arena_t& arena,
+                                       std::span<u32_t const> frame_strides, cuda_arena_t& arena,
                                        executor_stream_t& stream, fu::pool_t& pool, nvdec_session_t& nvdec) {
     u32_t const columns = 4096u, patch = 32u, channels = 3u, tube_frames = 2u, max_segments = 8u;
     multimodal_batch_shape_t shape {};
@@ -1343,7 +1343,7 @@ static case_result_t test_video_decode(sz::string_view_t label, st::basic_vector
     shape.video.patch_side = patch;
     shape.video.channels = channels;
     shape.video.tube_frames = tube_frames;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "[{}] video batch make: {}", label, to_string(make_batch_status.status_)))
         return {};
 
@@ -1436,7 +1436,7 @@ static case_result_t test_video_decode(sz::string_view_t label, st::basic_vector
  *  @param[in] audio_clip The real env audio clip; empty skips the case.
  *  @param[in] image_blob The real env image blob; empty skips the case.
  */
-static case_result_t test_multimodal_packet_routes(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool,
+static case_result_t test_multimodal_packet_routes(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool,
                                                    nvjpeg_session_t& jpeg, st::basic_vector<b8_t> const& audio_clip,
                                                    st::basic_vector<b8_t> const& image_blob) {
     if (audio_clip.empty() || image_blob.empty())
@@ -1450,7 +1450,7 @@ static case_result_t test_multimodal_packet_routes(gpu_arena_t& arena, executor_
     audio_shape.max_columns_per_row = audio_columns;
     audio_shape.audio.chunk_samples = chunk;
     audio_shape.audio.sample_rate = 16000u;
-    auto [audio_batch, make_audio_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena},
+    auto [audio_batch, make_audio_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena},
                                                                                   audio_shape);
     if (!expect_true(make_audio_batch_status, "multimodal: audio batch make: {}",
                      to_string(make_audio_batch_status.status_)))
@@ -1479,7 +1479,7 @@ static case_result_t test_multimodal_packet_routes(gpu_arena_t& arena, executor_
     image_shape.max_columns_per_row = image_columns;
     image_shape.image.patch_side = patch;
     image_shape.image.channels = 4u;
-    auto [image_batch, make_image_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena},
+    auto [image_batch, make_image_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena},
                                                                                   image_shape);
     if (!expect_true(make_image_batch_status, "multimodal: image batch make: {}",
                      to_string(make_image_batch_status.status_)))
@@ -1527,7 +1527,7 @@ static case_result_t test_multimodal_packet_routes(gpu_arena_t& arena, executor_
     mixed_shape.max_segments_per_gpu = max_segments;
     mixed_shape.max_columns_per_row = columns;
     mixed_shape.video.tube_frames = tube_frames; // present so image/video shape descriptors exist
-    auto [mixed_batch, make_mixed_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena},
+    auto [mixed_batch, make_mixed_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena},
                                                                                   mixed_shape);
     if (!expect_true(make_mixed_batch_status, "multimodal: mixed batch make: {}",
                      to_string(make_mixed_batch_status.status_)))
@@ -1563,7 +1563,7 @@ static case_result_t test_multimodal_packet_routes(gpu_arena_t& arena, executor_
     std::size_t const tokens = columns;
     // Device memory: `uninitialized` + explicit memset — `zeros` writes through the host pointer.
     i16r2_tensor_arena_t coords = make_uninitialized<i16r2_tensor_arena_t>({tokens, 3u},
-                                                                           gpu_arena_alloc<i16_t> {arena});
+                                                                           cuda_arena_allocator<i16_t> {arena});
     if (!expect_true(coords, "multimodal: coords alloc failed")) return {};
     if (!expect_true(cuMemsetD8(device_address(coords.data()), 0, tokens * 3u * sizeof(i16_t)) == CUDA_SUCCESS,
                      "multimodal: coords reset failed"))
@@ -1603,7 +1603,7 @@ static case_result_t test_multimodal_packet_routes(gpu_arena_t& arena, executor_
 /** Fill two steps back to back on one stream with no drain between, then replay the first step
  *  and require it bitwise equal: a fill frees its reservoir stream-ordered, so the next fill's
  *  read must not land in memory the first fill's queued decode still reads. */
-static void test_paired_fill_replays_after_back_to_back_fills(ut::mixture_entry_t const& entry, gpu_arena_t& arena,
+static void test_paired_fill_replays_after_back_to_back_fills(ut::mixture_entry_t const& entry, cuda_arena_t& arena,
                                                               executor_stream_t& stream, fu::pool_t& pool,
                                                               nvjpeg_session_t& jpeg) {
     sz::string_view_t const name = entry.name.view();
@@ -1630,8 +1630,9 @@ static void test_paired_fill_replays_after_back_to_back_fills(ut::mixture_entry_
 
     st::basic_vector<multimodal_batch_on_gpu_t> first, second;
     for (std::size_t batch = 0; batch != 2; ++batch) {
-        auto [first_batch, make_first_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
-        auto [second_batch, make_second_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena},
+        auto [first_batch, make_first_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena},
+                                                                                      shape);
+        auto [second_batch, make_second_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena},
                                                                                         shape);
         if (!expect_true(make_first_batch_status && make_second_batch_status &&
                              !st::failed(first.push_back(std::move(first_batch))) &&
@@ -1639,7 +1640,7 @@ static void test_paired_fill_replays_after_back_to_back_fills(ut::mixture_entry_
                          "[{}] the batches should make", name))
             return;
     }
-    using tokensr1_tensor_pinned_t = nk::tensor<token_id_t, pinned_alloc<token_id_t>, 1>;
+    using tokensr1_tensor_pinned_t = nk::tensor<token_id_t, cuda_pinned_allocator<token_id_t>, 1>;
     std::size_t const pixels = first[0].images.numel(), tokens = first[0].tokens.numel();
     pixelr1_tensor_pinned_t filled_pixels = make_zeros<pixelr1_tensor_pinned_t>({2 * pixels});
     pixelr1_tensor_pinned_t replayed_pixels = make_zeros<pixelr1_tensor_pinned_t>({2 * pixels});
@@ -1680,9 +1681,9 @@ bool write_parquet_fixture(char const* path, std::string_view rows) noexcept;
 /** The paired fill's batch on the host. */
 struct landed_pairs_t {
     u32r1_tensor_pinned_t offsets {}, lengths {}, cliques {};
-    nk::tensor<segment_identity_t, pinned_alloc<segment_identity_t>, 1> identities {};
-    nk::tensor<segment_role_t, pinned_alloc<segment_role_t>, 1> roles {};
-    nk::tensor<token_id_t, pinned_alloc<token_id_t>, 1> tokens {};
+    nk::tensor<segment_identity_t, cuda_pinned_allocator<segment_identity_t>, 1> identities {};
+    nk::tensor<segment_role_t, cuda_pinned_allocator<segment_role_t>, 1> roles {};
+    nk::tensor<token_id_t, cuda_pinned_allocator<token_id_t>, 1> tokens {};
 
     /** Land @p batch and wait for it, false when a copy or an allocation fails. */
     [[nodiscard]] bool land(multimodal_batch_on_gpu_t const& batch, executor_stream_t& stream) noexcept {
@@ -1707,7 +1708,7 @@ struct landed_pairs_t {
 /** Several caption columns lay one clique per row, its positive, then its true captions, its wrong
  *  ones and its negatives, each named by its own text, whichever columns the row or its shard
  *  lacks. Every positive has a length of its own, which names the row it came from. */
-static void test_paired_fill_lays_caption_columns(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
+static void test_paired_fill_lays_caption_columns(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
     scratch_directory_t const scratch;
     if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
     std::string const directory = scratch.path.string(), glob = directory + "/*.parquet";
@@ -1763,7 +1764,7 @@ static void test_paired_fill_lays_caption_columns(gpu_arena_t& arena, executor_s
     if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
     // The footers count the row without an anchor out, as they cannot tell that it holds a label.
     expect_true(loader.rows() == rows - 1, "the footers count {} rows", loader.rows());
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
 
     std::size_t laid[rows] = {};
@@ -1938,7 +1939,7 @@ static void test_paired_loader_measures_cliques(executor_stream_t& stream, fu::p
 
 /** A shard that does not open fails a fill as storage does, so the same fill may be asked again,
  *  and a footer that cannot be read is no answer to whether a column is there. */
-static void test_failed_reads_are_told_apart(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
+static void test_failed_reads_are_told_apart(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
     scratch_directory_t const scratch;
     if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
     std::string const path = scratch.path.string() + "/shard.parquet", moved = path + ".moved";
@@ -1958,7 +1959,7 @@ static void test_failed_reads_are_told_apart(gpu_arena_t& arena, executor_stream
     auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, path.c_str(), 42u, pool.get(), config,
                                                                       modality_t::text_k, shape, stream);
     if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
 
     std::filesystem::rename(path, moved);
@@ -2074,7 +2075,7 @@ static void test_footer_places_a_row_group() {
 }
 
 /** A text pair reads its own column, even over a set whose media lie in tars beside its shards. */
-static void test_text_pairs_pass_over_a_tar_index(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
+static void test_text_pairs_pass_over_a_tar_index(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
     scratch_directory_t const scratch;
     if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
     std::string const path = scratch.path.string() + "/shard.parquet";
@@ -2100,7 +2101,7 @@ static void test_text_pairs_pass_over_a_tar_index(gpu_arena_t& arena, executor_s
     auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, path.c_str(), 42u, pool.get(), config,
                                                                       modality_t::text_k, shape, stream);
     if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
     expected_t const filled = loader.fill(stream, {.seed = 42u}, {}, {&batch, 1});
     landed_pairs_t landed;
@@ -2115,7 +2116,7 @@ static void test_text_pairs_pass_over_a_tar_index(gpu_arena_t& arena, executor_s
 
 /** Two GPUs that split a pool of rows by stride share none, and together lay the rows that one GPU
  *  drawing twice as many does. */
-static void test_paired_stripes_split_one_pool(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
+static void test_paired_stripes_split_one_pool(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
     scratch_directory_t const scratch;
     if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
     std::string const path = scratch.path.string() + "/shard.parquet";
@@ -2138,7 +2139,7 @@ static void test_paired_stripes_split_one_pool(gpu_arena_t& arena, executor_stre
     if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
     st::basic_vector<multimodal_batch_on_gpu_t> batches;
     for (std::size_t batch = 0; batch != 2; ++batch) {
-        auto [made, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+        auto [made, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
         if (!expect_true(make_batch_status && !st::failed(batches.push_back(std::move(made))),
                          "the batch should make: {}", make_batch_status.description_))
             return;
@@ -2168,7 +2169,7 @@ static void test_paired_stripes_split_one_pool(gpu_arena_t& arena, executor_stre
 
 /** A corrupt positive leaves its clique empty, captions and all, and a row without one
  *  is no pair. */
-static void test_paired_fill_drops_cliques_without_positives(gpu_arena_t& arena, executor_stream_t& stream,
+static void test_paired_fill_drops_cliques_without_positives(cuda_arena_t& arena, executor_stream_t& stream,
                                                              fu::pool_t& pool, nvjpeg_session_t& jpeg) {
     scratch_directory_t const scratch;
     if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
@@ -2196,7 +2197,7 @@ static void test_paired_fill_drops_cliques_without_positives(gpu_arena_t& arena,
     auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, path.c_str(), 42u, pool.get(), config,
                                                                       modality_t::image_k, shape, stream);
     if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
     expected_t const filled = loader.fill(stream, jpeg, {.seed = 42u}, {}, {&batch, 1});
     landed_pairs_t landed;
@@ -2216,7 +2217,7 @@ static void test_paired_fill_drops_cliques_without_positives(gpu_arena_t& arena,
 
 /** A picture listed as another row's negative is named as the row whose positive it is, so that
  *  row's captions attract it wherever they meet. */
-static void test_paired_fill_names_media_negatives(gpu_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool,
+static void test_paired_fill_names_media_negatives(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool,
                                                    nvjpeg_session_t& jpeg) {
     scratch_directory_t const scratch;
     if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
@@ -2247,7 +2248,7 @@ static void test_paired_fill_names_media_negatives(gpu_arena_t& arena, executor_
     auto [loader, make_loader_status] = paired_loader_parquet_t::make(session, path.c_str(), 42u, pool.get(), config,
                                                                       modality_t::image_k, shape, stream);
     if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
     expected_t const filled = loader.fill(stream, jpeg, {.seed = 42u}, {}, {&batch, 1});
     landed_pairs_t landed;
@@ -2379,7 +2380,7 @@ int main(int argc, char** argv) {
     // holds the scope itself.
     [[maybe_unused]] status_t const gpu_scope = (stream).bind();
     if (!expect_true(gpu_scope.succeeded(), "context entry should succeed")) return finish_test_run();
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 2ull << 30);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 2ull << 30);
     if (!expect_true(make_arena_status, "gpu arena make: {}", to_string(make_arena_status.status_)))
         return finish_test_run();
     fu::topology_t topology;

@@ -252,15 +252,15 @@ static expected_t head_forward_(bf16r2_view_t normalized, b8r1_tensor_arena_t co
 }
 
 /** Upload one modality's per-channel pixel mean and inverse-std to the device, allocating the two
- *  @b [channels] arenas off @p f32_alloc — the shared upload @ref encoder_tower_bf16_t::make runs
- *  for image and video (audio frames are raw waveform with no per-channel statistics, so they
+ *  @b [channels] arenas off @p f32_allocator — the shared upload @ref encoder_tower_bf16_t::make
+ *  runs for image and video (audio frames are raw waveform with no per-channel statistics, so they
  *  never call this). */
 static expected_t upload_pixel_constants(f32r1_tensor_arena_t& mean_arena, f32r1_tensor_arena_t& inverse_std_arena,
                                          f32_t const* mean_source, f32_t const* std_source, u32_t channels,
-                                         gpu_arena_alloc<f32_t>& f32_alloc, gpu_arena_t& arena,
+                                         cuda_arena_allocator<f32_t>& f32_allocator, cuda_arena_t& arena,
                                          executor_stream_t& stream) noexcept {
-    bool const allocated = allocate_uninitialized(mean_arena, {channels}, f32_alloc) &&
-                           allocate_uninitialized(inverse_std_arena, {channels}, f32_alloc);
+    bool const allocated = allocate_uninitialized(mean_arena, {channels}, f32_allocator) &&
+                           allocate_uninitialized(inverse_std_arena, {channels}, f32_allocator);
     if (!allocated)
         return expected_t::fail(status_code_t::out_of_memory_k, "pixel constant allocation failed (arena_used={})",
                                 arena.used());
@@ -443,7 +443,7 @@ static expected_t project_media_weight_grads(multimodal_batch_on_gpu_t const& ba
     return staged;
 }
 
-expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(gpu_arena_t& arena, encoder_tower_config_t config,
+expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(cuda_arena_t& arena, encoder_tower_config_t config,
                                                           multimodal_batch_shape_t shape,
                                                           ut::gpu_numerics_t const& numerics,
                                                           executor_stream_t& stream) noexcept {
@@ -464,66 +464,66 @@ expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(gpu_arena_t& arena, en
     std::size_t const tokens = config.block.max_tokens;
     std::size_t const segments = config.block.max_segments;
     std::size_t const vocabulary = config.vocabulary;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<u32_t> u32_alloc {arena};
-    gpu_arena_alloc<b8_t> b8_alloc {arena};
-    gpu_arena_alloc<i16_t> i16_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<u32_t> u32_allocator {arena};
+    cuda_arena_allocator<b8_t> b8_allocator {arena};
+    cuda_arena_allocator<i16_t> i16_allocator {arena};
 
     // The token embedding table + its gradient, and the deterministic-scatter double buffers.
-    gpu_arena_alloc<token_id_t> token_alloc {arena};
-    bool allocated = allocate_uninitialized(tower.entry_weight_, {vocabulary, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(tower.entry_weight_grad_, {vocabulary, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(tower.sort_keys_, {2 * tokens}, token_alloc) &&
-                     allocate_uninitialized(tower.sort_values_, {2 * tokens}, u32_alloc);
+    cuda_arena_allocator<token_id_t> token_allocator {arena};
+    bool allocated = allocate_uninitialized(tower.entry_weight_, {vocabulary, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(tower.entry_weight_grad_, {vocabulary, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(tower.sort_keys_, {2 * tokens}, token_allocator) &&
+                     allocate_uninitialized(tower.sort_values_, {2 * tokens}, u32_allocator);
     if (allocated) {
         std::size_t sort_bytes = 0;
         cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, tower.sort_keys_.data(), tower.sort_keys_.data() + tokens,
                                         tower.sort_values_.data(), tower.sort_values_.data() + tokens,
                                         static_cast<int>(tokens));
-        allocated = allocate_uninitialized(tower.sort_workspace_, {sort_bytes}, b8_alloc);
+        allocated = allocate_uninitialized(tower.sort_workspace_, {sort_bytes}, b8_allocator);
     }
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "token entry allocation failed (arena_used={})",
                               arena.used());
 
     // Final norm, attention-pool query, and the head weights, each with their gradient.
-    allocated = allocate_uninitialized(tower.final_norm_scale_, {hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.final_norm_scale_grad_, {hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.widened_final_norm_scale_, {hidden}, f32_alloc) &&
-                allocate_uninitialized(tower.pool_query_, {hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.pool_query_grad_, {hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_norm_scale_, {hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_norm_scale_grad_, {hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_fc1_, {hidden, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_fc1_grad_, {hidden, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_fc2_, {hidden, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_fc2_grad_, {hidden, hidden}, bf16_alloc);
+    allocated = allocate_uninitialized(tower.final_norm_scale_, {hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.final_norm_scale_grad_, {hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.widened_final_norm_scale_, {hidden}, f32_allocator) &&
+                allocate_uninitialized(tower.pool_query_, {hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.pool_query_grad_, {hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_norm_scale_, {hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_norm_scale_grad_, {hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_fc1_, {hidden, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_fc1_grad_, {hidden, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_fc2_, {hidden, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_fc2_grad_, {hidden, hidden}, bf16_allocator);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "head weights allocation failed (arena_used={})",
                               arena.used());
 
     // Forward stashes and the head norm's inverse-rms stash.
-    allocated = allocate_uninitialized(tower.entry_output_, {tokens, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.normalized_, {tokens, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.pooled_, {segments, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_normalized_, {segments, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_hidden_, {segments, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_activated_, {segments, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.head_inverse_rms_, {segments}, f32_alloc) &&
-                allocate_uninitialized(tower.coords_, {tokens, 3}, i16_alloc);
+    allocated = allocate_uninitialized(tower.entry_output_, {tokens, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.normalized_, {tokens, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.pooled_, {segments, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_normalized_, {segments, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_hidden_, {segments, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_activated_, {segments, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.head_inverse_rms_, {segments}, f32_allocator) &&
+                allocate_uninitialized(tower.coords_, {tokens, 3}, i16_allocator);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "stashes allocation failed (arena_used={})",
                               arena.used());
 
     // The activation and gradient ping-pong buffers.
-    allocated = allocate_uninitialized(tower.activations_a_, {tokens, hidden}, f32_alloc) &&
-                allocate_uninitialized(tower.activations_b_, {tokens, hidden}, f32_alloc) &&
-                allocate_uninitialized(tower.normalized_grad_, {tokens, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.token_grad_a_, {tokens, hidden}, f32_alloc) &&
-                allocate_uninitialized(tower.token_grad_b_, {tokens, hidden}, f32_alloc) &&
-                allocate_uninitialized(tower.segment_grad_a_, {segments, hidden}, bf16_alloc) &&
-                allocate_uninitialized(tower.segment_grad_b_, {segments, hidden}, bf16_alloc);
+    allocated = allocate_uninitialized(tower.activations_a_, {tokens, hidden}, f32_allocator) &&
+                allocate_uninitialized(tower.activations_b_, {tokens, hidden}, f32_allocator) &&
+                allocate_uninitialized(tower.normalized_grad_, {tokens, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.token_grad_a_, {tokens, hidden}, f32_allocator) &&
+                allocate_uninitialized(tower.token_grad_b_, {tokens, hidden}, f32_allocator) &&
+                allocate_uninitialized(tower.segment_grad_a_, {segments, hidden}, bf16_allocator) &&
+                allocate_uninitialized(tower.segment_grad_b_, {segments, hidden}, bf16_allocator);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "ping-pong allocation failed (arena_used={})",
                               arena.used());
@@ -578,11 +578,11 @@ expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(gpu_arena_t& arena, en
     if (image_present) {
         if (expected_t uploaded = upload_pixel_constants(tower.image_pixel_mean_, tower.image_pixel_inverse_std_,
                                                          config.image_pixel_mean, config.image_pixel_std,
-                                                         config.image_channels, f32_alloc, arena, stream);
+                                                         config.image_channels, f32_allocator, arena, stream);
             !uploaded)
             return result_t::fail(std::move(uploaded));
-        allocated = allocate_uninitialized(tower.image_projection_, {hidden, image_patch_scalars}, bf16_alloc) &&
-                    allocate_uninitialized(tower.image_projection_grad_, {hidden, image_patch_scalars}, bf16_alloc);
+        allocated = allocate_uninitialized(tower.image_projection_, {hidden, image_patch_scalars}, bf16_allocator) &&
+                    allocate_uninitialized(tower.image_projection_grad_, {hidden, image_patch_scalars}, bf16_allocator);
         if (!allocated)
             return result_t::fail(status_code_t::out_of_memory_k, "image projection allocation failed (arena_used={})",
                                   arena.used());
@@ -590,18 +590,18 @@ expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(gpu_arena_t& arena, en
     if (video_present) {
         if (expected_t uploaded = upload_pixel_constants(tower.video_pixel_mean_, tower.video_pixel_inverse_std_,
                                                          config.video_pixel_mean, config.video_pixel_std,
-                                                         config.video_channels, f32_alloc, arena, stream);
+                                                         config.video_channels, f32_allocator, arena, stream);
             !uploaded)
             return result_t::fail(std::move(uploaded));
-        allocated = allocate_uninitialized(tower.video_projection_, {hidden, video_tube_scalars}, bf16_alloc) &&
-                    allocate_uninitialized(tower.video_projection_grad_, {hidden, video_tube_scalars}, bf16_alloc);
+        allocated = allocate_uninitialized(tower.video_projection_, {hidden, video_tube_scalars}, bf16_allocator) &&
+                    allocate_uninitialized(tower.video_projection_grad_, {hidden, video_tube_scalars}, bf16_allocator);
         if (!allocated)
             return result_t::fail(status_code_t::out_of_memory_k, "video projection allocation failed (arena_used={})",
                                   arena.used());
     }
     if (audio_present) {
-        allocated = allocate_uninitialized(tower.audio_projection_, {hidden, audio_frame_scalars}, bf16_alloc) &&
-                    allocate_uninitialized(tower.audio_projection_grad_, {hidden, audio_frame_scalars}, bf16_alloc);
+        allocated = allocate_uninitialized(tower.audio_projection_, {hidden, audio_frame_scalars}, bf16_allocator) &&
+                    allocate_uninitialized(tower.audio_projection_grad_, {hidden, audio_frame_scalars}, bf16_allocator);
         if (!allocated)
             return result_t::fail(status_code_t::out_of_memory_k, "audio projection allocation failed (arena_used={})",
                                   arena.used());
@@ -626,7 +626,7 @@ expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(gpu_arena_t& arena, en
     u32_t const max_entry_scalars = fu::max_of(fu::max_of(image_patch_scalars, video_tube_scalars),
                                                audio_frame_scalars);
     if (max_entry_scalars != 0) {
-        if (!allocate_uninitialized(tower.patch_scratch_, {max_tokens32, max_entry_scalars}, bf16_alloc))
+        if (!allocate_uninitialized(tower.patch_scratch_, {max_tokens32, max_entry_scalars}, bf16_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "patch scratch allocation failed (arena_used={})",
                                   arena.used());
     }
@@ -650,7 +650,7 @@ expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(gpu_arena_t& arena, en
     return result_t {std::move(tower)};
 }
 
-expected<tower_pool_t> tower_pool_t::make(gpu_arena_t& arena, transformer_block_config_t const& block,
+expected<tower_pool_t> tower_pool_t::make(cuda_arena_t& arena, transformer_block_config_t const& block,
                                           ut::gpu_numerics_t const& numerics, executor_stream_t& stream) noexcept {
     using result_t = expected<tower_pool_t>;
     tower_pool_t pool;
@@ -670,14 +670,15 @@ expected<tower_pool_t> tower_pool_t::make(gpu_arena_t& arena, transformer_block_
         return result_t::fail(status_code_t::out_of_memory_k, "pool staging allocation failed ({} segments)", segments);
     for (std::size_t segment = 0; segment <= segments; ++segment) host[segment] = static_cast<u32_t>(segment);
 
-    gpu_arena_alloc<f32_t> const f32_alloc {arena};
-    bool const allocated =
-        allocate_uninitialized(pool.query_offsets_, {segments + 1u}, gpu_arena_alloc<u32_t> {arena}) &&
-        allocate_uninitialized(pool.packed_, {static_cast<std::size_t>(packed_bytes)}, gpu_arena_alloc<b8_t> {arena}) &&
-        allocate_uninitialized(pool.pooled_, {segments, block.hidden}, f32_alloc) &&
-        allocate_uninitialized(pool.log_sum_exp_, {segments, heads}, f32_alloc) &&
-        allocate_uninitialized(pool.pooled_grad_, {segments, block.hidden}, f32_alloc) &&
-        allocate_uninitialized(pool.query_partials_, {segments, block.hidden}, f32_alloc);
+    cuda_arena_allocator<f32_t> const f32_allocator {arena};
+    bool const allocated = allocate_uninitialized(pool.query_offsets_, {segments + 1u},
+                                                  cuda_arena_allocator<u32_t> {arena}) &&
+                           allocate_uninitialized(pool.packed_, {static_cast<std::size_t>(packed_bytes)},
+                                                  cuda_arena_allocator<b8_t> {arena}) &&
+                           allocate_uninitialized(pool.pooled_, {segments, block.hidden}, f32_allocator) &&
+                           allocate_uninitialized(pool.log_sum_exp_, {segments, heads}, f32_allocator) &&
+                           allocate_uninitialized(pool.pooled_grad_, {segments, block.hidden}, f32_allocator) &&
+                           allocate_uninitialized(pool.query_partials_, {segments, block.hidden}, f32_allocator);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "pool allocation failed (arena_used={})", arena.used());
     // A pageable source is staged before the async copy returns, so `host` may die here.
@@ -862,7 +863,7 @@ static __global__ void tower_token_normalize_backward_kernel_(f32r2_view_t proje
     }
 }
 
-expected<tower_token_head_t> tower_token_head_t::make(gpu_arena_t& arena, transformer_block_config_t const& block,
+expected<tower_token_head_t> tower_token_head_t::make(cuda_arena_t& arena, transformer_block_config_t const& block,
                                                       u32_t width, ut::gpu_numerics_t const& numerics) noexcept {
     using result_t = expected<tower_token_head_t>;
     if (width == 0 || width % 8u != 0u)
@@ -872,22 +873,22 @@ expected<tower_token_head_t> tower_token_head_t::make(gpu_arena_t& arena, transf
     head.epsilon_ = block.rms_eps;
     head.numerics_ = numerics;
     std::size_t const hidden = block.hidden, tokens = block.max_tokens;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    bool const allocated = allocate_uninitialized(head.norm_scale_, {hidden}, bf16_alloc) &&
-                           allocate_uninitialized(head.norm_scale_grad_, {hidden}, bf16_alloc) &&
-                           allocate_uninitialized(head.projection_, {width, hidden}, bf16_alloc) &&
-                           allocate_uninitialized(head.projection_grad_, {width, hidden}, bf16_alloc) &&
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    bool const allocated = allocate_uninitialized(head.norm_scale_, {hidden}, bf16_allocator) &&
+                           allocate_uninitialized(head.norm_scale_grad_, {hidden}, bf16_allocator) &&
+                           allocate_uninitialized(head.projection_, {width, hidden}, bf16_allocator) &&
+                           allocate_uninitialized(head.projection_grad_, {width, hidden}, bf16_allocator) &&
                            allocate_uninitialized(head.token_offsets_, {block.max_segments + 1u},
-                                                  gpu_arena_alloc<u32_t> {arena}) &&
-                           allocate_uninitialized(head.gathered_, {tokens, hidden}, bf16_alloc) &&
-                           allocate_uninitialized(head.normalized_, {tokens, hidden}, bf16_alloc) &&
-                           allocate_uninitialized(head.gathered_grad_, {tokens, hidden}, bf16_alloc) &&
-                           allocate_uninitialized(head.inverse_rms_, {tokens}, f32_alloc) &&
-                           allocate_uninitialized(head.inverse_norms_, {tokens}, f32_alloc) &&
-                           allocate_uninitialized(head.projected_, {tokens, width}, f32_alloc) &&
-                           allocate_uninitialized(head.vectors_, {tokens, width}, bf16_alloc) &&
-                           allocate_uninitialized(head.projected_grad_, {tokens, width}, bf16_alloc);
+                                                  cuda_arena_allocator<u32_t> {arena}) &&
+                           allocate_uninitialized(head.gathered_, {tokens, hidden}, bf16_allocator) &&
+                           allocate_uninitialized(head.normalized_, {tokens, hidden}, bf16_allocator) &&
+                           allocate_uninitialized(head.gathered_grad_, {tokens, hidden}, bf16_allocator) &&
+                           allocate_uninitialized(head.inverse_rms_, {tokens}, f32_allocator) &&
+                           allocate_uninitialized(head.inverse_norms_, {tokens}, f32_allocator) &&
+                           allocate_uninitialized(head.projected_, {tokens, width}, f32_allocator) &&
+                           allocate_uninitialized(head.vectors_, {tokens, width}, bf16_allocator) &&
+                           allocate_uninitialized(head.projected_grad_, {tokens, width}, bf16_allocator);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "token head allocation failed (arena_used={})",
                               arena.used());
@@ -983,7 +984,7 @@ expected_t tower_token_head_t::pack_weights(executor_stream_t& stream) noexcept 
                                 numerics_, stream);
 }
 
-expected<tower_token_head_t> tower_token_head_t::snapshot(gpu_arena_t& arena, transformer_block_config_t const& block,
+expected<tower_token_head_t> tower_token_head_t::snapshot(cuda_arena_t& arena, transformer_block_config_t const& block,
                                                           executor_stream_t& stream) const noexcept {
     using result_t = expected<tower_token_head_t>;
     auto [copy, status] = make(arena, block, static_cast<u32_t>(projection_.extent(0)), numerics_);
@@ -1429,13 +1430,13 @@ expected_t encoder_tower_bf16_t::fill(st::basic_vector<differentiable_weights_t>
 /** Snapshot one BFloat16 matrix into a fresh arena tensor — the twin's tail tiers (entries,
  *  norms, pool, head) stay BFloat16, so their quantization is a plain device-to-device copy.
  *  @p name tags the failure diagnostic with the weight's role. */
-[[nodiscard]] static expected<bf16r2_tensor_arena_t> snapshot_weight_(bf16r2_view_t source, gpu_arena_t& arena,
+[[nodiscard]] static expected<bf16r2_tensor_arena_t> snapshot_weight_(bf16r2_view_t source, cuda_arena_t& arena,
                                                                       executor_stream_t& stream,
                                                                       sz::string_view_t name) noexcept {
     using result_t = expected<bf16r2_tensor_arena_t>;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
     bf16r2_tensor_arena_t copy;
-    if (!allocate_uninitialized(copy, {source.extent(0), source.extent(1)}, bf16_alloc))
+    if (!allocate_uninitialized(copy, {source.extent(0), source.extent(1)}, bf16_allocator))
         return result_t::fail(status_code_t::out_of_memory_k, "twin {} allocation failed", name);
     std::size_t const scalars = source.extent(0) * source.extent(1);
     if (expected_t copied = copy_device_to_device(bf16r1_view_t {source.data(), scalars},
@@ -1446,20 +1447,20 @@ expected_t encoder_tower_bf16_t::fill(st::basic_vector<differentiable_weights_t>
 }
 
 /** The rank-1 overload of @ref snapshot_weight_ for the norm scales and the pool query. */
-[[nodiscard]] static expected<bf16r1_tensor_arena_t> snapshot_weight_(bf16r1_view_t source, gpu_arena_t& arena,
+[[nodiscard]] static expected<bf16r1_tensor_arena_t> snapshot_weight_(bf16r1_view_t source, cuda_arena_t& arena,
                                                                       executor_stream_t& stream,
                                                                       sz::string_view_t name) noexcept {
     using result_t = expected<bf16r1_tensor_arena_t>;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
     bf16r1_tensor_arena_t copy;
-    if (!allocate_uninitialized(copy, {source.extent(0)}, bf16_alloc))
+    if (!allocate_uninitialized(copy, {source.extent(0)}, bf16_allocator))
         return result_t::fail(status_code_t::out_of_memory_k, "twin {} allocation failed", name);
     if (expected_t copied = copy_device_to_device(source, copy.span(), stream); !copied)
         return result_t::fail(std::move(copied));
     return result_t {std::move(copy)};
 }
 
-expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(gpu_arena_t& arena,
+expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(cuda_arena_t& arena,
                                                                       executor_stream_t& stream) noexcept {
     using result_t = expected<encoder_tower_e4m3_t>;
     encoder_tower_e4m3_t twin;
@@ -1469,9 +1470,9 @@ expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(gpu_arena_
     std::size_t const hidden = config_.block.hidden;
     std::size_t const tokens = config_.block.max_tokens;
     std::size_t const segments = config_.block.max_segments;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    gpu_arena_alloc<f32_t> f32_alloc {arena};
-    gpu_arena_alloc<i16_t> i16_alloc {arena};
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    cuda_arena_allocator<f32_t> f32_allocator {arena};
+    cuda_arena_allocator<i16_t> i16_allocator {arena};
 
     // The block stack quantizes per layer; everything else below is a BFloat16 snapshot.
     if (st::failed(twin.blocks_.resize(config_.depth)))
@@ -1533,13 +1534,13 @@ expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(gpu_arena_
     if (image_projection_.data() != nullptr) {
         expected_t uploaded = upload_pixel_constants(twin.image_pixel_mean_, twin.image_pixel_inverse_std_,
                                                      config_.image_pixel_mean, config_.image_pixel_std,
-                                                     config_.image_channels, f32_alloc, arena, stream);
+                                                     config_.image_channels, f32_allocator, arena, stream);
         if (!uploaded) return result_t::fail(std::move(uploaded));
     }
     if (video_projection_.data() != nullptr) {
         expected_t uploaded = upload_pixel_constants(twin.video_pixel_mean_, twin.video_pixel_inverse_std_,
                                                      config_.video_pixel_mean, config_.video_pixel_std,
-                                                     config_.video_channels, f32_alloc, arena, stream);
+                                                     config_.video_channels, f32_allocator, arena, stream);
         if (!uploaded) return result_t::fail(std::move(uploaded));
     }
 
@@ -1549,24 +1550,24 @@ expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(gpu_arena_
                                                             config_.rope_base, stream);
     if (!make_angles_status) return result_t::fail(std::move(make_angles_status));
     twin.angles_ = std::move(angles);
-    bool allocated = allocate_uninitialized(twin.coords_, {tokens, 3}, i16_alloc) &&
-                     allocate_uninitialized(twin.entry_output_, {tokens, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(twin.normalized_, {tokens, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(twin.pooled_, {segments, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(twin.head_normalized_, {segments, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(twin.head_hidden_, {segments, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(twin.head_activated_, {segments, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(twin.final_inverse_rms_, {tokens}, f32_alloc) &&
-                     allocate_uninitialized(twin.head_inverse_rms_, {segments}, f32_alloc) &&
-                     allocate_uninitialized(twin.activations_a_, {tokens, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(twin.activations_b_, {tokens, hidden}, bf16_alloc) &&
-                     allocate_uninitialized(twin.products_, {tokens * hidden}, f32_alloc);
+    bool allocated = allocate_uninitialized(twin.coords_, {tokens, 3}, i16_allocator) &&
+                     allocate_uninitialized(twin.entry_output_, {tokens, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(twin.normalized_, {tokens, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(twin.pooled_, {segments, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(twin.head_normalized_, {segments, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(twin.head_hidden_, {segments, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(twin.head_activated_, {segments, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(twin.final_inverse_rms_, {tokens}, f32_allocator) &&
+                     allocate_uninitialized(twin.head_inverse_rms_, {segments}, f32_allocator) &&
+                     allocate_uninitialized(twin.activations_a_, {tokens, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(twin.activations_b_, {tokens, hidden}, bf16_allocator) &&
+                     allocate_uninitialized(twin.products_, {tokens * hidden}, f32_allocator);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k, "twin activation allocation failed (arena_used={})",
                               arena.used());
     if (patch_scratch_.data() != nullptr) {
-        allocated = allocate_uninitialized(twin.patch_scratch_, {tokens, patch_scratch_.extent(1)}, bf16_alloc) &&
-                    allocate_uninitialized(twin.entry_state_, {tokens, hidden}, f32_alloc);
+        allocated = allocate_uninitialized(twin.patch_scratch_, {tokens, patch_scratch_.extent(1)}, bf16_allocator) &&
+                    allocate_uninitialized(twin.entry_state_, {tokens, hidden}, f32_allocator);
         if (!allocated)
             return result_t::fail(status_code_t::out_of_memory_k,
                                   "twin media scratch allocation failed (arena_used={})", arena.used());

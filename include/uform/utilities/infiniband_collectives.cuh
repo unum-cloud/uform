@@ -77,7 +77,7 @@
 #include <cuda/atomic> // `cuda::atomic_ref` — the device producer index a post claims
 #include <cuda/memory> // `cuda::align_down`, `cuda::align_up` — the pages covering a host range
 
-#include "uform/utilities/vram_nvidia_memory.hpp" // `gpu_arena_t` backing the device producer / consumer counters
+#include "uform/utilities/vram_nvidia_memory.hpp" // `cuda_arena_t` backing the device producer / consumer counters
 #include "uform/utilities/mesh.hpp" // `mesh_topology_t` — the coordinate exchange rides the mesh rendezvous
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `b8r1_span_t` — the registered GPU range travels as one typed span
 #include "uform/utilities/types.hpp"                // `expected`, `expected_t`, `status_t`, `format_into`
@@ -588,7 +588,7 @@ struct infiniband_endpoint_t {
      *
      *  @param[in] nic The GPU's opened adapter, which must outlive this endpoint.
      *  @param[in] gpu_buffer The GPU VRAM range peers will read and write, shaped
-     *      @b [buffer_bytes] — typically a window over a @ref gpu_arena_t (its chunks
+     *      @b [buffer_bytes] — typically a window over a @ref cuda_arena_t (its chunks
      *      are created GPUDirect-RDMA-capable).
      */
     [[nodiscard]] static expected<infiniband_endpoint_t> make(infiniband_nic_t& nic, b8r1_span_t gpu_buffer) noexcept;
@@ -759,7 +759,7 @@ struct infiniband_queue_mapping_t {
     /** Expose @p queue_pair 's raw mlx5 send queue / doorbell / BlueFlame register and map all
      *  three for the GPU through @p registry (pages are shared across queue pairs, so acquisitions
      *  are reference-counted); the producer counter is allocated from @p arena (capture-stable). */
-    [[nodiscard]] static expected<infiniband_queue_mapping_t> make(ibv_qp* queue_pair, gpu_arena_t& arena,
+    [[nodiscard]] static expected<infiniband_queue_mapping_t> make(ibv_qp* queue_pair, cuda_arena_t& arena,
                                                                    host_page_registry_t& registry) noexcept;
 
     /** A by-value snapshot for kernels and @c infiniband_post_write . */
@@ -821,7 +821,7 @@ struct infiniband_completion_mapping_t {
      *  @p registry (pages are shared across completion queues, so acquisitions are
      *  reference-counted); the consumer counter is allocated from @p arena . The ring must be a
      *  power of two and uncompressed. */
-    [[nodiscard]] static expected<infiniband_completion_mapping_t> make(ibv_cq* completion_queue, gpu_arena_t& arena,
+    [[nodiscard]] static expected<infiniband_completion_mapping_t> make(ibv_cq* completion_queue, cuda_arena_t& arena,
                                                                         host_page_registry_t& registry) noexcept;
 
     /** A by-value snapshot for kernels and @ref infiniband_drain_one . */
@@ -1037,8 +1037,8 @@ struct infiniband_alltoall_plan_t {
 
 #if UFORM_WITH_INFINIBAND
 
-/** Rank-1 device-only table of fabric links owned through a @ref gpu_arena_t . */
-using infiniband_links_tensor_t = nk::tensor<infiniband_link_t, gpu_arena_alloc<infiniband_link_t>, 1>;
+/** Rank-1 device-only table of fabric links owned through a @ref cuda_arena_t . */
+using infiniband_links_tensor_t = nk::tensor<infiniband_link_t, cuda_arena_allocator<infiniband_link_t>, 1>;
 
 /**
  *  @brief The shared RDMA body every typed collective handle holds — one member's wired
@@ -1113,7 +1113,7 @@ struct infiniband_reach_t {
      *  endpoint per round on the shared @p nic , exchange coordinates, prove both ends armed, and
      *  stage the links. The @p stream seeds the member's round scalar (ordered after its zero). */
     [[nodiscard]] static expected<infiniband_reach_t> make_(mesh_topology_t const& topology, u32_t member_index,
-                                                            infiniband_nic_t& nic, gpu_arena_t& arena,
+                                                            infiniband_nic_t& nic, cuda_arena_t& arena,
                                                             executor_stream_t& stream, heap_layout_t layout,
                                                             sz::string_view_t key_prefix,
                                                             f64_t timeout_seconds) noexcept;
@@ -1296,7 +1296,8 @@ struct colocated_domain_t {
      *  @param[in] timeout_seconds Deadline on the coordinate and armed-peer rendezvous, and on
      *      every device-side flag wait and completion drain of the wired rounds.
      */
-    [[nodiscard]] expected<infiniband_reach_t> reach_(u32_t member_index, gpu_arena_t& arena, executor_stream_t& stream,
+    [[nodiscard]] expected<infiniband_reach_t> reach_(u32_t member_index, cuda_arena_t& arena,
+                                                      executor_stream_t& stream,
                                                       infiniband_reach_t::heap_layout_t layout,
                                                       f64_t timeout_seconds) noexcept;
 
@@ -1320,7 +1321,7 @@ struct infiniband_all_reduce {
     /** Wire the reduce's shared body: heap @b [shard | parity landings | parity flags] , one
      *  endpoint per recursive-doubling round — a single-domain world gets the zero-round identity. */
     [[nodiscard]] static expected<infiniband_all_reduce> make(colocated_domain_t& domain, u32_t member_index,
-                                                              gpu_arena_t& arena, std::size_t scalars,
+                                                              cuda_arena_t& arena, std::size_t scalars,
                                                               executor_stream_t& stream,
                                                               f64_t timeout_seconds) noexcept {
         using result_t = expected<infiniband_all_reduce>;
@@ -1366,7 +1367,7 @@ struct infiniband_all_gather {
     /** Wire the gather's shared body: the domain-major payload @b [domains·block] doubles as the
      *  landing (blocks gather in place) — a single-domain world gets the zero-round identity. */
     [[nodiscard]] static expected<infiniband_all_gather> make(colocated_domain_t& domain, u32_t member_index,
-                                                              gpu_arena_t& arena, std::size_t block_scalars,
+                                                              cuda_arena_t& arena, std::size_t block_scalars,
                                                               executor_stream_t& stream,
                                                               f64_t timeout_seconds) noexcept {
         using result_t = expected<infiniband_all_gather>;
@@ -1415,7 +1416,7 @@ struct infiniband_all_to_all {
      *  Recursive doubling reaches every peer only at two domains; beyond that a direct all-to-all
      *  needs the D-1 links (or a multi-hop schedule) the round wiring does not lay down. */
     [[nodiscard]] static expected<infiniband_all_to_all> make(colocated_domain_t& domain, u32_t member_index,
-                                                              gpu_arena_t& arena, std::size_t block_scalars,
+                                                              cuda_arena_t& arena, std::size_t block_scalars,
                                                               executor_stream_t& stream,
                                                               f64_t timeout_seconds) noexcept {
         using result_t = expected<infiniband_all_to_all>;
@@ -1512,7 +1513,7 @@ struct colocated_domain_t {
 template <a_trivially_copyable value_type_>
 struct infiniband_all_reduce {
     using value_type = value_type_;
-    [[nodiscard]] static expected<infiniband_all_reduce> make(colocated_domain_t&, u32_t, gpu_arena_t&, std::size_t,
+    [[nodiscard]] static expected<infiniband_all_reduce> make(colocated_domain_t&, u32_t, cuda_arena_t&, std::size_t,
                                                               executor_stream_t&, f64_t) noexcept {
         return expected<infiniband_all_reduce> {infiniband_all_reduce {}};
     }
@@ -1524,7 +1525,7 @@ struct infiniband_all_reduce {
 template <a_trivially_copyable value_type_>
 struct infiniband_all_gather {
     using value_type = value_type_;
-    [[nodiscard]] static expected<infiniband_all_gather> make(colocated_domain_t&, u32_t, gpu_arena_t&, std::size_t,
+    [[nodiscard]] static expected<infiniband_all_gather> make(colocated_domain_t&, u32_t, cuda_arena_t&, std::size_t,
                                                               executor_stream_t&, f64_t) noexcept {
         return expected<infiniband_all_gather> {infiniband_all_gather {}};
     }
@@ -1535,7 +1536,7 @@ struct infiniband_all_gather {
 template <a_trivially_copyable value_type_>
 struct infiniband_all_to_all {
     using value_type = value_type_;
-    [[nodiscard]] static expected<infiniband_all_to_all> make(colocated_domain_t&, u32_t, gpu_arena_t&, std::size_t,
+    [[nodiscard]] static expected<infiniband_all_to_all> make(colocated_domain_t&, u32_t, cuda_arena_t&, std::size_t,
                                                               executor_stream_t&, f64_t) noexcept {
         return expected<infiniband_all_to_all> {infiniband_all_to_all {}};
     }

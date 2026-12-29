@@ -320,7 +320,7 @@ static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
 }
 
 expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
-    multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas, cuda_executor_t& streams,
+    multimem_domain_t& domain, colocated_domain_t& colocated, std::span<cuda_arena_t> arenas, cuda_executor_t& streams,
     pooled_spectrum_config_t config, ut::gpu_numerics_t const& numerics, f64_t timeout_seconds) noexcept {
     using result_t = expected<distributed_pooled_spectrum_t>;
     std::size_t const gpus = arenas.size();
@@ -368,22 +368,23 @@ expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
         [[maybe_unused]] status_t const gpu_scope = (streams.stream(rank)).bind();
         if (gpu_scope.failed()) return result_t::fail(status_code_t::device_k, "context entry failed (rank={})", rank);
         spectrum_rank_t& state = spectrum.ranks_[rank];
-        gpu_arena_alloc<f32_t> f32_alloc {arenas[rank]};
-        gpu_arena_alloc<bf16_t> bf16_alloc {arenas[rank]};
-        bool allocated = allocate_uninitialized(state.terms, {2}, f32_alloc);
+        cuda_arena_allocator<f32_t> f32_allocator {arenas[rank]};
+        cuda_arena_allocator<bf16_t> bf16_allocator {arenas[rank]};
+        bool allocated = allocate_uninitialized(state.terms, {2}, f32_allocator);
         if (coding_rate || lipschitz)
-            allocated = allocated && allocate_uninitialized(state.inverse_norms, {rows}, f32_alloc);
+            allocated = allocated && allocate_uninitialized(state.inverse_norms, {rows}, f32_allocator);
         if (coding_rate)
-            allocated = allocated && allocate_uninitialized(state.transposed, {hidden, rows_padded}, bf16_alloc) &&
-                        allocate_uninitialized(state.factor, {hidden, hidden}, f32_alloc) &&
-                        allocate_uninitialized(state.solves, {rows, hidden}, f32_alloc);
+            allocated = allocated && allocate_uninitialized(state.transposed, {hidden, rows_padded}, bf16_allocator) &&
+                        allocate_uninitialized(state.factor, {hidden, hidden}, f32_allocator) &&
+                        allocate_uninitialized(state.solves, {rows, hidden}, f32_allocator);
         if (lipschitz)
-            allocated = allocated && allocate_uninitialized(state.direction, {hidden}, f32_alloc) &&
-                        allocate_uninitialized(state.projections, {rows}, f32_alloc);
+            allocated = allocated && allocate_uninitialized(state.direction, {hidden}, f32_allocator) &&
+                        allocate_uninitialized(state.projections, {rows}, f32_allocator);
         if (gated)
             allocated = allocated &&
-                        allocate_uninitialized(state.energy_partials, {std::size_t {kernel_grid_cap_k}}, f32_alloc) &&
-                        allocate_uninitialized(state.energy, {1}, f32_alloc);
+                        allocate_uninitialized(state.energy_partials, {std::size_t {kernel_grid_cap_k}},
+                                               f32_allocator) &&
+                        allocate_uninitialized(state.energy, {1}, f32_allocator);
         if (!allocated)
             return result_t::fail(status_code_t::out_of_memory_k, "spectrum scratch allocation failed (rank={})", rank);
         expected_t staged = zero_async(state.terms.span(), streams.stream(rank));
@@ -405,7 +406,7 @@ expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
                 colocated, 0, arenas[0], energy_scalars_(config), streams.stream(0), timeout_seconds);
             if (!status) return result_t::fail(std::move(status));
             spectrum.energy_reduce_ = std::move(energy_reduce);
-            if (!allocate_uninitialized(spectrum.energy_staging_, {1}, pinned_alloc<f32_t> {}))
+            if (!allocate_uninitialized(spectrum.energy_staging_, {1}, cuda_pinned_allocator<f32_t> {}))
                 return result_t::fail(status_code_t::out_of_memory_k, "No room for the gradient energy staging");
         }
     }

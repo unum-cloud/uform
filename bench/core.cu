@@ -123,12 +123,12 @@ static void time_windows(loop_t& loop, CUstream stream, launch_type_&& launch) n
 /** One text-only tower forward to the pooled vertices and its backward from a keyed force. */
 static void tower_forward_backward(loop_t& loop, bench_gpu_t& gpu, u64_t seed) {
     // The arena outlives the executor, whose destructor drains the stream that writes into it
-    gpu_arena_t arena;
+    cuda_arena_t arena;
     auto [executor, spawn_status] = spawn_bench_executor_(gpu);
     if (!spawn_status) return loop.fail(to_string(spawn_status));
     executor_stream_t& stream = executor.stream(0);
     if (stream.bind().failed()) return loop.fail("context entry failed");
-    auto [made_arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30);
+    auto [made_arena, make_arena_status] = cuda_arena_t::make(0, 1ull << 30);
     if (!make_arena_status) return loop.fail(to_string(make_arena_status));
     arena = std::move(made_arena);
 
@@ -155,7 +155,7 @@ static void tower_forward_backward(loop_t& loop, bench_gpu_t& gpu, u64_t seed) {
             !seeded)
             return loop.fail(to_string(seeded));
 
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc<b8_t> {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator<b8_t> {arena}, shape);
     if (!make_batch_status) return loop.fail(to_string(make_batch_status));
     u32_t const segment_tokens = columns_k / segments_per_row_k;
     u32_t offsets[segments_k + 1], lengths[segments_k];
@@ -194,12 +194,12 @@ static void tower_forward_backward(loop_t& loop, bench_gpu_t& gpu, u64_t seed) {
 /** One rank-local contrastive loss and its forces over self-edge relations. */
 static void contrastive_loss(loop_t& loop, bench_gpu_t& gpu, u64_t seed) {
     // The arena outlives the executor, whose destructor drains the stream that writes into it
-    gpu_arena_t arena;
+    cuda_arena_t arena;
     auto [executor, spawn_status] = spawn_bench_executor_(gpu);
     if (!spawn_status) return loop.fail(to_string(spawn_status));
     executor_stream_t& stream = executor.stream(0);
     if (stream.bind().failed()) return loop.fail("context entry failed");
-    auto [made_arena, make_arena_status] = gpu_arena_t::make(0, 1ull << 30);
+    auto [made_arena, make_arena_status] = cuda_arena_t::make(0, 1ull << 30);
     if (!make_arena_status) return loop.fail(to_string(make_arena_status));
     arena = std::move(made_arena);
 
@@ -244,12 +244,12 @@ static void contrastive_tokens(loop_t& loop, bench_gpu_t& gpu, u64_t seed) {
     constexpr u32_t segments = queries_k + documents_k;
     constexpr u32_t head_rows = queries_k * query_tokens_k + documents_k * document_tokens_k;
     // The arena outlives the executor, whose destructor drains the stream that writes into it
-    gpu_arena_t arena;
+    cuda_arena_t arena;
     auto [executor, spawn_status] = spawn_bench_executor_(gpu);
     if (!spawn_status) return loop.fail(to_string(spawn_status));
     executor_stream_t& stream = executor.stream(0);
     if (stream.bind().failed()) return loop.fail("context entry failed");
-    auto [made_arena, make_arena_status] = gpu_arena_t::make(0, 4ull << 30);
+    auto [made_arena, make_arena_status] = cuda_arena_t::make(0, 4ull << 30);
     if (!make_arena_status) return loop.fail(to_string(make_arena_status));
     arena = std::move(made_arena);
 

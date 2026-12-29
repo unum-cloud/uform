@@ -20,7 +20,7 @@
 
 #include <cuda.h> // `cuInit`, `cuDeviceGetCount`, `cuDevicePrimaryCtxRetain`
 
-#include "uform/utilities/vram_nvidia_memory.hpp"     // `gpu_arena_t`, `gpu_registrable_alloc`
+#include "uform/utilities/vram_nvidia_memory.hpp"     // `cuda_arena_t`, `cuda_registrable_arena_allocator`
 #include "uform/utilities/infiniband_collectives.cuh" // `infiniband_nic_t`, `infiniband_endpoint_t` — the probed transport
 #include "uform/utilities/mesh.hpp"                   // `host_domain_count_from_environment`
 
@@ -55,7 +55,7 @@ static void probe_gpu_registration_(int device) noexcept {
                          cuCtxSetCurrent(context) == CUDA_SUCCESS;
     if (!expect_true(entered, "context entry failed (device={})", device)) return;
 
-    auto [arena, make_arena_status] = gpu_arena_t::make(device, probe_reserve_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(device, probe_reserve_bytes_k);
     if (!expect_true(make_arena_status, "probe arena reservation failed (device={})", device)) return;
     std::byte* const tail = arena.allocate_bytes(probe_tail_bytes_k);
     std::byte* const heap = arena.allocate_registrable_bytes(probe_heap_bytes_k);

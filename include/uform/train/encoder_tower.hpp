@@ -146,7 +146,7 @@ struct tower_pool_t {
      *  @c {0,1,…,segments} that give every segment the one query, the K=V pack sized for every segment at
      *  @c max_segment_tokens , the Float32 pooled rows with their log-sum-exps, and the Float32 gradient
      *  rows the backward reads and writes. Uploads the offsets — outside any capture. */
-    [[nodiscard]] static expected<tower_pool_t> make(gpu_arena_t& arena, transformer_block_config_t const& block,
+    [[nodiscard]] static expected<tower_pool_t> make(cuda_arena_t& arena, transformer_block_config_t const& block,
                                                      gpu_numerics_t const& numerics,
                                                      executor_stream_t& stream) noexcept;
 
@@ -213,7 +213,7 @@ struct tower_token_head_t {
 
     /** Allocate the weights, their gradients, the packs and every stash off @p arena for @p block
      *  's capacities, calling the kernels of @p numerics . */
-    [[nodiscard]] static expected<tower_token_head_t> make(gpu_arena_t& arena, transformer_block_config_t const& block,
+    [[nodiscard]] static expected<tower_token_head_t> make(cuda_arena_t& arena, transformer_block_config_t const& block,
                                                            u32_t width, gpu_numerics_t const& numerics) noexcept;
 
     /**
@@ -250,7 +250,7 @@ struct tower_token_head_t {
 
     /** A copy of this head off @p arena for @p block 's capacities, its projection packed once for
      *  the forward of a twin whose weights never change. */
-    [[nodiscard]] expected<tower_token_head_t> snapshot(gpu_arena_t& arena, transformer_block_config_t const& block,
+    [[nodiscard]] expected<tower_token_head_t> snapshot(cuda_arena_t& arena, transformer_block_config_t const& block,
                                                         executor_stream_t& stream) const noexcept;
 
     /** @b [tokens,width] the unit token vectors of the last @ref forward . */
@@ -307,7 +307,7 @@ struct encoder_tower_bf16_t {
      *  the attention pool, and the head — validating each present modality's patch count against
      *  @p shape 's @c max_columns_per_row . Every part calls the kernels of @p numerics , sized for
      *  @p stream 's device. */
-    [[nodiscard]] static expected<encoder_tower_bf16_t> make(gpu_arena_t& arena, encoder_tower_config_t config,
+    [[nodiscard]] static expected<encoder_tower_bf16_t> make(cuda_arena_t& arena, encoder_tower_config_t config,
                                                              multimodal_batch_shape_t shape,
                                                              gpu_numerics_t const& numerics,
                                                              executor_stream_t& stream) noexcept;
@@ -358,7 +358,7 @@ struct encoder_tower_bf16_t {
 
     /** Quantize this tower's block stack into the E4M3 inference twin (entries / pool / head stay
      *  BFloat16) — the twin's only constructor. */
-    [[nodiscard]] expected<struct encoder_tower_e4m3_t> quantize_weights(gpu_arena_t& arena,
+    [[nodiscard]] expected<struct encoder_tower_e4m3_t> quantize_weights(cuda_arena_t& arena,
                                                                          executor_stream_t& stream) noexcept;
 
     /** The per-token final-norm states — the masked head's input on the masked path. */

@@ -101,7 +101,7 @@ struct distributed_pooled_spectrum_t {
      *  @param[in] timeout_seconds Deadline on the all-reduces' rendezvous and flag waits.
      */
     [[nodiscard]] static expected<distributed_pooled_spectrum_t> make(
-        multimem_domain_t& domain, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas,
+        multimem_domain_t& domain, colocated_domain_t& colocated, std::span<cuda_arena_t> arenas,
         cuda_executor_t& streams, pooled_spectrum_config_t config, gpu_numerics_t const& numerics,
         f64_t timeout_seconds = peer_timeout_seconds_k) noexcept;
 

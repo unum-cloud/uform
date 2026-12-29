@@ -34,7 +34,7 @@ Bring-up on Hopper boxes settled what multicast can and cannot do there.
 - __Topology:__ GPUs 0-3 on NUMA0 (cores 0-63, NIC4-7), GPUs 4-7 on NUMA1 (cores 64-127, NIC0-3).
 
 __Takeaway:__ on standalone HGX, `FABRIC` handles are unavailable (they need a GB200-NVL72-class NVLink-network fabric); the same-node cross-process handle type is `POSIX_FILE_DESCRIPTOR`, and it works.
-`gpu_symmetric_arena_t` in `include/uform/utilities/multimem_collectives.cuh` shares a cross-process domain's slices as `FABRIC` handles where every local device exports them, as on NVL72/144 racks once `nvidia-imex` puts every node in one IMEX domain.
+`cuda_symmetric_arena_t` in `include/uform/utilities/multimem_collectives.cuh` shares a cross-process domain's slices as `FABRIC` handles where every local device exports them, as on NVL72/144 racks once `nvidia-imex` puts every node in one IMEX domain.
 On a fabric-less box it falls back to `POSIX_FILE_DESCRIPTOR`, whose Unix-socket handoff is not implemented yet, so such a domain refuses to export rather than run.
 
 ## Gang Scheduling

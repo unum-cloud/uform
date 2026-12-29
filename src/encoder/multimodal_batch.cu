@@ -958,7 +958,7 @@ expected_t ue::mix_batches(std::span<multimodal_batch_on_gpu_t const> filled, st
 }
 
 expected<multimodal_batch_mixer_t> multimodal_batch_mixer_t::make(
-    multimem_domain_t& multimem, colocated_domain_t& colocated, std::span<gpu_arena_t> arenas,
+    multimem_domain_t& multimem, colocated_domain_t& colocated, std::span<cuda_arena_t> arenas,
     multimodal_batch_shape_t shape, u64_t seed, cuda_executor_t& streams, f64_t timeout_seconds) noexcept {
     using result_t = expected<multimodal_batch_mixer_t>;
     std::size_t const members = multimem.local_member_count();
@@ -1008,19 +1008,19 @@ expected<multimodal_batch_mixer_t> multimodal_batch_mixer_t::make(
         if (gpu_scope.failed())
             return result_t::fail(status_code_t::device_k, "context entry failed for member {}'s routing tables",
                                   member);
-        gpu_arena_alloc<u32_t> const routing_alloc {arenas[member]};
+        cuda_arena_allocator<u32_t> const routing_allocator {arenas[member]};
         bool const allocated =
-            allocate_uninitialized(mixer.world_lengths_[member], {world_gpus, segments}, routing_alloc) &&
-            allocate_uninitialized(mixer.world_sources_[member], {world_gpus, segments}, routing_alloc) &&
-            allocate_uninitialized(mixer.clique_cells_[member], {world_gpus, cliques}, routing_alloc) &&
-            allocate_uninitialized(mixer.clique_first_[member], {world_gpus, cliques}, routing_alloc) &&
+            allocate_uninitialized(mixer.world_lengths_[member], {world_gpus, segments}, routing_allocator) &&
+            allocate_uninitialized(mixer.world_sources_[member], {world_gpus, segments}, routing_allocator) &&
+            allocate_uninitialized(mixer.clique_cells_[member], {world_gpus, cliques}, routing_allocator) &&
+            allocate_uninitialized(mixer.clique_first_[member], {world_gpus, cliques}, routing_allocator) &&
             allocate_uninitialized(mixer.row_scratch_[member],
                                    {world_gpus, std::size_t {3}, std::size_t {shape.max_rows_per_gpu} + 1u},
-                                   routing_alloc) &&
+                                   routing_allocator) &&
             allocate_uninitialized(mixer.world_identities_[member], {world_gpus, segments},
-                                   gpu_arena_alloc<segment_identity_t> {arenas[member]}) &&
+                                   cuda_arena_allocator<segment_identity_t> {arenas[member]}) &&
             allocate_uninitialized(mixer.world_modalities_[member], {world_gpus, segments},
-                                   gpu_arena_alloc<modality_t> {arenas[member]});
+                                   cuda_arena_allocator<modality_t> {arenas[member]});
         if (!allocated)
             return result_t::fail(status_code_t::out_of_memory_k,
                                   "member {}'s routing tables allocation failed ({} GPUs of {} segments)", member,

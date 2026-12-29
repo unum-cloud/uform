@@ -17,7 +17,7 @@
 
 #include "uform/encoder/entries.hpp"                // `scaled_rows_view`, `scaled_pack_view_t`, `block_precisions`
 #include "uform/encoder/vram_kits.hpp"              // `vram_nvidia_entries_kit_t::products_t`
-#include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `gpu_arena_t`
+#include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `cuda_arena_t`
 #include "uform/utilities/types.hpp"                // `expected`, `expected_t`, the rank-tagged views
 
 namespace unum::uform::train {
@@ -175,7 +175,7 @@ struct gpu_numerics_t {
  *  BFloat16 B operand. */
 [[nodiscard]] expected<b8r1_tensor_arena_t> allocate_pack_bf16(std::size_t columns, std::size_t depth,
                                                                gpu_numerics_t const& numerics,
-                                                               gpu_arena_t& arena) noexcept;
+                                                               cuda_arena_t& arena) noexcept;
 
 /** Enqueue NumKong's pack of @p b , read row-major as the @b [columns,depth] B operand of
  *  @ref multiply_bf16 , into @p packed , sized by @ref pack_bytes_bf16 . */

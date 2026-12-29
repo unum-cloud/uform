@@ -531,7 +531,7 @@ using e4m3_blackwellrtx_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_BLACKWELLRTX
 
 #if NUMKONG_TARGET_ROCM
-struct bf16_rocm_products_kit_t {
+struct bf16_hip_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     using scalar_t = nk_bf16_t;
     static constexpr auto pack_size = nk_dots_pack_size_bf16_rocm;
@@ -542,11 +542,11 @@ struct bf16_rocm_products_kit_t {
     static constexpr auto symmetric = nk_dots_symmetric_bf16_rocm;
 };
 #else
-using bf16_rocm_products_kit_t = uncompiled_kit_t;
+using bf16_hip_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_ROCM
 
 #if NUMKONG_TARGET_ROCM
-struct e4m3_rocm_products_kit_t {
+struct e4m3_hip_products_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     using scalar_t = nk_e4m3_t;
     static constexpr auto pack_size = nk_dots_pack_size_e4m3_rocm;
@@ -554,7 +554,7 @@ struct e4m3_rocm_products_kit_t {
     static constexpr auto multiply = nk_dots_packed_e4m3_rocm;
 };
 #else
-using e4m3_rocm_products_kit_t = uncompiled_kit_t;
+using e4m3_hip_products_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_ROCM
 
 #if NUMKONG_TARGET_CDNA3
@@ -885,7 +885,7 @@ struct vram_products_ladder<nk_bf16_t, caps_> {
         typename highest_kit<caps_, uncompiled_kit_t, bf16_blackwell_products_kit_t, bf16_hopper_products_kit_t,
                              bf16_ampere_products_kit_t, bf16_cdna5_products_kit_t, bf16_cdna4_products_kit_t,
                              bf16_cdna3_products_kit_t, bf16_apple10_products_kit_t, bf16_apple9_products_kit_t,
-                             bf16_cuda_products_kit_t, bf16_rocm_products_kit_t, bf16_metal_products_kit_t>::type;
+                             bf16_cuda_products_kit_t, bf16_hip_products_kit_t, bf16_metal_products_kit_t>::type;
 };
 
 template <nk_capability_t caps_>
@@ -894,7 +894,7 @@ struct vram_products_ladder<nk_e4m3_t, caps_> {
         typename highest_kit<caps_, uncompiled_kit_t, e4m3_blackwell_products_kit_t, e4m3_blackwellrtx_products_kit_t,
                              e4m3_ampere_products_kit_t, e4m3_cdna5_products_kit_t, e4m3_cdna4_products_kit_t,
                              e4m3_cdna3_products_kit_t, e4m3_apple10_products_kit_t, e4m3_apple9_products_kit_t,
-                             e4m3_cuda_products_kit_t, e4m3_rocm_products_kit_t, e4m3_metal_products_kit_t>::type;
+                             e4m3_cuda_products_kit_t, e4m3_hip_products_kit_t, e4m3_metal_products_kit_t>::type;
 };
 
 #pragma endregion Products
@@ -1014,7 +1014,7 @@ using e4m3_blackwellrtx_attention_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_BLACKWELLRTX
 
 #if NUMKONG_TARGET_ROCM
-struct bf16_rocm_attention_kit_t {
+struct bf16_hip_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     using scalar_t = nk_bf16_t;
     static constexpr auto pack_size = nk_attention_pack_size_bf16_rocm;
@@ -1023,11 +1023,11 @@ struct bf16_rocm_attention_kit_t {
     static constexpr auto attend_gradients = nk_attention_packed_gradients_bf16_rocm;
 };
 #else
-using bf16_rocm_attention_kit_t = uncompiled_kit_t;
+using bf16_hip_attention_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_ROCM
 
 #if NUMKONG_TARGET_ROCM
-struct e4m3_rocm_attention_kit_t {
+struct e4m3_hip_attention_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     using scalar_t = nk_e4m3_t;
     static constexpr auto pack_size = nk_attention_pack_size_e4m3_rocm;
@@ -1035,7 +1035,7 @@ struct e4m3_rocm_attention_kit_t {
     static constexpr auto attend = nk_attention_packed_e4m3_rocm;
 };
 #else
-using e4m3_rocm_attention_kit_t = uncompiled_kit_t;
+using e4m3_hip_attention_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_ROCM
 
 #if NUMKONG_TARGET_CDNA3
@@ -1291,7 +1291,7 @@ struct vram_attention_ladder<nk_bf16_t, caps_> {
         typename highest_kit<caps_, uncompiled_kit_t, bf16_blackwell_attention_kit_t, bf16_hopper_attention_kit_t,
                              bf16_ampere_attention_kit_t, bf16_cdna5_attention_kit_t, bf16_cdna4_attention_kit_t,
                              bf16_cdna3_attention_kit_t, bf16_apple10_attention_kit_t, bf16_apple9_attention_kit_t,
-                             bf16_cuda_attention_kit_t, bf16_rocm_attention_kit_t, bf16_metal_attention_kit_t>::type;
+                             bf16_cuda_attention_kit_t, bf16_hip_attention_kit_t, bf16_metal_attention_kit_t>::type;
 };
 
 template <nk_capability_t caps_>
@@ -1300,7 +1300,7 @@ struct vram_attention_ladder<nk_e4m3_t, caps_> {
         typename highest_kit<caps_, uncompiled_kit_t, e4m3_blackwell_attention_kit_t, e4m3_blackwellrtx_attention_kit_t,
                              e4m3_hopper_attention_kit_t, e4m3_ampere_attention_kit_t, e4m3_cdna5_attention_kit_t,
                              e4m3_cdna4_attention_kit_t, e4m3_apple10_attention_kit_t, e4m3_apple9_attention_kit_t,
-                             e4m3_cuda_attention_kit_t, e4m3_rocm_attention_kit_t, e4m3_metal_attention_kit_t>::type;
+                             e4m3_cuda_attention_kit_t, e4m3_hip_attention_kit_t, e4m3_metal_attention_kit_t>::type;
 };
 
 #pragma endregion Attention
@@ -1360,7 +1360,7 @@ using ada_elementwise_kit_t = uncompiled_kit_t;
 #if NUMKONG_TARGET_ROCM
 
 /** The generic ROCm kernels, without a rotation, as NumKong ships no RoPE for ROCm. */
-struct rocm_elementwise_kit_t {
+struct hip_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     static constexpr auto cast = nk_cast_rocm;
     static constexpr auto sum_f32 = nk_each_sum_f32_rocm;
@@ -1370,7 +1370,7 @@ struct rocm_elementwise_kit_t {
     static constexpr auto swiglu_bf16 = nk_each_swiglu_bf16_rocm;
 };
 #else
-using rocm_elementwise_kit_t = uncompiled_kit_t;
+using hip_elementwise_kit_t = uncompiled_kit_t;
 #endif // NUMKONG_TARGET_ROCM
 
 #if NUMKONG_TARGET_METAL
@@ -1407,7 +1407,7 @@ using metal_elementwise_kit_t = uncompiled_kit_t;
 template <nk_capability_t caps_>
 struct vram_elementwise_ladder {
     using kit_t = typename highest_kit<caps_, uncompiled_kit_t, ada_elementwise_kit_t, ampere_elementwise_kit_t,
-                                       cuda_elementwise_kit_t, rocm_elementwise_kit_t, metal_elementwise_kit_t>::type;
+                                       cuda_elementwise_kit_t, hip_elementwise_kit_t, metal_elementwise_kit_t>::type;
 };
 
 #pragma endregion Elementwise

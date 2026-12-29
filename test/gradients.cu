@@ -140,7 +140,7 @@ inline constexpr f64_t finite_difference_tolerance_k = 0x1.0p-4;
 
 /** Build and seed a replica for @p config over @p arena , then draw and corrupt the batch of step
  *  @p step . */
-[[nodiscard]] static expected<base_replica_t> make_replica_(gpu_arena_t& arena, device_t& device,
+[[nodiscard]] static expected<base_replica_t> make_replica_(cuda_arena_t& arena, device_t& device,
                                                             trainer_config_t const& config, data_step_t step) noexcept {
     auto [replica, status] = base_replica_t::make(arena, config, 0, device.numerics, device.stream);
     expected_t staged = status ? seed_weights(replica.weights, device.stream) : expected_t::fail(std::move(status));
@@ -196,7 +196,7 @@ static void finite_differences(device_t& device, bool is_omni) {
     trainer_config_t config = test_geometry_(is_omni);
     config.depth = 1;
     config.seed = test_run.settings.seed;
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     auto [replica, make_replica_status] = make_replica_(arena, device, config, data_step_t {0});
     if (!expect_true(make_replica_status, "replica: {}", make_replica_status.description_)) return;
@@ -316,7 +316,7 @@ static void test_token_head_finite_differences(device_t& device) {
     config.objective = objective_t::contrastive_k;
     config.late_interaction.weight = 1.0f;
     config.late_interaction.width = 32;
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     auto [replica, make_replica_status] = base_replica_t::make(arena, config, config.batch.max_segments_per_gpu,
                                                                device.numerics, device.stream);
@@ -482,7 +482,7 @@ static void test_masked_text_rows(device_t& device) {
     trainer_config_t config = test_geometry_(false);
     config.batch = multimodal_batch_shape_t {16u, 16u, 64u};
     config.seed = test_run.settings.seed;
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     auto [replica, make_replica_status] = make_replica_(arena, device, config, data_step_t {0});
     if (!expect_true(make_replica_status, "replica: {}", make_replica_status.description_)) return;
@@ -515,7 +515,7 @@ static void test_masked_media_rows(device_t& device) {
     [[maybe_unused]] status_t const scope = (device.stream).bind();
     trainer_config_t config = test_geometry_(true);
     config.seed = test_run.settings.seed;
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     auto [replica, make_replica_status] = make_replica_(arena, device, config, data_step_t {0});
     if (!expect_true(make_replica_status, "replica: {}", make_replica_status.description_)) return;
@@ -554,7 +554,7 @@ static void test_chance_cross_entropy(device_t& device) {
     config.depth = 6;
     config.hidden = 384;
     config.seed = test_run.settings.seed;
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     auto [replica, make_replica_status] = make_replica_(arena, device, config, data_step_t {0});
     if (!expect_true(make_replica_status, "replica: {}", make_replica_status.description_)) return;
@@ -573,11 +573,11 @@ struct optimized_matrix_t {
     st::basic_vector<f64_t> host_weights {}, host_gradient {};
 };
 
-[[nodiscard]] static expected_t allocate_matrix_(optimized_matrix_t& matrix, gpu_arena_t& arena, std::size_t rows,
+[[nodiscard]] static expected_t allocate_matrix_(optimized_matrix_t& matrix, cuda_arena_t& arena, std::size_t rows,
                                                  std::size_t columns) noexcept {
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    matrix.weights = make_uninitialized<bf16r2_tensor_arena_t>({rows, columns}, bf16_alloc);
-    matrix.gradient = make_uninitialized<bf16r2_tensor_arena_t>({rows, columns}, bf16_alloc);
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    matrix.weights = make_uninitialized<bf16r2_tensor_arena_t>({rows, columns}, bf16_allocator);
+    matrix.gradient = make_uninitialized<bf16r2_tensor_arena_t>({rows, columns}, bf16_allocator);
     if (!matrix.weights || !matrix.gradient || st::failed(matrix.host_weights.resize(rows * columns)) ||
         st::failed(matrix.host_gradient.resize(rows * columns)))
         return expected_t::fail(status_code_t::out_of_memory_k, "matrix [{},{}] allocation failed", rows, columns);
@@ -604,7 +604,7 @@ struct optimized_matrix_t {
  *  kept first moment must also survive a save and a load into a fresh optimizer unchanged. */
 static void test_adafactor_reference(device_t& device, f32_t beta1) {
     [[maybe_unused]] status_t const scope = (device.stream).bind();
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 64ull << 20);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 64ull << 20);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     std::size_t const shapes[2][2] = {{24, 40}, {1, 40}};
     optimized_matrix_t matrices[2];
@@ -759,7 +759,7 @@ static void test_adafactor_reference(device_t& device, f32_t beta1) {
  *  rounding back to one. */
 static void test_adafactor_small_steps(device_t& device) {
     [[maybe_unused]] status_t const scope = (device.stream).bind();
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, 64ull << 20);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, 64ull << 20);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     std::size_t const rows = 64, columns = 256;
     optimized_matrix_t matrix;
@@ -827,7 +827,7 @@ static void test_choices_cross_entropy(device_t& device) {
     [[maybe_unused]] status_t const scope = (device.stream).bind();
     u32_t const rows = 4, columns = 64, hidden = 256, width = 4, tokens = rows * columns;
     std::size_t const decoder_scalars = std::size_t {byte_vocabulary_k} * hidden;
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     masked_tokens_config_t head_config;
     head_config.hidden = hidden, head_config.max_tokens = tokens, head_config.max_segments = rows;
@@ -835,12 +835,12 @@ static void test_choices_cross_entropy(device_t& device) {
     if (!expect_true(make_head_status, "head: {}", make_head_status.description_)) return;
     multimodal_batch_shape_t shape {rows, rows, columns};
     shape.max_choices_per_segment = width;
-    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(gpu_arena_alloc_t {arena}, shape);
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
     if (!expect_true(make_batch_status, "batch: {}", make_batch_status.description_)) return;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    bf16r2_tensor_arena_t normalized = make_uninitialized<bf16r2_tensor_arena_t>({tokens, hidden}, bf16_alloc);
-    bf16r2_tensor_arena_t normalized_grad = make_uninitialized<bf16r2_tensor_arena_t>({tokens, hidden}, bf16_alloc);
-    f32r1_tensor_arena_t summands = make_uninitialized<f32r1_tensor_arena_t>({2}, gpu_arena_alloc<f32_t> {arena});
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    bf16r2_tensor_arena_t normalized = make_uninitialized<bf16r2_tensor_arena_t>({tokens, hidden}, bf16_allocator);
+    bf16r2_tensor_arena_t normalized_grad = make_uninitialized<bf16r2_tensor_arena_t>({tokens, hidden}, bf16_allocator);
+    f32r1_tensor_arena_t summands = make_uninitialized<f32r1_tensor_arena_t>({2}, cuda_arena_allocator<f32_t> {arena});
     if (!expect_true(normalized && normalized_grad && summands, "choice scratch allocation failed")) return;
 
     // Segment s spans row s, the PAD at the end none; an answer sits at its segment's last token.
@@ -1065,7 +1065,7 @@ static void test_block_host_replay(device_t& device) {
     std::size_t const hidden = 256, sequence = 64, segments = 3, tokens = sequence * segments;
     u32_t const first_position = 1024;
     std::size_t const heads = hidden / transformer_head_dim_k, ffn = 2 * hidden;
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     transformer_block_config_t config;
     config.hidden = hidden;
@@ -1605,7 +1605,7 @@ static void test_block_host_replay(device_t& device) {
 static void test_block_recompute_replays(device_t& device) {
     [[maybe_unused]] status_t const scope = (device.stream).bind();
     std::size_t const hidden = 256, sequence = 64, segments = 2, tokens = sequence * segments;
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     transformer_block_config_t config;
     config.hidden = hidden;
@@ -1869,11 +1869,11 @@ static void test_spectrum_replay(device_t& device) {
     f64_t const largest_force = replay_forces(f64r2_view_t {rounded.data(), rows, hidden}, forces);
 
     // The one-GPU world: one host domain and one multimem domain, every collective the identity.
-    auto [arena, make_arena_status] = gpu_arena_t::make(0, case_arena_bytes_k);
+    auto [arena, make_arena_status] = cuda_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
-    gpu_arena_alloc<bf16_t> bf16_alloc {arena};
-    bf16r2_tensor_arena_t pooled = make_uninitialized<bf16r2_tensor_arena_t>({rows, hidden}, bf16_alloc);
-    bf16r2_tensor_arena_t pooled_grad = make_uninitialized<bf16r2_tensor_arena_t>({rows, hidden}, bf16_alloc);
+    cuda_arena_allocator<bf16_t> bf16_allocator {arena};
+    bf16r2_tensor_arena_t pooled = make_uninitialized<bf16r2_tensor_arena_t>({rows, hidden}, bf16_allocator);
+    bf16r2_tensor_arena_t pooled_grad = make_uninitialized<bf16r2_tensor_arena_t>({rows, hidden}, bf16_allocator);
     if (!expect_true(pooled && pooled_grad, "pooled rows allocation failed")) return;
     if (expected_t uploaded = copy_host_to_device(std::span<bf16_t const> {staging}, pooled.span().flatten<1>(),
                                                   device.stream);
@@ -1894,7 +1894,7 @@ static void test_spectrum_replay(device_t& device) {
     auto [colocated, make_colocated_status] = colocated_domain_t::make(topology);
     if (!expect_true(make_colocated_status, "colocated domain: {}", make_colocated_status.description_)) return;
     auto [spectrum, make_spectrum_status] = distributed_pooled_spectrum_t::make(
-        domain, colocated, std::span<gpu_arena_t> {&arena, 1}, streams, config, device.numerics);
+        domain, colocated, std::span<cuda_arena_t> {&arena, 1}, streams, config, device.numerics);
     if (!expect_true(make_spectrum_status, "spectrum: {}", make_spectrum_status.description_)) return;
 
     f32_t terms[2][2] = {};

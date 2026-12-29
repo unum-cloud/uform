@@ -2,18 +2,17 @@
  *  @file include/uform/utilities/vram_nvidia_memory.hpp
  *  @author Ash Vardanian
  *  @date July 2, 2026
- *  @brief Single-GPU memory allocators of the UForm v4 primitives cell: a growing bump arena + a
- *      stream-ordered allocator, each owning memory of exactly @b one device.
+ *  @brief The bump arena of training, owning memory of exactly @b one device, and the allocators
+ *      over it and over page-locked host memory.
  *
- *  Two allocators for the two @b single-GPU memory disciplines the stack needs, both on the CUDA
- *  Driver API (the multi-device symmetric memory of a multimem_domain lives with the multimem
- *  collectives, beside its one consumer):
+ *  The multi-device symmetric memory of a multimem_domain lives with the multimem collectives,
+ *  beside its one consumer. Everything here is on the CUDA Driver API:
  *
- *    - @c gpu_arena_t — a virtual-memory (VMM) bump arena for fixed-shape workloads.
- *    - @c gpu_alloc — a stream-ordered allocator for shape-varying workloads.
- *    - @c gpu_arena_alloc — the same @c std::alloc_traits facade over a caller-owned arena.
+ *    - @c cuda_arena_t — a virtual-memory (VMM) bump arena for fixed shapes.
+ *    - @c cuda_arena_allocator — @c std::allocator_traits over a caller's arena.
+ *    - @c cuda_pinned_allocator — page-locked host memory the DMA engines read directly.
  *
- *  The bump arena, @c gpu_arena_t , serves @b homogeneous workloads, where every call allocates
+ *  The bump arena, @c cuda_arena_t , serves @b homogeneous workloads, where every call allocates
  *  the same sequence of sizes — model training and inference steps. It owns the weights,
  *  activations, and step scratch: reserves a large VA range once, maps physical chunks in on
  *  demand, and hands out aligned allocations as pure pointer arithmetic — no deallocation, only
@@ -21,19 +20,17 @@
  *  legal inside capture. Growth through @c cuMemMap happens on the host at init, never on the step
  *  path, as it returns only once the pages are mapped.
  *
- *  The stream-ordered allocator, @c gpu_alloc , over @c cuMemAllocAsync and @c cuMemFreeAsync ,
- *  serves exactly the opposite: @b heterogeneous workloads, where every call differs — the data
- *  loaders' variable-length blobs and decode scratch, living outside captured graphs.
- *  It satisfies @c std::alloc_traits , so it plugs into NumKong's owning
- *  @c nk::tensor<value_type,gpu_alloc<value_type>,rank> directly. The arena's facade,
- *  @c gpu_arena_alloc , lets model code instantiate owning tensors whose storage is arena
+ *  The stream-ordered @c cuda_device_allocator of @c vram_nvidia_device.hpp serves exactly the
+ *  opposite: @b heterogeneous workloads, where every call differs — the data loaders'
+ *  variable-length blobs and decode scratch, living outside captured graphs. The arena's facade,
+ *  @c cuda_arena_allocator , lets model code instantiate owning tensors whose storage is arena
  *  allocations: deallocation is a no-op, and reclamation is the arena's cursor rewind.
  *
  *  There is no in-house memory ledger: the driver already keeps the truth — @c cuMemGetInfo for a
  *  device's totals, the default pool's attributes for the stream-ordered tier's usage and
  *  high-water marks — and @ref unum::uform::utilities::gpu_memory_report reads it on demand.
- *  Per-owner attribution is each owner's own accessors ( @c gpu_arena_t::used /
- *  @ref unum::uform::utilities::gpu_arena_t::mapped ).
+ *  Per-owner attribution is each owner's own accessors ( @c cuda_arena_t::used /
+ *  @ref unum::uform::utilities::cuda_arena_t::mapped ).
  *
  *  The arena's physical chunks are created @c gpuDirectRDMACapable wherever the device supports it,
  *  so the same chunks can later be registered as InfiniBand MRs or bound to a multicast object —
@@ -152,8 +149,8 @@ struct gpu_memory_report_t {
  *
  *  Built for @b homogeneous fixed-shape workloads — model training and inference, where the batch
  *  shape is frozen at step construction and every step allocates the identical sequence of sizes. A
- *  workload whose shapes vary call to call belongs on @c gpu_alloc instead; a bump cursor has no
- *  free list, so shape variance here only accretes.
+ *  workload whose shapes vary call to call belongs on @c cuda_device_allocator instead; a bump
+ *  cursor has no free list, so shape variance here only accretes.
  *
  *  A large VA range is reserved once at @ref make ; physical memory arrives lazily in
  *  granularity-rounded chunks as @ref allocate_bytes outgrows the mapped prefix, so an
@@ -171,7 +168,7 @@ struct gpu_memory_report_t {
  *  Requires a current CUDA context on the calling thread (retain the device's primary
  *  context at startup).
  */
-struct gpu_arena_t {
+struct cuda_arena_t {
 
     /** One physical backing chunk mapped into the reserved range; kept only for teardown. */
     struct physical_chunk_t {
@@ -211,17 +208,17 @@ struct gpu_arena_t {
     st::basic_vector<i32_t> visible_to_ {};
 
     /** An empty arena reserving nothing, as a moved-from one is and a failed @ref make binds. */
-    gpu_arena_t() noexcept = default;
-    gpu_arena_t(gpu_arena_t const&) = delete;
-    gpu_arena_t& operator=(gpu_arena_t const&) = delete;
+    cuda_arena_t() noexcept = default;
+    cuda_arena_t(cuda_arena_t const&) = delete;
+    cuda_arena_t& operator=(cuda_arena_t const&) = delete;
 
-    gpu_arena_t(gpu_arena_t&& other) noexcept
+    cuda_arena_t(cuda_arena_t&& other) noexcept
         : base_(std::exchange(other.base_, 0)), reserved_bytes_(std::exchange(other.reserved_bytes_, 0)),
           mapped_bytes_(std::exchange(other.mapped_bytes_, 0)), used_bytes_(std::exchange(other.used_bytes_, 0)),
           granularity_(std::exchange(other.granularity_, 0)), device_(std::exchange(other.device_, 0)),
           chunks_(std::move(other.chunks_)), visible_to_(std::move(other.visible_to_)) {}
 
-    gpu_arena_t& operator=(gpu_arena_t&& other) noexcept {
+    cuda_arena_t& operator=(cuda_arena_t&& other) noexcept {
         if (this == &other) return *this;
         destroy_();
         base_ = std::exchange(other.base_, 0);
@@ -235,7 +232,7 @@ struct gpu_arena_t {
         return *this;
     }
 
-    ~gpu_arena_t() noexcept { destroy_(); }
+    ~cuda_arena_t() noexcept { destroy_(); }
 
     /**
      *  @brief Reserve @p reserve_bytes of VA on @p device ; no physical memory is committed yet.
@@ -254,33 +251,33 @@ struct gpu_arena_t {
      *      the other members of its domain, each refused at once when it has no P2P path to
      *      @p device .
      */
-    [[nodiscard]] static expected<gpu_arena_t> make(int device, std::size_t reserve_bytes,
-                                                    std::span<i32_t const> visible_to = {}) noexcept {
-        gpu_arena_t arena;
+    [[nodiscard]] static expected<cuda_arena_t> make(int device, std::size_t reserve_bytes,
+                                                     std::span<i32_t const> visible_to = {}) noexcept {
+        cuda_arena_t arena;
         arena.device_ = device;
         for (i32_t const peer : visible_to) {
             if (peer == device) continue;
             int can_access = 0;
             if (CUresult result = cuDeviceCanAccessPeer(&can_access, peer, device); result != CUDA_SUCCESS)
-                return cuda_failure<gpu_arena_t>(result, "P2P capability query failed (device={} peer={})", device,
-                                                 peer);
+                return cuda_failure<cuda_arena_t>(result, "P2P capability query failed (device={} peer={})", device,
+                                                  peer);
             if (can_access == 0)
-                return expected<gpu_arena_t>::fail(status_code_t::unsupported_k,
-                                                   "device {} cannot read the arena of device {}: no P2P path", peer,
-                                                   device);
+                return expected<cuda_arena_t>::fail(status_code_t::unsupported_k,
+                                                    "device {} cannot read the arena of device {}: no P2P path", peer,
+                                                    device);
             if (st::failed(arena.visible_to_.push_back(i32_t {peer})))
-                return expected<gpu_arena_t>::fail(status_code_t::out_of_memory_k, "No room for the peer table");
+                return expected<cuda_arena_t>::fail(status_code_t::out_of_memory_k, "No room for the peer table");
         }
         CUmemAllocationProp properties = allocation_properties_(device);
         if (CUresult result = cuMemGetAllocationGranularity(&arena.granularity_, &properties,
                                                             CU_MEM_ALLOC_GRANULARITY_MINIMUM);
             result != CUDA_SUCCESS)
-            return cuda_failure<gpu_arena_t>(result, "granularity query failed (device={})", device);
+            return cuda_failure<cuda_arena_t>(result, "granularity query failed (device={})", device);
         arena.reserved_bytes_ = round_up_to_multiple(reserve_bytes, arena.granularity_);
         if (CUresult result = cuMemAddressReserve(&arena.base_, arena.reserved_bytes_, 0, 0, 0); result != CUDA_SUCCESS)
-            return cuda_failure<gpu_arena_t>(result, "VA reservation failed (device={} bytes={})", device,
-                                             arena.reserved_bytes_);
-        return expected<gpu_arena_t> {std::move(arena)};
+            return cuda_failure<cuda_arena_t>(result, "VA reservation failed (device={} bytes={})", device,
+                                              arena.reserved_bytes_);
+        return expected<cuda_arena_t> {std::move(arena)};
     }
 
     /** Bytes allocated so far. */
@@ -438,20 +435,20 @@ struct gpu_arena_t {
 };
 
 /**
- *  @brief Standard-allocator facade over a caller-owned @c gpu_arena_t , so owning
+ *  @brief Standard-allocator facade over a caller-owned @c cuda_arena_t , so owning
  *      containers size arena allocations without the bespoke allocation spelling.
  *
- *  An owning @c nk::tensor over @c gpu_arena_alloc<f32_t>{arena} , made through its
+ *  An owning @c nk::tensor over @c cuda_arena_allocator<f32_t>{arena} , made through its
  *  @c uninitialized , allocates — and grows the arena — automatically; @c st::basic_vector composes
  *  the same way.
  *
  *  Deallocation is deliberately a no-op: a bump arena reclaims through
- *  @ref gpu_arena_t::rewind / @ref gpu_arena_t::release , never per buffer — so a
+ *  @ref cuda_arena_t::rewind / @ref cuda_arena_t::release , never per buffer — so a
  *  container backed by this allocator must not outlive its arena, nor a rewind past its
  *  allocation. The handle is trivially copyable, rebinds freely, and never owns the arena.
  */
 template <typename value_type_ = std::byte>
-struct gpu_arena_alloc {
+struct cuda_arena_allocator {
     using value_type = value_type_;
     using size_type = std::size_t;
     using difference_type = std::ptrdiff_t;
@@ -462,16 +459,16 @@ struct gpu_arena_alloc {
 
     template <typename other_type_>
     struct rebind {
-        using other = gpu_arena_alloc<other_type_>;
+        using other = cuda_arena_allocator<other_type_>;
     };
 
     /** The arena every allocation comes from, owned by the caller and outliving this allocator. */
-    gpu_arena_t* arena_ = nullptr;
+    cuda_arena_t* arena_ = nullptr;
 
-    constexpr gpu_arena_alloc() noexcept = default;
-    explicit constexpr gpu_arena_alloc(gpu_arena_t& arena) noexcept : arena_(&arena) {}
+    constexpr cuda_arena_allocator() noexcept = default;
+    explicit constexpr cuda_arena_allocator(cuda_arena_t& arena) noexcept : arena_(&arena) {}
     template <typename other_type_>
-    constexpr gpu_arena_alloc(gpu_arena_alloc<other_type_> const& other) noexcept : arena_(other.arena_) {}
+    constexpr cuda_arena_allocator(cuda_arena_allocator<other_type_> const& other) noexcept : arena_(other.arena_) {}
 
     /** Allocate @p count elements off the arena, growing its physical backing if needed; @c nullptr
      *  on exhaustion or when unbound. */
@@ -480,30 +477,30 @@ struct gpu_arena_alloc {
     }
 
     /** A no-op: bump-arena memory is reclaimed by
-     *  @ref gpu_arena_t::rewind , never per buffer. */
+     *  @ref cuda_arena_t::rewind , never per buffer. */
     void deallocate(value_type*, std::size_t) noexcept {}
 
-    [[nodiscard]] constexpr bool operator==(gpu_arena_alloc const& other) const noexcept {
+    [[nodiscard]] constexpr bool operator==(cuda_arena_allocator const& other) const noexcept {
         return arena_ == other.arena_;
     }
 };
 
 /** The canonical byte-typed arena-allocator handle — what APIs receive and rebind. */
-using gpu_arena_alloc_t = gpu_arena_alloc<b8_t>;
+using cuda_arena_allocator_t = cuda_arena_allocator<b8_t>;
 
 /**
- *  @brief The RDMA-registrable sibling of @c gpu_arena_alloc : every allocation lies within
- *      one physical chunk of the arena — the precondition @c nvidia_peermem places on
- *      @c ibv_reg_mr — via @c gpu_arena_t::allocate_registrable_bytes .
+ *  @brief The RDMA-registrable sibling of @c cuda_arena_allocator : every allocation lies
+ *      within one physical chunk of the arena — the precondition @c nvidia_peermem places on
+ *      @c ibv_reg_mr — via @c cuda_arena_t::allocate_registrable_bytes .
  *
  *  For the symmetric heaps the InfiniBand collectives register with their NICs; everything else
  *  stays on the ordinary arena allocator.
  *
- *  Same contract as @ref unum::uform::utilities::gpu_arena_alloc otherwise: caller-owned arena,
- *  no-op deallocate, free rebind.
+ *  Same contract as @ref unum::uform::utilities::cuda_arena_allocator otherwise: caller-owned
+ *  arena, no-op deallocate, free rebind.
  */
 template <typename value_type_ = std::byte>
-struct gpu_registrable_alloc {
+struct cuda_registrable_arena_allocator {
     using value_type = value_type_;
     using size_type = std::size_t;
     using difference_type = std::ptrdiff_t;
@@ -514,16 +511,17 @@ struct gpu_registrable_alloc {
 
     template <typename other_type_>
     struct rebind {
-        using other = gpu_registrable_alloc<other_type_>;
+        using other = cuda_registrable_arena_allocator<other_type_>;
     };
 
     /** The arena every allocation comes from, owned by the caller and outliving this allocator. */
-    gpu_arena_t* arena_ = nullptr;
+    cuda_arena_t* arena_ = nullptr;
 
-    constexpr gpu_registrable_alloc() noexcept = default;
-    explicit constexpr gpu_registrable_alloc(gpu_arena_t& arena) noexcept : arena_(&arena) {}
+    constexpr cuda_registrable_arena_allocator() noexcept = default;
+    explicit constexpr cuda_registrable_arena_allocator(cuda_arena_t& arena) noexcept : arena_(&arena) {}
     template <typename other_type_>
-    constexpr gpu_registrable_alloc(gpu_registrable_alloc<other_type_> const& other) noexcept : arena_(other.arena_) {}
+    constexpr cuda_registrable_arena_allocator(cuda_registrable_arena_allocator<other_type_> const& other) noexcept
+        : arena_(other.arena_) {}
 
     /** Allocate @p count elements inside one fresh physical chunk; @c nullptr on exhaustion
      *  or when unbound. */
@@ -532,16 +530,16 @@ struct gpu_registrable_alloc {
     }
 
     /** A no-op: bump-arena memory is reclaimed by
-     *  @ref gpu_arena_t::rewind , never per buffer. */
+     *  @ref cuda_arena_t::rewind , never per buffer. */
     void deallocate(value_type*, std::size_t) noexcept {}
 
-    [[nodiscard]] constexpr bool operator==(gpu_registrable_alloc const& other) const noexcept {
+    [[nodiscard]] constexpr bool operator==(cuda_registrable_arena_allocator const& other) const noexcept {
         return arena_ == other.arena_;
     }
 };
 
 /** The canonical byte-typed registrable-allocator handle — what the collective heaps receive. */
-using gpu_registrable_alloc_t = gpu_registrable_alloc<b8_t>;
+using cuda_registrable_arena_allocator_t = cuda_registrable_arena_allocator<b8_t>;
 
 /**
  *  @brief Pinned host-memory allocator — page-locked pages the DMA engines read directly, for the
@@ -551,11 +549,13 @@ using gpu_registrable_alloc_t = gpu_registrable_alloc<b8_t>;
  *  Holds only the memory domain its pages land on: by default the driver places them wherever it
  *  likes, and a domain, such as the one nearest the GPU that reads them, places them there before
  *  the driver pins them. Needs a current context at the call, like every driver allocation here.
- *  Satisfies @c std::alloc_traits , so NumKong's owning tensor composes directly, as in
- *  @c nk::tensor<f32_t,pinned_alloc<f32_t>,1> landings.
+ *  Satisfies @c std::allocator_traits , so NumKong's owning tensor composes directly, as in
+ *  @c nk::tensor<f32_t,cuda_pinned_allocator<f32_t>,1> landings.
+ *  The trainer's, through the linked toolkit; an executor's is
+ *  @c cuda_allocators_t::pinned_allocator .
  */
 template <typename value_type_>
-struct pinned_alloc {
+struct cuda_pinned_allocator {
     using value_type = value_type_;
     using size_type = std::size_t;
     using difference_type = std::ptrdiff_t;
@@ -563,16 +563,18 @@ struct pinned_alloc {
 
     template <typename other_type_>
     struct rebind {
-        using other = pinned_alloc<other_type_>;
+        using other = cuda_pinned_allocator<other_type_>;
     };
 
-    constexpr pinned_alloc() noexcept = default;
+    constexpr cuda_pinned_allocator() noexcept = default;
 
     /** Places every allocation on @p memory_domain , an identifier the operating system gives. */
-    explicit constexpr pinned_alloc(fu_memory_domain_id_t memory_domain) noexcept : memory_domain_(memory_domain) {}
+    explicit constexpr cuda_pinned_allocator(fu_memory_domain_id_t memory_domain) noexcept
+        : memory_domain_(memory_domain) {}
 
     template <typename other_type_>
-    constexpr pinned_alloc(pinned_alloc<other_type_> const& other) noexcept : memory_domain_(other.memory_domain()) {}
+    constexpr cuda_pinned_allocator(cuda_pinned_allocator<other_type_> const& other) noexcept
+        : memory_domain_(other.memory_domain()) {}
 
     /** Pin @p count elements of portable host memory; @c nullptr on failure. */
     [[nodiscard]] value_type* allocate(std::size_t count) noexcept {
@@ -597,14 +599,15 @@ struct pinned_alloc {
             [[maybe_unused]] CUresult const freed = cuMemFreeHost(base);
             return;
         }
-        [[maybe_unused]] CUresult const unregistered = cuMemHostUnregister(base);
+        // Pages the driver still holds stay allocated, as a device may use them.
+        if (cuMemHostUnregister(base) != CUDA_SUCCESS) return;
         free_on_memory_domain(memory_domain_, std::as_writable_bytes(std::span<value_type> {base, count}));
     }
 
     /** The memory domain allocations land on, or -1 wherever the driver places them. */
     [[nodiscard]] constexpr fu_memory_domain_id_t memory_domain() const noexcept { return memory_domain_; }
 
-    [[nodiscard]] constexpr bool operator==(pinned_alloc const& other) const noexcept {
+    [[nodiscard]] constexpr bool operator==(cuda_pinned_allocator const& other) const noexcept {
         return memory_domain_ == other.memory_domain_;
     }
 
@@ -613,92 +616,32 @@ struct pinned_alloc {
 };
 
 /** The canonical byte-typed pinned-allocator handle — what APIs receive and rebind. */
-using pinned_alloc_t = pinned_alloc<b8_t>;
-
-/**
- *  @brief Stream-ordered device allocator for @b heterogeneous shape-varying workloads — the exact
- *      opposite of @c gpu_arena_t : every call may bring a different size, so buffers are
- *      individually allocated and freed.
- *
- *  The data loaders' tier — variable-length blobs and decode scratch that live @b outside captured
- *  graphs, where @c cuMemAllocAsync is legal.
- *
- *  Allocation and deallocation enqueue on the bound stream, so a loader's alloc → decode → consume
- *  → free chain needs no host fences; the memory is valid only in that stream's order (host access
- *  requires a sync). Satisfies @c std::alloc_traits — a stateful, trivially-copyable handle over
- *  the device's default memory pool — so NumKong's owning tensor composes directly:
- *  @c nk::tensor<f32_t,gpu_alloc<f32_t>,2>::uninitialized({rows,cols},alloc) . Only
- *      @c uninitialized applies:
- *  the other factories ( @c zeros / @c full ) initialize through host writes, which device memory
- *  forbids — fill with a kernel or @c cuMemsetD*Async instead.
- */
-template <typename value_type_ = std::byte>
-struct gpu_alloc {
-    using value_type = value_type_;
-    using size_type = std::size_t;
-    using difference_type = std::ptrdiff_t;
-
-    /** The handle is just a stream — move it with the container so moves stay @c noexcept . */
-    using propagate_on_container_move_assignment = std::true_type;
-
-    template <typename other_type_>
-    struct rebind {
-        using other = gpu_alloc<other_type_>;
-    };
-
-    /** Stream every allocation and deallocation is ordered on; the default stream when unset. */
-    CUstream stream = nullptr;
-
-    constexpr gpu_alloc() noexcept = default;
-    explicit constexpr gpu_alloc(CUstream stream) noexcept : stream(stream) {}
-    template <typename other_type_>
-    constexpr gpu_alloc(gpu_alloc<other_type_> const& other) noexcept : stream(other.stream) {}
-
-    /** Stream-ordered allocation from the device's default memory pool; @c nullptr on failure, so
-     *  allocation never throws. The pool's own attributes report the usage and high-water marks
-     *  (see @ref unum::uform::utilities::gpu_memory_report ). */
-    [[nodiscard]] value_type* allocate(std::size_t count) noexcept {
-        CUdeviceptr pointer = 0;
-        if (cuMemAllocAsync(&pointer, count * sizeof(value_type), stream) != CUDA_SUCCESS) return nullptr;
-        return device_pointer<value_type>(pointer);
-    }
-
-    /** Stream-ordered release back to the pool; safe after every enqueued consumer on
-     *  @ref stream . */
-    void deallocate(value_type* pointer, std::size_t) noexcept {
-        if (pointer != nullptr) cuMemFreeAsync(device_address(pointer), stream);
-    }
-
-    [[nodiscard]] constexpr bool operator==(gpu_alloc const& other) const noexcept { return stream == other.stream; }
-};
-
-/** The canonical byte-typed stream-ordered-allocator handle — what APIs receive and rebind. */
-using gpu_alloc_t = gpu_alloc<b8_t>;
+using cuda_pinned_allocator_t = cuda_pinned_allocator<b8_t>;
 
 /** The rank-tagged owning-tensor vocabulary — @c *_tensor_arena_t owns device memory off a
- *  @ref unum::uform::utilities::gpu_arena_t , @c *_tensor_pinned_t owns page-locked host memory;
- *  the non-owning @c *_view_t / @c *_span_t counterparts live in @c types.hpp , the BFloat16 /
- *  E4M3 ones above. */
-using b8r1_tensor_arena_t = nk::tensor<b8_t, gpu_arena_alloc<b8_t>, 1>;
-using b8r1_tensor_registrable_t = nk::tensor<b8_t, gpu_registrable_alloc<b8_t>, 1>;
-using i16r2_tensor_arena_t = nk::tensor<i16_t, gpu_arena_alloc<i16_t>, 2>;
-using i32r1_tensor_arena_t = nk::tensor<i32_t, gpu_arena_alloc<i32_t>, 1>;
-using u32r1_tensor_arena_t = nk::tensor<u32_t, gpu_arena_alloc<u32_t>, 1>;
-using u32r2_tensor_arena_t = nk::tensor<u32_t, gpu_arena_alloc<u32_t>, 2>;
-using u64r2_tensor_arena_t = nk::tensor<u64_t, gpu_arena_alloc<u64_t>, 2>;
-using f32r1_tensor_arena_t = nk::tensor<f32_t, gpu_arena_alloc<f32_t>, 1>;
-using f32r2_tensor_arena_t = nk::tensor<f32_t, gpu_arena_alloc<f32_t>, 2>;
-using f32r3_tensor_arena_t = nk::tensor<f32_t, gpu_arena_alloc<f32_t>, 3>;
-using f32r4_tensor_arena_t = nk::tensor<f32_t, gpu_arena_alloc<f32_t>, 4>;
-using bf16r1_tensor_arena_t = nk::tensor<bf16_t, gpu_arena_alloc<bf16_t>, 1>;
-using bf16r2_tensor_arena_t = nk::tensor<bf16_t, gpu_arena_alloc<bf16_t>, 2>;
-using bf16r3_tensor_arena_t = nk::tensor<bf16_t, gpu_arena_alloc<bf16_t>, 3>;
-using e4m3r1_tensor_arena_t = nk::tensor<e4m3_t, gpu_arena_alloc<e4m3_t>, 1>;
-using e4m3r2_tensor_arena_t = nk::tensor<e4m3_t, gpu_arena_alloc<e4m3_t>, 2>;
+ *  @ref unum::uform::utilities::cuda_arena_t , @c *_tensor_pinned_t owns page-locked host
+ *  memory; the non-owning @c *_view_t / @c *_span_t counterparts live in @c types.hpp , the
+ *  BFloat16 / E4M3 ones above. */
+using b8r1_tensor_arena_t = nk::tensor<b8_t, cuda_arena_allocator<b8_t>, 1>;
+using b8r1_tensor_registrable_t = nk::tensor<b8_t, cuda_registrable_arena_allocator<b8_t>, 1>;
+using i16r2_tensor_arena_t = nk::tensor<i16_t, cuda_arena_allocator<i16_t>, 2>;
+using i32r1_tensor_arena_t = nk::tensor<i32_t, cuda_arena_allocator<i32_t>, 1>;
+using u32r1_tensor_arena_t = nk::tensor<u32_t, cuda_arena_allocator<u32_t>, 1>;
+using u32r2_tensor_arena_t = nk::tensor<u32_t, cuda_arena_allocator<u32_t>, 2>;
+using u64r2_tensor_arena_t = nk::tensor<u64_t, cuda_arena_allocator<u64_t>, 2>;
+using f32r1_tensor_arena_t = nk::tensor<f32_t, cuda_arena_allocator<f32_t>, 1>;
+using f32r2_tensor_arena_t = nk::tensor<f32_t, cuda_arena_allocator<f32_t>, 2>;
+using f32r3_tensor_arena_t = nk::tensor<f32_t, cuda_arena_allocator<f32_t>, 3>;
+using f32r4_tensor_arena_t = nk::tensor<f32_t, cuda_arena_allocator<f32_t>, 4>;
+using bf16r1_tensor_arena_t = nk::tensor<bf16_t, cuda_arena_allocator<bf16_t>, 1>;
+using bf16r2_tensor_arena_t = nk::tensor<bf16_t, cuda_arena_allocator<bf16_t>, 2>;
+using bf16r3_tensor_arena_t = nk::tensor<bf16_t, cuda_arena_allocator<bf16_t>, 3>;
+using e4m3r1_tensor_arena_t = nk::tensor<e4m3_t, cuda_arena_allocator<e4m3_t>, 1>;
+using e4m3r2_tensor_arena_t = nk::tensor<e4m3_t, cuda_arena_allocator<e4m3_t>, 2>;
 
-using u32r1_tensor_pinned_t = nk::tensor<u32_t, pinned_alloc<u32_t>, 1>;
-using u32r2_tensor_pinned_t = nk::tensor<u32_t, pinned_alloc<u32_t>, 2>;
-using u64r1_tensor_pinned_t = nk::tensor<u64_t, pinned_alloc<u64_t>, 1>;
-using f32r1_tensor_pinned_t = nk::tensor<f32_t, pinned_alloc<f32_t>, 1>;
+using u32r1_tensor_pinned_t = nk::tensor<u32_t, cuda_pinned_allocator<u32_t>, 1>;
+using u32r2_tensor_pinned_t = nk::tensor<u32_t, cuda_pinned_allocator<u32_t>, 2>;
+using u64r1_tensor_pinned_t = nk::tensor<u64_t, cuda_pinned_allocator<u64_t>, 1>;
+using f32r1_tensor_pinned_t = nk::tensor<f32_t, cuda_pinned_allocator<f32_t>, 1>;
 
 } // namespace unum::uform::utilities

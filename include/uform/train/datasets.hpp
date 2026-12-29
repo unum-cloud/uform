@@ -459,8 +459,8 @@ struct dataset_source_t {
     multimodal_batch_mixer_t mixer_ {};
 
     /** Every GPU's @b [world_gpus,segments] identities and modalities of the step's segments. */
-    per_gpu_array<nk::tensor<segment_identity_t, gpu_arena_alloc<segment_identity_t>, 2>> world_identities_ {};
-    per_gpu_array<nk::tensor<modality_t, gpu_arena_alloc<modality_t>, 2>> world_modalities_ {};
+    per_gpu_array<nk::tensor<segment_identity_t, cuda_arena_allocator<segment_identity_t>, 2>> world_identities_ {};
+    per_gpu_array<nk::tensor<modality_t, cuda_arena_allocator<modality_t>, 2>> world_modalities_ {};
 
     /** @b [world_gpus,segments] the length of every segment of the world's step. */
     u32r2_tensor_pinned_t lengths_ {};
@@ -468,9 +468,9 @@ struct dataset_source_t {
     /** @b [gpus,segments] the clique, role and modality of the step's segments on the GPUs of this
      *  process, no two batches sharing a clique, and the temperature group each row takes. */
     u32r2_tensor_pinned_t cliques_ {};
-    nk::tensor<segment_role_t, pinned_alloc<segment_role_t>, 2> roles_ {};
-    nk::tensor<modality_t, pinned_alloc<modality_t>, 2> modalities_ {};
-    nk::tensor<temperature_group_t, pinned_alloc<temperature_group_t>, 2> groups_ {};
+    nk::tensor<segment_role_t, cuda_pinned_allocator<segment_role_t>, 2> roles_ {};
+    nk::tensor<modality_t, cuda_pinned_allocator<modality_t>, 2> modalities_ {};
+    nk::tensor<temperature_group_t, cuda_pinned_allocator<temperature_group_t>, 2> groups_ {};
 
     /** @b [segments] the temperature group of every clique tag, the relations' host scratch. */
     st::basic_vector<temperature_group_t> clique_groups_ {};

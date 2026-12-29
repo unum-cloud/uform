@@ -22,12 +22,12 @@ expected<std::size_t> ut::pack_bytes_bf16(std::size_t columns, std::size_t depth
 }
 
 expected<b8r1_tensor_arena_t> ut::allocate_pack_bf16(std::size_t columns, std::size_t depth,
-                                                     ut::gpu_numerics_t const& numerics, gpu_arena_t& arena) noexcept {
+                                                     ut::gpu_numerics_t const& numerics, cuda_arena_t& arena) noexcept {
     using result_t = expected<b8r1_tensor_arena_t>;
     auto [bytes, status] = ut::pack_bytes_bf16(columns, depth, numerics);
     if (!status) return result_t::fail(std::move(status));
     b8r1_tensor_arena_t packed;
-    if (!allocate_uninitialized(packed, {bytes}, gpu_arena_alloc<b8_t> {arena}))
+    if (!allocate_uninitialized(packed, {bytes}, cuda_arena_allocator<b8_t> {arena}))
         return result_t::fail(status_code_t::out_of_memory_k,
                               "[{}x{}] pack allocation failed ({} bytes, arena_used={})", columns, depth, bytes,
                               arena.used());

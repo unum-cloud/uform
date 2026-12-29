@@ -91,7 +91,7 @@ expected_t ul::decode_audios(fu_pool_t pool, column_view_t tape, u64r1_view_t dr
     // source. A pinned `column_view_t` (packed `encoded` buffer + `[clips+1]` offsets) tapes them,
     // so a per-clip byte range is one indexed `staged_tape[clip]` read whose length is the
     // adjacent-offset difference — no side table to disagree.
-    st::basic_vector<b8_t, pinned_alloc<b8_t>> encoded;
+    st::basic_vector<b8_t, cuda_pinned_allocator<b8_t>> encoded;
     st::basic_vector<u64_t> encoded_offsets;
     if (st::failed(encoded_offsets.resize(st::assume_uninitialized, clips + 1)))
         return expected_t::fail(status_code_t::out_of_memory_k, "clip offset staging allocation failed ({} clips)",
@@ -119,7 +119,7 @@ expected_t ul::decode_audios(fu_pool_t pool, column_view_t tape, u64r1_view_t dr
     // Decode + resample to mono Float32 across the run's pool, into a pinned waveform landing
     // already carrying the grid's cell layout: clips stand back to back, `clip_samples` each.
     std::size_t const waveform_samples = job_count * static_cast<std::size_t>(clip_samples);
-    st::basic_vector<f32_t, pinned_alloc<f32_t>> waveforms;
+    st::basic_vector<f32_t, cuda_pinned_allocator<f32_t>> waveforms;
     st::basic_vector<i32_t> statuses;
     st::basic_vector<u32_t> sample_rates; // each representation's resample rate, captured for the pool workers
     if (st::failed(waveforms.resize(st::assume_uninitialized, waveform_samples)) ||

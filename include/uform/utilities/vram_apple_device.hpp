@@ -20,6 +20,7 @@
 #include <cstdint> // `std::uintptr_t` - a block's address
 #include <cstring> // `std::strcmp`, `std::strncpy`, `std::memcpy`, `std::memset`
 
+#include <limits> // `std::numeric_limits` - no ceiling on activations
 #include <span>    // `std::span` - the devices an executor opens over, a listing written
 #include <utility> // `std::exchange`, `std::move`, `std::swap` - the owners' moves
 
@@ -28,7 +29,7 @@
 #include <smashtable/basic_growing_pool.hpp> // `st::basic_growing_pool` - every buffer a device holds
 
 #include "uform/utilities/blocking_files.hpp" // `shared_library_t` - Metal opened at first use
-#include "uform/utilities/ram_device.hpp"     // `chunked_arena_t` - a stream's scratch
+#include "uform/utilities/ram_device.hpp"     // `growing_arena` - a stream's scratch
 #include "uform/utilities/types.hpp"          // `expected`, `status_t`, `st::basic_vector`
 
 namespace unum::uform::utilities {
@@ -476,24 +477,42 @@ inline void metal_free_block(metal_context_t& context, std::uintptr_t address) n
     }
 }
 
+/** Allocates shared buffers of one device, handed out by their @c contents pointers. */
+template <typename value_type_ = byte_t>
+struct metal_unified_allocator {
+    using value_type = value_type_;
+
+    /** The device whose registry holds the buffers. */
+    metal_context_t* context = nullptr;
+
+    value_type_* allocate(std::size_t count) noexcept {
+        if (!context) return nullptr;
+        auto [address, status] = metal_allocate_block(*context, count * sizeof(value_type_));
+        return status ? reinterpret_cast<value_type_*>(address) : nullptr;
+    }
+
+    void deallocate(value_type_* pointer, std::size_t) noexcept {
+        metal_free_block(*context, reinterpret_cast<std::uintptr_t>(pointer));
+    }
+};
+
 /**
  *  @brief UForm's memory on one Apple stream: the activations a call computes in and the transfers
  *      it packs what the device reads into, both shared buffers of the stream's device handed out
  *      by their @c contents pointers.
  *
- *  Both only hand out what @ref reserve grew them by before a call allocates, and @ref release
- *  frees them after the stream drained.
+ *  Both only hand out what @ref reserve grew them by before a call allocates, and free their
+ *  chunks as they die, after the stream drained.
  */
 struct metal_scratch_t {
+    using activations_t = growing_arena<metal_unified_allocator<>>;
+    using transfers_t = activations_t;
 
-    /** Shared buffers the call's layers compute in, handed out by their @c contents pointers. */
-    chunked_arena_t activations;
+    /** Shared buffers the call's layers compute in, never past the executor's ceiling. */
+    activations_t activations {metal_unified_allocator<> {}};
 
-    /** Shared buffers the host packs what the device reads into, handed out by host address. */
-    chunked_arena_t transfers;
-
-    /** The ceiling on @ref activations , zero for none, which every @ref reserve checks. */
-    std::size_t limit = 0;
+    /** Shared buffers the host packs what the device reads into. */
+    transfers_t transfers {metal_unified_allocator<> {}};
 
     /** Points @p record at the bundle table of @p runtime its launches find their functions in,
      *  and takes the executor's ceiling on activations, zero for none; the arenas start empty and
@@ -501,64 +520,35 @@ struct metal_scratch_t {
     template <typename record_type_, typename runtime_type_>
     status_t open(record_type_& record, runtime_type_& runtime, std::size_t& scratch_limit) noexcept {
         record.kernels = &runtime.metal_kernels;
-        limit = scratch_limit;
+        std::size_t const limit = scratch_limit ? scratch_limit : (std::numeric_limits<std::size_t>::max)();
+        activations = activations_t {metal_unified_allocator<> {record.handle.context()}, limit};
+        transfers = transfers_t {metal_unified_allocator<> {record.handle.context()}};
         return {};
     }
 
     /**
      *  @brief Rewinds both arenas and makes each hold a call's @p activation_bytes and
-     *      @p transfer_bytes , as the allocations' @ref chunked_arena_t::footprint values sum.
+     *      @p transfer_bytes , as the allocations' @ref arena_footprint values sum.
      *
      *  After the rewind nothing either arena holds is live, so one that falls short frees its
-     *  buffers and takes one sized to the call: the activations never hold more than the
-     *  @ref limit .
+     *  buffer before it takes one sized to the call.
      *
      *  @par Statuses:
-     *  - @c out_of_memory_k The activations pass the @ref limit , the device refused a buffer, or a
-     *    chunk table or the registry could not grow.
+     *  - @c out_of_memory_k The activations pass the executor's ceiling, the device refused a
+     *    buffer, or the registry is full.
      */
     template <typename stream_type_>
     status_t reserve(stream_type_& stream, std::size_t activation_bytes, std::size_t transfer_bytes = 0) noexcept {
-        if (limit && activation_bytes > limit)
-            return {status_code_t::out_of_memory_k, "The executor's scratch limit is too low"};
-        activations.rewind(), transfers.rewind();
-        metal_context_t* const context = stream.handle.context();
-        if (!context) return {status_code_t::device_k, "The stream names no device"};
-        if (activations.room() < activation_bytes) {
-            free_buffers_(*context, activations);
-            auto [address, allocate_status] = stream.allocate_async(activation_bytes);
-            if (allocate_status.failed()) return allocate_status;
-            if (status_t const appended = activations.append({reinterpret_cast<b8_t*>(address), activation_bytes});
-                appended.failed())
-                return stream.free_async(address), appended;
-        }
-        if (transfers.room() < transfer_bytes) {
-            free_buffers_(*context, transfers);
-            auto [address, allocate_status] = metal_allocate_block(*context, transfer_bytes);
-            if (allocate_status.failed()) return allocate_status;
-            if (status_t const appended = transfers.append({reinterpret_cast<b8_t*>(address), transfer_bytes});
-                appended.failed())
-                return metal_free_block(*context, address), appended;
-        }
-        return {};
+        if (status_t const bound = stream.bind(); bound.failed()) return bound;
+        activations.clear(), transfers.clear();
+        status_t reserved = activations.reserve(activation_bytes);
+        if (reserved.succeeded()) reserved = transfers.reserve(transfer_bytes);
+        return reserved.succeeded() || reserved.note ? reserved
+                                                     : status_t {reserved.code, "The device refused a buffer"};
     }
 
-    /** Frees every buffer of both arenas once @p stream drained. */
-    template <typename stream_type_>
-    void release(stream_type_& stream) noexcept {
-        if (metal_context_t* const context = stream.handle.context())
-            free_buffers_(*context, activations), free_buffers_(*context, transfers);
-        activations.forget(), transfers.forget();
-    }
-
-  private:
-    /** Frees every buffer of @p arena on @p context 's device, which the last call's wait left
-     *  unread. */
-    static void free_buffers_(metal_context_t& context, chunked_arena_t& arena) noexcept {
-        for (bytes_span_t const chunk : arena.chunks())
-            metal_free_block(context, reinterpret_cast<std::uintptr_t>(chunk.data()));
-        arena.forget();
-    }
+    /** Leaves both arenas to a device that failed, whose work may still use them. */
+    void abandon() noexcept { activations.abandon(), transfers.abandon(); }
 };
 
 #pragma endregion Scratch
@@ -740,11 +730,11 @@ struct metal_executor_t {
         stream_t(stream_t const&) = delete;
         stream_t& operator=(stream_t const&) = delete;
 
-        /** Waits for an owned queue, then releases the memory; the queue is released after. A
-         *  record owning none, a placeholder or the device's default queue, waits for nothing. */
+        /** Waits for an owned queue, giving up its memory when that fails; the memory then dies
+         *  before the queue. A record owning none, a placeholder or the device's default queue,
+         *  waits for nothing. */
         ~stream_t() noexcept {
-            [[maybe_unused]] status_t const ready = handle.owned() ? wait() : bind();
-            memory.release(*this);
+            if (status_t const ready = handle.owned() ? wait() : bind(); ready.failed()) memory.abandon();
         }
 
         /**

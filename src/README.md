@@ -32,7 +32,7 @@ static prepared_call_t serve_text_encode(uform_text_encode_t& arguments) noexcep
 UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&serve_text_encode>(arguments); }
 ```
 
-- `route<serve>` clears the call's outputs through the `clear_outputs` overload of its arguments, refuses an arena with an open export, then claims the executor, enters the named handles' counts and holds the arena.
+- `route<serve>` clears the call's outputs through the `clear_outputs` overload of its arguments, refuses an unknown completion and an arena with an open export, then claims the executor, enters the named handles' counts, refusing a closed one before any body runs, and holds the arena.
   Each body checks its own arguments, as the verbs check different fields and the engine below already refuses some values.
 - A blocking call, or any call on a caller-inclusive pool, runs its body on the submitting thread; a deferred one on a caller-exclusive pool is handed to the pool, whose first thread runs `serve_delegated` over the copy of the arguments in the executor's `holding_call`.
 - A body answers a `prepared_call_t`: a final outcome, or a lead stream that `hand_to_stream` arms once the body unwound, so the stream's callback finishes the call and clears the held copy's outputs on failure.

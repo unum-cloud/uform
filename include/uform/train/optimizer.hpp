@@ -49,7 +49,7 @@
 #include <numkong/tensor.hpp> // `nk::tensor_view`, `nk::tensor_span`, `nk::tensor`
 
 #include "uform/utilities/safetensors_format.hpp" // `checkpoint_to_save_t`, `checkpoint_to_load_t` — the state a resume reads
-#include "uform/utilities/vram_nvidia_memory.hpp"     // `gpu_arena_t`
+#include "uform/utilities/vram_nvidia_memory.hpp" // `cuda_arena_t`
 #include "uform/utilities/infiniband_collectives.cuh" // `infiniband_all_reduce` — the main-owned level-2 buffer
 #include "uform/train/introspect.cuh"                 // `telemetry_ledger_t` — the main-owned signal-probe ledger
 #include "uform/utilities/multimem_collectives.cuh"   // `multimem_domain_t` — the main-owned level-1 gradient surface
@@ -112,7 +112,7 @@ struct adafactor_t {
     /** Resolve the weights table into combined-state offsets, allocate the state, zero the
      *  moments, and seed the vector masters through the casts of @p numerics — once, on
      *  @p stream , outside any capture. */
-    [[nodiscard]] static expected<adafactor_t> make(gpu_arena_t& arena,
+    [[nodiscard]] static expected<adafactor_t> make(cuda_arena_t& arena,
                                                     std::span<differentiable_weights_t const> weights,
                                                     adafactor_config_t config, gpu_numerics_t const& numerics,
                                                     executor_stream_t& stream) noexcept;
@@ -248,7 +248,7 @@ struct distributed_adafactor_t {
      *      for longer than the optimizer lives.
      */
     [[nodiscard]] static expected<distributed_adafactor_t> make(
-        multimem_domain_t& domain, infiniband_all_reduce<f32_t>& world_reduce, std::span<gpu_arena_t> arenas,
+        multimem_domain_t& domain, infiniband_all_reduce<f32_t>& world_reduce, std::span<cuda_arena_t> arenas,
         std::span<differentiable_weights_t const> weights, std::size_t weights_per_rank, adafactor_config_t config,
         gpu_numerics_t const& numerics, cuda_executor_t& streams, telemetry_ledger_t& ledger) noexcept;
 
@@ -329,7 +329,7 @@ struct learnable_temperatures_t {
     /** Allocate the scalars and their @b [2·groups] second moment off @p arena and @ref seed them
      *  on @p stream . The checkpoint names them under the loss's @p prefix , such as
      *  @c contrastive . */
-    [[nodiscard]] static expected<learnable_temperatures_t> make(gpu_arena_t& arena, u32_t groups,
+    [[nodiscard]] static expected<learnable_temperatures_t> make(cuda_arena_t& arena, u32_t groups,
                                                                  f32_t inverse_temperature, f32_t bias,
                                                                  adafactor_config_t config, sz::string_view_t prefix,
                                                                  executor_stream_t& stream) noexcept;

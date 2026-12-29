@@ -709,30 +709,31 @@ expected<f64_t> paired_loader_parquet_t::pack_sample_(pair_pool_t_ const& sample
 
 /** An empty device vector whose memory is taken and freed in the order of @p stream . */
 template <a_trivially_copyable value_type_>
-[[nodiscard]] static st::basic_vector<value_type_, gpu_alloc<value_type_>> empty_on_gpu_(
+[[nodiscard]] static st::basic_vector<value_type_, cuda_device_allocator<value_type_>> empty_on_gpu_(
     executor_stream_t& stream) noexcept {
-    return st::basic_vector<value_type_, gpu_alloc<value_type_>> {gpu_alloc<value_type_> {native_stream(stream)}};
+    return st::basic_vector<value_type_, cuda_device_allocator<value_type_>> {
+        cuda_device_allocator<value_type_> {&stream.handle}};
 }
 
 /** The columns a fill read on the device, the captions gathered onto one tape as the host's are. */
 struct ul::pair_columns_on_gpu_t_ {
     parquet_file_t file {};
-    st::basic_vector<b8_t, gpu_alloc<b8_t>> caption_bytes {};
-    st::basic_vector<u64_t, gpu_alloc<u64_t>> caption_offsets {};
+    st::basic_vector<b8_t, cuda_device_allocator<b8_t>> caption_bytes {};
+    st::basic_vector<u64_t, cuda_device_allocator<u64_t>> caption_offsets {};
 };
 
 /** A fill's drawn and admitted tables on the device, and the text prefixes. */
 struct ul::pair_tables_on_gpu_t_ {
-    st::basic_vector<u64_t, gpu_alloc<u64_t>> positives {}, negatives {}, captions {};
-    st::basic_vector<segment_identity_t, gpu_alloc<segment_identity_t>> positive_identities {}, caption_identities {},
-        negative_identities {};
-    st::basic_vector<u32_t, gpu_alloc<u32_t>> starts {}, placements {};
-    st::basic_vector<b8_t, gpu_alloc<b8_t>> prefixes {};
+    st::basic_vector<u64_t, cuda_device_allocator<u64_t>> positives {}, negatives {}, captions {};
+    st::basic_vector<segment_identity_t, cuda_device_allocator<segment_identity_t>> positive_identities {},
+        caption_identities {}, negative_identities {};
+    st::basic_vector<u32_t, cuda_device_allocator<u32_t>> starts {}, placements {};
+    st::basic_vector<b8_t, cuda_device_allocator<b8_t>> prefixes {};
 
     /** One batch table's modalities and, for images and videos, media shapes; every batch reuses
      *  them, one after another in stream order, and texts leave them at zero. */
-    st::basic_vector<modality_t, gpu_alloc<modality_t>> modalities {};
-    st::basic_vector<u16_t, gpu_alloc<u16_t>> media_shapes {};
+    st::basic_vector<modality_t, cuda_device_allocator<modality_t>> modalities {};
+    st::basic_vector<u16_t, cuda_device_allocator<u16_t>> media_shapes {};
 };
 
 expected<pair_columns_on_gpu_t_> paired_loader_parquet_t::read_pool_(pair_request_t_ const& request,
@@ -1045,7 +1046,7 @@ expected_t paired_loader_parquet_t::admit_pairs_(pair_request_t_ const& request,
 /** Copy the host table @p table into @p landed , sized to it. */
 template <a_trivially_copyable value_type_>
 [[nodiscard]] static expected_t upload_table_(st::basic_vector<value_type_> const& table,
-                                              st::basic_vector<value_type_, gpu_alloc<value_type_>>& landed,
+                                              st::basic_vector<value_type_, cuda_device_allocator<value_type_>>& landed,
                                               executor_stream_t& stream) noexcept {
     landed = empty_on_gpu_<value_type_>(stream);
     if (st::failed(landed.resize(st::assume_uninitialized, table.size())))

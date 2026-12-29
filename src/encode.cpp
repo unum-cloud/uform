@@ -114,10 +114,10 @@ struct pixels_packer_t {
             widest = bytes > widest ? bytes : widest;
         }
         if (!widest) return {};
-        if (failure_t const reserved = site.reserve_staging(chunked_arena_t::footprint<pixel_t>(widest * threads));
+        if (failure_t const reserved = site.reserve_staging(arena_footprint<pixel_t>(widest * threads));
             reserved.message)
             return reserved;
-        pixel_t* const rows = site.staging.template allocate<pixel_t>(widest * threads);
+        pixel_t* const rows = allocate_values<pixel_t>(site.staging, widest * threads);
         if (!rows) return {uform_status_out_of_memory_k, "Failed to allocate the pixel staging"};
         expanded = {rows, threads, widest};
         return {};

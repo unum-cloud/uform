@@ -106,7 +106,7 @@ static expected_t grant_local_access_(CUdeviceptr slice, std::size_t bytes, std:
 
 /** Adopt the slice handles host_domain @p peer_host published in @p peer_text into @p replicas ,
  *  from member @p member_base on, requiring exactly @p gpus_per_host well-formed handles. */
-[[nodiscard]] static expected_t adopt_peer_slices_(gpu_symmetric_arena_t& replicas, sz::string_view_t peer_text,
+[[nodiscard]] static expected_t adopt_peer_slices_(cuda_symmetric_arena_t& replicas, sz::string_view_t peer_text,
                                                    u32_t peer_host, u32_t member_base, u32_t gpus_per_host) noexcept {
     u32_t adopted_count = 0;
     for (sz::string_view_t token : sz::split_characters(peer_text, sz::whitespaces_set())) {
@@ -222,8 +222,8 @@ expected<multimem_tier_choice_t> multimem_tier_choice_t::make(u32_t member_count
     return result_t {std::move(choice)};
 }
 
-expected<CUmemAllocationHandleType> gpu_symmetric_arena_t::shareable_handle_type(std::span<i32_t const> local_devices,
-                                                                                 u32_t member_count) noexcept {
+expected<CUmemAllocationHandleType> cuda_symmetric_arena_t::shareable_handle_type(std::span<i32_t const> local_devices,
+                                                                                  u32_t member_count) noexcept {
     using result_t = expected<CUmemAllocationHandleType>;
     if (member_count <= local_devices.size()) return result_t {CU_MEM_HANDLE_TYPE_NONE};
     for (i32_t const device : local_devices) {
@@ -238,10 +238,10 @@ expected<CUmemAllocationHandleType> gpu_symmetric_arena_t::shareable_handle_type
     return result_t {CU_MEM_HANDLE_TYPE_FABRIC};
 }
 
-expected<gpu_symmetric_arena_t> gpu_symmetric_arena_t::make(std::span<i32_t const> local_devices, u32_t member_count,
-                                                            u32_t member_offset, std::size_t bytes_per_member,
-                                                            std::size_t alignment_granularity) noexcept {
-    using result_t = expected<gpu_symmetric_arena_t>;
+expected<cuda_symmetric_arena_t> cuda_symmetric_arena_t::make(std::span<i32_t const> local_devices, u32_t member_count,
+                                                              u32_t member_offset, std::size_t bytes_per_member,
+                                                              std::size_t alignment_granularity) noexcept {
+    using result_t = expected<cuda_symmetric_arena_t>;
     if (local_devices.empty() || bytes_per_member == 0 || member_count == 0 ||
         member_offset + local_devices.size() > member_count)
         return result_t::fail(status_code_t::invalid_argument_k,
@@ -249,7 +249,7 @@ expected<gpu_symmetric_arena_t> gpu_symmetric_arena_t::make(std::span<i32_t cons
                               local_devices.size(), member_offset, member_count, bytes_per_member);
     auto [handle_type, status] = shareable_handle_type(local_devices, member_count);
     if (!status) return result_t::fail(std::move(status));
-    gpu_symmetric_arena_t arena;
+    cuda_symmetric_arena_t arena;
     arena.handle_type_ = handle_type;
     arena.bytes_per_member_ = bytes_per_member;
     if (st::failed(arena.devices_.assign(local_devices)) || st::failed(arena.handles_.resize(member_count)))
@@ -265,7 +265,7 @@ expected<gpu_symmetric_arena_t> gpu_symmetric_arena_t::make(std::span<i32_t cons
         if (CUresult result = cuMemGetAllocationGranularity(&granularity, &properties,
                                                             CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
             result != CUDA_SUCCESS)
-            return cuda_failure<gpu_symmetric_arena_t>(result, "granularity query failed (device={})", device);
+            return cuda_failure<cuda_symmetric_arena_t>(result, "granularity query failed (device={})", device);
         if (granularity > stride) stride = granularity;
     }
     arena.member_stride_ = round_up_to_multiple(bytes_per_member, stride);
@@ -273,7 +273,7 @@ expected<gpu_symmetric_arena_t> gpu_symmetric_arena_t::make(std::span<i32_t cons
     // Reserve the WHOLE domain's VA — remote members map into it through `adopt_peer`.
     std::size_t const total_bytes = arena.member_stride_ * member_count;
     if (CUresult result = cuMemAddressReserve(&arena.base_, total_bytes, 0, 0, 0); result != CUDA_SUCCESS)
-        return cuda_failure<gpu_symmetric_arena_t>(result, "symmetric VA reservation failed ({} bytes)", total_bytes);
+        return cuda_failure<cuda_symmetric_arena_t>(result, "symmetric VA reservation failed ({} bytes)", total_bytes);
 
     // Create + map this process's local slices at their domain-member offsets.
     for (std::size_t local = 0; local != local_devices.size(); ++local) {
@@ -284,11 +284,11 @@ expected<gpu_symmetric_arena_t> gpu_symmetric_arena_t::make(std::span<i32_t cons
         // "mapped slice" are the same fact — teardown needs no separate high-water counter.
         CUmemGenericAllocationHandle handle = 0;
         if (CUresult result = cuMemCreate(&handle, arena.member_stride_, &properties, 0); result != CUDA_SUCCESS)
-            return cuda_failure<gpu_symmetric_arena_t>(result, "slice allocation failed (device={} bytes={})",
-                                                       local_devices[local], arena.member_stride_);
+            return cuda_failure<cuda_symmetric_arena_t>(result, "slice allocation failed (device={} bytes={})",
+                                                        local_devices[local], arena.member_stride_);
         if (CUresult result = cuMemMap(slice, arena.member_stride_, 0, handle, 0); result != CUDA_SUCCESS) {
             cuMemRelease(handle);
-            return cuda_failure<gpu_symmetric_arena_t>(result, "slice mapping failed (member={})", member);
+            return cuda_failure<cuda_symmetric_arena_t>(result, "slice mapping failed (member={})", member);
         }
         arena.handles_[member] = handle;
         if (expected_t granted = grant_local_access_(slice, arena.member_stride_, arena.devices_, member); !granted)
@@ -297,7 +297,7 @@ expected<gpu_symmetric_arena_t> gpu_symmetric_arena_t::make(std::span<i32_t cons
     return result_t {std::move(arena)};
 }
 
-expected<CUmemFabricHandle> gpu_symmetric_arena_t::export_fabric_handle(std::size_t member) const noexcept {
+expected<CUmemFabricHandle> cuda_symmetric_arena_t::export_fabric_handle(std::size_t member) const noexcept {
     using result_t = expected<CUmemFabricHandle>;
     if (handle_type_ != CU_MEM_HANDLE_TYPE_FABRIC)
         return result_t::fail(status_code_t::unsupported_k,
@@ -311,7 +311,7 @@ expected<CUmemFabricHandle> gpu_symmetric_arena_t::export_fabric_handle(std::siz
     return result_t {fabric};
 }
 
-expected_t gpu_symmetric_arena_t::adopt_peer(std::size_t member, CUmemFabricHandle const& handle) noexcept {
+expected_t cuda_symmetric_arena_t::adopt_peer(std::size_t member, CUmemFabricHandle const& handle) noexcept {
     CUmemGenericAllocationHandle imported = 0;
     CUmemFabricHandle shared = handle; // the driver takes a writable pointer it only reads through
     if (CUresult result = cuMemImportFromShareableHandle(&imported, &shared, CU_MEM_HANDLE_TYPE_FABRIC);
@@ -381,7 +381,7 @@ expected<multimem_domain_t> multimem_domain_t::make(mesh_topology_t& topology, s
     std::size_t multimem_granularity = 1;
     CUmulticastObjectProp multimem_properties {};
     if (multimem_everywhere) {
-        auto [handle_type, pick_status] = gpu_symmetric_arena_t::shareable_handle_type(local_devices, member_count);
+        auto [handle_type, pick_status] = cuda_symmetric_arena_t::shareable_handle_type(local_devices, member_count);
         if (!pick_status) return result_t::fail(std::move(pick_status));
         multimem_properties.numDevices = member_count;
         multimem_properties.handleTypes = handle_type;
@@ -393,8 +393,8 @@ expected<multimem_domain_t> multimem_domain_t::make(mesh_topology_t& topology, s
     }
 
     // 1. Reserve the whole domain VA and create this process's local slices.
-    auto [replicas, make_replicas_status] = gpu_symmetric_arena_t::make(local_devices, member_count, member_offset,
-                                                                        replica_bytes, multimem_granularity);
+    auto [replicas, make_replicas_status] = cuda_symmetric_arena_t::make(local_devices, member_count, member_offset,
+                                                                         replica_bytes, multimem_granularity);
     if (!make_replicas_status) return result_t::fail(std::move(make_replicas_status));
     domain.replicas_ = std::move(replicas);
 

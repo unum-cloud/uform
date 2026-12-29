@@ -46,10 +46,10 @@
 #include <numkong/reduce.h>       // `nk_reduce_minmax_f32_*`
 #include <numkong/trigonometry.h> // `nk_trig_sin_f32_*`, `nk_trig_cos_f32_*`
 
-#include "uform/types.h"                       // `uform_advance_bytes_`, `uform_advance_bytes_const_`
 #include "uform/encoder/entries.hpp"           // `segment_layout_t`, `rope_grids_t`, `e4m3_range_k`
 #include "uform/encoder/product_epilogues.hpp" // `rescale` — the fused products' E4M3 scales
 #include "uform/utilities/ram_device.hpp"      // `fu::dispatched_status`, the pools the integer entries split across
+#include "uform/utilities/types.hpp"           // `advance_bytes`, `byte_t`
 
 namespace unum::uform::encoder {
 
@@ -718,17 +718,16 @@ struct composed_bf16_attention {
             for (nk_size_t segment = 0; segment != segment_count; ++segment)
                 lengths[segment] = key_lengths ? key_lengths[segment] : key_offsets[segment + 1] - key_offsets[segment];
         }
-        nk_bf16_t* const rows = static_cast<nk_bf16_t*>(
-            uform_advance_bytes_(key_value_packed, directory_bytes(segment_count)));
+        nk_bf16_t* const rows = advance_bytes<nk_bf16_t>(key_value_packed, directory_bytes(segment_count));
         for (nk_size_t task = tasks_begin; task < tasks_end && task < segment_count * key_value_head_count; ++task) {
             nk_size_t const segment = task / key_value_head_count, head = task % key_value_head_count;
             nk_size_t const first = key_offsets[segment];
             nk_size_t const length = key_lengths ? key_lengths[segment] : key_offsets[segment + 1] - first;
             for (nk_size_t key = first; key != first + length; ++key) {
                 std::memcpy(rows + (head * tokens + key) * depth,
-                            uform_advance_bytes_const_(keys, key * key_stride + head * row_bytes), row_bytes);
+                            advance_bytes<byte_t>(keys, key * key_stride + head * row_bytes), row_bytes);
                 std::memcpy(rows + ((key_value_head_count + head) * tokens + key) * depth,
-                            uform_advance_bytes_const_(values, key * value_stride + head * row_bytes), row_bytes);
+                            advance_bytes<byte_t>(values, key * value_stride + head * row_bytes), row_bytes);
             }
         }
         return nk_success_k;
@@ -748,8 +747,7 @@ struct composed_bf16_attention {
         nk_u32_t const* const key_lengths = key_offsets + segments + 1;
         if (!key_value_head_count || head_count % key_value_head_count || query_offsets[segments] != query_token_count)
             return nk_unexpected_dimensions_k;
-        nk_bf16_t const* const rows = static_cast<nk_bf16_t const*>(
-            uform_advance_bytes_const_(key_value_packed, directory_bytes(segments)));
+        nk_bf16_t const* const rows = advance_bytes<nk_bf16_t>(key_value_packed, directory_bytes(segments));
         nk_size_t const head_group = head_count / key_value_head_count;
         nk_f32_t const scale2 = scale * std::numbers::log2e_v<nk_f32_t>;
         nk_f32_t scores[panel_k];
@@ -759,12 +757,10 @@ struct composed_bf16_attention {
             nk_size_t const token = task / head_count, head = task % head_count;
             while (query_offsets[segment + 1] <= token) ++segment;
             nk_size_t const key_value_head = head / head_group, key_count = key_lengths[segment];
-            nk_bf16_t const* const query =
-                static_cast<nk_bf16_t const*>(uform_advance_bytes_const_(queries, token * query_stride)) + head * depth;
+            nk_bf16_t const* const query = advance_bytes<nk_bf16_t>(queries, token * query_stride) + head * depth;
             nk_bf16_t const* const key_rows = rows + (key_value_head * tokens + key_offsets[segment]) * depth;
             nk_bf16_t const* const value_rows = key_rows + key_value_head_count * tokens * depth;
-            nk_f32_t* const row = static_cast<nk_f32_t*>(uform_advance_bytes_(output, token * output_stride)) +
-                                  head * depth;
+            nk_f32_t* const row = advance_bytes<nk_f32_t>(output, token * output_stride) + head * depth;
             for (nk_size_t channel = 0; channel != depth; ++channel) row[channel] = 0;
             nk_f32_t max2 = std::numeric_limits<nk_f32_t>::lowest(), sum = 0;
             for (nk_size_t panel_begin = 0; panel_begin < key_count; panel_begin += panel_k) {

@@ -11,10 +11,12 @@ Each header holds one piece of vocabulary or transport:
 - `array.hpp`: fixed-capacity arrays with inline storage, for tables of one entry per GPU.
 - `blocking_files.hpp`: files read and written at absolute offsets, whole-file mappings, and files replaced durably.
 - `safetensors_format.hpp`: reading and writing SafeTensors checkpoints through NumKong views.
-- `ram_device.hpp`: host memory domains and `for_n` over ForkUnion's `fu_pool_t`, on the calling thread when the pool is empty.
+- `ram_buffers.hpp`: the growing buffer and the arena every inference call allocates from, over any allocator.
+- `sanitizers.hpp`: the address sanitizer's mark on a buffer's unused room.
+- `ram_device.hpp`: host memory domains, the allocator of their pages, and `for_n` over ForkUnion's `fu_pool_t`, on the calling thread when the pool is empty.
 - `vram_device.hpp`: the vendor-neutral GPU residency, listing NVIDIA, AMD and Apple devices behind one executor.
 - `vram_nvidia_device.hpp`, `vram_amd_device.hpp` and `vram_apple_device.hpp`: each vendor's runtime, opened at first use.
-- `vram_nvidia_memory.hpp`: the single-GPU bump arena and stream-ordered allocator of training.
+- `vram_nvidia_memory.hpp`: the single-GPU bump arena of training and the allocators over it and page-locked memory.
 - `vram_nvidia_schedule.cuh`: the executor's streams and graphs captured once and replayed.
 - `mesh.hpp`: the nested domain sizes, this rank's coordinate, and the world bootstrap.
 - `multimem_collectives.cuh`: the reduce-scatter and barrier inside one NVLink domain.

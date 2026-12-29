@@ -435,7 +435,7 @@ expected_t infiniband_endpoint_t::register_gpu_memory_(ibv_pd* protection_domain
     return {};
 }
 
-expected<infiniband_queue_mapping_t> infiniband_queue_mapping_t::make(ibv_qp* queue_pair, gpu_arena_t& arena,
+expected<infiniband_queue_mapping_t> infiniband_queue_mapping_t::make(ibv_qp* queue_pair, cuda_arena_t& arena,
                                                                       host_page_registry_t& registry) noexcept {
     if (queue_pair == nullptr)
         return expected<infiniband_queue_mapping_t>::fail(status_code_t::invalid_argument_k, "Null queue pair");
@@ -499,7 +499,7 @@ expected<infiniband_queue_mapping_t> infiniband_queue_mapping_t::make(ibv_qp* qu
 }
 
 expected<infiniband_completion_mapping_t> infiniband_completion_mapping_t::make(
-    ibv_cq* completion_queue, gpu_arena_t& arena, host_page_registry_t& registry) noexcept {
+    ibv_cq* completion_queue, cuda_arena_t& arena, host_page_registry_t& registry) noexcept {
     if (completion_queue == nullptr)
         return expected<infiniband_completion_mapping_t>::fail(status_code_t::invalid_argument_k,
                                                                "Null completion queue");
@@ -563,7 +563,7 @@ expected<infiniband_completion_mapping_t> infiniband_completion_mapping_t::make(
 }
 
 expected<infiniband_reach_t> infiniband_reach_t::make_(mesh_topology_t const& topology, u32_t member_index,
-                                                       infiniband_nic_t& nic, gpu_arena_t& arena,
+                                                       infiniband_nic_t& nic, cuda_arena_t& arena,
                                                        executor_stream_t& stream, heap_layout_t layout,
                                                        sz::string_view_t key_prefix, f64_t timeout_seconds) noexcept {
     using result_t = expected<infiniband_reach_t>;
@@ -580,12 +580,12 @@ expected<infiniband_reach_t> infiniband_reach_t::make_(mesh_topology_t const& to
     member.layout_ = layout;
     member.multimem_domain_index_ = domain_index;
     std::size_t const heap_bytes = layout.total_bytes();
-    gpu_registrable_alloc<b8_t> heap_alloc {arena};
-    gpu_arena_alloc<infiniband_link_t> link_alloc {arena};
-    gpu_arena_alloc<u32_t> u32_alloc {arena};
-    bool const allocated = allocate_uninitialized(member.heap_, {heap_bytes}, heap_alloc) &&
-                           allocate_uninitialized(member.links_, {layout.rounds}, link_alloc) &&
-                           allocate_uninitialized(member.round_scalar_, {1}, u32_alloc);
+    cuda_registrable_arena_allocator<b8_t> heap_allocator {arena};
+    cuda_arena_allocator<infiniband_link_t> link_allocator {arena};
+    cuda_arena_allocator<u32_t> u32_allocator {arena};
+    bool const allocated = allocate_uninitialized(member.heap_, {heap_bytes}, heap_allocator) &&
+                           allocate_uninitialized(member.links_, {layout.rounds}, link_allocator) &&
+                           allocate_uninitialized(member.round_scalar_, {1}, u32_allocator);
     if (!allocated)
         return result_t::fail(status_code_t::out_of_memory_k,
                               "member heap / table allocation failed ({} bytes, arena_used={})", heap_bytes,
@@ -773,7 +773,7 @@ expected<colocated_domain_t> colocated_domain_t::make(mesh_topology_t& topology)
     return result_t {std::move(domain)};
 }
 
-expected<infiniband_reach_t> colocated_domain_t::reach_(u32_t member_index, gpu_arena_t& arena,
+expected<infiniband_reach_t> colocated_domain_t::reach_(u32_t member_index, cuda_arena_t& arena,
                                                         executor_stream_t& stream,
                                                         infiniband_reach_t::heap_layout_t layout,
                                                         f64_t timeout_seconds) noexcept {

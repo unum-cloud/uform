@@ -31,7 +31,7 @@
 
 #include <numkong/tensor.hpp> // `nk::tensor_view`, `nk::tensor_span`, `nk::tensor`
 
-#include "uform/utilities/vram_nvidia_memory.hpp"   // `gpu_arena_t`, `gpu_arena_alloc`
+#include "uform/utilities/vram_nvidia_memory.hpp"   // `cuda_arena_t`, `cuda_arena_allocator`
 #include "uform/encoder/multimodal_batch.hpp"       // `modality_t`, `byte_vocabulary_k`, `byte_pad_k`, `byte_mask_k`
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, the view aliases
 #include "uform/utilities/types.hpp" // `expected`, `expected_t`, `status_t`, the scalar aliases, `st::basic_vector`
@@ -190,7 +190,7 @@ struct masked_tokens_t {
 
     /** Allocate the decoder, its NumKong packs, and every scratch — once, at setup — calling the
      *  kernels of @p numerics . */
-    [[nodiscard]] static expected<masked_tokens_t> make(gpu_arena_t& arena, masked_tokens_config_t config,
+    [[nodiscard]] static expected<masked_tokens_t> make(cuda_arena_t& arena, masked_tokens_config_t config,
                                                         gpu_numerics_t const& numerics) noexcept;
 
     /** Pack the decoder for NumKong's products — pure enqueue, capture-safe. Call once per optimizer
@@ -335,7 +335,7 @@ struct masked_patches_t {
 
     /** Allocate the recon head, its NumKong packs, and every scratch — once, at setup — calling the
      *  kernels of @p numerics . */
-    [[nodiscard]] static expected<masked_patches_t> make(gpu_arena_t& arena, masked_patches_config_t config,
+    [[nodiscard]] static expected<masked_patches_t> make(cuda_arena_t& arena, masked_patches_config_t config,
                                                          gpu_numerics_t const& numerics) noexcept;
 
     /** Pack the recon head for NumKong's products — pure enqueue, capture-safe. Call once per optimizer
@@ -439,7 +439,7 @@ struct masked_frames_t {
 
     /** Allocate the recon head, its NumKong packs, and every scratch — once, at setup — calling the
      *  kernels of @p numerics . */
-    [[nodiscard]] static expected<masked_frames_t> make(gpu_arena_t& arena, masked_frames_config_t config,
+    [[nodiscard]] static expected<masked_frames_t> make(cuda_arena_t& arena, masked_frames_config_t config,
                                                         gpu_numerics_t const& numerics) noexcept;
 
     /** Pack the recon head for NumKong's products — pure enqueue, capture-safe. Call once per optimizer

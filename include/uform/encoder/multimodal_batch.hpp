@@ -4,12 +4,12 @@
  *  @date July 3, 2026
  *  @brief Memory-owning multimodal training batches, one per GPU.
  *
- *  The allocator template argument decides residency: a @c pinned_alloc_t instance is what a host
- *  packer writes, a @c gpu_arena_alloc_t instance is what the towers read, and one @c copy_from
- *  between the two is the whole transfer. Distribution across the multimem_domain and the
- *  colocated_domain is @ref unum::uform::encoder::multimodal_batch_mixer_t 's job; batches never
- *  know they are distributed. This header is the contract every build shares and compiles without
- *  CUDA; the NVIDIA residencies, the coordinate fill and the mixer live in
+ *  The allocator template argument decides residency: a @c cuda_pinned_allocator_t instance is what
+ *  a host packer writes, a @c cuda_arena_allocator_t instance is what the towers read, and one
+ *  @c copy_from between the two is the whole transfer. Distribution across the multimem_domain and
+ *  the colocated_domain is @ref unum::uform::encoder::multimodal_batch_mixer_t 's job; batches
+ *  never know they are distributed. This header is the contract every build shares and compiles
+ *  without CUDA; the NVIDIA residencies, the coordinate fill and the mixer live in
  *  @c multimodal_batch.cuh .
  *
  *  @section multimodal_batch_rows Rectangular rows, segments of any modality
@@ -370,15 +370,15 @@ struct multimodal_batch_view_t {
  *      each with its natural extents and dtype, sized by a single @ref multimodal_batch_shape_t — a
  *      modality with a zero cap stays unallocated.
  *
- *  @tparam alloc_type_ A byte-typed allocator handle ( @c gpu_arena_alloc_t ,
- *      @c pinned_alloc_t , @c gpu_alloc_t ) — rebound per element type inside.
+ *  @tparam allocator_type_ A byte-typed allocator handle ( @c cuda_arena_allocator_t ,
+ *      @c cuda_pinned_allocator_t ) — rebound per element type inside.
  */
-template <st::an_allocator<b8_t> alloc_type_>
+template <st::an_allocator<b8_t> allocator_type_>
 struct multimodal_batch {
 
-    /** @p alloc_type_ rebound to @p value_type_ — every tensor's allocator spelling. */
+    /** @p allocator_type_ rebound to @p value_type_ — every tensor's allocator spelling. */
     template <typename value_type_>
-    using rebound = typename std::allocator_traits<alloc_type_>::template rebind_alloc<value_type_>;
+    using rebound = typename std::allocator_traits<allocator_type_>::template rebind_alloc<value_type_>;
 
     /** @b [max_segments_per_gpu+1] segment START positions in the flat @c row · columns+column
      *  space (the last entry is the pack cursor's end). A position's row is its offset divided by
@@ -515,7 +515,7 @@ struct multimodal_batch {
      *  modality's @b content tensor is gated on its patch side (audio: @c chunk_samples ) and stays
      *  unallocated when zero.
      */
-    [[nodiscard]] static expected<multimodal_batch> make(alloc_type_ allocator,
+    [[nodiscard]] static expected<multimodal_batch> make(allocator_type_ allocator,
                                                          multimodal_batch_shape_t shape) noexcept {
         using result_t = expected<multimodal_batch>;
         if (shape.max_rows_per_gpu == 0 || shape.max_segments_per_gpu == 0 || shape.max_columns_per_row == 0)
