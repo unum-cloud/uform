@@ -333,7 +333,14 @@ static nk_capability_t numkong_vendor_of(gpu_vendor_t vendor) noexcept {
     return 0;
 }
 
-uf::gpu_runtime_t::gpu_runtime_t() noexcept { devices_count = list_gpu_devices(drivers, devices); }
+uf::gpu_runtime_t::gpu_runtime_t() noexcept {
+    std::size_t const reported = list_gpu_devices(drivers, devices);
+    for (std::size_t position = 0; position != reported; ++position) {
+        gpu_device_t const device = devices[position];
+        // A driver answers even where this build compiled nothing of its vendor
+        if (gpu_vendor_compiled(numkong_vendor_of(device.vendor))) devices[devices_count++] = device;
+    }
+}
 
 /** The classes whose bundles load on the device at listing @p position , by what its vendor's
  *  loader runs there, probed until one does, so the process opens a context only on devices
