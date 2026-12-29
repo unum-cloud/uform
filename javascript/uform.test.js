@@ -15,7 +15,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
-const uform = require("./dist/cjs/uform.js");
+const uform = require("@unum-cloud/uform");
 
 const { Arena, Executor, Library, Model, Outputs, Residency, Scalar, Status } = uform;
 const named = process.env.UFORM_TEST_CHECKPOINT;
@@ -508,7 +508,7 @@ const wasmModule = path.join(__dirname, "dist", "wasm", "uform.mjs");
 const wasmSkip = fs.existsSync(wasmModule) ? false : "run `npm run build-wasm` first";
 
 test("wasm: text reproduces the addon's embeddings through heap-laid structures", { skip: wasmSkip || needsBf16 }, async () => {
-  const wasm = require("./dist/cjs/wasm.js");
+  const wasm = require("@unum-cloud/uform/wasm");
   await wasm.initialize();
   assert.match(wasm.Library.version, /^4\./);
   assert.ok(wasm.Library.capabilitiesCompiled.length > 0 && wasm.Library.capabilitiesAvailable.length > 0);
@@ -532,7 +532,7 @@ test("wasm: text reproduces the addon's embeddings through heap-laid structures"
 });
 
 test("wasm: pixels, samples, receivers and refusals", { skip: wasmSkip || needsBf16 }, async () => {
-  const wasm = require("./dist/cjs/wasm.js");
+  const wasm = require("@unum-cloud/uform/wasm");
   const model = wasm.Model.loadRamBuffer(new Uint8Array(fs.readFileSync(checkpointPath)).buffer);
   const arena = new wasm.Arena();
   const rgba = imageData(17, 9, 3);
@@ -577,4 +577,29 @@ test("wasm: pixels, samples, receivers and refusals", { skip: wasmSkip || needsB
   throwsStatus(() => model.textEncode(["a"], arena), Status.Uninitialized);
   model.free();
   throwsStatus(() => model.describe(), Status.Uninitialized);
+});
+
+test("wasm: a refused close leaves the arena and its views as they were", async () => {
+  const wasm = require("@unum-cloud/uform/wasm");
+  const HEAPU8 = new Uint8Array(1024);
+  const heap = new DataView(HEAPU8.buffer);
+  let allocated = 8;
+  let closed = 14; // `uform_status_contended_k`, as no wasm caller can hold an export open
+  const verbs = {
+    HEAPU8,
+    UTF8ToString: (pointer) => (pointer === 14 ? "contended" : ""),
+    _malloc: (bytes) => (allocated += bytes + 8) - bytes,
+    _uform_status_name: (status) => status,
+    _uform_arena_init: (init) => heap.setUint32(heap.getUint32(init, true), 1, true),
+    _uform_arena_close: () => closed,
+  };
+  const answer = (known, name) => known[name] ?? (String(name).startsWith("_") ? () => 0 : undefined);
+  await wasm.initialize(async () => new Proxy(verbs, { get: answer }));
+  const arena = new wasm.Arena();
+  const buffer = arena.compiled.adopt(new ArrayBuffer(8));
+  throwsStatus(() => arena.close(), Status.Contended);
+  assert.strictEqual(buffer.detached, false);
+  closed = 0;
+  arena.close();
+  assert.strictEqual(buffer.detached, true);
 });

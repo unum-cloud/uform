@@ -61,8 +61,9 @@ static void run_listed(call_t& call) {
 void uf::run_holding(call_t call, uform_outcome_t* outcome) {
     {
         std::lock_guard<std::mutex> lock(calls.guard);
-        if (std::any_of(calls.running.begin(), calls.running.end(),
-                        [&](call_t const* running) { return running->held_executor == call.held_executor; }))
+        if (std::any_of(calls.running.begin(), calls.running.end(), [&](call_t const* running) {
+                return call.held_executor && running->held_executor == call.held_executor;
+            }))
             return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
         calls.running.push_back(&call);
     }
@@ -72,8 +73,14 @@ void uf::run_holding(call_t call, uform_outcome_t* outcome) {
 std::size_t uf::scratch_limit_of(uform_outcome_t const* call) {
     std::lock_guard<std::mutex> lock(calls.guard);
     for (call_t const* const running : calls.running)
-        if (running->handles.front() == call) return running->held_executor->scratch_limit;
+        if (running->handles.front() == call && running->held_executor) return running->held_executor->scratch_limit;
     return 0;
+}
+
+bool uf::is_running(uform_outcome_t const* call) {
+    std::lock_guard<std::mutex> lock(calls.guard);
+    return std::any_of(calls.running.begin(), calls.running.end(),
+                       [=](call_t const* running) { return running->handles.front() == call; });
 }
 
 void uf::wait_for_calls_using(void const* handle) {
@@ -269,11 +276,16 @@ void uform_arena_init(uform_arena_init_t* arguments) {
     *arguments->arena = arena;
 }
 
-/** Refuses later calls naming @p arena , waits out those running, then frees its buffer. */
+/** Refuses later calls naming @p arena , waits out those running, then frees its buffer, unless an
+ *  export is open, which refuses the close instead. */
 uform_status_t uform_arena_close(uform_arena_t arena) {
     if (!arena) return uform_status_success_k;
-    if (arena->lifetime.close<serial_waiter_t, serial_atomic_ref>())
-        arena->lifetime.settle<serial_waiter_t, serial_atomic_ref>();
+    {
+        std::lock_guard<std::mutex> lock(calls.guard);
+        if (arena->exports) return uform_status_contended_k;
+        if (arena->lifetime.close<serial_waiter_t, serial_atomic_ref>())
+            arena->lifetime.settle<serial_waiter_t, serial_atomic_ref>();
+    }
     wait_for_calls_using(arena);
     std::lock_guard<std::mutex> lock(calls.guard);
     arena->memory.reset();
@@ -287,8 +299,9 @@ void uform_arena_free(uform_arena_t arena) {
 }
 
 uform_status_t uform_arena_export_open(uform_arena_t arena) {
-    if (!arena || arena->lifetime.closed<serial_atomic_ref>()) return uform_status_uninitialized_k;
+    if (!arena) return uform_status_uninitialized_k;
     std::lock_guard<std::mutex> lock(calls.guard);
+    if (arena->lifetime.closed<serial_atomic_ref>()) return uform_status_uninitialized_k;
     if (arena->holder) return uform_status_contended_k;
     if (arena->exports == (std::numeric_limits<std::uint32_t>::max)()) return uform_status_overflow_k;
     ++arena->exports;

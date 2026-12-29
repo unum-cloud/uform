@@ -92,10 +92,10 @@ A model without the byte decoder, its `choice_temperature_groups` zero, raises `
 
 `Model.load_ram` and `Model.load_vram` copy a safetensors checkpoint into host memory or onto the GPUs of a VRAM executor, and `load_ram_buffer` and `load_vram_buffer` take the checkpoint's bytes instead.
 `quantization` keeps the blocks in `ScalarKind.BF16` as stored or quantizes them to `ScalarKind.E4M3` at load.
-`RamOptions` and `VramOptions` name the memory domains or devices alone, and an optional `cpu_class_ceiling` or `gpu_class_ceiling` beside them caps dispatch at the best class under it the hardware runs.
+`RAMOptions` and `VRAMOptions` name the memory domains or devices alone, and an optional `cpu_class_ceiling` or `gpu_class_ceiling` beside them caps dispatch at the best class under it the hardware runs.
 
 ```mojo
-var model = Model.load_vram(streams, "model.safetensors", VramOptions.on(devices), quantization=ScalarKind.E4M3)
+var model = Model.load_vram(streams, "model.safetensors", VRAMOptions.on(devices), quantization=ScalarKind.E4M3)
 var described = model.describe()
 print(described.dimensions, described.context, described.memory_usage, described.gpu_class)
 ```
@@ -109,12 +109,12 @@ Training is GPU-only.
 A run joins its processes with `Mesh.bootstrap` over a device executor, through files in a directory every host sees, then steps one `Trainer` per process.
 Each `step` is one optimizer step over this process's share of the global batch: forward, the losses, backward, the world gradient reduction and the update.
 Items arrive as a tape of contents tagged with their `Modality`, and `Relations` mark which items attract, repel or ignore each other.
-A `TrainerInitVramConfig` starts zeroed, so a loss or schedule not started from the library's defaults trains with zeros or is refused:
+A `TrainerInitVRAMConfig` starts zeroed, so a loss or schedule not started from the library's defaults trains with zeros or is refused:
 
 ```mojo
-var executor = Executor.for_vram(library, VramOptions.on(devices))
+var executor = Executor.for_vram(library, VRAMOptions.on(devices))
 var mesh = Mesh.bootstrap(executor, options)
-var config = TrainerInitVramConfig[origin_of(mesh, executor)]()
+var config = TrainerInitVRAMConfig()
 config.depth = 12
 config.hidden = 768
 config.objective = Objective.JOINT
@@ -127,7 +127,7 @@ config.late_interaction = library.late_interaction_defaults()
 config.choices = library.choices_defaults()
 config.schedule = library.schedule_defaults()
 config.schedule.steps = 100_000
-config.mesh = mesh.pointer()
+config.mesh = mesh
 var trainer = Trainer.init_vram(executor, config)
 var stats = TrainerStepStats()
 trainer.on(executor).step(modalities, contents, TrainerStepConfig(relations=relations, stats=Pointer(to=stats)))
@@ -170,7 +170,7 @@ from std.runtime._asyncrt import create_raising_task  # Mojo's runtime entry poi
 
 async def encode_both(first: Model, second: Model, first_executor: Executor, second_executor: Executor,
                       texts: TapeView) raises -> Int:
-    var first_arena = Arena(first_executor, Residency.RAM)  # refers to first_executor until it is freed
+    var first_arena = Arena(first_executor, Residency.RAM)  # shares first_executor until it is freed
     var second_arena = Arena(second_executor, Residency.RAM)
     var first_call = first.deferred(first_executor).text_encode(texts, Outputs.EMBEDDINGS, first_arena)  # running now
     var second_call = second.deferred(second_executor).text_encode(texts, Outputs.EMBEDDINGS, second_arena)
@@ -207,9 +207,9 @@ Handlers that return a value run in the CI matrix on Linux x86-64, Linux AArch64
 There is a constructor per C one, and each fixes a kind that must match the residency of every model it drives:
 
 ```mojo
-var threads = Executor.for_ram(library, RamOptions.on(domains), threads=8)  # zero takes 7/8 of the cores
+var threads = Executor.for_ram(library, RAMOptions.on(domains), threads=8)  # zero takes 7/8 of the cores
 var capped = Executor.for_ram(library, scratch_limit=64 << 20)              # 64 MB of scratch per thread, past which calls fail
-var streams = Executor.for_vram(library, VramOptions.on(devices))           # one host thread, a stream per device
+var streams = Executor.for_vram(library, VRAMOptions.on(devices))           # one host thread, a stream per device
 var named = library.device_from_name("cuda:0")                              # a position in library.gpu_devices
 threads.drain(Mood.SPINNING)                                                # waits until no call holds it, then keeps spinning
 ```
@@ -227,7 +227,7 @@ A view read after a later call took its arena fails as `Contended`.
 A slice or segment an accessor returned is valid only until the arena's next call.
 `Arena(executor, Residency.VRAM)` holds a VRAM executor's device memory, whose host accessors refuse with `Status.DEVICE`, except on an Apple GPU, whose memory reads like host pages.
 A VRAM executor's arena serves only that executor's calls.
-Every arena refers to the executor that made it, so Mojo frees the arena before that executor.
+Every arena shares the executor that made it, so Mojo frees the arena before that executor.
 
 The engine classifies every input pointer through the driver, so `TapeView.of` takes a host span or a host or device pointer, such as `buffer.unsafe_ptr()` of a MAX `DeviceBuffer`, with its offsets in host memory.
 The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).

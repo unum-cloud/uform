@@ -246,6 +246,7 @@ while (uform_outcome_status(text_encode.outcome) == uform_status_deferred_k ||
 
 `uform_model_close` and `uform_trainer_close` wait out the calls already naming the handle, then release everything it holds at once: a model's weights and device memory, a trainer's optimizer state, device buffers, threads and a mesh of its own.
 What remains is a small shell that answers `uform_status_uninitialized_k` to every later call naming it, and `NULL` or a second close does nothing.
+`uform_arena_close` does the same for an arena's memory, but answers `uform_status_contended_k` and leaves the arena serving while an export of its outputs is open; `uform_arena_free` never refuses, so close every export first.
 Close exists for bindings whose references are shared, where the last reference may die long after the caller is done with the handle; C, C++ and Rust may call the `_free` alone.
 Every `_free` returns nothing, accepts `NULL`, closes the handle first if no close did, and expects its children freed before it: arenas, meshes and trainers before their executor, trainers before their mesh.
 

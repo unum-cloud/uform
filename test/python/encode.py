@@ -615,6 +615,45 @@ def test_an_executors_arena_names_its_residency(executor: uform.Executor):
             uform.Arena(owner, residency=uform.Residency.VRAM)
 
 
+def test_closing_an_arena_under_a_view_is_refused(model: uform.Model):
+    """Closing raises while a view of a result is alive, leaving the arena serving calls, and works once it is gone."""
+    with uform.Arena() as arena:
+        view = memoryview(model.text_encode(TEXTS, arena).embeddings)
+        kept = bytes(view)
+        with pytest.raises(BufferError) as refused:
+            arena.close()
+        assert refused.value.status is uform.Status.CONTENDED
+        assert bytes(view) == kept
+        view.release()
+        embeddings = model.text_encode(TEXTS, arena).embeddings
+        assert bytes(memoryview(embeddings)) == kept
+    with pytest.raises(uform.UninitializedError):
+        model.text_encode(TEXTS, arena)
+    with pytest.raises(uform.UninitializedError):
+        embeddings.__dlpack_device__()
+
+
+@pytest.mark.skipif(
+    not uform.gpu_devices or uform.gpu_devices[0].vendor is not uform.GPUVendor.NVIDIA, reason="needs an NVIDIA GPU"
+)
+@pytest.mark.parametrize("stream", [None, 1])
+def test_an_unordered_dropped_export_keeps_its_arena(checkpoint: Path, unraisable: list[object], stream: int | None):
+    """A tensor dropped after its executor closed cannot be ordered, so the arena stays allocated and says so."""
+    with uform.Executor.for_vram([0]) as gpu:
+        on_gpu = uform.Model.load_vram(checkpoint, devices=[0], executor=gpu)
+        arena = uform.Arena(gpu, residency=uform.Residency.VRAM)
+        embeddings = on_gpu.on(gpu).text_encode(TEXTS, arena).embeddings
+        with pytest.raises(ValueError):  # noqa: PT011 - the standard names only the built-in
+            embeddings.__dlpack__(stream=2)
+        capsule = embeddings.__dlpack__(stream=stream)
+    del capsule, embeddings
+    with pytest.raises(uform.UninitializedError):
+        arena.close()
+    assert not unraisable
+    del arena
+    assert [report.exc_type for report in unraisable] == [uform.UninitializedError]
+
+
 @pytest.mark.skipif(not uform.gpu_devices or not numpy_available, reason="needs a drivable GPU and NumPy")
 @pytest.mark.parametrize("residency", [None, *uform.Residency])
 def test_gpu_outputs_land_in_either_residency(

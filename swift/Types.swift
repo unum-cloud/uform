@@ -704,6 +704,12 @@ public final class Executor: @unchecked Sendable {
     /// Calls `uform_executor_free`.
     deinit { uform_executor_free(raw) }
 
+    /// Waits until no call holds the executor, then releases its threads, devices and streams at
+    /// once, or once the last arena it made is freed, so every later call on it throws
+    /// `.uninitialized`; closing again does nothing, and `deinit` frees the small handle left.
+    /// Never call it from a callback of a call holding the executor. Calls `uform_executor_close`.
+    public func close() { uform_executor_close(raw) }
+
     /// Waits until no call holds the executor, then applies `mood` until its next call; a
     /// failure is the executor's own, never one of a drained call. Calls `uform_executor_drain`.
     public func drain(mood: Mood = .parked) throws(UFormError) {
@@ -753,11 +759,17 @@ public final class Arena {
     let isReadable: Bool
 
     /// Throws `.device` where C leaves the pairing undefined: a GPU arena serves only the calls of
-    /// the executor that made it, and host pages none on a GPU.
+    /// the executor that made it, and host pages none on a GPU. Throws `.uninitialized` instead
+    /// once the arena is closed.
     func serves(_ caller: Executor?) throws(UFormError) {
         let own = executor?.residency == .vram ? executor : nil
         let call = caller?.residency == .vram ? caller : nil
         guard own === call else {
+            let opened = Status(raw: uform_arena_export_open(raw))
+            if opened == .success { uform_arena_export_close(raw) }
+            guard opened != .uninitialized else {
+                throw UFormError(status: opened, message: "the arena is closed")
+            }
             throw UFormError(status: .device, message: "the arena serves another executor's calls")
         }
     }
@@ -787,6 +799,21 @@ public final class Arena {
 
     /// Calls `uform_arena_free`.
     deinit { uform_arena_free(raw) }
+
+    /// Waits out the calls writing the arena, then releases its memory at once, so every later call
+    /// naming it throws `.uninitialized`; closing again does nothing, and `deinit` frees the small
+    /// handle left. Throws `.contended` while a view of the arena is being read, leaving the arena
+    /// usable, and `.device`, the arena closed all the same, when some memory could not be freed.
+    /// Never call it from a callback of a call naming the arena. Calls `uform_arena_close`.
+    public func close() throws(UFormError) {
+        let released = Status(raw: uform_arena_close(raw))
+        guard released != .contended else {
+            throw UFormError(status: released, message: "a view of the arena is still open")
+        }
+        guard released == .success else {
+            throw UFormError(status: released, message: "the arena's memory could not be freed")
+        }
+    }
 }
 
 /// The arena a view reads, and which of the calls given it wrote the view.
@@ -795,9 +822,12 @@ struct ArenaWrite {
     let generation: UInt64
 
     /// Runs `body`, which copies out of the arena, under an open export, so no call takes the arena
-    /// meanwhile. Refuses a read of an arena a later call rewound, or of host-unreadable memory.
+    /// meanwhile. Traps on an arena closed or rewound since the call, or of host-unreadable memory.
     func read<Value, Failure: Swift.Error>(_ body: () throws(Failure) -> Value) throws(Failure) -> Value {
-        precondition(uform_arena_export_open(arena.raw) == uform_status_success_k, "a call holds the arena")
+        precondition(
+            uform_arena_export_open(arena.raw) == uform_status_success_k,
+            "the arena is closed, or a call holds it"
+        )
         defer { uform_arena_export_close(arena.raw) }
         precondition(
             uform_arena_generation(arena.raw) == generation,

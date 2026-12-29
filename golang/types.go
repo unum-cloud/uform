@@ -360,17 +360,17 @@ type RowsTape struct {
 // Count reports how many items the call wrote rows for, zero for a surface it did not keep.
 func (tape RowsTape) Count() uint { return tape.count }
 
-// Offsets views the Count + 1 offsets into the rows, in rows. It panics with [StatusContended]
-// once a later call took the arena, as a slice bound does, and the slice is valid only until then.
-func (tape RowsTape) Offsets() []uint {
+// Offsets views the Count + 1 offsets into the rows, in rows, refused with [StatusContended] once a
+// later call took the arena, and the slice is valid only until then.
+func (tape RowsTape) Offsets() ([]uint, error) {
 	if tape.raw.offsets == nil {
-		return nil
+		return nil, nil
 	}
 	if err := tape.arena.open(); err != nil {
-		panic(err)
+		return nil, err
 	}
 	defer tape.arena.close()
-	return unsafe.Slice((*uint)(unsafe.Pointer(tape.raw.offsets)), tape.count+1)
+	return unsafe.Slice((*uint)(unsafe.Pointer(tape.raw.offsets)), tape.count+1), nil
 }
 
 // Item views the rows of one item, refused with [StatusInvalidArgument] when item is not below
@@ -485,6 +485,7 @@ func (tape TapeView) lower(call *call) C.uform_tape_view_t {
 type Tape struct {
 	raw   C.uform_tape_view_t
 	count uint
+	arena arenaWrite
 }
 
 // Entries reports how many entries the call wrote.
@@ -494,7 +495,8 @@ func (tape Tape) Entries() uint { return tape.count }
 func (tape Tape) Scalar() Scalar { return Scalar(tape.raw.scalar) }
 
 // TapeEntry views one entry's elements in the arena, refused with StatusInvalidArgument when
-// Value is not the scalar type they were written as or entry is not below Entries.
+// Value is not the scalar type they were written as or entry is not below Entries, and with
+// StatusContended once a later call took the arena. The slice is valid only until that call.
 func TapeEntry[Value Element](tape Tape, entry uint) ([]Value, error) {
 	if scalar := scalarOf[Value](); scalar != tape.Scalar() {
 		return nil, fail(StatusInvalidArgument, "elements written as "+tape.Scalar().String()+" cannot be read as "+scalar.String())
@@ -502,6 +504,10 @@ func TapeEntry[Value Element](tape Tape, entry uint) ([]Value, error) {
 	if entry >= tape.count {
 		return nil, fail(StatusInvalidArgument, "the entry is past the entries the call wrote")
 	}
+	if err := tape.arena.open(); err != nil {
+		return nil, err
+	}
+	defer tape.arena.close()
 	offsets := unsafe.Slice((*uint)(unsafe.Pointer(tape.raw.offsets)), tape.count+1)
 	begin, end := offsets[entry], offsets[entry+1]
 	if begin == end {
@@ -541,6 +547,21 @@ func (call *call) progress(progress ProgressCallback, steps uint) C.uform_progre
 	return C.uform_progress_t{callback: C.uform_go_continues(), state: state, steps: C.size_t(steps)}
 }
 
+// slots is what the library reads and writes for every verb: the outcome, and the handle its
+// progress handler reaches Go through.
+type slots struct {
+	outcome  C.uform_outcome_t
+	progress cgo.Handle
+}
+
+// deleteHandles ends the handle its progress handler reached Go through, once the call is final.
+func (slots *slots) deleteHandles() {
+	if slots.progress != 0 {
+		slots.progress.Delete()
+		slots.progress = 0
+	}
+}
+
 // endregion: Callbacks
 
 // region: Executors
@@ -557,6 +578,8 @@ func (call *call) progress(progress ProgressCallback, steps uint) C.uform_progre
 // StatusContended, and nothing queues.
 type Executor struct {
 	handle C.uform_executor_t
+	// A Go pointer keeps it out of the runtime's batched tiny objects, whose finalizers may never run.
+	_ *byte
 }
 
 // Residency is where an arena's outputs live, or where an executor's calls compute.
@@ -798,7 +821,7 @@ type ExecutorForRamConfig struct {
 	Threads uint
 	// ScratchLimit is the scratch bytes each thread may hold, past which a call fails with
 	// StatusOutOfMemory; zero lets scratch grow to the largest batch.
-	ScratchLimit uint
+	ScratchLimit uint64
 }
 
 // ExecutorForRam spawns host threads for RAM-resident models.
@@ -840,7 +863,7 @@ type ExecutorForVramConfig struct {
 	// retained, the executor releasing its own reference while the caller keeps and releases theirs.
 	Streams []unsafe.Pointer
 	// ScratchLimit is the scratch bytes each device may hold; zero lets scratch grow as batches ask.
-	ScratchLimit uint
+	ScratchLimit uint64
 	// Threads is how many threads decode on the host, the caller included; zero takes the default.
 	Threads uint
 }
@@ -900,16 +923,22 @@ func (executor *Executor) Residency() Residency {
 // waits and never runs a call itself. A failure is the executor's own, such as a lost device,
 // never one of a drained call.
 func (executor *Executor) Drain(mood Mood) error {
-	handle, err := executor.lower()
+	var call callWithResult[struct{}]
+	handle, err := executor.lower(&call.kept)
 	if err != nil {
 		return err
 	}
-	var call callWithResult[struct{}]
 	arguments := open[C.uform_executor_drain_t](&call)
 	*arguments = C.uform_executor_drain_t{executor: handle, outcome: call.outcome(), mood: C.uform_mood_t(mood)}
 	C.uform_executor_drain(arguments)
 	_, err = block(&call, nil)
 	return err
+}
+
+// free frees what Close left; the finalizer calls it after those of the arenas, meshes and
+// trainers holding the executor.
+func (executor *Executor) free() {
+	C.uform_executor_free(executor.handle)
 }
 
 // endregion: Executors
@@ -927,7 +956,7 @@ func (executor *Executor) Drain(mood Mood) error {
 // memory fails with StatusDevice before it runs, since no Go code may read its views.
 type Arena struct {
 	handle C.uform_arena_t
-	// executor is the one that made the arena, held so its finalizer runs after the arena's.
+	// executor is the one that made the arena, held past Close, as the arena's free still uses it.
 	executor *Executor
 }
 
@@ -939,11 +968,11 @@ type Arena struct {
 // only after the arena, whatever order they close in; one made with a nil executor lives until it
 // is closed. An arena of a GPU executor serves only its calls.
 func NewArena(executor *Executor, residency Residency) (*Arena, error) {
-	handle, err := executor.lower()
+	var call callWithResult[C.uform_arena_t]
+	handle, err := executor.lower(&call.kept)
 	if err != nil {
 		return nil, err
 	}
-	var call callWithResult[C.uform_arena_t]
 	arguments := open[C.uform_arena_init_t](&call)
 	*arguments = C.uform_arena_init_t{
 		arena:     call.result,
@@ -982,16 +1011,79 @@ func (arena *Arena) host() error {
 	return nil
 }
 
+// serving is lower for a call on executor, refusing outputs in memory Go code may not read, and a
+// GPU executor's arena given to any other or any other's given to it, which C leaves undefined.
+func (arena *Arena) serving(executor C.uform_executor_t) (C.uform_arena_t, error) {
+	defer runtime.KeepAlive(arena)
+	handle, err := arena.lower()
+	if err != nil || arena == nil {
+		return handle, err
+	}
+	var madeOn C.uform_executor_t
+	if arena.executor != nil {
+		madeOn = arena.executor.handle
+	}
+	if madeOn == executor || (C.uform_executor_residency(madeOn) != C.uform_residency_vram_k &&
+		C.uform_executor_residency(executor) != C.uform_residency_vram_k) {
+		return handle, arena.host()
+	}
+	switch Status(C.uform_arena_export_open(handle)) {
+	case StatusUninitialized:
+		return nil, fail(StatusUninitialized, "the arena is closed")
+	case StatusSuccess:
+		C.uform_arena_export_close(handle)
+	}
+	return nil, fail(StatusDevice, "the arena serves another executor's calls")
+}
+
+// free frees what Close left; the finalizer calls it before the one of the arena's executor.
+func (arena *Arena) free() {
+	C.uform_arena_free(arena.handle)
+}
+
+// arenaWrite is the arena a result reads, and the generation the call that wrote it brought the
+// arena to.
+type arenaWrite struct {
+	arena      *Arena
+	generation uint64
+}
+
+// stamp names the arena a call about to take it writes into, at the generation the call brings it
+// to. The call pins the arena with its other pointers, since its frame holds the result.
+func (call *call) stamp(arena *Arena, handle C.uform_arena_t) arenaWrite {
+	if arena != nil {
+		call.pinner.Pin(arena)
+	}
+	return arenaWrite{arena: arena, generation: uint64(C.uform_arena_generation(handle)) + 1}
+}
+
+// open holds an export of the arena, so no call takes it until close, after refusing a closed arena
+// and with [StatusContended] a result a later call overwrote or a call holds the arena for.
+func (write arenaWrite) open() error {
+	defer runtime.KeepAlive(write.arena)
+	handle, err := write.arena.lower()
+	if err != nil {
+		return err
+	}
+	if status := Status(C.uform_arena_export_open(handle)); status != StatusSuccess {
+		return fail(status, "a call holds the arena or it was closed")
+	}
+	if uint64(C.uform_arena_generation(handle)) != write.generation {
+		C.uform_arena_export_close(handle)
+		return fail(StatusContended, "a later call took the arena since this result was written")
+	}
+	return nil
+}
+
+// close ends the export open took.
+func (write arenaWrite) close() {
+	C.uform_arena_export_close(write.arena.handle)
+	runtime.KeepAlive(write.arena)
+}
+
 // endregion: Arenas
 
 // region: Calls
-
-// slots is what the library reads and writes for every verb: the outcome, and the handle its
-// progress handler reaches Go through.
-type slots struct {
-	outcome  C.uform_outcome_t
-	progress cgo.Handle
-}
 
 // frame is one call's slots, argument structure and result in a single pinned allocation, whose
 // only Go pointers are those the arguments hold, every one of them pinned until the call settles.
@@ -1011,6 +1103,14 @@ type call struct {
 	// arguments is the frame's argument structure, cleared once the call is final, so a settled
 	// frame holds no Go pointer and its outcome may still cross to C unpinned.
 	arguments []byte
+	kept      kept
+}
+
+// kept is what a call names and keeps reachable until it settles, so no finalizer frees a handle
+// under it: the receiver's handle field, pointing into its object, and the executor.
+type kept struct {
+	handle   unsafe.Pointer
+	executor *Executor
 }
 
 // callWithResult is a call and the slot its result lands in, which the library writes in place.
@@ -1060,12 +1160,10 @@ func (call *call) settle() error {
 	if call.status() == StatusDeferred {
 		C.uform_outcome_wait(call.outcome())
 	}
-	if call.slots.progress != 0 {
-		call.slots.progress.Delete()
-		call.slots.progress = 0
-	}
+	call.slots.deleteHandles()
 	clear(call.arguments)
 	call.pinner.Unpin()
+	call.kept = kept{}
 	return check(call.slots.outcome)
 }
 
@@ -1116,10 +1214,10 @@ func view(text string) C.uform_bytes_view_t {
 }
 
 // Deferred is a submitted call, which holds its outcome and inputs until it is final, owned by the
-// one goroutine that polls or waits on it. Status polls without blocking, Wait blocks until the
-// call is final and hands back its result, and Close waits the same way and drops it. A Deferred
-// dropped without Wait or Close is released by the collector once the call is final, never
-// blocking on it: until then every later collection checks it again.
+// one goroutine that polls or waits on it, so no two may call its methods at once. Status polls
+// without blocking, Wait blocks until the call is final and hands back its result, and Close waits
+// the same way and drops it. A Deferred dropped without Wait or Close is released by the collector
+// once the call is final, never blocking on it: until then every later collection checks it again.
 type Deferred[Result any] struct {
 	call    callWithResult[Result]
 	cleanup runtime.Cleanup
@@ -1172,149 +1270,90 @@ type receiver[Handle comparable] struct {
 	executor *Executor
 }
 
-// lower reports the handles a verb hands across, refusing a closed handle before C dereferences it.
-func (receiver receiver[Handle]) lower() (Handle, C.uform_executor_t, error) {
+// lower reports the handles a verb hands across, refusing a closed handle before C dereferences it,
+// and has the call keep them until it settles.
+func (receiver receiver[Handle]) lower(kept *kept) (Handle, C.uform_executor_t, error) {
 	var none Handle
 	if receiver.handle == nil || *receiver.handle == none {
 		return none, nil, fail(StatusUninitialized, "the handle is closed or was never initialized")
 	}
-	executor, err := receiver.executor.lower()
+	kept.handle = unsafe.Pointer(receiver.handle)
+	executor, err := receiver.executor.lower(kept)
 	return *receiver.handle, executor, err
 }
 
-// lowerInto is lower for a verb writing into arena, refusing a closed one too.
-func (receiver receiver[Handle]) lowerInto(arena *Arena) (Handle, C.uform_executor_t, C.uform_arena_t, error) {
-	handle, executor, err := receiver.lower()
+// lowerInto is lower for a verb writing into arena, refusing one its executor cannot fill too.
+func (receiver receiver[Handle]) lowerInto(kept *kept, arena *Arena) (Handle, C.uform_executor_t, C.uform_arena_t, error) {
+	handle, executor, err := receiver.lower(kept)
 	if err != nil {
 		return handle, executor, nil, err
 	}
-	// A GPU arena serves only its own executor's calls and host pages none on a GPU; C leaves any
-	// other pairing undefined
-	if arena != nil && arena.executor.onGPU() != receiver.executor.onGPU() {
-		return handle, executor, nil, fail(StatusDevice, "the arena serves another executor's calls")
-	}
-	outputs, err := arena.lower()
+	defer runtime.KeepAlive(receiver.executor)
+	outputs, err := arena.serving(executor)
 	return handle, executor, outputs, err
 }
 
-// onGPU is the executor when it computes on GPUs, else nil, as arenas and calls compare it.
-func (executor *Executor) onGPU() *Executor {
-	if executor.Residency() == ResidencyVram {
-		return executor
-	}
-	return nil
-}
-
-// lower reports the handle a verb hands across: nil for the null executor, and a refusal for a
-// closed one rather than a silent fall back to the calling goroutine.
-func (executor *Executor) lower() (C.uform_executor_t, error) {
+// lower reports the handle a verb hands across: nil for the null executor, and a refusal for one
+// never spawned rather than a silent fall back to the calling goroutine, while the library refuses
+// a closed one. The call keeps the executor until it settles.
+func (executor *Executor) lower(kept *kept) (C.uform_executor_t, error) {
 	if executor == nil {
 		return nil, nil
 	}
 	if executor.handle == nil {
-		return nil, fail(StatusUninitialized, "the executor is closed or was never spawned")
+		return nil, fail(StatusUninitialized, "the executor was never spawned")
 	}
+	kept.executor = executor
 	return executor.handle, nil
 }
 
-// Close refuses every later call on the executor and every new arena with StatusUninitialized,
-// waits out the call holding it, then releases its threads, rings or streams, unless an arena made
-// with it is open, whose release does it. Never call it from a callback of a call it holds. It is
-// idempotent; a finalizer frees the rest once the executor and everything made with it are
-// unreachable.
+// Close closes the executor, so every later call naming it fails with StatusUninitialized, waits
+// out the call holding it, and releases its threads, rings or streams, or once the last arena made
+// with it is freed. It never fails and closing again does nothing; the finalizer frees the shell.
+// Never call it from a callback of a call the executor holds. Calls uform_executor_close.
 func (executor *Executor) Close() error {
 	if executor != nil {
+		defer runtime.KeepAlive(executor)
 		C.uform_executor_close(executor.handle)
 	}
 	return nil
 }
 
-// free frees what Close left; the finalizer calls it after those of the arenas, meshes and
-// trainers holding the executor.
-func (executor *Executor) free() {
-	C.uform_executor_free(executor.handle)
-}
-
-// lower reports the handle a verb hands across: nil for a nil arena, which the call refuses, and a
-// refusal for a closed one.
+// lower reports the handle a verb hands across: nil for a nil arena, which the call refuses as it
+// does a closed one.
 func (arena *Arena) lower() (C.uform_arena_t, error) {
 	if arena == nil {
 		return nil, nil
 	}
 	if arena.handle == nil {
-		return nil, fail(StatusUninitialized, "the arena is closed or was never made")
+		return nil, fail(StatusUninitialized, "the arena was never made")
 	}
 	return arena.handle, nil
 }
 
-// Close refuses every later call naming the arena and every view over it with StatusUninitialized,
-// waits for every deferred call naming it, then releases the memory; it comes after every Arrow
-// export of its outputs is released. Never call it from a callback of a call it holds. It answers
-// StatusDevice when the GPU's driver refused to free the memory, and is idempotent; a finalizer
-// frees the rest once the arena is unreachable.
+// Close closes the arena, so every later call naming it fails with StatusUninitialized, waits out
+// the calls naming it, and frees its memory, which invalidates every view over it. While an export
+// of its outputs is open or another goroutine reads them, it fails with StatusContended and leaves
+// the arena usable. It fails with StatusDevice, the arena closed all the same, when some of its
+// memory could not be freed; closing again does nothing. The finalizer frees the shell, which keeps
+// the executor that made it reachable until then. Never call it from a callback of a call naming
+// the arena. Calls uform_arena_close.
 func (arena *Arena) Close() error {
 	if arena == nil {
 		return nil
 	}
 	defer runtime.KeepAlive(arena)
-	if status := C.uform_arena_close(arena.handle); status != C.uform_status_success_k {
-		return fail(Status(status), "the driver refused to free the arena's memory")
+	status := Status(C.uform_arena_close(arena.handle))
+	if status == StatusContended {
+		return fail(status, "a view of the arena is still open")
+	}
+	if status != StatusSuccess {
+		return fail(status, "the arena's memory could not be freed")
 	}
 	return nil
-}
-
-// free frees what Close left; the finalizer calls it before the one of the arena's executor.
-func (arena *Arena) free() {
-	C.uform_arena_free(arena.handle)
 }
 
 // endregion: Receivers
-
-// arenaWrite is the arena a result reads, and the generation the call that wrote it brought the
-// arena to.
-type arenaWrite struct {
-	arena      *Arena
-	generation uint64
-}
-
-// stamp names the arena a call about to take it writes into, at the generation the call brings it
-// to. The call pins the arena with its other pointers, since its frame holds the result.
-func (call *call) stamp(arena *Arena, handle C.uform_arena_t) arenaWrite {
-	if arena != nil {
-		call.pinner.Pin(arena)
-	}
-	return arenaWrite{arena: arena, generation: uint64(C.uform_arena_generation(handle)) + 1}
-}
-
-// open holds an export of the arena, so no call takes it until close, after refusing a closed arena
-// and with [StatusContended] a result a later call overwrote or a call holds the arena for.
-func (write arenaWrite) open() error {
-	handle, err := write.arena.lower()
-	if err != nil {
-		return err
-	}
-	if status := Status(C.uform_arena_export_open(handle)); status != StatusSuccess {
-		return fail(status, "a call holds the arena or it was closed")
-	}
-	if uint64(C.uform_arena_generation(handle)) != write.generation {
-		C.uform_arena_export_close(handle)
-		return fail(StatusContended, "a later call took the arena since this result was written")
-	}
-	return nil
-}
-
-// close ends the export open took.
-func (write arenaWrite) close() { C.uform_arena_export_close(write.arena.handle) }
-
-// lowerReadableInto is lowerInto for a verb whose results wrap the arena's outputs as Go slices, so
-// it refuses an arena whose memory the host may not read before the call rather than after it.
-func (receiver receiver[Handle]) lowerReadableInto(arena *Arena) (Handle, C.uform_executor_t, C.uform_arena_t, error) {
-	handle, executor, outputs, err := receiver.lowerInto(arena)
-	if err != nil || arena == nil {
-		return handle, executor, outputs, err
-	}
-	return handle, executor, outputs, arena.host()
-}
 
 // region: Introspection
 

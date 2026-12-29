@@ -325,7 +325,7 @@ pub struct EncodeStats {
 ///
 /// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
 /// its handler for `'static` and owns its stats, which
-/// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
+/// [`Deferred::with_inputs`](crate::Deferred::with_inputs) hands back.
 ///
 /// Rust-only; its fields end every encode argument struct, such as `uform_text_encode_t`.
 pub struct EncodeConfig<'config, Stats = &'config mut EncodeStats> {
@@ -351,7 +351,7 @@ impl From<Scalar> for EncodeConfig<'_> {
 ///
 /// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
 /// its handler for `'static` and owns its stats, which
-/// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands back.
+/// [`Deferred::with_inputs`](crate::Deferred::with_inputs) hands back.
 ///
 /// Mirrors `uform_text_choose_t`.
 pub struct TextChooseConfig<'config, Stats = &'config mut EncodeStats> {
@@ -969,10 +969,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::model::{Model, ModelLoadVramBufferConfig};
+    use crate::model::{Model, ModelLoadVRAMBufferConfig};
     use crate::testing;
     use crate::types::{
-        Executor, ExecutorForRamConfig, ExecutorForVramConfig, GPUDevice, GPUVendor, Mood, Residency, gpu_devices,
+        Executor, ExecutorForRAMConfig, ExecutorForVRAMConfig, GPUDevice, GPUVendor, Mood, Residency, gpu_devices,
     };
 
     /// The shared model in BFloat16, or none in a build leaving bf16 out.
@@ -1096,18 +1096,18 @@ mod tests {
     #[test]
     fn texts_encoded_on_a_gpu_land_where_the_arena_is() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
-        let Ok(gpu) = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })
+        let Ok(gpu) = Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() })
         else {
             return testing::skipped("no GPU device");
         };
         let checkpoint = testing::checkpoint();
-        let config = ModelLoadVramBufferConfig { executor: Some(&gpu), ..ModelLoadVramBufferConfig::from(&checkpoint) };
+        let config = ModelLoadVRAMBufferConfig { executor: Some(&gpu), ..ModelLoadVRAMBufferConfig::from(&checkpoint) };
         let on_gpu = Model::load_vram_buffer(config).unwrap();
         let texts = ["a caption", "another, longer caption"];
         let mut arena = Arena::new().unwrap();
         let expected = embeddings_of(&model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap());
 
-        let mut in_ram = Arena::new_in(&gpu, Residency::Ram).unwrap();
+        let mut in_ram = Arena::new_in(&gpu, Residency::RAM).unwrap();
         let encoded = on_gpu.on(&gpu).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut in_ram).unwrap();
         let landed = embeddings_of(&encoded);
         for (landed, expected) in landed.chunks(landed.len() / 2).zip(expected.chunks(expected.len() / 2)) {
@@ -1116,7 +1116,7 @@ mod tests {
             assert!((difference / norm).sqrt() <= 0.05, "the GPU and the host agree");
         }
 
-        let mut in_vram = Arena::new_in(&gpu, Residency::Vram).unwrap();
+        let mut in_vram = Arena::new_in(&gpu, Residency::VRAM).unwrap();
         let mut devices = [GPUDevice::default()];
         gpu_devices(&mut devices).unwrap();
         let readable = devices[0].vendor() == Some(GPUVendor::Apple);
@@ -1130,7 +1130,7 @@ mod tests {
     #[test]
     fn deferred_choices_on_a_gpu_match_the_host() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
-        let Ok(gpu) = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })
+        let Ok(gpu) = Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() })
         else {
             return testing::skipped("no GPU device");
         };
@@ -1138,14 +1138,14 @@ mod tests {
             return testing::skipped("needs a checkpoint with a byte decoder");
         }
         let checkpoint = testing::checkpoint();
-        let config = ModelLoadVramBufferConfig { executor: Some(&gpu), ..ModelLoadVramBufferConfig::from(&checkpoint) };
+        let config = ModelLoadVRAMBufferConfig { executor: Some(&gpu), ..ModelLoadVRAMBufferConfig::from(&checkpoint) };
         let on_gpu = Model::load_vram_buffer(config).unwrap();
         let texts = vec!["keep this candidate?", "expand which neighbour?"];
         let choices = vec!["yn", "ABCD"];
         let mut arena = Arena::new().unwrap();
         let expected = model.text_choose(&texts, &choices, TextChooseConfig::default(), &mut arena).unwrap();
 
-        let mut in_ram = Arena::new_in(&gpu, Residency::Ram).unwrap();
+        let mut in_ram = Arena::new_in(&gpu, Residency::RAM).unwrap();
         let deferred =
             on_gpu.deferred(&gpu).text_choose(texts, choices, TextChooseConfig::default(), &mut in_ram).unwrap();
         let landed = deferred.wait().unwrap();
@@ -1307,7 +1307,7 @@ mod tests {
     fn an_awaited_call_answers_once_final() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let call =
             model.deferred(&executor).text_encode(vec!["uform"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
         let mut awaited = pin!(call);
@@ -1326,7 +1326,7 @@ mod tests {
     fn a_held_executor_refuses_other_calls() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let (reached, opened) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let submitter = std::thread::current().id();
         // A deferred call refers to its handler for as long as it may run, so the gate is leaked.
@@ -1369,7 +1369,7 @@ mod tests {
     fn a_waited_call_hands_its_inputs_back() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let config = EncodeConfig {
             outputs_scalar: Scalar::F32,
             progress: Some(Progress::new(Box::leak(Box::new(|_: usize, _: usize| ControlFlow::Continue(()))))),
@@ -1378,10 +1378,37 @@ mod tests {
         };
         let call =
             model.deferred(&executor).text_encode(vec!["uform"], Outputs::EMBEDDINGS, config, &mut arena).unwrap();
-        let (encoded, (_, config)) = call.wait_with_inputs();
+        let (encoded, (_, config)) = call.with_inputs().wait();
         assert!(encoded.is_ok());
         assert!(config.progress.is_some(), "the call hands its progress back");
         assert_eq!(config.stats.map(|stats| stats.tokens), Some(5));
+    }
+
+    /// A call that fails hands its buffers back, so a retry takes them as they are, and one that
+    /// succeeds hands back the very same allocation.
+    #[test]
+    fn a_failed_call_hands_its_buffers_back() {
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
+        let executor = testing::executor();
+        let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
+        let texts = vec!["a", "b"];
+        let texts_at = texts.as_ptr();
+        let stop = Box::leak(Box::new(|_: usize, _: usize| ControlFlow::Break(())));
+        let config = EncodeConfig {
+            outputs_scalar: Scalar::F32,
+            progress: Some(Progress::new(stop)),
+            progress_steps: 0,
+            stats: None::<EncodeStats>,
+        };
+        let stopped = model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, config, &mut arena).unwrap();
+        let (encoded, (texts, config)) = testing::block_on(stopped.with_inputs());
+        assert_eq!(encoded.err().map(|error| error.status), Some(Status::Cancelled));
+
+        let config = EncodeConfig { progress: None, ..config };
+        let retried = model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, config, &mut arena).unwrap();
+        let (encoded, (texts, _)) = retried.with_inputs().wait();
+        assert!(encoded.is_ok());
+        assert_eq!(texts.as_ptr(), texts_at);
     }
 
     /// A refusal the binding catches arrives on creation, before anything is submitted.
@@ -1389,7 +1416,7 @@ mod tests {
     fn a_deferred_refusal_arrives_on_creation() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let tape = (b"ab".to_vec(), vec![0usize, 3]);
         let refused = model.deferred(&executor).text_encode(tape, Outputs::EMBEDDINGS, Scalar::F32, &mut arena);
         assert_eq!(refused.err().map(|error| error.status), Some(Status::ShapeMismatch));
@@ -1401,7 +1428,7 @@ mod tests {
     fn unfinished_calls_drop_by_waiting_and_leaked_ones_keep_their_arena() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
-        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let mut context = Context::from_waker(Waker::noop());
         let call =
             model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
@@ -1424,9 +1451,9 @@ mod tests {
     /// it prints.
     #[test]
     fn readme_quickstart() -> core::result::Result<(), Box<dyn std::error::Error>> {
-        let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
-        let mut texts_arena = Arena::new_in(&executor, Residency::Ram)?;
-        let mut images_arena = Arena::new_in(&executor, Residency::Ram)?;
+        let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
+        let mut texts_arena = Arena::new_in(&executor, Residency::RAM)?;
+        let mut images_arena = Arena::new_in(&executor, Residency::RAM)?;
         let Some(model) = model() else {
             testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
             return Ok(());

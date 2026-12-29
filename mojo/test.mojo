@@ -43,7 +43,7 @@ from uform import (
     Outputs,
     PairLossForm,
     Progress,
-    RamOptions,
+    RAMOptions,
     Relations,
     Residency,
     ScalarKind,
@@ -51,10 +51,10 @@ from uform import (
     TapeView,
     TextChooseConfig,
     Trainer,
-    TrainerInitVramConfig,
+    TrainerInitVRAMConfig,
     TrainerStepConfig,
     TrainerStepStats,
-    VramOptions,
+    VRAMOptions,
 )
 from uform.types import NULL_ADDRESS, Address, Call, Outcome, Unwritten, _block
 
@@ -116,8 +116,8 @@ def test_empty_buffers_preserve_pointer_contracts() raises:
     assert_equal(bytes.length, UInt(0))
     var ids: List[Int32] = [1]
     ids.clear()
-    assert_false(Bool(RamOptions.on(ids).arguments().memory_domains))
-    assert_false(Bool(VramOptions.on(ids).arguments().devices))
+    assert_false(Bool(RAMOptions.on(ids).arguments().memory_domains))
+    assert_false(Bool(VRAMOptions.on(ids).arguments().devices))
     var config = Contrastive()
     assert_false(Bool(config._arguments().matryoshka_dimensions))
     config.matryoshka_dimensions.append(8)
@@ -251,7 +251,7 @@ def test_executors_and_arenas_open_and_drain() raises:
         _skipped(library_missing_k)
         return
     var library = Library()
-    var executor = Executor.for_ram(library, RamOptions(), threads=2)
+    var executor = Executor.for_ram(library, RAMOptions(), threads=2)
     executor.drain(Mood.SPINNING)
     executor.drain()
     assert_true(executor.residency() == Residency.RAM and Executor(library).residency() == Residency.RAM)
@@ -264,6 +264,10 @@ def test_executors_and_arenas_open_and_drain() raises:
     except error:
         refused = error.status
     assert_true(refused == Status.DEVICE, "device memory needs a GPU executor")
+    # The arena shares its executor, so giving the variable another one leaves the arena usable.
+    executor = Executor.for_ram(library, threads=1)
+    assert_true(pooled_arena.residency() == Residency.RAM)
+    executor.drain()
 
 
 def _keeps(library: Library, scalar: ScalarKind) -> Bool:
@@ -330,6 +334,13 @@ def test_a_device_executor_needs_a_device() raises:
         _skipped(library_missing_k)
         return
     var library = Library()
+    var streams: List[Int] = [1 << 12]
+    var mismatched = Status.SUCCESS
+    try:
+        _ = Executor.for_vram(library, streams=streams)
+    except error:
+        mismatched = error.status
+    assert_true(mismatched == Status.SHAPE_MISMATCH, "streams beside no named device must be refused")
     var none = List[GPUDevice]()
     if library.gpu_devices(none) > 0:
         _skipped("needs a machine without a GPU")
@@ -344,7 +355,7 @@ def test_a_device_executor_needs_a_device() raises:
 
 def test_training_verbs_refuse_a_host_executor() raises:
     """Training constructors refuse a RAM executor with `DEVICE` when training is compiled and
-    `UNSUPPORTED` otherwise. Calls on null handles answer `UNINITIALIZED`."""
+    `UNSUPPORTED` otherwise. Null handles, a mesh's among them, answer `UNINITIALIZED`."""
     if not _library_is_present():
         _skipped(library_missing_k)
         return
@@ -355,14 +366,17 @@ def test_training_verbs_refuse_a_host_executor() raises:
         _ = Mesh.bootstrap(executor)
     except error:
         statuses.append(error.status)
-    var mesh = Mesh[ImmOrigin(origin_of(executor))](library=library, address=NULL_ADDRESS, executor=executor.address)
-    var config = TrainerInitVramConfig[origin_of(mesh, executor)]()
-    config.mesh = mesh.pointer()
+    var config = TrainerInitVRAMConfig()
     try:
         _ = Trainer.init_vram(executor, config)
     except error:
         statuses.append(error.status)
-    var trainer = Trainer[ImmUntrackedOrigin](library=library, address=NULL_ADDRESS, executor=executor.address)
+    config.mesh = Mesh(address=NULL_ADDRESS, executor=executor)
+    try:
+        _ = Trainer.init_vram(executor, config)
+    except error:
+        statuses.append(error.status)
+    var trainer = Trainer(address=NULL_ADDRESS, mesh=None, executor=executor)
     var modalities: List[Modality] = [Modality.TEXT]
     var contents = "a".as_bytes()
     var offsets: List[UInt] = [0, 1]
@@ -396,15 +410,15 @@ def test_training_verbs_refuse_a_host_executor() raises:
     except error:
         statuses.append(error.status)
     var training_refusal = Status.DEVICE if library.training_compiled() else Status.UNSUPPORTED
-    assert_equal(len(statuses), 9, "every training verb must be refused")
+    assert_equal(len(statuses), 10, "every training verb must be refused")
     for position in range(len(statuses)):
         if position < 2:
             assert_true(statuses[position] == training_refusal, "a training constructor refuses a RAM executor")
         else:
-            assert_true(statuses[position] == Status.UNINITIALIZED, "a null trainer is refused before its executor")
+            assert_true(statuses[position] == Status.UNINITIALIZED, "a null handle is refused before its executor")
     var refused = Status.SUCCESS
     try:
-        _ = mesh.describe()
+        _ = config.mesh.value().describe()
     except error:
         refused = error.status
     assert_true(refused == Status.UNINITIALIZED, "a null mesh is refused before the build's own refusal")
@@ -576,7 +590,7 @@ def test_a_gpu_writes_where_its_arena_is() raises:
         return
     var host = Executor.for_ram(library, threads=2)
     var positions: List[Int32] = [0]
-    var gpu = Executor.for_vram(library, VramOptions.on(positions))
+    var gpu = Executor.for_vram(library, VRAMOptions.on(positions))
     var texts = "a caturban dog".as_bytes()
     var offsets: List[UInt] = [0, 5, 14]
     var host_arena = Arena(host, Residency.RAM)
@@ -640,8 +654,8 @@ def test_a_deferred_step_counts_in_the_next_report() raises:
         _skipped("needs training and a GPU")
         return
     var positions: List[Int32] = [0]
-    var gpu = Executor.for_vram(library, VramOptions.on(positions))
-    var config = TrainerInitVramConfig()
+    var gpu = Executor.for_vram(library, VRAMOptions.on(positions))
+    var config = TrainerInitVRAMConfig()
     config.depth = 2
     config.hidden = 128
     config.batch.max_rows_per_device = 4
@@ -869,6 +883,34 @@ def test_arenas_free_before_their_executor() raises:
     for _ in range(2):
         var encoded = model.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, arena)
         assert_equal(len(encoded.embeddings().value()), 2, "the arena serves calls after its executor's last use")
+
+
+def test_a_receiver_keeps_a_replaced_executor() raises:
+    """Giving a variable another executor or model frees the old one only after the receivers and calls naming it."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var path = _checkpoint()
+    if path.byte_length() == 0:
+        _skipped(checkpoint_missing_k)
+        return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
+    var library = Library()
+    var model = Model.load_ram(Executor(library), path)
+    var dimensions = Int(model.describe().dimensions)
+    var executor = Executor.for_ram(library, threads=2)
+    var blocking = model.on(executor)
+    var deferred = model.deferred(executor)
+    var executors = executor.shared
+    executor = Executor(library)
+    assert_equal(Int(executors.count()), 3, "both receivers share the replaced executor")
+    assert_equal(Int(blocking.describe().dimensions), dimensions)
+    var call = deferred.describe()
+    model = Model.load_ram(executor, path)
+    assert_equal(Int(call.wait().dimensions), dimensions, "a replaced model waits out the call naming it")
+    assert_equal(Int(blocking.describe().dimensions), dimensions, "and its receivers address the new one")
 
 
 def test_rows_a_loop_reads_keep_their_arena() raises:
@@ -1234,6 +1276,7 @@ def main() raises:
     suite.test[test_awaited_fan_out_answers_both_models]()
     suite.test[test_awaited_failures_raise]()
     suite.test[test_arenas_free_before_their_executor]()
+    suite.test[test_a_receiver_keeps_a_replaced_executor]()
     suite.test[test_rows_a_loop_reads_keep_their_arena]()
     suite.test[test_a_stopping_handler_cancels_the_call]()
     suite.test[test_a_deferred_call_keeps_its_handlers_state]()

@@ -135,8 +135,8 @@ A `TapeView` passes the elements and `count + 1` offsets to the library without 
 ```go
 tape := uform.BytesTape([]byte("first documentthe second"), []uint{0, 14, 24})
 encoded, err := model.TextEncode(tape, uform.OutputsStates, uform.ScalarBF16, arena, nil)
-offsets := encoded.States.Offsets()   // item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
-second, err := encoded.States.Item(1) // the rows of one item, as `Rows`
+offsets, err := encoded.States.Offsets() // item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
+second, err := encoded.States.Item(1)    // the rows of one item, as `Rows`
 ```
 
 `OutputsEmbeddings`, `OutputsStates` and `OutputsTokenVectors` join with `|`, and a surface left out answers a zero `Count` and costs nothing past the final norm.

@@ -62,9 +62,15 @@ async def _settled(call):
     Polls `call.status`, and while it is deferred, re-polls on the next turn of the running loop
     through a future `loop.call_soon` resolves, then calls `wait()`, which no longer blocks.
     """
+
+    def resolve(turn):
+        # A cancelled task leaves its turn done; setting it again logs and keeps the task alive.
+        if not turn.done():
+            turn.set_result(None)
+
     loop = asyncio.get_running_loop()
     while call.status == Status.DEFERRED:
         turn = loop.create_future()
-        loop.call_soon(turn.set_result, None)
+        loop.call_soon(resolve, turn)
         await turn
     return call.wait()

@@ -188,6 +188,9 @@ static inline int finish_test_run(void) {
 }
 /*  endregion Shared C Checks  */
 
+/** The address @p bytes past @p address, over memory the caller only reads. */
+static void const* advance_bytes_const(void const* address, size_t bytes) { return (uint8_t const*)address + bytes; }
+
 static void read_test_settings(int argc, char** argv) {
     test_seed = read_seed_setting(argc, argv, "UFORM_SEED", "--seed");
     test_scale = read_real_setting(argc, argv, "UFORM_SCALE", "--scale", 1.0);
@@ -897,8 +900,7 @@ static void test_heads(uform_scalar_t quantization) {
         expect_(token_vectors.rows.columns == description.token_width);
         for (size_t item = 0; item <= texts.count; ++item) expect_(token_vectors.offsets[item] == states.offsets[item]);
         for (size_t row = 0; row != token_vectors.offsets[texts.count]; ++row) {
-            float const* const vector = uform_advance_bytes_const_(token_vectors.rows.data,
-                                                                   row * token_vectors.rows.stride);
+            float const* const vector = advance_bytes_const(token_vectors.rows.data, row * token_vectors.rows.stride);
             float squares = 0;
             for (size_t column = 0; column != description.token_width; ++column)
                 squares += vector[column] * vector[column];
@@ -1403,6 +1405,8 @@ static void test_held_calls(uform_scalar_t quantization) {
     expect_(uform_arena_generation(contender.arena) == generation);
     encode_texts(model, executor, uform_completion_deferred_k, &texts, &contender, silent);
     expect_(contender.outcome.status == uform_status_contended_k);
+    encode_texts(model, executor, (uform_completion_t)-1, &texts, &contender, silent); // refused before the claim
+    expect_(contender.outcome.status == uform_status_invalid_argument_k);
     text_outputs_t same_arena = {.arena = deferred.arena};
     encode_texts(model, NULL, uform_completion_blocking_k, &texts, &same_arena, silent);
     expect_(same_arena.outcome.status == uform_status_contended_k);
@@ -1540,9 +1544,9 @@ static void test_close_releases(uform_scalar_t quantization) {
     expect_(remove(path) == 0);
 }
 
-/** An arena keeps its high-water mark, so a repeated call lands where the last did; inputs inside
- *  it are refused; a running call holds it, refusing another call meanwhile, until final; and it
- *  describes the host pages a RAM executor gave it. */
+/** An arena keeps its widest chunk, so a call lands where the last did from its second run on;
+ *  inputs inside it are refused; a running call holds it, refusing another call meanwhile, until
+ *  final; and it describes the host pages a RAM executor gave it. */
 static void test_arenas(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
@@ -1553,12 +1557,15 @@ static void test_arenas(uform_scalar_t quantization) {
     text_outputs_t outputs = {.arena = create_arena(executor)};
     uform_progress_t const silent = {0};
 
+    // The first run lands its outputs and its scratch apart, the second both in one chunk
+    for (size_t run = 0; run != 2; ++run) {
+        encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
+        expect_at(!outputs.outcome.message, __FILE__, __LINE__, outputs.outcome.message);
+    }
+    void const* const settled_landing = outputs.embeddings.data;
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
     expect_at(!outputs.outcome.message, __FILE__, __LINE__, outputs.outcome.message);
-    void const* const first_landing = outputs.embeddings.data;
-    encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
-    expect_at(!outputs.outcome.message, __FILE__, __LINE__, outputs.outcome.message);
-    expect_(outputs.embeddings.data == first_landing);
+    expect_(outputs.embeddings.data == settled_landing);
 
     // The previous call's offsets live in the arena the next call rewinds.
     uform_outcome_t outcome = {0};
@@ -1606,19 +1613,52 @@ static void test_arenas(uform_scalar_t quantization) {
         uform_arena_free(sided);
     }
 
-    // An open export refuses every call naming the arena, until the last one closes.
+    // An open export refuses every call naming the arena and its close, until the last one closes.
     expect_(uform_arena_export_open(NULL) == uform_status_uninitialized_k);
     expect_(uform_arena_export_open(outputs.arena) == uform_status_success_k);
     expect_(uform_arena_export_open(outputs.arena) == uform_status_success_k);
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
     expect_(outputs.outcome.status == uform_status_contended_k);
+    expect_(uform_arena_close(outputs.arena) == uform_status_contended_k);
     uform_arena_export_close(outputs.arena);
+    expect_(uform_arena_close(outputs.arena) == uform_status_contended_k);
     uform_arena_export_close(outputs.arena);
     uform_arena_export_close(outputs.arena); // a close past the last open leaves the count at zero
     uform_arena_export_close(NULL);
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
     expect_at(!outputs.outcome.message, __FILE__, __LINE__, outputs.outcome.message);
 
+    uform_arena_free(outputs.arena);
+    uform_model_free(model);
+    uform_executor_free(executor);
+}
+
+/** Closes the arena @p state names, from the thread running a call that names another one. */
+static uform_continuation_t close_another_arena(size_t completed, size_t total, void* state) {
+    expect_(completed <= total);
+    expect_(uform_arena_close((uform_arena_t)state) == uform_status_success_k);
+    return uform_continue_k;
+}
+
+/** Two closes of one arena, here and on the thread of a deferred call, both succeed, and once
+ *  either returns the arena opens no export. */
+static void test_arena_closes(uform_scalar_t quantization) {
+    uform_executor_t const executor = create_executor();
+    uform_model_description_t description = {0};
+    uform_model_t const model = load_model(executor, quantization, &description);
+    size_t const lengths[] = {5, 9};
+    texts_t texts;
+    fill_texts(&texts, 2, lengths);
+    text_outputs_t outputs = {.arena = create_arena(executor)};
+    for (size_t round = 0; round != 64; ++round) {
+        uform_arena_t const closing = create_arena(executor);
+        encode_texts(model, executor, uform_completion_deferred_k, &texts, &outputs,
+                     (uform_progress_t) {close_another_arena, closing, 1});
+        expect_(uform_arena_close(closing) == uform_status_success_k);
+        expect_(uform_arena_export_open(closing) == uform_status_uninitialized_k);
+        expect_(uform_outcome_wait(&outputs.outcome) == uform_status_success_k);
+        uform_arena_free(closing);
+    }
     uform_arena_free(outputs.arena);
     uform_model_free(model);
     uform_executor_free(executor);
@@ -1983,17 +2023,13 @@ static void expect_vram_encodes_land(uform_scalar_t quantization, uform_residenc
         if (!expect_(memcmp(host.states.offsets, device.states.offsets, (texts.count + 1) * sizeof(size_t)) == 0))
             break;
         for (size_t row = 0; row != host.states.offsets[texts.count]; ++row) {
-            float const* const expected = uform_advance_bytes_const_(host.states.rows.data,
-                                                                     row * host.states.rows.stride);
-            float const* const landed = uform_advance_bytes_const_(device.states.rows.data,
-                                                                   row * device.states.rows.stride);
+            float const* const expected = advance_bytes_const(host.states.rows.data, row * host.states.rows.stride);
+            float const* const landed = advance_bytes_const(device.states.rows.data, row * device.states.rows.stride);
             expect_(row_relative_error(landed, expected, description.dimensions) <= tolerance);
         }
         for (size_t item = 0; item != texts.count; ++item) {
-            float const* const expected = uform_advance_bytes_const_(host.embeddings.data,
-                                                                     item * host.embeddings.stride);
-            float const* const landed = uform_advance_bytes_const_(device.embeddings.data,
-                                                                   item * device.embeddings.stride);
+            float const* const expected = advance_bytes_const(host.embeddings.data, item * host.embeddings.stride);
+            float const* const landed = advance_bytes_const(device.embeddings.data, item * device.embeddings.stride);
             expect_(row_relative_error(landed, expected, description.dimensions) <= tolerance);
         }
     }
@@ -2051,7 +2087,7 @@ static char const* write_scratch_checkpoint(void) {
 
 /** The cosine of row @p i of @p texts and the one row of @p images, which come unnormalized. */
 static float quickstart_cosine(uform_rows_view_t texts, size_t i, uform_rows_view_t images) {
-    float const* text = uform_advance_bytes_const_(texts.data, i * texts.stride);
+    float const* text = advance_bytes_const(texts.data, i * texts.stride);
     float const* image = (float const*)images.data;
     float dot = 0, texts_norm = 0, images_norm = 0;
     for (size_t k = 0; k != texts.columns; ++k)
@@ -2185,6 +2221,7 @@ int main(int argc, char* argv[]) {
         {"test_held_calls", test_held_calls},
 #endif
         {"test_closes", test_closes},
+        {"test_arena_closes", test_arena_closes},
         {"test_close_releases", test_close_releases},
         {"test_arenas", test_arenas},
         {"test_progress", test_progress},

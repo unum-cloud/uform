@@ -52,12 +52,12 @@
  *  call is final, and output storage stays allocated until then and is read only once the final
  *  outcome is acquired.
  *
- *  A call lets go of its arena and of the handles it names, then of its executor, and only then
- *  stores the message and the final status with release ordering. A caller that reads the status
+ *  A call lets go of its arena, then of its executor, then stores the message and the final status
+ *  with release ordering, and lets go of the handles it names last. A caller that reads the status
  *  final with acquire ordering may reuse the arena, submit the next call or free any handle at
- *  once. Waits, drains and frees only wait: the executor's threads, or a stream's callback, finish
- *  every call. A free waits for the calls naming its handle, so one issued from a callback of such
- *  a call waits on itself, while an executor's drain issued from one answers
+ *  once, as a free waits for the calls still naming it. Waits, drains and frees only wait: the
+ *  executor's threads, or a stream's callback, finish every call. A free issued from a callback of
+ *  a call naming its handle waits on itself, while an executor's drain issued from one answers
  *  @c uform_status_contended_k. Only a progress handler that returns @c uform_cancel_k stops a call
  *  before its last step.
  *
@@ -233,14 +233,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/** The address @p bytes past @p address , which every C file here steps through by bytes. */
-static inline void* uform_advance_bytes_(void* address, size_t bytes) { return (uint8_t*)address + bytes; }
-
-/** The same as @c uform_advance_bytes_ over memory the caller only reads. */
-static inline void const* uform_advance_bytes_const_(void const* address, size_t bytes) {
-    return (uint8_t const*)address + bytes;
-}
 
 /** The library's version, which the release tooling rewrites in place. */
 #define UFORM_VERSION_MAJOR 4
@@ -1076,8 +1068,10 @@ UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments);
  *  @note An arena of a VRAM executor grows and frees through its first device, page-locked pages
  *      included, so it serves no other GPU executor.
  *
- *  Page-locked pages are freed at once rather than in a stream's order, so copies of your own that
- *  read them must finish before the arena closes.
+ *  A VRAM executor's arena frees memory once every stream of that executor drains, at its close or
+ *  when a call outgrows it, so copies of your own on other streams must finish before either. A
+ *  device that fails may still be writing the arena, so the call gives the memory up, never freeing
+ *  it, and both the call and the close report @c uform_status_device_k .
  */
 typedef struct uform_arena_handle_t* uform_arena_t;
 
@@ -1132,12 +1126,16 @@ typedef struct uform_arena_init_t {
 UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments);
 
 /**
- *  @brief Closes an arena: refuses every later call naming it with @c uform_status_uninitialized_k,
- *      waits until every deferred call naming it is final, then frees every output in it, keeping a
- *      shell. @c NULL and a second close do nothing. Close every export of its outputs first.
- *  @return @c uform_status_success_k ; or @c uform_status_device_k when the driver refused the
- *      arena's device or to free some of its memory, which stays allocated until the process ends.
+ *  @brief Closes an arena: waits until every deferred call naming it is final, then frees every
+ *      output in it, keeping a shell that refuses every later call naming it with
+ *      @c uform_status_uninitialized_k . @c NULL and a second close do nothing.
+ *  @return @c uform_status_success_k ; @c uform_status_contended_k while an export of its outputs
+ *      is open, which leaves the arena open and serving calls once the last export closes; or
+ *      @c uform_status_device_k when a device could not drain, a failed call gave the memory up, or
+ *      the driver refused to free some of it, even an older block a successful call outgrew, all of
+ *      which stays allocated until the process ends.
  *
+ *  Of several threads closing one arena, none returns while another still frees its memory.
  *  For bindings whose references are shared, where the last reference may die long after the
  *  caller is done; C, C++ and Rust may call @c uform_arena_free alone. Never call it from a
  *  callback of a call it holds, as the close waits for that call.
@@ -1146,7 +1144,8 @@ UFORM_EXPORT uform_status_t uform_arena_close(uform_arena_t arena);
 
 /**
  *  @brief Frees the arena and every output in it, closing it first if no close did; @c NULL is
- *      safe, and it cannot fail, so takes no outcome. Close every export of its outputs first.
+ *      safe, and it cannot fail, so takes no outcome and never refuses under an open export: close
+ *      every export of its outputs first.
  *  @param[in,out] arena The arena to be freed; invalid afterwards.
  *
  *  Waits until every deferred call naming the handle is final.
@@ -1155,13 +1154,14 @@ UFORM_EXPORT void uform_arena_free(uform_arena_t arena);
 
 /**
  *  @brief Counts one more export of the arena's outputs, a view a consumer reads in place, so no
- *      call rewinds them and no free releases them until @c uform_arena_export_close .
- *  @return @c uform_status_success_k once counted; @c uform_status_uninitialized_k for a
- *      @c NULL or closed arena; @c uform_status_contended_k while a call holds the arena; and
+ *      call rewinds them and no close frees them until @c uform_arena_export_close ; a free never
+ *      refuses, so it comes after.
+ *  @return @c uform_status_success_k once counted; @c uform_status_uninitialized_k for a @c NULL
+ *      or closed arena; @c uform_status_contended_k while a call or a close holds it; and
  *      @c uform_status_overflow_k past @c UINT32_MAX open exports.
  *
- *  While any export is open, every call naming the arena answers @c uform_status_contended_k
- *  before it claims its executor.
+ *  While any export is open, every call naming the arena and its close answer
+ *  @c uform_status_contended_k .
  */
 UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena);
 

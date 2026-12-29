@@ -384,7 +384,7 @@ pub enum Status {
     /// A scalar, modality, or name this build does not know.
     UnknownKind = 5,
     /// A checkpoint file could not be opened, read, or written.
-    Io = 7,
+    IO = 7,
     /// The driver refused or the device faulted; after a fault the executor refuses
     /// every later call.
     Device = 8,
@@ -419,7 +419,7 @@ impl Status {
             3 => Status::ShapeMismatch,
             4 => Status::UnsupportedLayout,
             5 => Status::UnknownKind,
-            7 => Status::Io,
+            7 => Status::IO,
             8 => Status::Device,
             9 => Status::Malformed,
             11 => Status::Overflow,
@@ -1280,9 +1280,9 @@ pub enum Residency {
     /// Host pages, which the host reads directly, page-locked for the first device of a GPU
     /// executor, whose calls copy their outputs into them before they are final. For an Apple GPU
     /// they are storage it shares with the host, with no copy.
-    Ram = 1,
+    RAM = 1,
     /// One GPU's memory, which only device code reads.
-    Vram = 2,
+    VRAM = 2,
 }
 
 impl fmt::Display for Residency {
@@ -1297,7 +1297,7 @@ impl fmt::Display for Residency {
 ///
 /// Mirrors `uform_executor_for_ram_t`.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ExecutorForRamConfig<'config> {
+pub struct ExecutorForRAMConfig<'config> {
     /// NUMA nodes whose local cores the threads interleave across, the same list the models were
     /// loaded with; empty derives every node the process may allocate on.
     pub memory_domains: &'config [i32],
@@ -1315,7 +1315,7 @@ pub struct ExecutorForRamConfig<'config> {
 ///
 /// Mirrors `uform_executor_for_vram_t`.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ExecutorForVramConfig<'config> {
+pub struct ExecutorForVRAMConfig<'config> {
     /// Positions in what [`gpu_devices`] lists, one stream each; empty drives every device of the
     /// first vendor with a known class.
     pub devices: &'config [i32],
@@ -1349,8 +1349,8 @@ pub struct ExecutorForVramConfig<'config> {
 /// ```compile_fail,E0505
 /// use uform::*;
 ///
-/// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
-/// let arena = Arena::new_in(&executor, Residency::Ram)?;
+/// let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
+/// let arena = Arena::new_in(&executor, Residency::RAM)?;
 /// drop(executor);
 /// let _ = arena.residency();
 /// # Ok::<(), uform::Error>(())
@@ -1376,7 +1376,7 @@ impl Executor {
     /// Creates an executor of host threads for RAM-resident models.
     ///
     /// Calls `uform_executor_for_ram`.
-    pub fn for_ram(config: ExecutorForRamConfig<'_>) -> Result<Self> {
+    pub fn for_ram(config: ExecutorForRAMConfig<'_>) -> Result<Self> {
         let mut executor = Executor::default();
         let mut outcome = uform_outcome_t::default();
         unsafe {
@@ -1396,7 +1396,7 @@ impl Executor {
     /// thread running the call.
     ///
     /// Calls `uform_executor_for_vram`.
-    pub fn for_vram(config: ExecutorForVramConfig<'_>) -> Result<Self> {
+    pub fn for_vram(config: ExecutorForVRAMConfig<'_>) -> Result<Self> {
         // Safety: no stream is adopted.
         unsafe { Executor::for_vram_adopting(config, &[]) }
     }
@@ -1413,7 +1413,7 @@ impl Executor {
     /// # Safety
     ///
     /// Every stream must be live and on its device, and no one else may destroy a CUDA or HIP one.
-    pub unsafe fn for_vram_adopting(config: ExecutorForVramConfig<'_>, streams: &[*mut c_void]) -> Result<Self> {
+    pub unsafe fn for_vram_adopting(config: ExecutorForVRAMConfig<'_>, streams: &[*mut c_void]) -> Result<Self> {
         if !streams.is_empty() && streams.len() != config.devices.len() {
             return Err(fail(Status::ShapeMismatch, "pass no streams or one per device"));
         }
@@ -1439,14 +1439,14 @@ impl Executor {
         check(outcome).map(|()| executor)
     }
 
-    /// The residency its calls compute in: [`Residency::Vram`] when it drives GPUs, else
-    /// [`Residency::Ram`], as for the default executor.
+    /// The residency its calls compute in: [`Residency::VRAM`] when it drives GPUs, else
+    /// [`Residency::RAM`], as for the default executor.
     ///
     /// Calls `uform_executor_residency`.
     pub fn residency(&self) -> Residency {
         match on_gpu(self.handle).is_null() {
-            true => Residency::Ram,
-            false => Residency::Vram,
+            true => Residency::RAM,
+            false => Residency::VRAM,
         }
     }
 
@@ -1478,7 +1478,7 @@ impl Drop for Executor {
 /// `executor` when its calls compute on GPUs, else null, as host pages serve every call on the
 /// host.
 fn on_gpu(executor: uform_executor_t) -> uform_executor_t {
-    match unsafe { uform_executor_residency(executor) } == Residency::Vram as uform_residency_t {
+    match unsafe { uform_executor_residency(executor) } == Residency::VRAM as uform_residency_t {
         true => executor,
         false => ptr::null_mut(),
     }
@@ -1495,7 +1495,7 @@ fn on_gpu(executor: uform_executor_t) -> uform_executor_t {
 /// decided once, and nothing is allocated until a call writes into it. Every call rewinds and
 /// refills it, invalidating the previous call's outputs, so a steady loop allocates once. Every
 /// verb, blocking or deferred, takes it as `&mut Arena` and answers outputs that refer to it in
-/// turn. An arena of [`Residency::Vram`] holds device memory, so the host accessors of its outputs
+/// turn. An arena of [`Residency::VRAM`] holds device memory, so the host accessors of its outputs
 /// refuse with [`Status::Device`], unless the GPU shares that memory with the host. It grows, fills
 /// and frees on the first stream of the executor that made it, so it serves only calls on that
 /// executor, and `'executor` keeps it from outliving that executor.
@@ -1520,13 +1520,13 @@ impl Arena<'static> {
     ///
     /// Calls `uform_arena_init`.
     pub fn new() -> Result<Self> {
-        Arena::made_by(ptr::null_mut(), Residency::Ram)
+        Arena::made_by(ptr::null_mut(), Residency::RAM)
     }
 }
 
 impl<'executor> Arena<'executor> {
     /// Makes an arena in `residency`, serving the calls of a host executor, or only those on
-    /// `executor` itself when it computes on GPUs, which alone make a [`Residency::Vram`] one.
+    /// `executor` itself when it computes on GPUs, which alone make a [`Residency::VRAM`] one.
     ///
     /// Calls `uform_arena_init`.
     pub fn new_in(executor: &'executor Executor, residency: Residency) -> Result<Self> {
@@ -1552,9 +1552,9 @@ impl<'executor> Arena<'executor> {
     ///
     /// Calls `uform_arena_residency`.
     pub fn residency(&self) -> Residency {
-        match unsafe { uform_arena_residency(self.handle) } == Residency::Vram as uform_residency_t {
-            true => Residency::Vram,
-            false => Residency::Ram,
+        match unsafe { uform_arena_residency(self.handle) } == Residency::VRAM as uform_residency_t {
+            true => Residency::VRAM,
+            false => Residency::RAM,
         }
     }
 }
@@ -1704,8 +1704,8 @@ struct Call<Verb: Calling> {
 /// use uform::*;
 ///
 /// let model = Model::load_ram("model.safetensors")?;
-/// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
-/// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
+/// let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
+/// let mut arena = Arena::new_in(&executor, Residency::RAM)?;
 /// let mut handler = |_: usize, _: usize| core::ops::ControlFlow::Continue(());
 /// let config = EncodeConfig {
 ///     progress: Some(Progress::new(&mut handler)),
@@ -1722,8 +1722,8 @@ struct Call<Verb: Calling> {
 /// use uform::*;
 ///
 /// let model = Model::load_ram("model.safetensors")?;
-/// let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
-/// let mut arena = Arena::new_in(&executor, Residency::Ram)?;
+/// let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
+/// let mut arena = Arena::new_in(&executor, Residency::RAM)?;
 /// let first = model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
 /// let second = model.deferred(&executor).text_encode(vec!["b"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
 /// first.wait()?;
@@ -1747,7 +1747,7 @@ pub struct Deferred<'handle, Verb: Calling> {
 // reaches it.
 unsafe impl<Verb: Calling + Send> Send for Deferred<'_, Verb> {}
 
-impl<Verb: Calling> Deferred<'_, Verb> {
+impl<'handle, Verb: Calling> Deferred<'handle, Verb> {
     fn outcome(&self) -> *mut uform_outcome_t {
         unsafe { ptr::addr_of_mut!((*self.call.get()).outcome) }
     }
@@ -1766,47 +1766,49 @@ impl<Verb: Calling> Deferred<'_, Verb> {
         }
     }
 
-    /// Hands back the output of a final call, beside its inputs; the library touches it no more.
+    /// Hands back the output of a final call, which the library touches no more, beside its inputs.
     fn finish(self: Pin<&mut Self>) -> (Result<Verb::Output>, Verb::Inputs) {
+        // Safety: the call is final, so nothing reads the verb once it moves out.
         let this = unsafe { self.get_unchecked_mut() };
         this.stage = Stage::Answered;
         let status = check(unsafe { ptr::read(this.outcome()) });
         unsafe { ManuallyDrop::take(&mut (*this.call.get()).verb) }.finish(status)
     }
 
-    /// Submits the call, then blocks until it is final and hands back what it produced.
-    ///
-    /// Calls `uform_outcome_wait`.
-    pub fn wait(self) -> Result<Verb::Output> {
-        self.wait_with_inputs().0
+    /// Submits the call on the first poll, then reads its status word; a call not yet final asks to
+    /// be polled again, since the library has no wake-up.
+    fn answer(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<(Result<Verb::Output>, Verb::Inputs)> {
+        assert!(self.stage != Stage::Answered, "the call already handed its inputs back");
+        if self.stage == Stage::Unsubmitted {
+            self.as_mut().submit();
+        }
+        // Safety: the outcome lives in the pinned call.
+        if unsafe { uform_outcome_status(self.outcome()) } == uform_status_deferred_k {
+            context.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(self.finish())
     }
 
-    /// Submits the call, then blocks until it is final and hands back what it produced beside the
-    /// inputs it owned, such as a config's handler and stats.
-    ///
-    /// Calls `uform_outcome_wait`.
-    pub fn wait_with_inputs(self) -> (Result<Verb::Output>, Verb::Inputs) {
-        let mut this = pin!(self);
-        this.as_mut().submit();
-        unsafe { uform_outcome_wait(this.outcome()) };
-        this.finish()
+    /// Submits the call, then blocks until it is final and hands back what it produced.
+    pub fn wait(self) -> Result<Verb::Output> {
+        self.with_inputs().wait().0
+    }
+
+    /// Hands the inputs the call owns back beside its answer, whether it succeeds or is refused.
+    pub fn with_inputs(self) -> WithInputs<'handle, Verb> {
+        WithInputs(self)
     }
 }
 
 impl<Verb: Calling> Future for Deferred<'_, Verb> {
     type Output = Result<Verb::Output>;
 
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.stage {
-            Stage::Answered => return Poll::Ready(Err(fail(Status::InvalidArgument, "the call was already awaited"))),
-            Stage::Unsubmitted => self.as_mut().submit(),
-            Stage::Submitted => {}
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.stage == Stage::Answered {
+            return Poll::Ready(Err(fail(Status::InvalidArgument, "the call was already awaited")));
         }
-        if unsafe { uform_outcome_status(self.outcome()) } == uform_status_deferred_k {
-            context.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        Poll::Ready(self.finish().0)
+        self.answer(context).map(|(output, _)| output)
     }
 }
 
@@ -1826,6 +1828,43 @@ impl<Verb: Calling> Drop for Deferred<'_, Verb> {
 impl<Verb: Calling> fmt::Debug for Deferred<'_, Verb> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "Deferred({:?})", self.stage)
+    }
+}
+
+/// A [`Deferred`] that answers its output beside the inputs it owned, in argument order, so a
+/// refused call loses no buffer and an accepted one frees its own for the next.
+///
+/// It is the [`Future`] of that pair, and [`WithInputs::wait`] blocks for it instead. Polling it
+/// again once it answered panics, as the inputs are gone.
+///
+/// Rust-only.
+#[must_use = "a deferred call runs only once awaited or waited on"]
+pub struct WithInputs<'handle, Verb: Calling>(Deferred<'handle, Verb>);
+
+impl<Verb: Calling> WithInputs<'_, Verb> {
+    /// Submits the call, then blocks until it is final and hands back what it produced beside the
+    /// inputs it owned.
+    pub fn wait(self) -> (Result<Verb::Output>, Verb::Inputs) {
+        let mut this = pin!(self.0);
+        this.as_mut().submit();
+        // Safety: the outcome lives in the pinned call.
+        unsafe { uform_outcome_wait(this.outcome()) };
+        this.finish()
+    }
+}
+
+impl<Verb: Calling> Future for WithInputs<'_, Verb> {
+    type Output = (Result<Verb::Output>, Verb::Inputs);
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // Safety: the call is pinned wherever its one owner is, and never moves out of it.
+        unsafe { self.map_unchecked_mut(|this| &mut this.0) }.answer(context)
+    }
+}
+
+impl<Verb: Calling> fmt::Debug for WithInputs<'_, Verb> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "WithInputs({:?})", self.0.stage)
     }
 }
 
@@ -1889,7 +1928,7 @@ mod tests {
             Status::ShapeMismatch,
             Status::UnsupportedLayout,
             Status::UnknownKind,
-            Status::Io,
+            Status::IO,
             Status::Device,
             Status::Malformed,
             Status::Internal,
@@ -1954,23 +1993,23 @@ mod tests {
     #[test]
     fn arenas_live_where_their_executor_computes() {
         let local = Arena::new().unwrap();
-        assert!(local.residency() == Residency::Ram && local.host().is_ok());
+        assert!(local.residency() == Residency::RAM && local.host().is_ok());
 
         let executor = testing::executor();
-        let placed = Arena::new_in(&executor, Residency::Ram).unwrap();
-        assert!(placed.residency() == Residency::Ram && placed.host().is_ok());
-        assert_eq!((executor.residency(), Executor::default().residency()), (Residency::Ram, Residency::Ram));
-        assert_eq!(Arena::new_in(&executor, Residency::Vram).unwrap_err().status, Status::Device);
+        let placed = Arena::new_in(&executor, Residency::RAM).unwrap();
+        assert!(placed.residency() == Residency::RAM && placed.host().is_ok());
+        assert_eq!((executor.residency(), Executor::default().residency()), (Residency::RAM, Residency::RAM));
+        assert_eq!(Arena::new_in(&executor, Residency::VRAM).unwrap_err().status, Status::Device);
 
-        let Ok(gpu) = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })
+        let Ok(gpu) = Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() })
         else {
             return testing::skipped("no GPU device");
         };
-        assert_eq!(gpu.residency(), Residency::Vram);
-        let pinned = Arena::new_in(&gpu, Residency::Ram).unwrap();
-        assert!(pinned.residency() == Residency::Ram && pinned.host().is_ok());
-        let device_arena = Arena::new_in(&gpu, Residency::Vram).unwrap();
-        assert_eq!(device_arena.residency(), Residency::Vram);
+        assert_eq!(gpu.residency(), Residency::VRAM);
+        let pinned = Arena::new_in(&gpu, Residency::RAM).unwrap();
+        assert!(pinned.residency() == Residency::RAM && pinned.host().is_ok());
+        let device_arena = Arena::new_in(&gpu, Residency::VRAM).unwrap();
+        assert_eq!(device_arena.residency(), Residency::VRAM);
 
         let call_on = |executor: &Executor| Handles {
             handle: ptr::null_mut(),
@@ -1978,7 +2017,7 @@ mod tests {
             made_on: ptr::null_mut(),
         };
         let second =
-            Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() }).unwrap();
+            Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() }).unwrap();
         for (arena, own) in [(&placed, &executor), (&pinned, &gpu), (&device_arena, &gpu)] {
             assert!(arena.serving(&call_on(own)).is_ok());
         }
@@ -1996,7 +2035,7 @@ mod tests {
     /// Streams that do not pair with the devices are refused.
     #[test]
     fn executors_refuse_malformed_placements() {
-        let config = ExecutorForVramConfig { devices: &[0, 1], ..ExecutorForVramConfig::default() };
+        let config = ExecutorForVRAMConfig { devices: &[0, 1], ..ExecutorForVRAMConfig::default() };
         let mismatched = unsafe { Executor::for_vram_adopting(config, &[ptr::null_mut()]) };
         assert_eq!(mismatched.unwrap_err().status, Status::ShapeMismatch);
     }
@@ -2010,7 +2049,7 @@ mod tests {
         assert_eq!("apple-metal10".parse(), Ok(GPUClass::AppleMetal10));
         assert!("unknown".parse::<CPUClass>().is_err());
         assert!("intel".parse::<GPUClass>().is_err());
-        assert_eq!(Residency::Ram.to_string(), "ram");
+        assert_eq!(Residency::RAM.to_string(), "ram");
         assert_eq!(CPUClass::from_raw(0), None);
         assert_eq!(GPUClass::from_raw(13), None);
         assert_eq!(GPUVendor::NVIDIA.to_string(), "nvidia");

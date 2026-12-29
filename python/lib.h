@@ -86,6 +86,14 @@ enum {
     uform_py_fields_max_k = 12,
 };
 
+/** The address @p bytes past @p address, which every file here steps through by bytes. */
+static inline void* uform_py_advance_bytes_(void* address, size_t bytes) { return (uint8_t*)address + bytes; }
+
+/** The same as @c uform_py_advance_bytes_ over memory the caller only reads. */
+static inline void const* uform_py_advance_bytes_const_(void const* address, size_t bytes) {
+    return (uint8_t const*)address + bytes;
+}
+
 /** One argument a verb takes and where its value lands, left NULL when the caller skipped it. */
 typedef struct uform_py_argument_t {
 

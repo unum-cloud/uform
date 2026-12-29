@@ -51,9 +51,9 @@ type Encoded struct {
 	TokenVectors RowsTape
 }
 
-// kept points the surfaces outputs names into encoded, sized for count items, and nil for the
+// surfaces points the ones outputs names into encoded, sized for count items, and nil for the
 // rest.
-func kept(outputs Outputs, encoded *Encoded, count uint, write arenaWrite) (*C.uform_rows_view_t, *C.uform_rows_tape_view_t, *C.uform_rows_tape_view_t) {
+func surfaces(outputs Outputs, encoded *Encoded, count uint, write arenaWrite) (*C.uform_rows_view_t, *C.uform_rows_tape_view_t, *C.uform_rows_tape_view_t) {
 	var embeddings *C.uform_rows_view_t
 	var states, tokenVectors *C.uform_rows_tape_view_t
 	if outputs&OutputsEmbeddings != 0 {
@@ -239,12 +239,12 @@ func (on ModelDeferredOn) AudioEncodeSamples(samples TapeView, sampleRate uint32
 func (receiver modelReceiver) textEncode(call *callWithResult[Encoded], completion C.uform_completion_t, texts TapeView,
 	outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerReadableInto(arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
 	if err != nil {
 		return err
 	}
 	arguments := open[C.uform_text_encode_t](call)
-	embeddings, states, tokenVectors := kept(outputs, call.result, texts.Entries(), call.stamp(arena, outputsArena))
+	embeddings, states, tokenVectors := surfaces(outputs, call.result, texts.Entries(), call.stamp(arena, outputsArena))
 	*arguments = C.uform_text_encode_t{
 		model:          model,
 		executor:       executor,
@@ -267,7 +267,7 @@ func (receiver modelReceiver) textEncode(call *callWithResult[Encoded], completi
 func (receiver modelReceiver) textChoose(call *callWithResult[Tape], completion C.uform_completion_t, texts, choices TapeView,
 	arena *Arena, config *TextChooseConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerReadableInto(arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
 	if err != nil {
 		return err
 	}
@@ -277,7 +277,7 @@ func (receiver modelReceiver) textChoose(call *callWithResult[Tape], completion 
 		return fail(StatusShapeMismatch, "every item needs its choices and, if any, one group")
 	}
 	arguments := open[C.uform_text_choose_t](call)
-	call.result.count = texts.Entries()
+	call.result.count, call.result.arena = texts.Entries(), call.stamp(arena, outputsArena)
 	*arguments = C.uform_text_choose_t{
 		model:              model,
 		executor:           executor,
@@ -299,12 +299,12 @@ func (receiver modelReceiver) textChoose(call *callWithResult[Tape], completion 
 func (receiver modelReceiver) imageEncode(call *callWithResult[Encoded], completion C.uform_completion_t, images TapeView,
 	outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerReadableInto(arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
 	if err != nil {
 		return err
 	}
 	arguments := open[C.uform_image_encode_t](call)
-	embeddings, states, tokenVectors := kept(outputs, call.result, images.Entries(), call.stamp(arena, outputsArena))
+	embeddings, states, tokenVectors := surfaces(outputs, call.result, images.Entries(), call.stamp(arena, outputsArena))
 	*arguments = C.uform_image_encode_t{
 		model:          model,
 		executor:       executor,
@@ -327,7 +327,7 @@ func (receiver modelReceiver) imageEncode(call *callWithResult[Encoded], complet
 func (receiver modelReceiver) imageEncodePixels(call *callWithResult[Encoded], completion C.uform_completion_t, pixels TapeView,
 	heights, widths []uint32, outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerReadableInto(arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
 	if err != nil {
 		return err
 	}
@@ -336,7 +336,7 @@ func (receiver modelReceiver) imageEncodePixels(call *callWithResult[Encoded], c
 		return fail(StatusShapeMismatch, "every item needs one height and one width")
 	}
 	arguments := open[C.uform_image_encode_pixels_t](call)
-	embeddings, states, tokenVectors := kept(outputs, call.result, pixels.Entries(), call.stamp(arena, outputsArena))
+	embeddings, states, tokenVectors := surfaces(outputs, call.result, pixels.Entries(), call.stamp(arena, outputsArena))
 	*arguments = C.uform_image_encode_pixels_t{
 		model:          model,
 		executor:       executor,
@@ -361,12 +361,12 @@ func (receiver modelReceiver) imageEncodePixels(call *callWithResult[Encoded], c
 func (receiver modelReceiver) videoEncode(call *callWithResult[Encoded], completion C.uform_completion_t, videos TapeView,
 	outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerReadableInto(arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
 	if err != nil {
 		return err
 	}
 	arguments := open[C.uform_video_encode_t](call)
-	embeddings, states, tokenVectors := kept(outputs, call.result, videos.Entries(), call.stamp(arena, outputsArena))
+	embeddings, states, tokenVectors := surfaces(outputs, call.result, videos.Entries(), call.stamp(arena, outputsArena))
 	*arguments = C.uform_video_encode_t{
 		model:          model,
 		executor:       executor,
@@ -389,12 +389,12 @@ func (receiver modelReceiver) videoEncode(call *callWithResult[Encoded], complet
 func (receiver modelReceiver) audioEncode(call *callWithResult[Encoded], completion C.uform_completion_t, recordings TapeView,
 	outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerReadableInto(arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
 	if err != nil {
 		return err
 	}
 	arguments := open[C.uform_audio_encode_t](call)
-	embeddings, states, tokenVectors := kept(outputs, call.result, recordings.Entries(), call.stamp(arena, outputsArena))
+	embeddings, states, tokenVectors := surfaces(outputs, call.result, recordings.Entries(), call.stamp(arena, outputsArena))
 	*arguments = C.uform_audio_encode_t{
 		model:          model,
 		executor:       executor,
@@ -417,12 +417,12 @@ func (receiver modelReceiver) audioEncode(call *callWithResult[Encoded], complet
 func (receiver modelReceiver) audioEncodeSamples(call *callWithResult[Encoded], completion C.uform_completion_t, samples TapeView,
 	sampleRate uint32, outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerReadableInto(arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
 	if err != nil {
 		return err
 	}
 	arguments := open[C.uform_audio_encode_samples_t](call)
-	embeddings, states, tokenVectors := kept(outputs, call.result, samples.Entries(), call.stamp(arena, outputsArena))
+	embeddings, states, tokenVectors := surfaces(outputs, call.result, samples.Entries(), call.stamp(arena, outputsArena))
 	*arguments = C.uform_audio_encode_samples_t{
 		model:          model,
 		executor:       executor,

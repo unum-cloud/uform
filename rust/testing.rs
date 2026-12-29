@@ -7,7 +7,7 @@
 
 #![allow(dead_code, reason = "the Shared Testing region is the same in every sibling library, used or not")]
 
-use crate::types::{Executor, ExecutorForRamConfig, Scalar, encoder_dtypes_compiled};
+use crate::types::{Executor, ExecutorForRAMConfig, Scalar, encoder_dtypes_compiled};
 
 /// The environment variable the run's seed is read from, as in the C and C++ suites.
 const SEED_VARIABLE: &str = "UFORM_SEED";
@@ -146,5 +146,5 @@ pub(crate) fn checkpoint() -> Vec<u8> {
 /// One executor per test, since an executor runs one call at a time.
 #[track_caller]
 pub(crate) fn executor() -> Executor {
-    Executor::for_ram(ExecutorForRamConfig { threads: 1, ..ExecutorForRamConfig::default() }).unwrap()
+    Executor::for_ram(ExecutorForRAMConfig { threads: 1, ..ExecutorForRAMConfig::default() }).unwrap()
 }

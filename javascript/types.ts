@@ -410,10 +410,10 @@ export class Arena implements Disposable {
   }
 
   /** Releases the memory once every deferred call writing it is final, detaching every view into
-   *  it; later calls naming it throw {@link Status.Uninitialized}. Every export of its outputs
-   *  must be closed first, and never call it from a callback of a call it holds. Throws
-   *  {@link Status.Device} when the GPU's driver refused to free the memory. Calls
-   *  `uform_arena_close`. */
+   *  it; later calls naming it throw {@link Status.Uninitialized}. Never call it from a callback of
+   *  a call it holds. Throws {@link Status.Contended} while an export of its outputs is open, the
+   *  arena and its views left as they were, and {@link Status.Device} when the GPU's driver refused
+   *  to free the memory. Calls `uform_arena_close`. */
   close(): void {
     this.compiled.close();
   }

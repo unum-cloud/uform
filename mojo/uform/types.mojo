@@ -21,7 +21,7 @@ Date: November 8, 2026
 
 from std.ffi import c_char, c_int, c_size_t
 from std.builtin._coroutine import AnyCoroutine, _suspend_async
-from std.memory import stack_allocation
+from std.memory import ArcPointer, stack_allocation
 from std.os import abort
 from std.runtime._asyncrt import _async_execute
 from std.sys.info import size_of
@@ -94,13 +94,14 @@ struct Status(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     comptime CONFIG_MISMATCH = Self(13)
     """The request contradicts a frozen configuration, like resuming a checkpoint of another geometry."""
     comptime CONTENDED = Self(14)
-    """The call was refused rather than waited for: another call holds its executor or its arena."""
+    """The call was refused rather than waited for: another call holds its executor or its arena,
+    or a later one rewound the arena of the result it reads."""
     comptime CANCELLED = Self(15)
     """A progress handler asked the call to stop; it unwound and published nothing."""
     comptime UNSUPPORTED = Self(16)
     """The verb is declared for every residency or model, but this one does not implement it."""
     comptime INVALID_ARGUMENT = Self(17)
-    """An argument breaks the verb's contract, like a read of a result whose arena a later call rewound."""
+    """An argument breaks the verb's contract."""
     comptime LIBRARY_MISSING = Self(-1)
     """Nothing to `dlopen`, the binding's own."""
     comptime SYMBOL_MISSING = Self(-2)
@@ -568,9 +569,9 @@ comptime FromName = def(BytesViewArguments, Pointer[c_int, MutAnyOrigin]) thin a
 
 comptime GPUDevices = Verb[GPUDevicesArguments]
 """`uform_gpu_devices`."""
-comptime ExecutorForRam = Verb[ExecutorForRamArguments]
+comptime ExecutorForRAM = Verb[ExecutorForRAMArguments]
 """`uform_executor_for_ram`."""
-comptime ExecutorForVram = Verb[ExecutorForVramArguments]
+comptime ExecutorForVRAM = Verb[ExecutorForVRAMArguments]
 """`uform_executor_for_vram`."""
 comptime ExecutorDrain = Verb[ExecutorDrainArguments]
 """`uform_executor_drain`."""
@@ -771,10 +772,10 @@ struct Rows[origin: ImmOrigin](ImplicitlyCopyable, Sized):
     """Rows a call wrote into the caller's arena, one per item, packed, `uform_rows_view_t` read in place.
 
     Parameters:
-        origin: The arena the rows live in and its executor, both kept alive by this result.
+        origin: The arena the rows live in, kept alive by this result.
     """
 
-    var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
+    var arena: Pointer[Arena, Self.origin]
     """The arena holding the rows."""
     var generation: Int
     """The arena's call these rows came from, so a read after a later call is refused."""
@@ -836,10 +837,10 @@ struct RowsTape[origin: ImmOrigin](ImplicitlyCopyable, Sized):
     tokens left after truncation, `uform_rows_tape_view_t` read in place.
 
     Parameters:
-        origin: The arena the rows live in and its executor, both kept alive by this result.
+        origin: The arena the rows live in, kept alive by this result.
     """
 
-    var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
+    var arena: Pointer[Arena, Self.origin]
     """The arena holding the rows."""
     var generation: Int
     """The arena's call these rows came from, so a read after a later call is refused."""
@@ -896,10 +897,10 @@ struct Tape[origin: ImmOrigin](ImplicitlyCopyable, Sized):
     """A ragged run of values a call wrote into the caller's arena, `uform_tape_view_t` read in place.
 
     Parameters:
-        origin: The arena the values live in and its executor, both kept alive by this result.
+        origin: The arena the values live in, kept alive by this result.
     """
 
-    var arena: Pointer[Arena[ImmUntrackedOrigin], Self.origin]
+    var arena: Pointer[Arena, Self.origin]
     """The arena holding the values."""
     var generation: Int
     """The arena's call these values came from, so a read after a later call is refused."""
@@ -964,7 +965,7 @@ def _in_arena[T: Copyable, origin: Origin](address: Address, length: Int) -> Spa
 
 
 @fieldwise_init
-struct RamOptionsArguments(ImplicitlyCopyable):
+struct RAMOptionsArguments(ImplicitlyCopyable):
     """`uform_ram_options_t`, laid out as the ABI declares it."""
 
     var memory_domains: Optional[Pointer[Int32, ImmUntrackedOrigin]]
@@ -972,7 +973,7 @@ struct RamOptionsArguments(ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct RamOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
+struct RAMOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """The host memory domains a RAM-resident model and executor place their bytes in, one NUMA node each.
 
     Parameters:
@@ -990,22 +991,22 @@ struct RamOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
         self.memory_domains_count = 0
 
     @staticmethod
-    def on[domains_origin: ImmOrigin, //](memory_domains: Span[Int32, domains_origin]) -> RamOptions[domains_origin]:
+    def on[domains_origin: ImmOrigin, //](memory_domains: Span[Int32, domains_origin]) -> RAMOptions[domains_origin]:
         """Names the NUMA nodes explicitly, pointing at the caller's array, read only during the call."""
         if len(memory_domains) == 0:
-            return RamOptions[domains_origin]()
-        return RamOptions[domains_origin](memory_domains.unsafe_ptr(), len(memory_domains))
+            return RAMOptions[domains_origin]()
+        return RAMOptions[domains_origin](memory_domains.unsafe_ptr(), len(memory_domains))
 
-    def arguments(self) -> RamOptionsArguments:
+    def arguments(self) -> RAMOptionsArguments:
         """The C layout, erased only inside a verb so the storage outlives the call."""
         var domains: Optional[Pointer[Int32, ImmUntrackedOrigin]] = None
         if case .some(named) = self.memory_domains:
             domains = named.unsafe_origin_cast[ImmUntrackedOrigin]()
-        return RamOptionsArguments(domains, c_size_t(self.memory_domains_count))
+        return RAMOptionsArguments(domains, c_size_t(self.memory_domains_count))
 
 
 @fieldwise_init
-struct VramOptionsArguments(ImplicitlyCopyable):
+struct VRAMOptionsArguments(ImplicitlyCopyable):
     """`uform_vram_options_t`, laid out as the ABI declares it."""
 
     var devices: Optional[Pointer[Int32, ImmUntrackedOrigin]]
@@ -1013,7 +1014,7 @@ struct VramOptionsArguments(ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
+struct VRAMOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """The devices a VRAM-resident model, trainer and executor place their bytes in.
 
     Parameters:
@@ -1032,19 +1033,19 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
         self.devices_count = 0
 
     @staticmethod
-    def on[devices_origin: ImmOrigin, //](devices: Span[Int32, devices_origin]) -> VramOptions[devices_origin]:
+    def on[devices_origin: ImmOrigin, //](devices: Span[Int32, devices_origin]) -> VRAMOptions[devices_origin]:
         """Names the devices by their positions in `Library.gpu_devices`, pointing at the caller's array, read
         only during the call."""
         if len(devices) == 0:
-            return VramOptions[devices_origin]()
-        return VramOptions[devices_origin](devices.unsafe_ptr(), len(devices))
+            return VRAMOptions[devices_origin]()
+        return VRAMOptions[devices_origin](devices.unsafe_ptr(), len(devices))
 
-    def arguments(self) -> VramOptionsArguments:
+    def arguments(self) -> VRAMOptionsArguments:
         """The C layout, erased only inside a verb so the storage outlives the call."""
         var devices: Optional[Pointer[Int32, ImmUntrackedOrigin]] = None
         if case .some(named) = self.devices:
             devices = named.unsafe_origin_cast[ImmUntrackedOrigin]()
-        return VramOptionsArguments(devices, c_size_t(self.devices_count))
+        return VRAMOptionsArguments(devices, c_size_t(self.devices_count))
 
 
 # endregion Placement
@@ -1063,26 +1064,26 @@ struct GPUDevicesArguments(ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct ExecutorForRamArguments(ImplicitlyCopyable):
+struct ExecutorForRAMArguments(ImplicitlyCopyable):
     """`uform_executor_for_ram_t`, laid out as the ABI declares it."""
 
     var executor: Optional[Pointer[Address, MutUntrackedOrigin]]
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
-    var ram: RamOptionsArguments
+    var ram: RAMOptionsArguments
     var cpu_class_ceiling: CPUClass
     var threads: c_size_t
     var scratch_limit: c_size_t
 
 
 @fieldwise_init
-struct ExecutorForVramArguments(ImplicitlyCopyable):
+struct ExecutorForVRAMArguments(ImplicitlyCopyable):
     """`uform_executor_for_vram_t`, laid out as the ABI declares it."""
 
     var executor: Optional[Pointer[Address, MutUntrackedOrigin]]
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
-    var vram: VramOptionsArguments
+    var vram: VRAMOptionsArguments
     var gpu_class_ceiling: GPUClass
-    var ram: RamOptionsArguments
+    var ram: RAMOptionsArguments
     var cpu_class_ceiling: CPUClass
     var streams: Optional[Pointer[Address, ImmUntrackedOrigin]]
     var scratch_limit: c_size_t
@@ -1098,18 +1099,41 @@ struct ExecutorDrainArguments(ImplicitlyCopyable):
     var mood: Mood
 
 
+struct _Spawned:
+    """An executor's handle and the engine that frees it, kept together so neither outlives the other."""
+
+    var library: Library
+    """The loaded engine, held so its symbol table outlives every call made through the handle."""
+    var address: Address
+    """The opaque `uform_executor_t` every verb hands back to the engine; `NULL_ADDRESS` runs inline."""
+
+    def __init__(out self, library: Library, address: Address):
+        """Adopts a spawned handle, or `NULL_ADDRESS`."""
+        self.library = library
+        self.address = address
+
+    def __deinit__(deinit self):
+        """Drains every thread or stream, releases the scratch, and frees the executor.
+        Calls `uform_executor_free`.
+
+        The loader reference is surrendered only after the call: reading the entry point is the
+        last use of `library`, so without the trailing move Mojo would `dlclose` the engine between
+        the load and the branch to it.
+        """
+        self.library.symbols().executor_free(self.address)
+        _ = self.library^
+
+
 struct Executor:
-    """The threads or streams a verb runs on, freed when it goes out of scope, after every arena it made.
+    """The threads or streams a verb runs on, freed once it and every arena, mesh and trainer made with it are gone.
 
     `Executor(library)` owns nothing: every verb handed it runs on the calling thread. The spawning
     constructors fix a kind that must match the residency of every model they drive. An executor
     runs one call at a time, so threads that genuinely overlap take one apiece.
     """
 
-    var library: Library
-    """The loaded engine, held so its symbol table outlives every call made through the handle."""
-    var address: Address
-    """The opaque `uform_executor_t` every verb hands back to the engine; `NULL_ADDRESS` runs inline."""
+    var shared: ArcPointer[_Spawned]
+    """The handle and its engine, refcounted so the last holder frees the executor."""
 
     def __init__(out self, library: Library):
         """The caller-thread executor, which every verb accepts whatever the model's residency.
@@ -1121,32 +1145,19 @@ struct Executor:
 
     def __init__(out self, *, library: Library, address: Address):
         """Adopts a handle that is already spawned, which is how the factories hand one back."""
-        self.library = library
-        self.address = address
+        self.shared = ArcPointer(_Spawned(library, address))
 
     def residency(self) -> Residency:
         """`VRAM` where it drives GPUs, whose arenas serve only its own calls, else `RAM`.
         Calls `uform_executor_residency`."""
-        return Residency(self.library.symbols().executor_residency(self.address))
-
-    def __deinit__(deinit self):
-        """Drains every thread or stream, releases the scratch, and frees the executor.
-        Calls `uform_executor_free`.
-
-        The loader reference is surrendered only after the call: reading the entry point is the
-        last use of `library`, so without the trailing move Mojo would `dlclose` the engine between
-        the load and the branch to it. Every arena's, mesh's and trainer's origin holds the executor,
-        so all of them were freed before it.
-        """
-        self.library.symbols().executor_free(self.address)
-        _ = self.library^
+        return Residency(self.shared[].library.symbols().executor_residency(self.shared[].address))
 
     @staticmethod
     def for_ram[
         ram_origin: ImmOrigin, //
     ](
         library: Library,
-        ram: RamOptions[ram_origin] = RamOptions(),
+        ram: RAMOptions[ram_origin] = RAMOptions(),
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         threads: Int = 0,
         scratch_limit: Int = 0,
@@ -1171,7 +1182,7 @@ struct Executor:
         var outcome = stack_allocation[1, Outcome]()
         outcome[unsafe_offset=0] = Outcome()
         _cross(
-            ExecutorForRamArguments(
+            ExecutorForRAMArguments(
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 ram.arguments(),
@@ -1189,14 +1200,14 @@ struct Executor:
 
     @staticmethod
     def for_vram[
-        vram_origin: ImmOrigin, ram_origin: ImmOrigin, //
+        vram_origin: ImmOrigin, ram_origin: ImmOrigin, streams_origin: ImmOrigin, //
     ](
         library: Library,
-        vram: VramOptions[vram_origin] = VramOptions(),
+        vram: VRAMOptions[vram_origin] = VRAMOptions(),
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
-        ram: RamOptions[ram_origin] = RamOptions(),
+        ram: RAMOptions[ram_origin] = RAMOptions(),
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
-        streams: Address = NULL_ADDRESS,
+        streams: Span[Address, streams_origin] = Span[Address, ImmUntrackedOrigin](),
         scratch_limit: Int = 0,
         threads: Int = 0,
     ) raises Error -> Self:
@@ -1212,24 +1223,27 @@ struct Executor:
             ram: The memory domains of its host decoders, copied at creation, so the caller may free them
                 once the call returns.
             cpu_class_ceiling: The newest class its host decoders dispatch as; `UNKNOWN` sets no ceiling.
-            streams: Caller streams, one per device, or `NULL_ADDRESS` to open its own: a CUDA or HIP
+            streams: Caller streams, one per device, or none to open its own: a CUDA or HIP
                 stream becomes the executor's, which synchronizes and destroys it; a Metal queue is
                 retained, the executor releasing its own reference while the caller keeps theirs.
             scratch_limit: Ceiling on scratch bytes per device; zero lets scratch grow as batches ask.
             threads: Host decoder threads, the caller included; zero takes the default for their placement.
 
         Raises:
-            `Error` if a device cannot be selected, or with `UNSUPPORTED` in a build without one.
+            `Error` if a device cannot be selected, with `UNSUPPORTED` in a build without one, or with
+            `SHAPE_MISMATCH` for any count of streams but none or one per device.
         """
+        if len(streams) != 0 and len(streams) != vram.devices_count:
+            raise Error(Status.SHAPE_MISMATCH, "pass no streams or one per device")
         var created = stack_allocation[1, Address]()
         created[unsafe_offset=0] = NULL_ADDRESS
         var outcome = stack_allocation[1, Outcome]()
         outcome[unsafe_offset=0] = Outcome()
         var stream_handles: Optional[Pointer[Address, ImmUntrackedOrigin]] = None
-        if streams != NULL_ADDRESS:
-            stream_handles = Pointer[Address, ImmUntrackedOrigin](unsafe_from_address=streams)
+        if len(streams) != 0:
+            stream_handles = streams.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
         _cross(
-            ExecutorForVramArguments(
+            ExecutorForVRAMArguments(
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 vram.arguments(),
@@ -1259,10 +1273,12 @@ struct Executor:
         var outcome = stack_allocation[1, Outcome]()
         outcome[unsafe_offset=0] = Outcome()
         _cross(
-            ExecutorDrainArguments(self.address, outcome.unsafe_origin_cast[MutUntrackedOrigin](), mood),
-            self.library.symbols().executor_drain,
+            ExecutorDrainArguments(self.shared[].address, outcome.unsafe_origin_cast[MutUntrackedOrigin](), mood),
+            self.shared[].library.symbols().executor_drain,
         )
-        self.library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_executor_drain")
+        self.shared[].library._check(
+            outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_executor_drain"
+        )
 
 
 # endregion Executors
@@ -1306,7 +1322,7 @@ def _arena_init(library: Library, executor: Address, residency: Residency) raise
     return created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
 
 
-struct Arena[origin: ImmOrigin]:
+struct Arena:
     """The memory every output whose length scales with a call lands in, freed when it goes out of scope.
 
     Made in the residency named, or of host pages without an executor, decided once; nothing is
@@ -1315,73 +1331,56 @@ struct Arena[origin: ImmOrigin]:
     call at a time; a second concurrent use is refused by the engine as `CONTENDED`, which leaves
     the holder's results readable.
 
-    A result refuses every read with `INVALID_ARGUMENT` once a later call rewinds its arena, and a
+    A result refuses every read with `CONTENDED` once a later call rewinds its arena, and a
     result over CUDA or ROCm device memory refuses every host read with `DEVICE`. A device arena serves only
-    calls on the executor that made it. An arena never outlives that executor: its origin points
-    at it, so Mojo frees the arena first. The arena must outlive every export opened on it.
-
-    Parameters:
-        origin: The executor that made it, untracked for `Arena(library)`, which no executor made.
+    calls on the executor that made it. An arena shares that executor, so a variable given another
+    executor frees the old one only with its last arena. The arena must outlive every export opened on it.
     """
 
-    var _library: Library
-    """The loaded engine, held so the release can still reach `uform_arena_free`."""
+    var _executor: ArcPointer[_Spawned]
+    """The executor that made it, which its last holder frees after the arena."""
     var _address: Address
     """The `uform_arena_t`, never null."""
-    var _executor: Address
-    """The executor it was made on, or `NULL_ADDRESS` for none."""
     var _device_type: Int32
     """Arrow's device type of the outputs, read once as it never changes. Calls `uform_arena_export_device`."""
 
-    def __init__(out self: Arena[ImmUntrackedOrigin], library: Library) raises Error:
+    def __init__(out self, library: Library) raises Error:
         """Host pages for calls on the calling thread. Calls `uform_arena_init`."""
-        var address = _arena_init(library, NULL_ADDRESS, Residency.RAM)
-        self._library = library
-        self._address = address
-        self._executor = NULL_ADDRESS
-        self._device_type = ARROW_DEVICE_CPU
+        self = Self(Executor(library), Residency.RAM)
 
-    def __init__(out self, ref[Self.origin] executor: Executor, residency: Residency) raises Error:
+    def __init__(out self, executor: Executor, residency: Residency) raises Error:
         """Memory serving the calls of `executor`'s residency. Calls `uform_arena_init`.
 
         Args:
-            executor: The executor whose calls it serves, which must outlive the arena.
+            executor: The executor whose calls it serves, held until the arena is freed.
             residency: `RAM` for host pages, page-locked for a GPU executor, whose calls copy their outputs into
                 them, or `VRAM` to keep the outputs on the GPU, which any other executor refuses with `DEVICE`.
         """
-        var address = _arena_init(executor.library, executor.address, residency)
-        self._library = executor.library
+        ref spawned = executor.shared[]
+        var address = _arena_init(spawned.library, spawned.address, residency)
+        self._executor = executor.shared
         self._address = address
-        self._executor = executor.address
         var device_type = stack_allocation[1, Int32]().unsafe_origin_cast[MutAnyOrigin]()
         var device_id = stack_allocation[1, Int64]().unsafe_origin_cast[MutAnyOrigin]()
-        executor.library.symbols().arena_export_device(address, device_type, device_id)
+        spawned.library.symbols().arena_export_device(address, device_type, device_id)
         self._device_type = device_type[]
 
     def __deinit__(deinit self):
-        """Frees the arena and every output in it. Calls `uform_arena_free`.
-
-        The loader reference is surrendered only after the call, for the reason `Executor` records.
-        """
-        self._library.symbols().arena_free(self._address)
-        _ = self._library^
-
-    def _pointer(ref self) -> Pointer[Arena[ImmUntrackedOrigin], _UnionOrigin[origin_of(self), Self.origin]]:
-        """This arena as every call and result holds it, whose origin names the executor too: a loop keeps
-        what a value's own origin names, but not what the arena's type names."""
-        comptime combined = _UnionOrigin[origin_of(self), Self.origin]
-        return Pointer[Self, combined](to=self).unsafe_bitcast[Arena[ImmUntrackedOrigin]]()
+        """Frees the arena and every output in it, then lets go of its executor. Calls `uform_arena_free`."""
+        self._executor[].library.symbols().arena_free(self._address)
+        _ = self._executor^
 
     def _refusal(self, executor: Address) -> Optional[Status]:
         """`DEVICE` where a call on `executor` may not write it: a GPU executor's arena serves only that executor's
         calls, and host pages serve none on a GPU. C leaves any other pairing undefined."""
-        if _on_gpu(self._library, self._executor) != _on_gpu(self._library, executor):
+        ref spawned = self._executor[]
+        if _on_gpu(spawned.library, spawned.address) != _on_gpu(spawned.library, executor):
             return Status.DEVICE
         return None
 
     def residency(self) -> Residency:
         """The residency it was made with. Calls `uform_arena_residency`."""
-        return Residency(self._library.symbols().arena_residency(self._address))
+        return Residency(self._executor[].library.symbols().arena_residency(self._address))
 
     def _host(self, detail: StaticString) raises Error:
         """Refuses memory the host may not read, CUDA's or ROCm's, with `DEVICE`."""
@@ -1389,36 +1388,33 @@ struct Arena[origin: ImmOrigin]:
             raise Error(Status.DEVICE, detail)
 
 
-def _served[origin: ImmOrigin](arena: Pointer[Arena[ImmUntrackedOrigin], origin]) -> Int:
+def _served[origin: ImmOrigin](arena: Pointer[Arena, origin]) -> Int:
     """The generation a call about to be submitted brings the arena to, so a result stamped with it reads
     current until a later call rewinds the arena."""
-    return Int(arena[]._library.symbols().arena_generation(arena[]._address)) + 1
+    return Int(arena[]._executor[].library.symbols().arena_generation(arena[]._address)) + 1
 
 
-def _open_read[
-    origin: ImmOrigin
-](arena: Pointer[Arena[ImmUntrackedOrigin], origin], generation: Int, detail: StaticString) raises Error:
+def _open_read[origin: ImmOrigin](arena: Pointer[Arena, origin], generation: Int, detail: StaticString) raises Error:
     """Opens an export on the arena, so no call takes it until `_close_read`, after refusing a read of a result
     over memory the host may not read. An arena a later call rewound, like one a call holds, reads as `CONTENDED`."""
-    if arena[]._library.symbols().arena_export_open(arena[]._address) != 0:
-        raise Error(Status.CONTENDED, detail)
+    var opened = Status(arena[]._executor[].library.symbols().arena_export_open(arena[]._address))
+    if opened != Status.SUCCESS:
+        raise Error(opened, detail)
     try:
         arena[]._host(detail)
-        if Int(arena[]._library.symbols().arena_generation(arena[]._address)) != generation:
+        if Int(arena[]._executor[].library.symbols().arena_generation(arena[]._address)) != generation:
             raise Error(Status.CONTENDED, detail)
     except error:
-        arena[]._library.symbols().arena_export_close(arena[]._address)
+        arena[]._executor[].library.symbols().arena_export_close(arena[]._address)
         raise error
 
 
-def _close_read[origin: ImmOrigin](arena: Pointer[Arena[ImmUntrackedOrigin], origin]):
+def _close_read[origin: ImmOrigin](arena: Pointer[Arena, origin]):
     """Closes the export `_open_read` opened."""
-    arena[]._library.symbols().arena_export_close(arena[]._address)
+    arena[]._executor[].library.symbols().arena_export_close(arena[]._address)
 
 
-def _readable[
-    origin: ImmOrigin
-](arena: Pointer[Arena[ImmUntrackedOrigin], origin], generation: Int, detail: StaticString) raises Error:
+def _readable[origin: ImmOrigin](arena: Pointer[Arena, origin], generation: Int, detail: StaticString) raises Error:
     """Refuses a read as `_open_read` does, for an accessor that copies nothing out of the arena."""
     _open_read(arena, generation, detail)
     _close_read(arena)

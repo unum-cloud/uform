@@ -367,10 +367,11 @@ function wasmBackend(module: WasmModule): Compiled {
 
     close(): void {
       if (!this.handle) return;
-      this.rewind();
       const status = module._uform_arena_close(this.handle);
-      if (status)
-        throw fail(text(module._uform_status_name(status)) as Status, "The driver refused to free the Arena's memory");
+      const reason = text(module._uform_status_name(status)) as Status;
+      if (reason === Status.Contended) throw fail(reason, "a view of the arena is still open");
+      this.rewind();
+      if (status) throw fail(reason, "The driver refused to free the Arena's memory");
     }
 
     free(): void {

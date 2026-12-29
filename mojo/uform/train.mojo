@@ -15,7 +15,7 @@ Date: November 8, 2026
 """
 
 from std.ffi import c_int, c_size_t
-from std.memory import stack_allocation
+from std.memory import ArcPointer, stack_allocation
 
 from uform.library import Library
 from uform.types import (
@@ -40,7 +40,7 @@ from uform.types import (
     TapeViewArguments,
     Unwritten,
     Verb,
-    _UnionOrigin,
+    _Spawned,
     _anchor,
     _array,
     _block,
@@ -501,13 +501,10 @@ struct MeshOptions(Copyable, Defaultable, Movable):
 
 
 @fieldwise_init
-struct TrainerInitVramConfig[
-    mesh_origin: ImmOrigin = ImmUntrackedOrigin, progress_origin: MutOrigin = MutUntrackedOrigin
-](Copyable, Defaultable, Movable):
+struct TrainerInitVRAMConfig[progress_origin: MutOrigin = MutUntrackedOrigin](Copyable, Defaultable, Movable):
     """The geometry, objective and starting point of a run, `uform_trainer_init_vram_t`.
 
     Parameters:
-        mesh_origin: The origin of the caller's mesh, which the trainer then keeps alive.
         progress_origin: The origin of the progress handler's state.
     """
 
@@ -531,8 +528,8 @@ struct TrainerInitVramConfig[
     """The calibrated choices, read when its weight is positive."""
     var schedule: Schedule
     """The learning-rate schedule."""
-    var mesh: Optional[Pointer[Mesh[ImmUntrackedOrigin], Self.mesh_origin]]
-    """The mesh made over the same executor, as `Mesh.pointer` answers it; absent runs this process alone."""
+    var mesh: Optional[Mesh]
+    """The mesh made over the same executor, which the trainer then shares; absent runs this process alone."""
     var seed: UInt64
     """The base of every keyed draw: initialization, corruption and the shuffle."""
     var progress: Progress[Self.progress_origin]
@@ -736,7 +733,7 @@ struct MeshDescribeArguments(ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct TrainerInitVramArguments(ImplicitlyCopyable):
+struct TrainerInitVRAMArguments(ImplicitlyCopyable):
     """`uform_trainer_init_vram_t`."""
 
     var trainer: Optional[Pointer[Address, MutUntrackedOrigin]]
@@ -797,7 +794,7 @@ comptime MeshBootstrap = Verb[MeshBootstrapArguments]
 """`uform_mesh_bootstrap`."""
 comptime MeshDescribe = Verb[MeshDescribeArguments]
 """`uform_mesh_describe`."""
-comptime TrainerInitVram = Verb[TrainerInitVramArguments]
+comptime TrainerInitVRAM = Verb[TrainerInitVRAMArguments]
 """`uform_trainer_init_vram`."""
 comptime TrainerStep = Verb[TrainerStepArguments]
 """`uform_trainer_step`."""
@@ -830,7 +827,7 @@ struct _TrainerStepCall[origin: ImmOrigin](Call):
     var choices: TapeViewArguments
     var choice_targets: TapeViewArguments
     var relations: RelationsViewArguments
-    var arena: Optional[Pointer[Arena[ImmUntrackedOrigin], Self.origin]]
+    var arena: Optional[Pointer[Arena, Self.origin]]
     var outputs_scalar: ScalarKind
     var stats: Optional[Pointer[TrainerStepStats, MutUntrackedOrigin]]
 
@@ -905,7 +902,7 @@ def _step_call[
 ](
     modalities: Span[Modality, modalities_origin],
     contents: TapeView[contents_origin],
-    arena: Optional[Pointer[Arena[ImmUntrackedOrigin], origin]],
+    arena: Optional[Pointer[Arena, origin]],
     config: TrainerStepConfig[
         cliques_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
     ],
@@ -986,31 +983,39 @@ struct _TrainerSaveCall(Call):
 # region Mesh
 
 
-struct Mesh[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
-    """One process's place among the processes of a run, shared by every trainer over the same executor;
-    released when it goes out of scope, after every trainer pointing at it and before that executor.
+struct _Joined:
+    """A mesh's handle and the executor it was made over, kept together so the mesh is freed first."""
 
-    Parameters:
-        origin: The executor it was made over, kept alive for as long as the mesh is.
-    """
-
-    var library: Library
-    """The loaded engine, held so the release can still reach `uform_mesh_free`."""
     var address: Address
     """The opaque `uform_mesh_t`."""
-    var executor: Address
-    """The executor it was made over, which a trainer over it must be made on too."""
+    var executor: ArcPointer[_Spawned]
+    """The executor it was made over, which its last holder frees after the mesh."""
 
-    def __init__(out self, *, library: Library, address: Address, executor: Address):
+    def __init__(out self, address: Address, executor: Executor):
         """Adopts a handle the engine just created."""
-        self.library = library
         self.address = address
-        self.executor = executor
+        self.executor = executor.shared
+
+    def __deinit__(deinit self):
+        """Frees the mesh, then lets go of its executor. Calls `uform_mesh_free`."""
+        self.executor[].library.symbols().mesh_free(self.address)
+        _ = self.executor^
+
+
+struct Mesh(ImplicitlyCopyable):
+    """One process's place among the processes of a run, shared by every trainer over the same executor;
+    released once it and every trainer made over it are gone, and before that executor.
+    """
+
+    var shared: ArcPointer[_Joined]
+    """The handle and its executor, refcounted so the last holder frees the mesh."""
+
+    def __init__(out self, *, address: Address, executor: Executor):
+        """Adopts a handle the engine just created over `executor`."""
+        self.shared = ArcPointer(_Joined(address, executor))
 
     @staticmethod
-    def bootstrap(
-        ref executor: Executor, options: MeshOptions = MeshOptions()
-    ) raises Error -> Mesh[ImmOrigin(origin_of(executor))]:
+    def bootstrap(executor: Executor, options: MeshOptions = MeshOptions()) raises Error -> Mesh:
         """Joins this process to the run's mesh, waiting for every peer. Calls `uform_mesh_bootstrap`.
 
         Args:
@@ -1028,7 +1033,7 @@ struct Mesh[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
         _cross(
             MeshBootstrapArguments(
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
-                executor.address,
+                executor.shared[].address,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 Completion.BLOCKING,
                 MeshOptionsArguments(
@@ -1040,44 +1045,30 @@ struct Mesh[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
                     options.timeout_seconds,
                 ),
             ),
-            executor.library.symbols().mesh_bootstrap,
+            executor.shared[].library.symbols().mesh_bootstrap,
         )
-        executor.library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_mesh_bootstrap")
-        return Mesh[ImmOrigin(origin_of(executor))](
-            library=executor.library,
-            address=created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0],
-            executor=executor.address,
+        executor.shared[].library._check(
+            outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_mesh_bootstrap"
         )
-
-    def pointer(ref self) -> Pointer[Mesh[ImmUntrackedOrigin], _UnionOrigin[origin_of(self), Self.origin]]:
-        """This mesh as `TrainerInitVramConfig` names it, whichever executor it was made over, keeping both alive."""
-        comptime combined = _UnionOrigin[origin_of(self), Self.origin]
-        return Pointer[Self, combined](to=self).unsafe_bitcast[Mesh[ImmUntrackedOrigin]]()
+        return Mesh(address=created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], executor=executor)
 
     def describe(self) raises Error -> MeshDescription:
         """Reports the mesh's shape and this process's place in it. Calls `uform_mesh_describe`."""
+        ref library = self.shared[].executor[].library
         var description = stack_allocation[1, MeshDescription]()
         description[unsafe_offset=0] = MeshDescription()
         var outcome = stack_allocation[1, Outcome]()
         outcome[unsafe_offset=0] = Outcome()
         _cross(
             MeshDescribeArguments(
-                self.address,
+                self.shared[].address,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 description.unsafe_origin_cast[MutUntrackedOrigin](),
             ),
-            self.library.symbols().mesh_describe,
+            library.symbols().mesh_describe,
         )
-        self.library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_mesh_describe")
+        library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_mesh_describe")
         return description.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
-
-    def __deinit__(deinit self):
-        """Frees the mesh. Calls `uform_mesh_free`.
-
-        Every trainer's origin holds the mesh, so all of them were freed before it.
-        """
-        self.library.symbols().mesh_free(self.address)
-        _ = self.library^
 
 
 # endregion Mesh
@@ -1085,61 +1076,58 @@ struct Mesh[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
 # region Trainer
 
 
-struct Trainer[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
+struct Trainer(Movable):
     """A training run on a device executor's devices, released when it goes out of scope.
 
     Its verbs run only on an executor: `trainer.on(executor)` blocks there, and
     `trainer.deferred(executor)` submits there and answers a `Deferred`.
-
-    Parameters:
-        origin: The executor it was made on and the caller's mesh, kept alive for as long as the trainer is.
     """
 
-    var library: Library
-    """The loaded engine, held so its symbol table outlives every call made through the handle."""
     var address: Address
     """The opaque `uform_trainer_t`."""
-    var executor: Address
-    """The executor the run was made on, the only one its verbs may name."""
+    var mesh: Optional[Mesh]
+    """The mesh the run was made over, which its last holder frees after the trainer."""
+    var executor: ArcPointer[_Spawned]
+    """The executor the run was made on, the only one its verbs may name, freed after the trainer."""
 
     def __init__(
         out self,
         *,
-        library: Library,
         address: Address,
-        executor: Address,
+        mesh: Optional[Mesh],
+        executor: Executor,
     ):
         """Adopts a handle the engine just created."""
-        self.library = library
         self.address = address
-        self.executor = executor
+        self.mesh = mesh.copy()
+        self.executor = executor.shared
 
     @staticmethod
     def init_vram[
-        mesh_origin: ImmOrigin, progress_origin: MutOrigin, //
-    ](ref executor: Executor, config: TrainerInitVramConfig[mesh_origin, progress_origin]) raises Error -> Trainer[
-        _UnionOrigin[origin_of(executor), mesh_origin]
-    ]:
+        progress_origin: MutOrigin, //
+    ](executor: Executor, config: TrainerInitVRAMConfig[progress_origin]) raises Error -> Trainer:
         """Builds one replica per device and starts or resumes the run; every process of the run calls it
         with the same geometry, objective and seed. Calls `uform_trainer_init_vram`.
 
         Raises:
-            `Error` with `CONFIG_MISMATCH` for a checkpoint of another geometry, or `UNSUPPORTED` in a
-            build without the trainer.
+            `Error` with `CONFIG_MISMATCH` for a checkpoint of another geometry, `UNINITIALIZED` for a mesh
+            holding no handle, or `UNSUPPORTED` in a build without the trainer.
         """
         var created = stack_allocation[1, Address]()
         created[unsafe_offset=0] = NULL_ADDRESS
         var outcome = stack_allocation[1, Outcome]()
         outcome[unsafe_offset=0] = Outcome()
         var mesh = NULL_ADDRESS
-        if case .some(mesh_pointer) = config.mesh:
-            if mesh_pointer[].executor != executor.address:
+        if case .some(ref named) = config.mesh:
+            if named.shared[].executor[].address != executor.shared[].address:
                 raise Error(Status.INVALID_ARGUMENT, "the mesh was made over another executor")
-            mesh = mesh_pointer[].address
+            mesh = named.shared[].address
+            if mesh == NULL_ADDRESS:
+                raise Error(Status.UNINITIALIZED, "the mesh holds no handle")
         _cross(
-            TrainerInitVramArguments(
+            TrainerInitVRAMArguments(
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
-                executor.address,
+                executor.shared[].address,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 Completion.BLOCKING,
                 BytesView.of(config.resume).arguments(),
@@ -1156,33 +1144,31 @@ struct Trainer[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
                 config.seed,
                 config.progress.arguments(),
             ),
-            executor.library.symbols().trainer_init_vram,
+            executor.shared[].library.symbols().trainer_init_vram,
         )
-        executor.library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_trainer_init_vram")
-        return Trainer[_UnionOrigin[origin_of(executor), mesh_origin]](
-            library=executor.library,
-            address=created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0],
-            executor=executor.address,
+        executor.shared[].library._check(
+            outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_trainer_init_vram"
+        )
+        return Trainer(
+            address=created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], mesh=config.mesh, executor=executor
         )
 
     def __deinit__(deinit self):
-        """Frees the trainer and leaves the mesh; every call using it must be final. Calls `uform_trainer_free`."""
-        self.library.symbols().trainer_free(self.address)
-        _ = self.library^
+        """Frees the trainer, then lets go of its mesh and executor; every call using it must be final.
+        Calls `uform_trainer_free`."""
+        self.executor[].library.symbols().trainer_free(self.address)
+        _ = self.mesh^
+        _ = self.executor^
 
-    def on(ref self, ref executor: Executor) -> TrainerOn[ImmOrigin(origin_of(self, executor, _anchor[Self.origin]()))]:
+    def on(ref self, ref executor: Executor) -> TrainerOn[ImmOrigin(origin_of(self, executor))]:
         """The trainer's verbs, blocking on `executor`, the one it was made over. Binding-only."""
-        return TrainerOn[ImmOrigin(origin_of(self, executor, _anchor[Self.origin]()))](
-            self.library, self.address, executor.address, self.executor
-        )
+        comptime combined = ImmOrigin(origin_of(self, executor))
+        return TrainerOn[combined](Pointer[Trainer, combined](to=self), executor.shared)
 
-    def deferred(
-        ref self, ref executor: Executor
-    ) -> TrainerDeferredOn[ImmOrigin(origin_of(self, executor, _anchor[Self.origin]()))]:
+    def deferred(ref self, ref executor: Executor) -> TrainerDeferredOn[ImmOrigin(origin_of(self, executor))]:
         """The trainer's verbs, each submitted to `executor` and answering a `Deferred` at once. Binding-only."""
-        return TrainerDeferredOn[ImmOrigin(origin_of(self, executor, _anchor[Self.origin]()))](
-            self.library, self.address, executor.address, self.executor
-        )
+        comptime combined = ImmOrigin(origin_of(self, executor))
+        return TrainerDeferredOn[combined](Pointer[Trainer, combined](to=self), executor.shared)
 
 
 trait TrainVerbs:
@@ -1223,9 +1209,7 @@ trait TrainVerbs:
             `Error` with `SHAPE_MISMATCH` when the per-item arrays disagree with `contents`.
         """
         _ = self._route(
-            _step_call[ImmUntrackedOrigin](
-                modalities, contents, Optional[Pointer[Arena[ImmUntrackedOrigin], ImmUntrackedOrigin]](), config
-            )
+            _step_call[ImmUntrackedOrigin](modalities, contents, Optional[Pointer[Arena, ImmUntrackedOrigin]](), config)
         )
 
     def step[
@@ -1247,11 +1231,11 @@ trait TrainVerbs:
         config: TrainerStepConfig[
             cliques_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
         ] = TrainerStepConfig(),
-    ) raises Error -> Rows[_UnionOrigin[origin_of(arena), arena.origin]]:
+    ) raises Error -> Rows[ImmOrigin(origin_of(arena))]:
         """The same step, also landing the pooled embedding of every item in `arena`, as the contrastive
         loss scored it before the update. Calls `uform_trainer_step`."""
         return self._route(
-            _step_call[_UnionOrigin[origin_of(arena), arena.origin]](modalities, contents, arena._pointer(), config)
+            _step_call[ImmOrigin(origin_of(arena))](modalities, contents, Optional(Pointer(to=arena)), config)
         ).value()
 
     def save[
@@ -1269,27 +1253,21 @@ struct TrainerOn[origin: ImmOrigin](ImplicitlyCopyable, TrainVerbs):
         origin: The trainer and the executor, which the caller owns and this receiver points at.
     """
 
-    var library: Library
-    """The loaded engine every verb crosses into."""
-    var trainer: Address
-    """The `uform_trainer_t` every verb addresses."""
-    var executor: Address
-    """The `uform_executor_t` every verb runs on."""
-    var made_on: Address
-    """The executor the trainer was made on, the only one its verbs may name, as C leaves any other undefined."""
+    var trainer: Pointer[Trainer, Self.origin]
+    """The trainer every verb addresses."""
+    var executor: ArcPointer[_Spawned]
+    """The `uform_executor_t` every verb runs on, freed only after the receiver."""
 
-    def __init__(out self, library: Library, trainer: Address, executor: Address, made_on: Address):
+    def __init__(out self, trainer: Pointer[Trainer, Self.origin], executor: ArcPointer[_Spawned]):
         """Binds a trainer to an executor."""
-        self.library = library
         self.trainer = trainer
         self.executor = executor
-        self.made_on = made_on
 
     def _route[C: Call](self, var call: C) raises Error -> C.Result:
         """Runs `call` on the bound executor, raising `CONTENDED` while another call holds it."""
-        if self.executor != self.made_on:
+        if self.executor[].address != self.trainer[].executor[].address:
             raise Error(Status.INVALID_ARGUMENT, "the trainer runs on its own executor")
-        return _block(self.library, call^, self.trainer, self.executor)
+        return _block(self.trainer[].executor[].library, call^, self.trainer[].address, self.executor[].address)
 
 
 struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
@@ -1300,21 +1278,15 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         origin: The trainer and the executor, which the caller owns and this receiver points at.
     """
 
-    var library: Library
-    """The loaded engine every verb crosses into."""
-    var trainer: Address
-    """The `uform_trainer_t` every verb addresses."""
-    var executor: Address
-    """The `uform_executor_t` every verb is submitted to."""
-    var made_on: Address
-    """The executor the trainer was made on, the only one its verbs may name, as C leaves any other undefined."""
+    var trainer: Pointer[Trainer, Self.origin]
+    """The trainer every verb addresses."""
+    var executor: ArcPointer[_Spawned]
+    """The `uform_executor_t` every verb is submitted to, freed only after the receiver."""
 
-    def __init__(out self, library: Library, trainer: Address, executor: Address, made_on: Address):
+    def __init__(out self, trainer: Pointer[Trainer, Self.origin], executor: ArcPointer[_Spawned]):
         """Binds a trainer to an executor."""
-        self.library = library
         self.trainer = trainer
         self.executor = executor
-        self.made_on = made_on
 
     def step[
         modalities_origin: ImmOrigin,
@@ -1336,7 +1308,7 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
             cliques_origin, groups_origin, sides_origin, choices_origin, targets_origin, relations_origin, stats_origin
         ] = TrainerStepConfig(),
     ) -> Deferred[
-        _TrainerStepCall[_UnionOrigin[origin_of(arena), arena.origin]],
+        _TrainerStepCall[ImmOrigin(origin_of(arena))],
         ImmOrigin(
             origin_of(
                 _anchor[Self.origin](),
@@ -1355,12 +1327,12 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         """Submits `TrainVerbs.step` with its embeddings; every input must stay allocated and unchanged
         until the call is final. Calls `uform_trainer_step`."""
         return {
-            self.library,
-            _step_call[_UnionOrigin[origin_of(arena), arena.origin]](
-                modalities, contents, arena._pointer(), config, self.made_on
+            self.trainer[].executor[].library,
+            _step_call[ImmOrigin(origin_of(arena))](
+                modalities, contents, Optional(Pointer(to=arena)), config, self.trainer[].executor[].address
             ),
-            self.trainer,
-            self.executor,
+            self.trainer[].address,
+            self.executor[].address,
         }
 
     def step[
@@ -1401,16 +1373,16 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         """Submits `TrainVerbs.step`; every input must stay allocated and unchanged until the call is final.
         Calls `uform_trainer_step`."""
         return {
-            self.library,
+            self.trainer[].executor[].library,
             _step_call[ImmUntrackedOrigin](
                 modalities,
                 contents,
-                Optional[Pointer[Arena[ImmUntrackedOrigin], ImmUntrackedOrigin]](),
+                Optional[Pointer[Arena, ImmUntrackedOrigin]](),
                 config,
-                self.made_on,
+                self.trainer[].executor[].address,
             ),
-            self.trainer,
-            self.executor,
+            self.trainer[].address,
+            self.executor[].address,
         }
 
     def save[
@@ -1422,10 +1394,10 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         """Submits `TrainVerbs.save`; the path must stay allocated and unchanged until the call is final.
         Calls `uform_trainer_save`."""
         return {
-            self.library,
-            _TrainerSaveCall(BytesView.of(path).arguments(), progress.arguments(), self.made_on),
-            self.trainer,
-            self.executor,
+            self.trainer[].executor[].library,
+            _TrainerSaveCall(BytesView.of(path).arguments(), progress.arguments(), self.trainer[].executor[].address),
+            self.trainer[].address,
+            self.executor[].address,
         }
 
 

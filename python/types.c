@@ -492,7 +492,7 @@ PyObject* uform_py_struct_sequence_steal(PyTypeObject* type, PyObject** fields, 
 }
 
 PyObject* uform_py_size_getter(PyObject* self, void* closure) {
-    size_t const* const value = uform_advance_bytes_const_(self, (size_t)closure);
+    size_t const* const value = uform_py_advance_bytes_const_(self, (size_t)closure);
     return PyLong_FromSize_t(*value);
 }
 
@@ -555,7 +555,7 @@ static PyObject* field_accept(uform_py_field_t const* field, PyObject* value) {
 /** The value a field the caller left out holds: the one @p defaults holds for it, or without them
  *  zero for a number, the zero member of an enum, None otherwise. */
 static PyObject* field_default(uform_py_field_t const* field, void const* defaults) {
-    void const* const at = defaults ? uform_advance_bytes_const_(defaults, field->offset) : NULL;
+    void const* const at = defaults ? uform_py_advance_bytes_const_(defaults, field->offset) : NULL;
     switch (field->kind) {
     case uform_py_field_size_k: return PyLong_FromSize_t(at ? *(size_t const*)at : 0);
     case uform_py_field_float_k: return PyFloat_FromDouble(at ? *(float const*)at : 0.0);
@@ -679,7 +679,7 @@ int uform_py_fields_write(PyObject* object, char const* field, uform_py_fields_t
     for (size_t index = 0; index != fields->count; ++index) {
         uform_py_field_t const* const described = &fields->fields[index];
         PyObject* const value = ((Fields*)object)->values[index];
-        void* const at = uform_advance_bytes_(target, described->offset);
+        void* const at = uform_py_advance_bytes_(target, described->offset);
         switch (described->kind) {
         case uform_py_field_size_k:
             if (uform_py_size_from_object(value, described->name, at) != 0) return -1;
@@ -1216,7 +1216,7 @@ static char const doc_Executor_close[] =                                        
     "close() -> None\n"                                                                        //
     "\n"                                                                                       //
     "Waits for the call holding the executor, then releases its threads or streams at once,\n" //
-    "unless an arena made with it is open, whose release does it. A receiver naming it\n"      //
+    "unless an arena made with it remains, whose release does it. A receiver naming it\n"      //
     "refuses calls afterwards, closing twice is safe, and leaving a `with` block closes it.";
 
 static PyObject* Executor_close(PyObject* self, PyObject* unused) {
@@ -1697,7 +1697,7 @@ static int dlpack_acquire(PyObject* object, PyObject* arena, Py_buffer* view) {
     }
     for (int axis = 0; axis != tensor->ndim; ++axis) extents[axis] = (Py_ssize_t)tensor->shape[axis];
     Py_ssize_t const item_bytes = tensor->dtype.bits / 8;
-    *view = (Py_buffer) {.buf = uform_advance_bytes_(tensor->data, tensor->byte_offset),
+    *view = (Py_buffer) {.buf = uform_py_advance_bytes_(tensor->data, tensor->byte_offset),
                          .obj = capsule,
                          .len = items * item_bytes,
                          .itemsize = item_bytes,
@@ -1802,11 +1802,11 @@ static char const doc_Arena[] =                                                 
     "Results are zero-copy views over it until the next call handed it rewinds it, after\n"     //
     "which they raise `ValueError`. It serves one call at a time, and a call finding\n"         //
     "another one holding it, or a view of a result still alive, raises `ContendedError`, a\n"   //
-    "`BufferError`. A deferred call holds it until it is final. Results over memory the\n"      //
-    "host may not read export `__dlpack__`, and host reads of them raise `BufferError`. A\n"    //
-    "GPU arena serves only calls on the executor that made it, which the arena holds, so\n"     //
-    "that executor is freed only once the arena and every result over it are gone. Calls\n"     //
-    "`uform_arena_init`.\n"                                                                     //
+    "`BufferError`, as `close` does under such a view. A deferred call holds it until it is\n"  //
+    "final. Results over memory the host may not read export `__dlpack__`, and host reads of\n" //
+    "them raise `BufferError`. A GPU arena serves only calls on the executor that made it,\n"   //
+    "which the arena holds, so that executor is freed only once the arena and every result\n"   //
+    "over it are gone. Calls `uform_arena_init`.\n"                                             //
     "\n"                                                                                        //
     "Args:\n"                                                                                   //
     "  executor (Executor, optional): The executor whose calls it serves; None serves the\n"    //
@@ -1857,33 +1857,7 @@ static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keyw
     return arena_make(type, executor_object, (uform_residency_t)residency);
 }
 
-static PyObject* Arena_get_residency(Arena* self, [[maybe_unused]] void* closure) {
-    return uform_py_enum_to_object(&uform_py_residency, uform_arena_residency(self->handle));
-}
-
-static PyGetSetDef Arena_getset[] = {
-    {"residency", (getter)Arena_get_residency, NULL,
-     "The `Residency` the arena was made with. Calls `uform_arena_residency`.", NULL},
-    {NULL, NULL, NULL, NULL, NULL},
-};
-
-static void Arena_dealloc(Arena* self);
 static uform_status_t arena_follow_unfollowed(Arena* arena);
-
-static PyType_Slot Arena_slots[] = {
-    {Py_tp_doc, (void*)doc_Arena},
-    {Py_tp_new, (void*)Arena_tp_new},
-    {Py_tp_getset, Arena_getset},
-    {Py_tp_dealloc, (void*)Arena_dealloc},
-    {0, NULL},
-};
-
-PyType_Spec ArenaSpec = {
-    .name = "uform.Arena",
-    .basicsize = sizeof(Arena),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = Arena_slots,
-};
 
 PyTypeObject* ArenaType;
 
@@ -1924,7 +1898,7 @@ typedef struct Rows {
 
     /** Exports of the arena this object opened, one per read of @c __cuda_array_interface__, which
      *  has no release of its own, so they close as the object dies. */
-    size_t cuda_array_interface_reads;
+    atomic_size_t cuda_array_interface_reads;
 
     void const* data;
     char const* format;
@@ -2025,7 +1999,7 @@ static PyObject* Rows_get_cuda_array_interface(Rows* self, void* closure) {
         return NULL;
     }
     if (uform_py_view_export_open(self) != 0) return NULL; // a consumer reads the pointer while it holds this object
-    ++self->cuda_array_interface_reads;
+    atomic_fetch_add(&self->cuda_array_interface_reads, 1);
     char const kind = strchr("bi", *self->format) ? 'i' : strchr("efd", *self->format) ? 'f' : 'u';
     char const typestr[3] = {self->item_bytes == 1 ? '|' : '<', kind, (char)('0' + self->item_bytes)};
     PyObject* const address = PyLong_FromVoidPtr((void*)self->data);
@@ -2095,10 +2069,19 @@ static uform_status_t arena_follow_unfollowed(Arena* arena) {
     return uform_status_success_k;
 }
 
+/** Reports a failed @p status of an arena being freed, which has no caller to raise it to. */
+static void arena_report_freed(uform_status_t status, char const* message) {
+    if (status == uform_status_success_k) return;
+    PyObject* const pending = PyErr_GetRaisedException();
+    uform_py_raise(status, "%s", message);
+    PyErr_WriteUnraisable(NULL);
+    PyErr_SetRaisedException(pending);
+}
+
 static void Arena_dealloc(Arena* self) {
-    uform_status_t const followed = arena_follow_unfollowed(self);
+    uform_status_t followed = arena_follow_unfollowed(self);
     if (followed != uform_status_success_k) {
-        // The consumers' streams can't be followed, so the arena waits for its own work instead
+        // A busy executor follows no stream, so it finishes its calls first
         uform_outcome_t outcome = {0};
         uform_executor_t const executor = arena_executor((PyObject*)self);
         Py_BEGIN_ALLOW_THREADS;
@@ -2106,26 +2089,90 @@ static void Arena_dealloc(Arena* self) {
             uform_executor_drain(
                 &(uform_executor_drain_t) {.executor = executor, .outcome = &outcome, .mood = uform_mood_parked_k});
         Py_END_ALLOW_THREADS;
-        for (dlpack_export_t* exported = atomic_exchange(&self->unfollowed, NULL); exported;) {
-            dlpack_export_t* const next = exported->next;
-            uform_arena_export_close(self->handle);
-            PyMem_Free(exported);
-            exported = next;
-        }
-        PyObject* const pending = PyErr_GetRaisedException();
-        uform_py_raise(followed, "the arena was freed before its stream could wait for a dropped export's consumer");
-        PyErr_WriteUnraisable(NULL);
-        PyErr_SetRaisedException(pending);
+        followed = arena_follow_unfollowed(self);
     }
-    // Every export holds this object or waited on its stack, so none is open
+    uform_status_t released = uform_status_contended_k;
     Py_BEGIN_ALLOW_THREADS;
-    uform_arena_free(self->handle);
+    if (followed == uform_status_success_k) released = uform_arena_close(self->handle);
+    // An open export's consumer may still read the memory, whose free needs the executor: both stay
+    if (released != uform_status_contended_k) uform_arena_free(self->handle);
     Py_END_ALLOW_THREADS;
-    Py_XDECREF(self->executor);
+    if (released == uform_status_contended_k)
+        arena_report_freed(followed == uform_status_success_k ? released : followed,
+                           "the arena stays allocated, as an export of its outputs is still open");
+    else {
+        arena_report_freed(released, "the arena's memory could not be freed and stays allocated");
+        Py_XDECREF(self->executor);
+    }
     PyTypeObject* const type = Py_TYPE((PyObject*)self);
     ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
     Py_DECREF(type);
 }
+
+static PyObject* Arena_get_residency(Arena* self, [[maybe_unused]] void* closure) {
+    return uform_py_enum_to_object(&uform_py_residency, uform_arena_residency(self->handle));
+}
+
+static PyGetSetDef Arena_getset[] = {
+    {"residency", (getter)Arena_get_residency, NULL,
+     "The `Residency` the arena was made with. Calls `uform_arena_residency`.", NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
+static char const doc_Arena_close[] =                                                              //
+    "close() -> None\n"                                                                            //
+    "\n"                                                                                           //
+    "Refuses every later call naming the arena, waits out the calls writing it, and frees its\n"   //
+    "memory; closing twice is safe, and leaving a `with` block closes it. Calls\n"                 //
+    "`uform_arena_close`.\n"                                                                       //
+    "\n"                                                                                           //
+    "Raises:\n"                                                                                    //
+    "  ContendedError: A NumPy view, `memoryview` or DLPack export of a result is alive, so\n"     //
+    "    the arena stays open.\n"                                                                  //
+    "  Error: Its stream could not wait for a dropped export's consumer, for the reason raised,\n" //
+    "    as UninitializedError once its executor closed; the arena stays open.\n"                  //
+    "  DeviceError: The driver refused to free some memory; the arena is closed all the same.";
+
+static PyObject* Arena_close(PyObject* self, PyObject* unused) {
+    Arena* const arena = (Arena*)self;
+    // Dropped exports still open wait for their consumers' kernels, which may still read them
+    uform_status_t const followed = arena_follow_unfollowed(arena);
+    if (followed != uform_status_success_k)
+        return uform_py_raise(followed, "the arena's stream could not wait for a dropped export's consumer"), NULL;
+    uform_status_t released;
+    // The close waits for calls whose callbacks may need the GIL
+    Py_BEGIN_ALLOW_THREADS;
+    released = uform_arena_close(arena->handle);
+    Py_END_ALLOW_THREADS;
+    if (released == uform_status_contended_k)
+        return uform_py_raise(released, "a view of the arena is still open"), NULL;
+    if (released != uform_status_success_k)
+        return uform_py_raise(released, "the arena's memory could not be freed and stays allocated"), NULL;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Arena_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
+
+static PyObject* Arena_exit(PyObject* self, PyObject* const* args, Py_ssize_t count) { return Arena_close(self, NULL); }
+
+static PyMethodDef Arena_methods[] = {
+    {"close", (PyCFunction)Arena_close, METH_NOARGS, doc_Arena_close},
+    {"__enter__", (PyCFunction)Arena_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)Arena_exit, METH_FASTCALL, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyType_Slot Arena_slots[] = {
+    {Py_tp_doc, (void*)doc_Arena},  {Py_tp_new, (void*)Arena_tp_new},      {Py_tp_getset, Arena_getset},
+    {Py_tp_methods, Arena_methods}, {Py_tp_dealloc, (void*)Arena_dealloc}, {0, NULL},
+};
+
+PyType_Spec ArenaSpec = {
+    .name = "uform.Arena",
+    .basicsize = sizeof(Arena),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Arena_slots,
+};
 
 /** Closes the export, or leaves it for the arena's next user to follow and close, taking the
  *  interpreter, as a consumer may delete from a thread of its own. */
@@ -2134,9 +2181,9 @@ static void dlpack_export_release(dlpack_export_t* exported) {
     // The consumer's kernels may still read the memory, so the arena's stream waits for them first
     Rows* const buffer = exported->buffer;
     Arena* const arena = (Arena*)buffer->arena;
-    if (arena_follow(arena, NULL, exported->consumer_stream) == uform_status_contended_k)
-        // A call on another arena holds the executor: the export stays open until the arena's next
-        // user follows the stream, and the buffer goes, as the stack must not keep the arena alive
+    if (arena_follow(arena, NULL, exported->consumer_stream) != uform_status_success_k)
+        // A busy or closed executor follows none: the export stays open for the arena's next user
+        // to follow, and the buffer goes, as the stack must not keep the arena alive
         arena_push_unfollowed(arena, exported, exported);
     else {
         uform_arena_export_close(arena->handle);
@@ -2181,29 +2228,29 @@ static PyObject* Rows_dlpack(Rows* self, PyObject* const* args, Py_ssize_t posit
     if (copied) return PyErr_Format(PyExc_BufferError, "an arena output exports only in place, never a copy");
     DLDevice const device = rows_device(self);
     void* consumer_stream = NULL;
-    if (stream != Py_None) { // checked as the standard asks, and followed once the consumer is done
-        if (!PyLong_Check(stream) || PyBool_Check(stream))
-            return PyErr_Format(PyExc_TypeError, "stream must be an integer or None, got %S", Py_TYPE(stream));
-        long long const handle = PyLong_AsLongLong(stream);
-        if (handle == -1 && PyErr_Occurred()) return NULL;
-        int const cuda = device.device_type == kDLCUDA;
-        int const rocm = device.device_type == kDLROCM;
-        if (handle != -1 && !(cuda && handle > 0) && !(rocm && handle >= 0))
-            return PyErr_Format(PyExc_ValueError, "stream %lld names no stream on DLPack device (%d, %d)", handle,
+    int const cuda = device.device_type == kDLCUDA;
+    int const rocm = device.device_type == kDLROCM;
+    long long const default_stream = cuda ? 1 : rocm ? 0 : -1;
+    if (stream != Py_None && (!PyLong_Check(stream) || PyBool_Check(stream)))
+        return PyErr_Format(PyExc_TypeError, "stream must be an integer or None, got %S", Py_TYPE(stream));
+    long long const handle = stream == Py_None ? default_stream : PyLong_AsLongLong(stream);
+    if (handle == -1 && PyErr_Occurred()) return NULL;
+    if (handle != -1) {
+        // CUDA's 2 names the stream of whichever thread asks, and another may delete the capsule
+        if (!(cuda || rocm) || (handle <= 2 && handle != default_stream))
+            return PyErr_Format(PyExc_ValueError, "stream %lld cannot be followed on DLPack device (%d, %d)", handle,
                                 (int)device.device_type, (int)device.device_id);
-        if (handle != -1 && !arena_executor(self->arena))
-            return uform_py_raise(uform_status_uninitialized_k, "the executor is closed"), NULL;
-        if ((cuda && handle > 2) || (rocm && handle > 0)) { // a handle rather than a default stream
-            uform_outcome_t outcome = {0};
-            uform_executor_accepts(&(uform_executor_accepts_t) {.executor = arena_executor(self->arena),
-                                                                .position = 0,
-                                                                .stream = PyLong_AsVoidPtr(stream),
-                                                                .outcome = &outcome});
-            if (outcome.status == uform_status_config_mismatch_k)
-                return PyErr_Format(PyExc_ValueError, "stream %lld sits on another device than the output", handle);
-            if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
-        }
-        if (handle != -1) consumer_stream = PyLong_AsVoidPtr(stream);
+        // Both runtimes name the default stream 1 too, while a follow takes no null
+        consumer_stream = handle == default_stream ? (void*)1 : PyLong_AsVoidPtr(stream);
+        // Default streams pass on any device, while a closed executor, following none, refuses all
+        uform_outcome_t outcome = {0};
+        uform_executor_accepts(&(uform_executor_accepts_t) {.executor = arena_executor(self->arena),
+                                                            .position = 0,
+                                                            .stream = consumer_stream,
+                                                            .outcome = &outcome});
+        if (outcome.status == uform_status_config_mismatch_k)
+            return PyErr_Format(PyExc_ValueError, "stream %lld sits on another device than the output", handle);
+        if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
     }
     if (dl_device != Py_None) {
         if (!PyTuple_Check(dl_device) || PyTuple_Size(dl_device) != 2)
@@ -2260,8 +2307,9 @@ static PyObject* Rows_dlpack(Rows* self, PyObject* const* args, Py_ssize_t posit
 }
 
 static PyObject* Rows_dlpack_device(Rows* self, PyObject* unused) {
-    if (self->generation != uform_arena_generation(((Arena*)self->arena)->handle)) return result_stale(), NULL;
+    if (uform_py_view_export_open(self) != 0) return NULL;
     DLDevice const device = rows_device(self);
+    uform_py_view_export_close(self);
     PyObject* const pair = PyTuple_New(2);
     if (!pair) return NULL;
     PyTuple_SetItem(pair, 0, PyLong_FromLong((long)device.device_type));
@@ -2610,14 +2658,15 @@ static PyObject* RowsTape_arrow_c_stream(Rows* self, PyObject* const* args, Py_s
     return capsule;
 }
 
-static char const doc_Rows_dlpack[] =                                                        //
-    "__dlpack__(*, stream=None, max_version=None, dl_device=None, copy=None) -> PyCapsule\n" //
-    "\n"                                                                                     //
-    "Exports the output in place as a DLPack capsule, on host pages or the GPU its arena\n"  //
-    "lives on, valid until the next call handed the arena rewinds it. A `max_version` of\n"  //
-    "1 or more asks for a versioned capsule. A `stream` handle must sit on that GPU, and\n"  //
-    "once the consumer deletes the capsule, the arena's next call waits for the work\n"      //
-    "queued on it before it rewinds the memory.";
+static char const doc_Rows_dlpack[] =                                                            //
+    "__dlpack__(*, stream=None, max_version=None, dl_device=None, copy=None) -> PyCapsule\n"     //
+    "\n"                                                                                         //
+    "Exports the output in place as a DLPack capsule, on host pages or the GPU its arena\n"      //
+    "lives on, valid until the next call handed the arena rewinds it. A `max_version` of 1 or\n" //
+    "more asks for a versioned capsule. Once the consumer deletes the capsule, the arena's\n"    //
+    "next call waits for the work queued on its `stream`: a handle on that GPU, or the\n"        //
+    "default stream as None, 1 on CUDA or 0 on ROCm. It waits for none after -1. CUDA's\n"       //
+    "per-thread stream, 2, raises `ValueError`, as another thread may delete the capsule.";
 
 static char const doc_Rows_arrow_c_array[] =                                                     //
     "__arrow_c_array__(requested_schema=None) -> tuple[PyCapsule, PyCapsule]\n"                  //
@@ -2648,7 +2697,7 @@ static PyMethodDef Rows_methods[] = {
 };
 
 static void Rows_dealloc(Rows* self) {
-    for (; self->cuda_array_interface_reads; --self->cuda_array_interface_reads)
+    for (size_t reads = atomic_load(&self->cuda_array_interface_reads); reads; --reads)
         uform_arena_export_close(((Arena*)self->arena)->handle);
     Py_DECREF(self->arena);
     PyTypeObject* const type = Py_TYPE((PyObject*)self);
@@ -3059,7 +3108,7 @@ static int tape_gather(PyObject* sequence, char const* field, uform_py_element_t
     if (!failed) {
         size_t* const offsets = (size_t*)tape->gathered;
         uint32_t* const extents = extents_count ? (uint32_t*)(offsets + count + 1) : NULL;
-        char* const data = uform_advance_bytes_(tape->gathered, head);
+        char* const data = uform_py_advance_bytes_(tape->gathered, head);
         size_t written = 0;
         offsets[0] = 0;
         for (Py_ssize_t position = 0; position != count; ++position) {
@@ -3185,14 +3234,14 @@ static int arrow_tape_gather(arrow_chunk_t const* chunks, size_t count, uform_py
     size_t const head = (entries + 1) * sizeof(size_t);
     if (!(tape->gathered = PyMem_Malloc(head + elements * bytes))) return PyErr_NoMemory(), -1;
     size_t* const offsets = (size_t*)tape->gathered;
-    char* const data = uform_advance_bytes_(tape->gathered, head);
+    char* const data = uform_py_advance_bytes_(tape->gathered, head);
     size_t entry = 0, written = 0;
     offsets[0] = 0;
     for (size_t chunk = 0; chunk != count; ++chunk) {
         if (!chunks[chunk].count) continue;
         size_t const first = arrow_chunk_offset(&chunks[chunk], 0);
         size_t const last = arrow_chunk_offset(&chunks[chunk], chunks[chunk].count);
-        memcpy(data + written * bytes, uform_advance_bytes_const_(chunks[chunk].data, first * bytes),
+        memcpy(data + written * bytes, uform_py_advance_bytes_const_(chunks[chunk].data, first * bytes),
                (last - first) * bytes);
         for (size_t position = 1; position <= chunks[chunk].count; ++position)
             offsets[++entry] = written + arrow_chunk_offset(&chunks[chunk], position) - first;

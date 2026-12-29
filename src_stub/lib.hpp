@@ -56,7 +56,7 @@ struct uform_arena_handle_t {
      *  the running calls' lock. */
     uform_outcome_t const* holder = nullptr;
 
-    /** Open exports of the outputs, which refuse every call naming the arena; read
+    /** Open exports of the outputs, which refuse every call naming the arena and its close; read
      *  and written under the running calls' lock. */
     std::uint32_t exports = 0;
 
@@ -213,10 +213,10 @@ using call_arguments_t = std::variant<                                          
     uform_audio_encode_t, uform_audio_encode_samples_t, uform_text_choose_t,                      //
     uform_mesh_bootstrap_t, uform_trainer_init_vram_t, uform_trainer_step_t, uform_trainer_save_t>;
 
-/** A call running on its caller's thread, holding its executor. */
+/** A call running on its caller's thread, holding its executor if it named one. */
 struct call_t {
 
-    /** The executor the call holds while it runs. */
+    /** The executor the call holds while it runs, null for a call without one. */
     uform_executor_handle_t const* held_executor;
 
     /** A copy of the arguments with a null executor, so running them goes straight to
@@ -235,6 +235,9 @@ void run_holding(call_t call, uform_outcome_t* outcome);
 
 /** The scratch ceiling of the executor the call whose outcome is @p call holds, zero for none. */
 std::size_t scratch_limit_of(uform_outcome_t const* call);
+
+/** Whether the call whose outcome is @p call is listed as running. */
+bool is_running(uform_outcome_t const* call);
 
 /** Returns once no running call names @p handle. */
 void wait_for_calls_using(void const* handle);
@@ -358,18 +361,20 @@ concept a_routed_call = requires(call_type_& call) {
 };
 
 /**
- *  @brief Every verb's first act, clearing its outputs. A call without an executor answers false
- *      and runs the verb's body in place.
+ *  @brief Every verb's first act, clearing its outputs and refusing an unknown completion.
  *
- *  A call with one is copied without it and answers true once it ran on the calling thread, holding
- *  its executor, whatever its completion, as a caller-inclusive executor of the engine runs it.
+ *  The call is copied without its executor, listed as running so a close or free of a handle it
+ *  names waits, and run on the calling thread whatever its completion, as a caller-inclusive
+ *  executor of the engine runs it. Answers false only inside that run, which tells the verb's body
+ *  to go on.
  */
 template <auto verb_, a_routed_call arguments_>
 bool through_executor(arguments_* arguments) {
     if constexpr (a_call_clearing_outputs<arguments_>) clear_outputs(*arguments);
+    if (reject_completion(arguments->completion, arguments->outcome)) return true;
     uform_executor_handle_t* const executor = arguments->executor;
-    if (!executor) return false;
-    if (executor->lifetime.closed<serial_atomic_ref>()) {
+    if (!executor && is_running(arguments->outcome)) return false;
+    if (executor && executor->lifetime.closed<serial_atomic_ref>()) {
         propagate_error(uform_status_uninitialized_k, arguments->outcome, "The executor was closed");
         return true;
     }

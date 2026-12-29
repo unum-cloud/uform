@@ -40,15 +40,14 @@ static item_t entry_of(uform_tape_view_t tape, std::size_t item, std::size_t ele
             end - begin};
 }
 
-/** The refusals every encode verb shares: no model or a closed one, a completion or an output
- *  scalar the enums never name, no output named, token vectors the stand-in's model has no head
- *  for, an output scalar it does not write, and a tape without storage or of another element. */
+/** The refusals every encode verb shares: no model or a closed one, an output scalar the enum
+ *  never names, no output named, token vectors the stand-in's model has no head for, an output
+ *  scalar it does not write, and a tape without storage or of another element. */
 template <typename arguments_>
 static bool reject_call(arguments_ const& arguments, uform_tape_view_t tape, uform_scalar_t element,
                         uform_outcome_t* outcome) {
     if (reject_if(missing(arguments.model), uform_status_uninitialized_k, "The model is null or closed", outcome))
         return true;
-    if (reject_completion(arguments.completion, outcome)) return true;
     if (reject_if(!names_scalar(arguments.outputs_scalar), uform_status_invalid_argument_k,
                   "The outputs scalar names no value", outcome))
         return true;

@@ -48,9 +48,9 @@ Encode two captions and a photo into one space, then pick the caption closest to
 use uform::*;
 
 fn main() -> core::result::Result<(), Box<dyn std::error::Error>> {
-    let executor = Executor::for_ram(ExecutorForRamConfig::default())?; // the threads every receiver names
-    let mut texts_arena = Arena::new_in(&executor, Residency::Ram)?; // a call rewinds its arena, so two outputs need two
-    let mut images_arena = Arena::new_in(&executor, Residency::Ram)?;
+    let executor = Executor::for_ram(ExecutorForRAMConfig::default())?; // the threads every receiver names
+    let mut texts_arena = Arena::new_in(&executor, Residency::RAM)?; // a call rewinds its arena, so two outputs need two
+    let mut images_arena = Arena::new_in(&executor, Residency::RAM)?;
     let model = Model::load_ram("model.safetensors")?; // BFloat16 blocks, as the checkpoint stores them
 
     let captions = ["a cat on a mat", "a sunrise over the bay"];
@@ -126,11 +126,11 @@ Each group is a question type below the model's `choice_temperature_groups`, and
 A bare path or buffer loads on the calling thread with `Scalar::BF16` blocks, and its config reaches the executor, the placement and its class ceiling, `Scalar::E4M3` quantization and a progress handler:
 
 ```rust
-let model = Model::load_vram(ModelLoadVramConfig {
+let model = Model::load_vram(ModelLoadVRAMConfig {
     executor: Some(&executor),
     devices: &[0],
     quantization: Scalar::E4M3,
-    ..ModelLoadVramConfig::from("model.safetensors")
+    ..ModelLoadVRAMConfig::from("model.safetensors")
 })?;
 let description = model.describe()?;                          // geometry, placement, classes and heads
 ```
@@ -145,7 +145,7 @@ The configuration arrives as structs mirroring the C ones field by field.
 Each loss and the schedule take the C defaults, so `Choices { weight: 1.0, brier_weight: 0.0 }` trains the soft cross-entropy alone, while a count or width left at zero is derived:
 
 ```rust
-let executor = Executor::for_vram(ExecutorForVramConfig { devices: &[0, 1], ..ExecutorForVramConfig::default() })?;
+let executor = Executor::for_vram(ExecutorForVRAMConfig { devices: &[0, 1], ..ExecutorForVRAMConfig::default() })?;
 let mesh = Mesh::bootstrap(&executor, &MeshOptions {
     host_domain_index: rank,
     host_domain_count: nodes,
@@ -153,7 +153,7 @@ let mesh = Mesh::bootstrap(&executor, &MeshOptions {
     job: "run-17",
     ..MeshOptions::default()
 })?;
-let trainer = Trainer::init_vram(&executor, TrainerInitVramConfig {
+let trainer = Trainer::init_vram(&executor, TrainerInitVRAMConfig {
     mesh: Some(&mesh),
     depth: 12,
     hidden: 512,
@@ -163,7 +163,7 @@ let trainer = Trainer::init_vram(&executor, TrainerInitVramConfig {
                         ..BatchShape::default() },
     schedule: Schedule { steps: 100_000, ..Schedule::default() },
     seed: 42,
-    ..TrainerInitVramConfig::default()
+    ..TrainerInitVRAMConfig::default()
 })?;
 
 let mut stats = TrainerStepStats::default();
@@ -198,8 +198,8 @@ An `On` refers to the model and the executor, so neither it nor a `Deferred` it 
 use uform::*;
 
 async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec<String>) -> Result<(usize, usize)> {
-    let mut east_arena = Arena::new_in(east, Residency::Ram)?;
-    let mut west_arena = Arena::new_in(west, Residency::Ram)?;
+    let mut east_arena = Arena::new_in(east, Residency::RAM)?;
+    let mut west_arena = Arena::new_in(west, Residency::RAM)?;
     let east_call = model.deferred(east).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut east_arena)?;
     let west_call = model.deferred(west).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut west_arena)?;
     let (east_encoded, west_encoded) = futures::join!(east_call, west_call); // both pin in place
@@ -209,14 +209,14 @@ async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec
 
 fn main() -> Result<()> {
     let model = Model::load_ram("model.safetensors")?;
-    let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
-    let mut arena = Arena::new_in(&executor, Residency::Ram)?;                       // Arena<'_> refers to the executor
+    let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
+    let mut arena = Arena::new_in(&executor, Residency::RAM)?;                       // Arena<'_> refers to the executor
     let texts = vec![String::from("a cat on a mat"), String::from("a dog in the fog")];
     let local = model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut Arena::new()?)?;        // the calling thread
     let pooled = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?; // blocks on the executor
     let call = model.deferred(&executor).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
     let encoded = call.wait()?;                                                       // or, inside async: call.await?
-    let (east, west) = (Executor::for_ram(ExecutorForRamConfig::default())?, Executor::for_ram(ExecutorForRamConfig::default())?);
+    let (east, west) = (Executor::for_ram(ExecutorForRAMConfig::default())?, Executor::for_ram(ExecutorForRAMConfig::default())?);
     let both = futures::executor::block_on(encode_both(&model, &east, &west, texts))?;
     Ok(())
 }
@@ -226,12 +226,12 @@ A deferred call starts when it is first polled or waited on, the way Rust future
 Refusals the binding catches, like a tape whose offsets run past its data, arrive through the `?` on creation, and the library's own arrive at `.await` or `wait`.
 A `Deferred` is the `Future` itself: `.await` submits it, then re-polls `uform_outcome_status` until the call is final, so other tasks run meanwhile, while `wait` submits it and blocks in `uform_outcome_wait` without spinning.
 Overlapping work in sync code goes through `block_on(join(..))`, or a scoped thread, as `std::thread::scope(|scope| scope.spawn(move || call.wait()).join())` does, since the crate starts no thread.
-Dropping a submitted `Deferred` waits for the call, and `wait_with_inputs` hands back the inputs it owned beside what it produced.
+Dropping a submitted `Deferred` waits for the call, and `with_inputs` hands back the inputs it owned beside what it produced.
 
 A `Deferred` owns the inputs the library reads until the call is final, and refers to the model, the executor and the arena, as a blocking call does.
 The library may read a deferred call's inputs after it is pinned and polled, so a deferred receiver takes owned inputs: items in a `Vec` or an array of owned or `'static` values, a tape as `(Vec<_>, Vec<usize>)`, a `PathBuf`, `String` or `'static` path, and a config whose `Progress` refers to a `'static` handler and which owns its stats, with `'static` lists.
 Passing `&Vec<String>` fails to compile with "a deferred receiver needs owned inputs", a local handler or an arena dropped before its call fails as "does not live long enough", and a second call on an arena a pending one holds fails as a second mutable borrow.
-An executor without threads of its own may hold a deferred call until its `wait`, its next `drain` or blocking call, or the drop of what it names, so `drain` it before an `.await` there.
+A deferred call on the null executor, or in a build without OS threads, runs inline, so the poll that submits it already answers.
 
 | Path                      | Allocations     |
 | ------------------------- | --------------- |
@@ -248,18 +248,18 @@ The rules every binding shares, such as contention and when the library reads in
 `Executor::for_ram` spawns host threads, `Executor::for_vram` opens device streams, and `Executor::default()` runs every call on the calling thread:
 
 ```rust
-let host = ExecutorForRamConfig::default();
-let threads = Executor::for_ram(ExecutorForRamConfig { threads: 8, ..host })?;                               // zero takes 7/8 of the cores
-let domains = Executor::for_ram(ExecutorForRamConfig { memory_domains: &[0, 1], ..host })?;                  // threads interleaved across two NUMA nodes
-let serial = Executor::for_ram(ExecutorForRamConfig { cpu_class_ceiling: Some(CPUClass::Serial), ..host })?; // dispatches as the portable floor
-let capped = Executor::for_ram(ExecutorForRamConfig { scratch_limit: 64 << 20, ..host })?;                   // 64 MB of scratch per thread, past which calls fail
+let host = ExecutorForRAMConfig::default();
+let threads = Executor::for_ram(ExecutorForRAMConfig { threads: 8, ..host })?;                               // zero takes 7/8 of the cores
+let domains = Executor::for_ram(ExecutorForRAMConfig { memory_domains: &[0, 1], ..host })?;                  // threads interleaved across two NUMA nodes
+let serial = Executor::for_ram(ExecutorForRAMConfig { cpu_class_ceiling: Some(CPUClass::Serial), ..host })?; // dispatches as the portable floor
+let capped = Executor::for_ram(ExecutorForRAMConfig { scratch_limit: 64 << 20, ..host })?;                   // 64 MB of scratch per thread, past which calls fail
 let local = Executor::default();                                                                             // owns nothing, runs on the calling thread
 
-let streams = Executor::for_vram(ExecutorForVramConfig {
+let streams = Executor::for_vram(ExecutorForVRAMConfig {
     devices: &[0, 1],       // a stream per device
     scratch_limit: 1 << 30, // 1 GB of scratch each
     threads: 4,             // host decoders
-    ..ExecutorForVramConfig::default()
+    ..ExecutorForVRAMConfig::default()
 })?;
 
 threads.drain(Mood::Spinning)?; // waits until no call holds it, then keeps spinning
@@ -269,7 +269,7 @@ threads.drain(Mood::Spinning)?; // waits until no call holds it, then keeps spin
 `gpu_devices(&mut devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and `for_vram` and `load_vram` name a device by its position there.
 Filling in that list opens every GPU in it, while `device_from_name("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 `unsafe` appears only where you hand over streams of your own, as `Executor::for_vram_adopting(config, &streams)`, with one per device in `devices` order: a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it, while a Metal queue is retained and stays the caller's to release too.
-`Executor::residency` answers `Residency::Vram` when the executor drives GPUs, else `Residency::Ram`.
+`Executor::residency` answers `Residency::VRAM` when the executor drives GPUs, else `Residency::RAM`.
 An executor is `Send` but not `Sync`, so two threads that overlap take one apiece, while models stay freely shared.
 An arena borrows the executor that made it, so every arena drops before it, and dropping an executor drains it.
 What an executor owns and how it serves models of its residency is in the [C guide](../c/README.md#executors).
@@ -277,13 +277,13 @@ What an executor owns and how it serves models of its residency is in the [C gui
 ## Arenas
 
 Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `Arena` you pass, and the verb answers views over it without copying.
-`Arena::new_in(&executor, Residency::Ram)` places it in host memory, page-locked when the executor drives GPUs, which copy their outputs into it before the call is final, and `Arena::new()` makes host pages for the calling thread.
+`Arena::new_in(&executor, Residency::RAM)` places it in host memory, page-locked when the executor drives GPUs, which copy their outputs into it before the call is final, and `Arena::new()` makes host pages for the calling thread.
 On an Apple GPU that RAM is storage it shares with the host, with no copy.
 Every call, blocking or deferred, takes the arena as `&mut Arena` and its result refers to it in turn, so the borrow checker refuses a stale view at compile time.
-`Residency::Vram` keeps a GPU executor's outputs in device memory, which host accessors refuse with `Status::Device`, while `as_ptr` still hands the rows to another library, such as a USearch VRAM index.
+`Residency::VRAM` keeps a GPU executor's outputs in device memory, which host accessors refuse with `Status::Device`, while `as_ptr` still hands the rows to another library, such as a USearch VRAM index.
 
 ```rust
-let mut arena = Arena::new_in(&executor, Residency::Ram)?;
+let mut arena = Arena::new_in(&executor, Residency::RAM)?;
 for batch in &batches {
     let encoded = model.on(&executor).text_encode(batch, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
     consume(encoded.embeddings.map(|rows| rows.values::<f32>()).transpose()?); // rewinds next iteration

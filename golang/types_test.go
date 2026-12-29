@@ -17,8 +17,8 @@ import (
 // keeps tells whether this build's UFORM_ENCODER_DTYPES keeps scalar, so a model loads in it.
 func keeps(scalar uform.Scalar) bool { return uform.EncoderDTypesCompiled()>>uint(scalar)&1 == 1 }
 
-// newFixture makes an executor, an arena on it, and a model loaded from arbitrary bytes, which
-// only the stub accepts, closing all three when the test ends.
+// newFixture makes an executor, an arena on it, and a model of [uform.CheckpointBytes], closing all
+// three when the test ends.
 func newFixture(t *testing.T) (*uform.Executor, *uform.Arena, *uform.Model) {
 	t.Helper()
 	if !keeps(uform.ScalarBF16) {
@@ -32,7 +32,7 @@ func newFixture(t *testing.T) (*uform.Executor, *uform.Arena, *uform.Model) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, err := uform.ModelLoadRamBuffer([]byte("uform"), &uform.ModelLoadRamConfig{Executor: executor})
+	model, err := uform.ModelLoadRamBuffer(uform.CheckpointBytes(t), &uform.ModelLoadRamConfig{Executor: executor})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestDroppedHandlesFinalizeChildrenFirst(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		model, err := uform.ModelLoadRamBuffer([]byte("uform"), &uform.ModelLoadRamConfig{Executor: executor})
+		model, err := uform.ModelLoadRamBuffer(uform.CheckpointBytes(t), &uform.ModelLoadRamConfig{Executor: executor})
 		if err != nil {
 			t.Fatal(err)
 		}

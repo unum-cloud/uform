@@ -378,7 +378,8 @@ class Arena:
 
     The arena holds the executor that made it, which is freed only once the arena and every result over it are gone.
     A call given no arena lands in a fresh one its result owns, in host memory even on a GPU executor. A result of an
-    earlier call on a reused arena raises `ValueError` once read.
+    earlier call on a reused arena raises `ValueError` once read, and while a view of one is alive, a call naming the
+    arena and `close` raise `ContendedError`.
     """
 
     @overload
@@ -398,6 +399,23 @@ class Arena:
     @property
     def residency(self) -> Residency:
         """The residency the arena was made with. Calls `uform_arena_residency`."""
+        ...
+
+    def close(self) -> None:
+        """Refuses later calls naming the arena, waits out the calls writing it, and frees its memory.
+
+        Raises `ContendedError`, also a `BufferError`, while a NumPy view, `memoryview` or DLPack tensor of a result
+        is alive, and leaves the arena open then. It stays open too if its stream could not wait for a dropped export's
+        consumer, raising why, as `UninitializedError` once its executor closed. Raises `DeviceError`, the arena closed
+        all the same, if its memory could not be freed. Closing twice is safe. Calls `uform_arena_close`.
+        """
+        ...
+
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
+    ) -> None:
+        """Closes it, as `close` does."""
         ...
 
 class Rows:

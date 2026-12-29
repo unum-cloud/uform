@@ -999,40 +999,6 @@ static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host,
     expect_(worst <= tolerance);
 }
 
-/** A page-locked arena a batch outgrows keeps its pages locked and appends others. */
-static void test_page_locked_arena_appends_when_outgrown(loaded_model_t gpu) {
-    static inputs_t inputs;
-    fill_inputs(&inputs);
-    uform_outcome_t outcome = {0};
-    uform_arena_t arena = NULL;
-    uform_arena_init(&(uform_arena_init_t) {.arena = &arena,
-                                            .executor = gpu.executor,
-                                            .residency = uform_residency_ram_k,
-                                            .outcome = &outcome});
-    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return;
-    static size_t const offsets[4] = {0}; // of empty texts
-    void const* rows[2] = {NULL, NULL};
-    for (size_t batch = 0; batch != 2; ++batch) {
-        uform_rows_view_t embeddings = {0};
-        uform_text_encode(&(uform_text_encode_t) {.model = gpu.model,
-                                                  .executor = gpu.executor,
-                                                  .outcome = &outcome,
-                                                  .count = 1 + 2 * batch,
-                                                  .texts = {inputs.texts, offsets, uform_scalar_u8_k},
-                                                  .embeddings = &embeddings,
-                                                  .arena = arena,
-                                                  .outputs_scalar = uform_scalar_f32_k});
-        if (!expect_success_at(&outcome, __FILE__, __LINE__)) break;
-        rows[batch] = embeddings.data;
-    }
-    CUmemorytype kind = 0;
-    expect_(rows[0] != rows[1] &&
-            cuPointerGetAttribute(&kind, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)rows[0]) == CUDA_SUCCESS &&
-            kind == CU_MEMORYTYPE_HOST);
-    expect_(uform_arena_close(arena) == uform_status_success_k);
-    uform_arena_free(arena);
-}
-
 /** A load without an executor returns final, even deferred, and its model encodes on @p gpu 's
  *  executor what @p gpu 's model does. */
 static void test_model_loads_without_an_executor(loaded_model_t gpu, uform_bytes_view_t path, int32_t device) {
@@ -1082,8 +1048,9 @@ static void CUDA_CB hold_stream(void* milliseconds) {
 }
 
 /** A copy still queued on the executor's stream reads a page-locked arena as its call left it,
- *  though the next call rewinds the arena. */
-static void test_page_locked_arena_rewinds_behind_queued_readers(loaded_model_t gpu) {
+ *  though the next call rewinds the arena, and outgrows it where the first call left out one of
+ *  the texts, as @p skipped counts. */
+static void test_page_locked_arena_rewinds_behind_queued_readers(loaded_model_t gpu, size_t skipped) {
     static inputs_t inputs;
     fill_inputs(&inputs);
     uform_outcome_t outcome = {0};
@@ -1103,17 +1070,22 @@ static void test_page_locked_arena_rewinds_behind_queued_readers(loaded_model_t 
     expect_(cuMemAlloc(&copied, sizeof(read)) == CUDA_SUCCESS);
     for (size_t round = 0; round != 2; ++round) {
         uform_rows_tape_view_t states = {0};
-        // The second call leaves out the first text, so its offsets differ
+        // One of the calls leaves out the first text, so their offsets differ
+        size_t const first = round ? 1 - skipped : skipped;
         uform_text_encode(
             &(uform_text_encode_t) {.model = gpu.model,
                                     .executor = gpu.executor,
                                     .outcome = &outcome,
-                                    .count = items_count - round,
-                                    .texts = {inputs.texts, inputs.text_offsets + round, uform_scalar_u8_k},
+                                    .count = items_count - first,
+                                    .texts = {inputs.texts, inputs.text_offsets + first, uform_scalar_u8_k},
                                     .states = &states,
                                     .arena = arena,
                                     .outputs_scalar = uform_scalar_f32_k});
         if (!expect_success_at(&outcome, __FILE__, __LINE__)) break;
+        CUmemorytype kind = 0;
+        expect_(cuPointerGetAttribute(&kind, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)states.offsets) ==
+                    CUDA_SUCCESS &&
+                kind == CU_MEMORYTYPE_HOST);
         if (round) {
             expect_(cuStreamQuery(stream) == CUDA_SUCCESS && cuMemcpyDtoH(read, copied, sizeof(read)) == CUDA_SUCCESS &&
                     memcmp(read, expected, sizeof(read)) == 0);
@@ -1418,11 +1390,11 @@ int main(int argc, char* argv[]) {
         finish_test_case(model_skip);
     }
 
-    start_test_case("test_page_locked_arena_appends_when_outgrown");
-    if (!model_skip) test_page_locked_arena_appends_when_outgrown(gpu);
-    finish_test_case(model_skip);
     start_test_case("test_page_locked_arena_rewinds_behind_queued_readers");
-    if (!model_skip) test_page_locked_arena_rewinds_behind_queued_readers(gpu);
+    if (!model_skip) test_page_locked_arena_rewinds_behind_queued_readers(gpu, 0);
+    finish_test_case(model_skip);
+    start_test_case("test_page_locked_arena_grows_behind_queued_readers");
+    if (!model_skip) test_page_locked_arena_rewinds_behind_queued_readers(gpu, 1);
     finish_test_case(model_skip);
 
     uform_arena_free(arenas[0]);

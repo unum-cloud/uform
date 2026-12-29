@@ -199,7 +199,7 @@ A contended call raises `ContendedError` once waited for.
 A deferred call on the executor's own threads finishes while Python only awaits it, and its progress callbacks run on those threads, holding the GIL while they do.
 `executor.residency` is `uform.Residency.VRAM` when the executor drives GPUs, else `RAM`.
 `executor.drain(uform.Mood.PARKED)` waits until no call holds the executor and its devices are idle, then applies the mood.
-`executor.close()`, or leaving a `with` block, stops it serving verbs and never raises: later verbs naming it raise `UninitializedError`, and its threads or streams are freed once the last arena, result and receiver holding it is gone.
+`executor.close()`, or leaving a `with` block, stops it serving verbs and never raises: later verbs naming it raise `UninitializedError`, and its threads or streams are freed at once, or with the last arena made on it.
 What an executor owns, and why it runs one call at a time, is in the [C guide](../c/README.md#executors).
 
 ## Arenas
@@ -212,9 +212,10 @@ On an Apple GPU that RAM is storage it shares with the host, with no copy.
 `uform.Arena(executor, residency=uform.Residency.VRAM)` keeps a VRAM executor's outputs in device memory: the buffer protocol raises `BufferError` wherever the host may not read the pages, and CUDA device memory also exports `__cuda_array_interface__` for CuPy or Numba.
 A result of an earlier call on an arena raises `ValueError` once read, since each call naming the arena rewinds it.
 A live `memoryview`, NumPy view, DLPack capsule, Arrow array or CUDA Array Interface consumer of a result keeps its arena from rewinding: a call naming it raises `ContendedError`, which is also a `BufferError`.
+`arena.close()`, which leaving `with uform.Arena() as arena:` calls, frees the memory at once, and raises `ContendedError` too while such a consumer is alive.
 A long-lived view, such as `np.from_dlpack` of a result kept across calls, belongs on the arena-less path, where its arena is its own.
 An Apple GPU arena's outputs cross as host memory, through `kDLCPU`, plain Arrow arrays and the buffer protocol, and Metal tensors or Arrow arrays offered as inputs raise `UnsupportedError`, as no Metal exchange is supported yet.
-Every arena and result holds the executor it was made on, so results stay readable after the executor's `with` block ends, and the executor is freed once the last of them is gone.
+Every arena and result holds the executor it was made on, so results stay readable after the executor's `with` block ends.
 The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
 
 ```python

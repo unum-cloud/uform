@@ -584,11 +584,11 @@ type Mesh struct {
 // Calls uform_mesh_bootstrap, blocking.
 func MeshBootstrap(executor *Executor, config *MeshOptions) (*Mesh, error) {
 	options := configOf(config)
-	handle, err := executor.lower()
+	var call callWithResult[C.uform_mesh_t]
+	handle, err := executor.lower(&call.kept)
 	if err != nil {
 		return nil, err
 	}
-	var call callWithResult[C.uform_mesh_t]
 	arguments := open[C.uform_mesh_bootstrap_t](&call)
 	*arguments = C.uform_mesh_bootstrap_t{
 		mesh:     call.result,
@@ -620,6 +620,7 @@ func (mesh *Mesh) Describe() (MeshDescription, error) {
 	if mesh == nil || mesh.handle == nil {
 		return MeshDescription{}, fail(StatusUninitialized, "the mesh is closed or was never joined")
 	}
+	defer runtime.KeepAlive(mesh)
 	var call callWithResult[MeshDescription]
 	arguments := open[C.uform_mesh_describe_t](&call)
 	*arguments = C.uform_mesh_describe_t{
@@ -684,18 +685,22 @@ func trainerOf(executor *Executor, mesh *Mesh, handle C.uform_trainer_t, err err
 // Calls uform_trainer_init_vram, blocking.
 func TrainerInitVram(executor *Executor, config *TrainerInitVramConfig) (*Trainer, error) {
 	options := configOf(config)
-	handle, err := executor.lower()
+	var call callWithResult[C.uform_trainer_t]
+	handle, err := executor.lower(&call.kept)
 	if err != nil {
 		return nil, err
 	}
 	var mesh C.uform_mesh_t
 	if options.Mesh != nil {
+		// C reads a null mesh as none and trains alone, so only this side sees a closed one.
+		if options.Mesh.handle == nil {
+			return nil, fail(StatusUninitialized, "the mesh is closed or was never joined")
+		}
 		if options.Mesh.executor != executor {
 			return nil, fail(StatusInvalidArgument, "the mesh was made over another executor")
 		}
 		mesh = options.Mesh.handle
 	}
-	var call callWithResult[C.uform_trainer_t]
 	arguments := open[C.uform_trainer_init_vram_t](&call)
 	contrastive := options.Contrastive
 	*arguments = C.uform_trainer_init_vram_t{
@@ -737,6 +742,7 @@ func TrainerInitVram(executor *Executor, config *TrainerInitVramConfig) (*Traine
 // idempotent and never fails.
 func (trainer *Trainer) Close() error {
 	if trainer != nil {
+		defer runtime.KeepAlive(trainer)
 		C.uform_trainer_close(trainer.held.handle)
 	}
 	return nil
@@ -825,7 +831,7 @@ func (on TrainerDeferredOn) Save(path string, config *TrainerSaveConfig) (*Defer
 func (receiver trainerReceiver) step(call *callWithResult[Rows], completion C.uform_completion_t, modalities []Modality,
 	contents TapeView, config *TrainerStepConfig) error {
 	options := configOf(config)
-	trainer, executor, outputsArena, err := receiver.lowerReadableInto(options.Arena)
+	trainer, executor, outputsArena, err := receiver.lowerInto(&call.kept, options.Arena)
 	if err == nil {
 		err = receiver.owned()
 	}
@@ -886,7 +892,7 @@ func (receiver trainerReceiver) step(call *callWithResult[Rows], completion C.uf
 func (receiver trainerReceiver) save(call *callWithResult[struct{}], completion C.uform_completion_t, path string,
 	config *TrainerSaveConfig) error {
 	options := configOf(config)
-	trainer, executor, err := receiver.lower()
+	trainer, executor, err := receiver.lower(&call.kept)
 	if err == nil {
 		err = receiver.owned()
 	}

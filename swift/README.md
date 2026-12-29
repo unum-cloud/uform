@@ -220,10 +220,10 @@ Every output whose length scales with the call - pooled embeddings, per-token st
 There is one verb per operation: no allocating twin, no caller buffers, and no default arena.
 `Arena(on: executor, residency: .ram)` makes host pages near a RAM executor, and page-locked ones on a VRAM executor, whose calls copy their outputs into them, while `Arena()` makes host pages for the calling thread.
 On an Apple GPU that RAM is storage it shares with the host, with no copy.
-A view read after a later call took its arena fails as `Contended`.
+A view read after a later call took its arena, or after its close, refuses with a trap.
 A slice or segment an accessor returned is valid only until the arena's next call.
 `Arena(on: executor, residency: .vram)` holds a VRAM executor's device memory, whose host accessors refuse with a trap, except on an Apple GPU, whose memory reads like host pages.
-An arena never outlives the executor that made it: one in device memory holds that executor, so ARC releases the arena first, and one from `Arena()` has no executor and lives until its last reference goes.
+An arena never outlives the executor that made it: it holds that executor, so ARC releases the arena first, while one from `Arena()` has no executor and lives until its last reference goes.
 
 ```swift
 let arena = try Arena(on: executor, residency: .ram)

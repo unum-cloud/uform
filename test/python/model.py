@@ -239,6 +239,28 @@ def test_await_yields_one_loop_turn_per_poll():
     assert turns.index("other") < turns.index("poll", turns.index("poll") + 1)
 
 
+def test_a_cancelled_await_logs_nothing():
+    """Cancelling an `await` leaves its turn of the loop resolved, which the loop must not hear about."""
+    reports: list[dict[str, object]] = []
+
+    class Pending:
+        status = uform.Status.DEFERRED
+
+    async def main() -> None:
+        asyncio.get_running_loop().set_exception_handler(lambda loop, report: reports.append(report))
+        for turns in (1, 2):  # one of them cancels before the poll's turn resolves
+            awaiting = asyncio.ensure_future(uform._settled(Pending()))
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            awaiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await awaiting
+            await asyncio.sleep(0)
+
+    asyncio.run(main())
+    assert not reports
+
+
 def test_handles_close_twice_and_refuse_verbs(checkpoint: Path):
     """Closing an executor or a model twice is safe, and a closed model and its receivers refuse later verbs."""
     pool = uform.Executor.for_ram()

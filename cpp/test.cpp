@@ -141,6 +141,14 @@ static void test_executors_and_arenas(fixture_t& fixture) {
     uf::arena_t moved = std::move(arena);
     expect_true(moved.handle() && !arena.handle());
 
+    // A refused close leaves the arena usable.
+    expect_true(uform_arena_export_open(moved.handle()) == uform_status_success_k);
+    expect_true(moved.close() == uf::status_code_t::contended_k);
+    uform_arena_export_close(moved.handle());
+    expect_true(uform_arena_export_open(moved.handle()) == uform_status_success_k);
+    uform_arena_export_close(moved.handle());
+    expect_true(!moved.close().failed());
+
     std::array<uform_gpu_device_t, 4> devices {};
     auto [count, devices_status] = uf::gpu_devices(devices);
     expect_true(!devices_status.failed());

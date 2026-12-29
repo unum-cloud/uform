@@ -124,6 +124,8 @@ type Model struct {
 // receiver pointing back into it would keep a finalizer on it from ever running.
 type modelHandle struct {
 	handle C.uform_model_t
+	// A Go pointer keeps it out of the runtime's batched tiny objects, whose finalizers may never run.
+	_ *byte
 }
 
 // modelOf wraps the handle a load wrote.
@@ -142,11 +144,11 @@ func modelOf(handle C.uform_model_t, err error) (*Model, error) {
 // Calls uform_model_load_ram, blocking.
 func ModelLoadRam(path string, config *ModelLoadRamConfig) (*Model, error) {
 	options := configOf(config)
-	executor, err := options.Executor.lower()
+	var call callWithResult[C.uform_model_t]
+	executor, err := options.Executor.lower(&call.kept)
 	if err != nil {
 		return nil, err
 	}
-	var call callWithResult[C.uform_model_t]
 	arguments := open[C.uform_model_load_ram_t](&call)
 	*arguments = C.uform_model_load_ram_t{
 		model:             call.result,
@@ -168,11 +170,11 @@ func ModelLoadRam(path string, config *ModelLoadRamConfig) (*Model, error) {
 // Calls uform_model_load_ram_buffer, blocking.
 func ModelLoadRamBuffer(buffer []byte, config *ModelLoadRamConfig) (*Model, error) {
 	options := configOf(config)
-	executor, err := options.Executor.lower()
+	var call callWithResult[C.uform_model_t]
+	executor, err := options.Executor.lower(&call.kept)
 	if err != nil {
 		return nil, err
 	}
-	var call callWithResult[C.uform_model_t]
 	arguments := open[C.uform_model_load_ram_buffer_t](&call)
 	*arguments = C.uform_model_load_ram_buffer_t{
 		model:             call.result,
@@ -194,11 +196,11 @@ func ModelLoadRamBuffer(buffer []byte, config *ModelLoadRamConfig) (*Model, erro
 // Calls uform_model_load_vram, blocking.
 func ModelLoadVram(path string, config *ModelLoadVramConfig) (*Model, error) {
 	options := configOf(config)
-	executor, err := options.Executor.lower()
+	var call callWithResult[C.uform_model_t]
+	executor, err := options.Executor.lower(&call.kept)
 	if err != nil {
 		return nil, err
 	}
-	var call callWithResult[C.uform_model_t]
 	arguments := open[C.uform_model_load_vram_t](&call)
 	*arguments = C.uform_model_load_vram_t{
 		model:             call.result,
@@ -219,11 +221,11 @@ func ModelLoadVram(path string, config *ModelLoadVramConfig) (*Model, error) {
 // Calls uform_model_load_vram_buffer, blocking.
 func ModelLoadVramBuffer(buffer []byte, config *ModelLoadVramConfig) (*Model, error) {
 	options := configOf(config)
-	executor, err := options.Executor.lower()
+	var call callWithResult[C.uform_model_t]
+	executor, err := options.Executor.lower(&call.kept)
 	if err != nil {
 		return nil, err
 	}
-	var call callWithResult[C.uform_model_t]
 	arguments := open[C.uform_model_load_vram_buffer_t](&call)
 	*arguments = C.uform_model_load_vram_buffer_t{
 		model:             call.result,
@@ -244,6 +246,7 @@ func ModelLoadVramBuffer(buffer []byte, config *ModelLoadVramConfig) (*Model, er
 // idempotent and never fails.
 func (model *Model) Close() error {
 	if model != nil {
+		defer runtime.KeepAlive(model)
 		C.uform_model_close(model.held.handle)
 	}
 	return nil
@@ -303,7 +306,7 @@ func (on ModelDeferredOn) Describe() (*Deferred[ModelDescription], error) {
 }
 
 func (receiver modelReceiver) describe(call *callWithResult[ModelDescription], completion C.uform_completion_t) error {
-	model, executor, err := receiver.lower()
+	model, executor, err := receiver.lower(&call.kept)
 	if err != nil {
 		return err
 	}

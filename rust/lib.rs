@@ -5,8 +5,8 @@
 //! ```no_run
 //! use uform::*;
 //!
-//! let executor = Executor::for_ram(ExecutorForRamConfig::default())?;
-//! let mut arena = Arena::new_in(&executor, Residency::Ram)?;
+//! let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
+//! let mut arena = Arena::new_in(&executor, Residency::RAM)?;
 //! let model = Model::load_ram("model.safetensors")?;
 //! let texts = ["a photo of a cat", "a dog on the beach"];
 //! let encoded = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
@@ -38,18 +38,18 @@ pub use encode::{
     Outputs, TextChoose, TextChooseConfig, TextEncode, VideoEncode,
 };
 pub use model::{
-    Model, ModelDescribe, ModelDescription, ModelLoadRamBufferConfig, ModelLoadRamConfig, ModelLoadVramBufferConfig,
-    ModelLoadVramConfig, ModelVerbs,
+    Model, ModelDescribe, ModelDescription, ModelLoadRAMBufferConfig, ModelLoadRAMConfig, ModelLoadVRAMBufferConfig,
+    ModelLoadVRAMConfig, ModelVerbs,
 };
 pub use train::{
     AudioShape, BatchShape, Choices, Contrastive, Edges, ImageShape, LateInteraction, LateInteractionSide, Masking,
     Mesh, MeshDescription, MeshOptions, Modality, MultimemTier, Negatives, Objective, PairLossForm, Relations,
-    Schedule, TrainVerbs, Trainer, TrainerInitVramConfig, TrainerSave, TrainerSaveConfig, TrainerStep,
+    Schedule, TrainVerbs, Trainer, TrainerInitVRAMConfig, TrainerSave, TrainerSaveConfig, TrainerStep,
     TrainerStepConfig, TrainerStepStats, VideoShape,
 };
 pub use types::{
-    Arena, Blocking, CPUClass, Deferred, Deferring, Element, Error, Executor, ExecutorForRamConfig,
-    ExecutorForVramConfig, GPUClass, GPUDevice, GPUVendor, Mood, On, Progress, Residency, Result, Rows, RowsTape,
-    Scalar, Status, Tape, capabilities_available, capabilities_compiled, device_from_name, encoder_dtypes_compiled,
-    gpu_devices, training_compiled, version,
+    Arena, Blocking, CPUClass, Deferred, Deferring, Element, Error, Executor, ExecutorForRAMConfig,
+    ExecutorForVRAMConfig, GPUClass, GPUDevice, GPUVendor, Mood, On, Progress, Residency, Result, Rows, RowsTape,
+    Scalar, Status, Tape, WithInputs, capabilities_available, capabilities_compiled, device_from_name,
+    encoder_dtypes_compiled, gpu_devices, training_compiled, version,
 };

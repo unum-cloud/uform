@@ -195,6 +195,18 @@ struct ExecutorTests {
         #expect(failureStatus(of: try Executor.forVram(devices: [0, 1], streams: [nil])) == .shapeMismatch)
     }
 
+    /// A closed executor refuses later drains and arenas, and an arena it made closes after it.
+    @Test func closedExecutorsAndArenasRefuseLaterCalls() throws {
+        let executor = try Executor.forRam(threads: 1)
+        let arena = try Arena(on: executor, residency: .ram)
+        executor.close()
+        executor.close()
+        #expect(failureStatus(of: try executor.drain()) == .uninitialized)
+        #expect(failureStatus(of: try Arena(on: executor, residency: .ram)) == .uninitialized)
+        try arena.close()
+        try arena.close()
+    }
+
     /// A GPU's rows match the host's in an arena in RAM, and stay on the GPU in one in VRAM, which
     /// this test never reads.
     @Test(.enabled(if: try !gpuDevices.isEmpty, "needs a GPU"))
@@ -215,6 +227,8 @@ struct ExecutorTests {
                 let difference = zip(landed, row).reduce(Float(0)) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) }
                 #expect((difference / row.reduce(0) { $0 + $1 * $1 }).squareRoot() <= 0.05)
             }
+            try arena.close()
+            #expect(failureStatus(of: try Model.loadRam(path: path).textEncode(texts, arena: arena)) == .uninitialized)
         }
     }
 }
@@ -495,6 +509,18 @@ struct EncodeTests {
         model = nil
         arena = nil
         #expect(values(encoded.embeddings) == expected)
+    }
+
+    /// An arena refuses to close while one of its views is read, and serves on until it closes.
+    @Test func aViewBeingReadKeepsItsArenaOpen() throws {
+        let model = try model()
+        let arena = try Arena()
+        let rows = try #require(try model.textEncode(["read"], arena: arena).embeddings)
+        let refused = try rows.withUnsafeBytes { _ in failureStatus(of: try arena.close()) }
+        #expect(refused == .contended)
+        #expect(try model.textEncode(["served"], arena: arena).embeddings?.count == 1)
+        try arena.close()
+        #expect(failureStatus(of: try model.textEncode(["refused"], arena: arena)) == .uninitialized)
     }
 
     /// The arena's next call rewinds it, so a view an earlier call answered traps on its next read

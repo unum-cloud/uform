@@ -885,12 +885,16 @@ static napi_value uform_js_arena_construct(napi_env env, napi_callback_info info
 }
 
 /** @c close() - releases the memory once every deferred call writing it is final, detaching every
- *  view still held into it and refusing later calls; a second call is a no-op, and every export
- *  must close first. */
+ *  view still held into it and refusing later calls; a second call is a no-op, and one under an
+ *  open export throws, changing nothing. */
 static napi_value uform_js_arena_close(napi_env env, napi_callback_info info) {
     uform_js_arena_t* const arena = (uform_js_arena_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!arena) return NULL;
     uform_status_t const status = uform_arena_close(arena->handle);
+    if (status == uform_status_contended_k) {
+        uform_js_throw(env, status, "a view of the arena is still open");
+        return NULL;
+    }
     uform_js_arena_detach(env, arena);
     arena->holder = NULL;
     if (status != uform_status_success_k) {

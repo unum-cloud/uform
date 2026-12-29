@@ -7,7 +7,10 @@
 package uform_test
 
 import (
+	"bytes"
 	"errors"
+	"image"
+	"image/png"
 	"math"
 	"os"
 	"runtime"
@@ -41,16 +44,16 @@ func TestTextEncodeSurfaces(t *testing.T) {
 	if _, err := uform.RowValues[float32](encoded.Embeddings, 3); !errors.Is(err, uform.StatusInvalidArgument) {
 		t.Fatalf("reading past the rows answers %v", err)
 	}
-	offsets := encoded.States.Offsets()
-	if len(offsets) != 4 || offsets[3] != stats.Tokens {
-		t.Fatalf("state offsets %v disagree with %d tokens", offsets, stats.Tokens)
+	offsets, err := encoded.States.Offsets()
+	if err != nil || len(offsets) != 4 || offsets[3] != stats.Tokens {
+		t.Fatalf("state offsets %v disagree with %d tokens, %v", offsets, stats.Tokens, err)
 	}
 	item, err := encoded.States.Item(1)
 	if err != nil || item.Count() != offsets[2]-offsets[1] {
 		t.Fatalf("item 1 reads %d rows, %v", item.Count(), err)
 	}
-	if encoded.TokenVectors.Count() != 0 || encoded.TokenVectors.Offsets() != nil {
-		t.Fatal("a surface left out stays empty")
+	if none, err := encoded.TokenVectors.Offsets(); encoded.TokenVectors.Count() != 0 || none != nil || err != nil {
+		t.Fatalf("a surface left out stays empty, yet reads %v, %v", none, err)
 	}
 	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a"}), uform.OutputsEmbeddings,
 		uform.ScalarF32, arena, nil); err != nil {
@@ -58,6 +61,9 @@ func TestTextEncodeSurfaces(t *testing.T) {
 	}
 	if _, err := uform.RowValues[float32](encoded.Embeddings, 0); !errors.Is(err, uform.StatusContended) {
 		t.Fatalf("a result read after a later call answers %v", err)
+	}
+	if _, err := encoded.States.Offsets(); !errors.Is(err, uform.StatusContended) {
+		t.Fatalf("offsets read after a later call answer %v", err)
 	}
 }
 
@@ -114,6 +120,9 @@ func TestEncodeOnAGPU(t *testing.T) {
 			}
 			if err := arena.Close(); err != nil {
 				t.Fatal(err)
+			}
+			if _, err := model.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); !errors.Is(err, uform.StatusUninitialized) {
+				t.Fatalf("a closed arena answers %v", err)
 			}
 			continue
 		}
@@ -221,8 +230,17 @@ func TestEncodeRefusals(t *testing.T) {
 	if _, err := on.TextChoose(texts, uform.TapeOf([]string{"yn"}), arena, nil); !errors.Is(err, uform.StatusShapeMismatch) {
 		t.Fatalf("unpaired choices answer %v", err)
 	}
-	if _, err := on.TextChoose(texts, uform.TapeOf([]string{"yn", "ABCD"}), arena, nil); !errors.Is(err, uform.StatusUnsupported) {
-		t.Fatalf("the stub carries no byte decoder, yet answers %v", err)
+	description, err := model.Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scored, err := on.TextChoose(texts, uform.TapeOf([]string{"yn", "ABCD"}), arena, nil)
+	if description.ChoiceTemperatureGroups == 0 {
+		if !errors.Is(err, uform.StatusUnsupported) {
+			t.Fatalf("a model without the byte decoder answers %v", err)
+		}
+	} else if choices, read := uform.TapeEntry[float32](scored, 1); err != nil || read != nil || len(choices) != 4 {
+		t.Fatalf("four choices score %v, %v, %v", choices, err, read)
 	}
 	if _, err := on.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, nil, nil); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a nil arena answers %v", err)
@@ -243,6 +261,15 @@ func TestOtherForms(t *testing.T) {
 	stats := new(uform.EncodeStats)
 	config := &uform.EncodeConfig{Stats: stats}
 	files := uform.TapeOf([][]byte{make([]byte, 40), make([]byte, 90)})
+	// The stub encodes arbitrary bytes, while a loaded checkpoint's decoders need real files.
+	decodes := os.Getenv("UFORM_TEST_CHECKPOINT") != ""
+	if decodes {
+		var photo bytes.Buffer
+		if err := png.Encode(&photo, image.NewRGBA(image.Rect(0, 0, 32, 32))); err != nil {
+			t.Fatal(err)
+		}
+		files = uform.TapeOf([][]byte{photo.Bytes(), photo.Bytes()})
+	}
 	for name, encode := range map[string]func() (uform.Encoded, error){
 		"image": func() (uform.Encoded, error) {
 			return on.ImageEncode(files, uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
@@ -262,6 +289,9 @@ func TestOtherForms(t *testing.T) {
 				uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
 		},
 	} {
+		if decodes && (name == "video" || name == "audio") {
+			continue
+		}
 		encoded, err := encode()
 		if err != nil || encoded.Embeddings.Count() == 0 || stats.Tokens == 0 {
 			t.Fatalf("%s encodes %d rows of %d tokens, %v", name, encoded.Embeddings.Count(), stats.Tokens, err)
@@ -293,11 +323,14 @@ func TestDeferredEncode(t *testing.T) {
 		t.Fatalf("a deferred encode reads %d rows, %v", encoded.Embeddings.Count(), err)
 	}
 
-	// A dropped call is settled by the collector once final, and its arena serves the next call.
+	// Collecting a dropped call is safe while it runs, and its arena serves the next call once final.
 	if _, err := model.Deferred(executor).TextEncode(uform.TapeOf([]string{"a fox"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
 		t.Fatal(err)
 	}
 	runtime.GC()
+	if err := executor.Drain(uform.MoodParked); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a hen"}), uform.OutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
 		t.Fatal(err)
 	}

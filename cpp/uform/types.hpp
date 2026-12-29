@@ -32,7 +32,7 @@
 #include <span>        // `std::span`
 #include <string_view> // `std::string_view`
 #include <type_traits> // `std::conditional_t`, `std::is_void_v`, `std::is_nothrow_invocable_r_v`
-#include <utility>     // `std::exchange`, `std::move`, `std::swap`
+#include <utility>     // `std::exchange`, `std::move`
 
 #include "uform/types.h" // `uform_outcome_t`, `uform_outcome_status`, `uform_outcome_wait`
 
@@ -262,7 +262,7 @@ class owner {
     explicit owner(handle_type_ handle) noexcept : handle_(handle) {}
     owner(owner&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
     owner& operator=(owner&& other) noexcept {
-        std::swap(handle_, other.handle_);
+        free_(std::exchange(handle_, std::exchange(other.handle_, nullptr)));
         return *this;
     }
     owner(owner const&) = delete;
@@ -624,6 +624,18 @@ class arena_t {
         if (!owner_.handle()) return {}; // moved from, which C refuses, and its maker may be gone
         if (on_gpu_(made_on_) == on_gpu_(executor)) return {};
         return {status_code_t::device_k, "The arena serves another executor's calls"};
+    }
+
+    /** Waits until every call naming the arena is final, then releases its outputs, failing with
+     *  @c device_k when a driver refused to free their memory or a failed device may still write
+     *  it, which the destructor cannot report. Under an open export it fails with @c contended_k,
+     *  and the arena stays usable. */
+    status_t close() noexcept {
+        uform_status_t const closed = uform_arena_close(handle());
+        if (closed == uform_status_success_k) return {};
+        if (closed == uform_status_contended_k)
+            return {status_code_t::contended_k, "A view of the arena is still open"};
+        return {static_cast<status_code_t>(closed), "The arena's memory could not be freed"};
     }
 
     /** The residency the arena was made with. */

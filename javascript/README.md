@@ -213,7 +213,8 @@ Every output whose length scales with the call lands in an arena, and the verb a
 An arena on an executor must name its `Residency`, or the constructor throws `invalid-argument`, and `new Arena()` makes host pages for the calling thread.
 On an Apple GPU the RAM of an arena is storage it shares with the host, with no copy.
 Each call rewinds the arena it is given, detaching the buffers under the previous call's views, so a stale view refuses its reads with `invalid-argument` instead of reading another call's memory.
-An arena never outlives the executor that made it, so `arena.free()` comes first, a `using` executor is declared before its arenas, and an arena from `new Arena()` lives until it is freed.
+An executor closed before its arenas refuses every later call, and the last of them to close releases its threads or streams.
+An arena from `new Arena()` lives until it is freed.
 
 ```js
 const first = model.textEncode(["first"], arena);

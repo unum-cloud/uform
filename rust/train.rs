@@ -802,7 +802,7 @@ pub struct MeshDescription {
 /// The geometry, objective and starting point of a run; see [`Trainer::init_vram`].
 ///
 /// Mirrors `uform_trainer_init_vram_t`.
-pub struct TrainerInitVramConfig<'config, 'mesh> {
+pub struct TrainerInitVRAMConfig<'config, 'mesh> {
     /// The checkpoint to continue from, at its saved step; `None` starts from `seed`.
     pub resume: Option<&'config Path>,
     /// Transformer blocks stacked.
@@ -836,9 +836,9 @@ pub struct TrainerInitVramConfig<'config, 'mesh> {
     pub progress_steps: usize,
 }
 
-impl Default for TrainerInitVramConfig<'_, '_> {
+impl Default for TrainerInitVRAMConfig<'_, '_> {
     fn default() -> Self {
-        TrainerInitVramConfig {
+        TrainerInitVRAMConfig {
             resume: None,
             depth: 0,
             hidden: 0,
@@ -987,7 +987,7 @@ fn lower_choices(
 /// The routing, targets and reports of [`TrainVerbs::step`].
 ///
 /// A blocking call uses the caller's stats only during the call; a deferred one owns them, and
-/// [`Deferred::wait_with_inputs`](crate::Deferred::wait_with_inputs) hands them back.
+/// [`Deferred::with_inputs`](crate::Deferred::with_inputs) hands them back.
 ///
 /// Mirrors `uform_trainer_step_t`.
 pub struct TrainerStepConfig<'config, 'arena, 'executor, Stats = &'config mut TrainerStepStats> {
@@ -1078,7 +1078,7 @@ impl<Location> Accepts<TrainerSaveConfig<'static, Location>> for Deferring where
 /// ```compile_fail,E0505
 /// use uform::*;
 ///
-/// let executor = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })?;
+/// let executor = Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() })?;
 /// let mesh = Mesh::bootstrap(&executor, &MeshOptions::default())?;
 /// drop(executor);
 /// let _ = mesh.describe();
@@ -1170,15 +1170,15 @@ impl<'executor> Mesh<'executor> {
 /// ```no_run
 /// use uform::*;
 ///
-/// let executor = Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })?;
-/// let trainer = Trainer::init_vram(&executor, TrainerInitVramConfig {
+/// let executor = Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() })?;
+/// let trainer = Trainer::init_vram(&executor, TrainerInitVRAMConfig {
 ///     depth: 12,
 ///     hidden: 512,
 ///     batch: BatchShape { max_rows_per_device: 64, max_segments_per_device: 256, max_columns_per_row: 1024,
 ///                         ..BatchShape::default() },
 ///     schedule: Schedule { steps: 100_000, ..Schedule::default() },
 ///     seed: 42,
-///     ..TrainerInitVramConfig::default()
+///     ..TrainerInitVRAMConfig::default()
 /// })?;
 /// let mut stats = TrainerStepStats::default();
 /// let config = TrainerStepConfig { stats: Some(&mut stats), ..TrainerStepConfig::default() };
@@ -1213,7 +1213,7 @@ impl<'mesh> Trainer<'mesh> {
     /// Calls `uform_trainer_init_vram`.
     pub fn init_vram<'config>(
         executor: &'mesh Executor,
-        config: impl Into<TrainerInitVramConfig<'config, 'mesh>>,
+        config: impl Into<TrainerInitVRAMConfig<'config, 'mesh>>,
     ) -> Result<Self> {
         let config = config.into();
         if config.mesh.is_some_and(|mesh| mesh.made_on != executor.handle) {
@@ -1431,9 +1431,8 @@ impl<
 
     fn finish(self, status: Result<()>) -> (Result<Option<Rows<'arena>>>, Self::Inputs) {
         let TrainerStep { modalities, contents, mut config, embeddings, count, .. } = self;
-        // The arena goes to the rows it holds, so the config comes back without it.
-        let arena = config.arena.take();
-        let rows = status.map(|()| arena.map(|arena| Rows { arena, view: embeddings, count }));
+        // The rows hold the arena, so only a refused step's config comes back with it.
+        let rows = status.map(|()| config.arena.take().map(|arena| Rows { arena, view: embeddings, count }));
         (rows, (modalities, contents, config))
     }
 }
@@ -1482,7 +1481,7 @@ impl<'config, Location: AsRef<Path>> Calling for TrainerSave<'config, Location> 
 mod tests {
     use super::*;
     use crate::testing;
-    use crate::{ExecutorForVramConfig, Residency};
+    use crate::{ExecutorForVRAMConfig, Residency};
 
     /// A trainer whose handle is null, which every verb refuses past the binding's own checks.
     fn null_trainer() -> Trainer<'static> {
@@ -1557,7 +1556,7 @@ mod tests {
             let refused = status_of(Mesh::bootstrap(&executor, &options));
             assert_eq!(refused, Some(training_refusal), "a path crosses as the OS's bytes");
         }
-        let config = TrainerInitVramConfig {
+        let config = TrainerInitVRAMConfig {
             depth: 2,
             hidden: 128,
             schedule: Schedule { steps: 10, ..Schedule::default() },
@@ -1565,9 +1564,25 @@ mod tests {
                 matryoshka_dimensions: &[64, 128],
                 ..Contrastive::defaults(PairLossForm::Balanced)
             },
-            ..TrainerInitVramConfig::default()
+            ..TrainerInitVRAMConfig::default()
         };
         assert_eq!(status_of(Trainer::init_vram(&executor, config)), Some(training_refusal));
+    }
+
+    /// A refused step wrote no rows, so its config comes back with the arena still in it.
+    #[test]
+    fn a_refused_step_hands_its_arena_back() {
+        let trainer = null_trainer();
+        let executor = testing::executor();
+        let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
+        let config = TrainerStepConfig::<&'static mut TrainerStepStats> {
+            arena: Some(&mut arena),
+            ..TrainerStepConfig::default()
+        };
+        let step = trainer.deferred(&executor).step([Modality::Text], [b"a caption".to_vec()], config).unwrap();
+        let (answer, (_, _, config)) = step.with_inputs().wait();
+        assert!(answer.is_err());
+        assert!(config.arena.is_some());
     }
 
     /// The library reads every list a step names for its count of items, so a list of another
@@ -1611,7 +1626,7 @@ mod tests {
         // A well-formed step reaches the library, which refuses the null trainer before the RAM
         // executor.
         let refused = Some(Status::Uninitialized);
-        let mut arena = Arena::new_in(&executor, Residency::Ram).unwrap();
+        let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let config = TrainerStepConfig {
             relations: edges(&[0, 1, 2], &[1, 0]),
             arena: Some(&mut arena),
@@ -1635,12 +1650,12 @@ mod tests {
     /// A deferred step polls pending while its GPU works, and the next one's report counts it.
     #[test]
     fn a_deferred_step_returns_before_its_gpu_ends() {
-        let gpu = match Executor::for_vram(ExecutorForVramConfig { devices: &[0], ..ExecutorForVramConfig::default() })
+        let gpu = match Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() })
         {
             Ok(gpu) if crate::training_compiled() => gpu,
             _ => return testing::skipped("needs training and a GPU"),
         };
-        let config = TrainerInitVramConfig {
+        let config = TrainerInitVRAMConfig {
             depth: 4,
             hidden: 512,
             batch: BatchShape {
@@ -1651,7 +1666,7 @@ mod tests {
             },
             objective: Objective::Masked,
             schedule: Schedule { steps: 2, ..Schedule::default() },
-            ..TrainerInitVramConfig::default()
+            ..TrainerInitVRAMConfig::default()
         };
         let trainer = Trainer::init_vram(&gpu, config).unwrap();
         {

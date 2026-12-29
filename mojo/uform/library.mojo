@@ -29,10 +29,10 @@ from uform.encode import (
 )
 from uform.model import (
     ModelDescribe,
-    ModelLoadRam,
-    ModelLoadRamBuffer,
-    ModelLoadVram,
-    ModelLoadVramBuffer,
+    ModelLoadRAM,
+    ModelLoadRAMBuffer,
+    ModelLoadVRAM,
+    ModelLoadVRAMBuffer,
 )
 from uform.train import (
     Choices,
@@ -49,7 +49,7 @@ from uform.train import (
     Objective,
     PairLossForm,
     Schedule,
-    TrainerInitVram,
+    TrainerInitVRAM,
     TrainerSave,
     TrainerStep,
 )
@@ -62,8 +62,8 @@ from uform.types import (
     CString,
     Error,
     ExecutorDrain,
-    ExecutorForRam,
-    ExecutorForVram,
+    ExecutorForRAM,
+    ExecutorForVRAM,
     FromName,
     GPUClass,
     GPUDevice,
@@ -193,9 +193,9 @@ struct Symbols:
     var device_from_name: FromName
     """`uform_device_from_name`."""
 
-    var executor_for_ram: ExecutorForRam
+    var executor_for_ram: ExecutorForRAM
     """`uform_executor_for_ram`."""
-    var executor_for_vram: ExecutorForVram
+    var executor_for_vram: ExecutorForVRAM
     """`uform_executor_for_vram`."""
     var executor_drain: ExecutorDrain
     """`uform_executor_drain`."""
@@ -218,13 +218,13 @@ struct Symbols:
     var arena_generation: ArenaGeneration
     """`uform_arena_generation`."""
 
-    var model_load_ram: ModelLoadRam
+    var model_load_ram: ModelLoadRAM
     """`uform_model_load_ram`."""
-    var model_load_ram_buffer: ModelLoadRamBuffer
+    var model_load_ram_buffer: ModelLoadRAMBuffer
     """`uform_model_load_ram_buffer`."""
-    var model_load_vram: ModelLoadVram
+    var model_load_vram: ModelLoadVRAM
     """`uform_model_load_vram`."""
-    var model_load_vram_buffer: ModelLoadVramBuffer
+    var model_load_vram_buffer: ModelLoadVRAMBuffer
     """`uform_model_load_vram_buffer`."""
     var model_describe: ModelDescribe
     """`uform_model_describe`."""
@@ -286,7 +286,7 @@ struct Symbols:
     """`uform_mesh_describe`."""
     var mesh_free: Release
     """`uform_mesh_free`."""
-    var trainer_init_vram: TrainerInitVram
+    var trainer_init_vram: TrainerInitVRAM
     """`uform_trainer_init_vram`."""
     var trainer_step: TrainerStep
     """`uform_trainer_step`."""
@@ -327,8 +327,8 @@ struct Symbols:
         self.gpu_devices = _resolve[GPUDevices](handle, "uform_gpu_devices")
         self.device_from_name = _resolve[FromName](handle, "uform_device_from_name")
 
-        self.executor_for_ram = _resolve[ExecutorForRam](handle, "uform_executor_for_ram")
-        self.executor_for_vram = _resolve[ExecutorForVram](handle, "uform_executor_for_vram")
+        self.executor_for_ram = _resolve[ExecutorForRAM](handle, "uform_executor_for_ram")
+        self.executor_for_vram = _resolve[ExecutorForVRAM](handle, "uform_executor_for_vram")
         self.executor_drain = _resolve[ExecutorDrain](handle, "uform_executor_drain")
         self.executor_free = _resolve[Release](handle, "uform_executor_free")
         self.executor_residency = _resolve[ResidencyOf](handle, "uform_executor_residency")
@@ -340,10 +340,10 @@ struct Symbols:
         self.arena_export_close = _resolve[Release](handle, "uform_arena_export_close")
         self.arena_generation = _resolve[ArenaGeneration](handle, "uform_arena_generation")
 
-        self.model_load_ram = _resolve[ModelLoadRam](handle, "uform_model_load_ram")
-        self.model_load_ram_buffer = _resolve[ModelLoadRamBuffer](handle, "uform_model_load_ram_buffer")
-        self.model_load_vram = _resolve[ModelLoadVram](handle, "uform_model_load_vram")
-        self.model_load_vram_buffer = _resolve[ModelLoadVramBuffer](handle, "uform_model_load_vram_buffer")
+        self.model_load_ram = _resolve[ModelLoadRAM](handle, "uform_model_load_ram")
+        self.model_load_ram_buffer = _resolve[ModelLoadRAMBuffer](handle, "uform_model_load_ram_buffer")
+        self.model_load_vram = _resolve[ModelLoadVRAM](handle, "uform_model_load_vram")
+        self.model_load_vram_buffer = _resolve[ModelLoadVRAMBuffer](handle, "uform_model_load_vram_buffer")
         self.model_describe = _resolve[ModelDescribe](handle, "uform_model_describe")
         self.model_free = _resolve[Release](handle, "uform_model_free")
 
@@ -377,7 +377,7 @@ struct Symbols:
         self.mesh_bootstrap = _resolve[MeshBootstrap](handle, "uform_mesh_bootstrap")
         self.mesh_describe = _resolve[MeshDescribe](handle, "uform_mesh_describe")
         self.mesh_free = _resolve[Release](handle, "uform_mesh_free")
-        self.trainer_init_vram = _resolve[TrainerInitVram](handle, "uform_trainer_init_vram")
+        self.trainer_init_vram = _resolve[TrainerInitVRAM](handle, "uform_trainer_init_vram")
         self.trainer_step = _resolve[TrainerStep](handle, "uform_trainer_step")
         self.trainer_save = _resolve[TrainerSave](handle, "uform_trainer_save")
         self.trainer_free = _resolve[Release](handle, "uform_trainer_free")

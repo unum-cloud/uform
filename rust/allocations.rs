@@ -11,7 +11,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
-use uform::{Executor, ExecutorForRamConfig, Model, ModelVerbs};
+use uform::{Executor, ExecutorForRAMConfig, Model, ModelVerbs};
 
 struct Counting;
 
@@ -58,7 +58,7 @@ fn deferred_calls_allocate_nothing_once_warm() {
         None => vec![7u8; 256],
     };
     let model = Model::load_ram_buffer(&checkpoint).unwrap();
-    let executor = Executor::for_ram(ExecutorForRamConfig { threads: 1, ..ExecutorForRamConfig::default() }).unwrap();
+    let executor = Executor::for_ram(ExecutorForRAMConfig { threads: 1, ..ExecutorForRAMConfig::default() }).unwrap();
     let expected = model.describe().unwrap();
     for round in 0..2 {
         let before = ALLOCATIONS.load(Ordering::Relaxed);

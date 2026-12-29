@@ -27,6 +27,10 @@ func TestTrainingRefusals(t *testing.T) {
 	if _, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{Depth: 2, Hidden: 256, Schedule: schedule}); !errors.Is(err, trainingRefusal) {
 		t.Fatalf("a trainer over a RAM executor answers %v", err)
 	}
+	unjoined := &uform.TrainerInitVramConfig{Depth: 2, Hidden: 256, Schedule: schedule, Mesh: new(uform.Mesh)}
+	if _, err := uform.TrainerInitVram(executor, unjoined); !errors.Is(err, uform.StatusUninitialized) {
+		t.Fatalf("a trainer over a closed mesh answers %v", err)
+	}
 	if _, err := (*uform.Mesh)(nil).Describe(); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a missing mesh answers %v", err)
 	}

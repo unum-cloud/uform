@@ -12,7 +12,7 @@ Date: November 8, 2026
 """
 
 from std.ffi import c_int, c_size_t
-from std.memory import stack_allocation
+from std.memory import ArcPointer, stack_allocation
 
 from uform.encode import (
     EncodeConfig,
@@ -40,15 +40,16 @@ from uform.types import (
     NULL_ADDRESS,
     Outcome,
     Progress,
-    RamOptions,
-    RamOptionsArguments,
+    RAMOptions,
+    RAMOptionsArguments,
     ScalarKind,
     Status,
     Tape,
     TapeView,
     Verb,
-    VramOptions,
-    VramOptionsArguments,
+    VRAMOptions,
+    VRAMOptionsArguments,
+    _Spawned,
     _UnionOrigin,
     _anchor,
     _block,
@@ -90,7 +91,7 @@ struct ModelDescription(Defaultable, ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct ModelLoadRamArguments(ImplicitlyCopyable):
+struct ModelLoadRAMArguments(ImplicitlyCopyable):
     """`uform_model_load_ram_t`, and `uform_model_load_ram_buffer_t` with `source` the buffer."""
 
     var model: Optional[Pointer[Address, MutUntrackedOrigin]]
@@ -98,14 +99,14 @@ struct ModelLoadRamArguments(ImplicitlyCopyable):
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
     var completion: Completion
     var source: BytesViewArguments
-    var ram: RamOptionsArguments
+    var ram: RAMOptionsArguments
     var cpu_class_ceiling: CPUClass
     var quantization: ScalarKind
     var progress: Progress[MutUntrackedOrigin]
 
 
 @fieldwise_init
-struct ModelLoadVramArguments(ImplicitlyCopyable):
+struct ModelLoadVRAMArguments(ImplicitlyCopyable):
     """`uform_model_load_vram_t`, and `uform_model_load_vram_buffer_t` with `source` the buffer."""
 
     var model: Optional[Pointer[Address, MutUntrackedOrigin]]
@@ -113,7 +114,7 @@ struct ModelLoadVramArguments(ImplicitlyCopyable):
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
     var completion: Completion
     var source: BytesViewArguments
-    var vram: VramOptionsArguments
+    var vram: VRAMOptionsArguments
     var gpu_class_ceiling: GPUClass
     var quantization: ScalarKind
     var progress: Progress[MutUntrackedOrigin]
@@ -130,13 +131,13 @@ struct ModelDescribeArguments(ImplicitlyCopyable):
     var description: Optional[Pointer[ModelDescription, MutUntrackedOrigin]]
 
 
-comptime ModelLoadRam = Verb[ModelLoadRamArguments]
+comptime ModelLoadRAM = Verb[ModelLoadRAMArguments]
 """`uform_model_load_ram`."""
-comptime ModelLoadRamBuffer = Verb[ModelLoadRamArguments]
+comptime ModelLoadRAMBuffer = Verb[ModelLoadRAMArguments]
 """`uform_model_load_ram_buffer`."""
-comptime ModelLoadVram = Verb[ModelLoadVramArguments]
+comptime ModelLoadVRAM = Verb[ModelLoadVRAMArguments]
 """`uform_model_load_vram`."""
-comptime ModelLoadVramBuffer = Verb[ModelLoadVramArguments]
+comptime ModelLoadVRAMBuffer = Verb[ModelLoadVRAMArguments]
 """`uform_model_load_vram_buffer`."""
 comptime ModelDescribe = Verb[ModelDescribeArguments]
 """`uform_model_describe`."""
@@ -198,7 +199,7 @@ struct Model(ModelVerbs, Movable):
     ](
         executor: Executor,
         path: StringSpan[path_origin],
-        ram: RamOptions[ram_origin] = RamOptions(),
+        ram: RAMOptions[ram_origin] = RAMOptions(),
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress[progress_origin] = Progress(),
@@ -220,9 +221,9 @@ struct Model(ModelVerbs, Movable):
             `Error` if the checkpoint cannot be read or decoded.
         """
         return Self._load_ram(
-            executor.library,
-            executor.address,
-            executor.library.symbols().model_load_ram,
+            executor.shared[].library,
+            executor.shared[].address,
+            executor.shared[].library.symbols().model_load_ram,
             BytesView.of(path),
             ram,
             cpu_class_ceiling,
@@ -237,7 +238,7 @@ struct Model(ModelVerbs, Movable):
     ](
         executor: Executor,
         buffer: Span[UInt8, buffer_origin],
-        ram: RamOptions[ram_origin] = RamOptions(),
+        ram: RAMOptions[ram_origin] = RAMOptions(),
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress[progress_origin] = Progress(),
@@ -249,9 +250,9 @@ struct Model(ModelVerbs, Movable):
             `Error` if the bytes cannot be decoded.
         """
         return Self._load_ram(
-            executor.library,
-            executor.address,
-            executor.library.symbols().model_load_ram_buffer,
+            executor.shared[].library,
+            executor.shared[].address,
+            executor.shared[].library.symbols().model_load_ram_buffer,
             BytesView.of(buffer),
             ram,
             cpu_class_ceiling,
@@ -266,9 +267,9 @@ struct Model(ModelVerbs, Movable):
     ](
         library: Library,
         executor: Address,
-        verb: ModelLoadRam,
+        verb: ModelLoadRAM,
         source: BytesView[source_origin],
-        ram: RamOptions[ram_origin],
+        ram: RAMOptions[ram_origin],
         cpu_class_ceiling: CPUClass,
         quantization: ScalarKind,
         progress: Progress[MutUntrackedOrigin],
@@ -280,7 +281,7 @@ struct Model(ModelVerbs, Movable):
         var outcome = stack_allocation[1, Outcome]()
         outcome[unsafe_offset=0] = Outcome()
         _cross(
-            ModelLoadRamArguments(
+            ModelLoadRAMArguments(
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 executor,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
@@ -302,7 +303,7 @@ struct Model(ModelVerbs, Movable):
     ](
         executor: Executor,
         path: StringSpan[path_origin],
-        vram: VramOptions[vram_origin] = VramOptions(),
+        vram: VRAMOptions[vram_origin] = VRAMOptions(),
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress[progress_origin] = Progress(),
@@ -314,9 +315,9 @@ struct Model(ModelVerbs, Movable):
             `Error` if the checkpoint cannot be read, or with `UNSUPPORTED` in a build without a GPU.
         """
         return Self._load_vram(
-            executor.library,
-            executor.address,
-            executor.library.symbols().model_load_vram,
+            executor.shared[].library,
+            executor.shared[].address,
+            executor.shared[].library.symbols().model_load_vram,
             BytesView.of(path),
             vram,
             gpu_class_ceiling,
@@ -331,7 +332,7 @@ struct Model(ModelVerbs, Movable):
     ](
         executor: Executor,
         buffer: Span[UInt8, buffer_origin],
-        vram: VramOptions[vram_origin] = VramOptions(),
+        vram: VRAMOptions[vram_origin] = VRAMOptions(),
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress[progress_origin] = Progress(),
@@ -343,9 +344,9 @@ struct Model(ModelVerbs, Movable):
             `Error` if the bytes cannot be decoded, or with `UNSUPPORTED` in a build without a GPU.
         """
         return Self._load_vram(
-            executor.library,
-            executor.address,
-            executor.library.symbols().model_load_vram_buffer,
+            executor.shared[].library,
+            executor.shared[].address,
+            executor.shared[].library.symbols().model_load_vram_buffer,
             BytesView.of(buffer),
             vram,
             gpu_class_ceiling,
@@ -360,9 +361,9 @@ struct Model(ModelVerbs, Movable):
     ](
         library: Library,
         executor: Address,
-        verb: ModelLoadVram,
+        verb: ModelLoadVRAM,
         source: BytesView[source_origin],
-        vram: VramOptions[vram_origin],
+        vram: VRAMOptions[vram_origin],
         gpu_class_ceiling: GPUClass,
         quantization: ScalarKind,
         progress: Progress[MutUntrackedOrigin],
@@ -374,7 +375,7 @@ struct Model(ModelVerbs, Movable):
         var outcome = stack_allocation[1, Outcome]()
         outcome[unsafe_offset=0] = Outcome()
         _cross(
-            ModelLoadVramArguments(
+            ModelLoadVRAMArguments(
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 executor,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
@@ -406,7 +407,7 @@ struct Model(ModelVerbs, Movable):
             A receiver pointing at both, which may outlive neither.
         """
         comptime combined = ImmOrigin(origin_of(self, executor))
-        return ModelOn[combined](Pointer[Model, combined](to=self), executor.address)
+        return ModelOn[combined](Pointer[Model, combined](to=self), executor.shared)
 
     def deferred(ref self, ref executor: Executor) -> ModelDeferredOn[ImmOrigin(origin_of(self, executor))]:
         """The same verbs, each submitted to `executor` and answering a `Deferred` at once. Binding-only.
@@ -415,7 +416,7 @@ struct Model(ModelVerbs, Movable):
             A receiver pointing at both, which neither it nor any `Deferred` it answers may outlive.
         """
         comptime combined = ImmOrigin(origin_of(self, executor))
-        return ModelDeferredOn[combined](Pointer[Model, combined](to=self), executor.address)
+        return ModelDeferredOn[combined](Pointer[Model, combined](to=self), executor.shared)
 
     def _route[C: Call](self, var call: C) raises Error -> C.Result:
         """Runs `call` on the calling thread."""
@@ -447,7 +448,7 @@ trait ModelVerbs:
         outputs: Outputs,
         mut arena: Arena,
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
+    ) raises Error -> Encoded[ImmOrigin(origin_of(arena))]:
         """Encodes UTF-8 texts through one forward, a token per byte, keeping the surfaces `outputs` names.
         Calls `uform_text_encode`.
 
@@ -462,12 +463,12 @@ trait ModelVerbs:
         """
         return self._route(
             _EncodeCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 texts_origin,
                 stats_origin,
                 progress_origin,
                 "uform_text_encode",
-            ](texts, outputs, arena._pointer(), config)
+            ](texts, outputs, Pointer(to=arena), config)
         )
 
     def text_choose[
@@ -483,7 +484,7 @@ trait ModelVerbs:
         choices: TapeView[choices_origin],
         mut arena: Arena,
         config: TextChooseConfig[groups_origin, stats_origin, progress_origin] = TextChooseConfig(),
-    ) raises Error -> Tape[_UnionOrigin[origin_of(arena), arena.origin]]:
+    ) raises Error -> Tape[ImmOrigin(origin_of(arena))]:
         """Scores each item's legal choices through one forward, a softmax over them alone at the item's
         group's calibrated inverse temperature, answering one `F32` probability per choice.
         Calls `uform_text_choose`.
@@ -499,13 +500,13 @@ trait ModelVerbs:
         """
         return self._route(
             _TextChooseCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 texts_origin,
                 choices_origin,
                 groups_origin,
                 stats_origin,
                 progress_origin,
-            ](texts, choices, arena._pointer(), config)
+            ](texts, choices, Pointer(to=arena), config)
         )
 
     def image_encode[
@@ -516,7 +517,7 @@ trait ModelVerbs:
         outputs: Outputs,
         mut arena: Arena,
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
+    ) raises Error -> Encoded[ImmOrigin(origin_of(arena))]:
         """Decodes and encodes JPEG, PNG or WebP files, one item per entry. Calls `uform_image_encode`.
 
         Raises:
@@ -524,12 +525,12 @@ trait ModelVerbs:
         """
         return self._route(
             _EncodeCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 images_origin,
                 stats_origin,
                 progress_origin,
                 "uform_image_encode",
-            ](images, outputs, arena._pointer(), config)
+            ](images, outputs, Pointer(to=arena), config)
         )
 
     def image_encode_pixels[
@@ -547,7 +548,7 @@ trait ModelVerbs:
         outputs: Outputs,
         mut arena: Arena,
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
+    ) raises Error -> Encoded[ImmOrigin(origin_of(arena))]:
         """Encodes decoded interleaved 8-bit RGB images, resizing on the executor's side.
         Calls `uform_image_encode_pixels`.
 
@@ -556,13 +557,13 @@ trait ModelVerbs:
         """
         return self._route(
             _ImageEncodePixelsCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 pixels_origin,
                 heights_origin,
                 widths_origin,
                 stats_origin,
                 progress_origin,
-            ](pixels, heights, widths, outputs, arena._pointer(), config)
+            ](pixels, heights, widths, outputs, Pointer(to=arena), config)
         )
 
     def video_encode[
@@ -573,7 +574,7 @@ trait ModelVerbs:
         outputs: Outputs,
         mut arena: Arena,
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
+    ) raises Error -> Encoded[ImmOrigin(origin_of(arena))]:
         """Decodes and encodes MP4 or WebM clips, one item per entry. Calls `uform_video_encode`.
 
         Raises:
@@ -581,12 +582,12 @@ trait ModelVerbs:
         """
         return self._route(
             _EncodeCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 videos_origin,
                 stats_origin,
                 progress_origin,
                 "uform_video_encode",
-            ](videos, outputs, arena._pointer(), config)
+            ](videos, outputs, Pointer(to=arena), config)
         )
 
     def audio_encode[
@@ -597,7 +598,7 @@ trait ModelVerbs:
         outputs: Outputs,
         mut arena: Arena,
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
+    ) raises Error -> Encoded[ImmOrigin(origin_of(arena))]:
         """Decodes and encodes WAV, FLAC, MP3 or Opus recordings, one item per entry. Calls `uform_audio_encode`.
 
         Raises:
@@ -605,12 +606,12 @@ trait ModelVerbs:
         """
         return self._route(
             _EncodeCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 recordings_origin,
                 stats_origin,
                 progress_origin,
                 "uform_audio_encode",
-            ](recordings, outputs, arena._pointer(), config)
+            ](recordings, outputs, Pointer(to=arena), config)
         )
 
     def audio_encode_samples[
@@ -622,7 +623,7 @@ trait ModelVerbs:
         outputs: Outputs,
         mut arena: Arena,
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
-    ) raises Error -> Encoded[_UnionOrigin[origin_of(arena), arena.origin]]:
+    ) raises Error -> Encoded[ImmOrigin(origin_of(arena))]:
         """Encodes decoded mono `F32` recordings sharing one `sample_rate`, resampled to the model's.
         Calls `uform_audio_encode_samples`.
 
@@ -630,9 +631,9 @@ trait ModelVerbs:
             `Error` if the shapes disagree.
         """
         return self._route(
-            _AudioEncodeSamplesCall[
-                _UnionOrigin[origin_of(arena), arena.origin], samples_origin, stats_origin, progress_origin
-            ](samples, sample_rate, outputs, arena._pointer(), config)
+            _AudioEncodeSamplesCall[ImmOrigin(origin_of(arena)), samples_origin, stats_origin, progress_origin](
+                samples, sample_rate, outputs, Pointer(to=arena), config
+            )
         )
 
 
@@ -645,17 +646,17 @@ struct ModelOn[origin: ImmOrigin](ImplicitlyCopyable, ModelVerbs):
 
     var model: Pointer[Model, Self.origin]
     """The model every verb addresses."""
-    var executor: Address
-    """The `uform_executor_t` every verb runs on."""
+    var executor: ArcPointer[_Spawned]
+    """The `uform_executor_t` every verb runs on, freed only after the receiver."""
 
-    def __init__(out self, model: Pointer[Model, Self.origin], executor: Address):
+    def __init__(out self, model: Pointer[Model, Self.origin], executor: ArcPointer[_Spawned]):
         """Binds a model to an executor."""
         self.model = model
         self.executor = executor
 
     def _route[C: Call](self, var call: C) raises Error -> C.Result:
         """Runs `call` on the bound executor, raising `CONTENDED` while another call holds it."""
-        return _block(self.model[].library, call^, self.model[].address, self.executor)
+        return _block(self.model[].library, call^, self.model[].address, self.executor[].address)
 
 
 struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
@@ -670,17 +671,17 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
 
     var model: Pointer[Model, Self.origin]
     """The model every verb addresses."""
-    var executor: Address
-    """The `uform_executor_t` every verb is submitted to."""
+    var executor: ArcPointer[_Spawned]
+    """The `uform_executor_t` every verb is submitted to, freed only after the receiver."""
 
-    def __init__(out self, model: Pointer[Model, Self.origin], executor: Address):
+    def __init__(out self, model: Pointer[Model, Self.origin], executor: ArcPointer[_Spawned]):
         """Binds a model to an executor."""
         self.model = model
         self.executor = executor
 
     def describe(self) -> Deferred[_ModelDescribeCall, Self.origin]:
         """Submits `ModelVerbs.describe`. Calls `uform_model_describe`."""
-        return {self.model[].library, _ModelDescribeCall(), self.model[].address, self.executor}
+        return {self.model[].library, _ModelDescribeCall(), self.model[].address, self.executor[].address}
 
     def text_encode[
         texts_origin: ImmOrigin, stats_origin: MutOrigin, progress_origin: MutOrigin, //
@@ -692,7 +693,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
         _EncodeCall[
-            _UnionOrigin[origin_of(arena), arena.origin],
+            ImmOrigin(origin_of(arena)),
             texts_origin,
             stats_origin,
             progress_origin,
@@ -704,14 +705,14 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         return {
             self.model[].library,
             _EncodeCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 texts_origin,
                 stats_origin,
                 progress_origin,
                 "uform_text_encode",
-            ](texts, outputs, arena._pointer(), config),
+            ](texts, outputs, Pointer(to=arena), config),
             self.model[].address,
-            self.executor,
+            self.executor[].address,
         }
 
     def text_choose[
@@ -729,7 +730,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         config: TextChooseConfig[groups_origin, stats_origin, progress_origin] = TextChooseConfig(),
     ) -> Deferred[
         _TextChooseCall[
-            _UnionOrigin[origin_of(arena), arena.origin],
+            ImmOrigin(origin_of(arena)),
             texts_origin,
             choices_origin,
             groups_origin,
@@ -749,15 +750,15 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         return {
             self.model[].library,
             _TextChooseCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 texts_origin,
                 choices_origin,
                 groups_origin,
                 stats_origin,
                 progress_origin,
-            ](texts, choices, arena._pointer(), config),
+            ](texts, choices, Pointer(to=arena), config),
             self.model[].address,
-            self.executor,
+            self.executor[].address,
         }
 
     def image_encode[
@@ -770,7 +771,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
         _EncodeCall[
-            _UnionOrigin[origin_of(arena), arena.origin],
+            ImmOrigin(origin_of(arena)),
             images_origin,
             stats_origin,
             progress_origin,
@@ -782,14 +783,14 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         return {
             self.model[].library,
             _EncodeCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 images_origin,
                 stats_origin,
                 progress_origin,
                 "uform_image_encode",
-            ](images, outputs, arena._pointer(), config),
+            ](images, outputs, Pointer(to=arena), config),
             self.model[].address,
-            self.executor,
+            self.executor[].address,
         }
 
     def image_encode_pixels[
@@ -809,7 +810,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
         _ImageEncodePixelsCall[
-            _UnionOrigin[origin_of(arena), arena.origin],
+            ImmOrigin(origin_of(arena)),
             pixels_origin,
             heights_origin,
             widths_origin,
@@ -829,15 +830,15 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         return {
             self.model[].library,
             _ImageEncodePixelsCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 pixels_origin,
                 heights_origin,
                 widths_origin,
                 stats_origin,
                 progress_origin,
-            ](pixels, heights, widths, outputs, arena._pointer(), config),
+            ](pixels, heights, widths, outputs, Pointer(to=arena), config),
             self.model[].address,
-            self.executor,
+            self.executor[].address,
         }
 
     def video_encode[
@@ -850,7 +851,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
         _EncodeCall[
-            _UnionOrigin[origin_of(arena), arena.origin],
+            ImmOrigin(origin_of(arena)),
             videos_origin,
             stats_origin,
             progress_origin,
@@ -862,14 +863,14 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         return {
             self.model[].library,
             _EncodeCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 videos_origin,
                 stats_origin,
                 progress_origin,
                 "uform_video_encode",
-            ](videos, outputs, arena._pointer(), config),
+            ](videos, outputs, Pointer(to=arena), config),
             self.model[].address,
-            self.executor,
+            self.executor[].address,
         }
 
     def audio_encode[
@@ -882,7 +883,7 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
         _EncodeCall[
-            _UnionOrigin[origin_of(arena), arena.origin],
+            ImmOrigin(origin_of(arena)),
             recordings_origin,
             stats_origin,
             progress_origin,
@@ -894,14 +895,14 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         return {
             self.model[].library,
             _EncodeCall[
-                _UnionOrigin[origin_of(arena), arena.origin],
+                ImmOrigin(origin_of(arena)),
                 recordings_origin,
                 stats_origin,
                 progress_origin,
                 "uform_audio_encode",
-            ](recordings, outputs, arena._pointer(), config),
+            ](recordings, outputs, Pointer(to=arena), config),
             self.model[].address,
-            self.executor,
+            self.executor[].address,
         }
 
     def audio_encode_samples[
@@ -914,19 +915,17 @@ struct ModelDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
         mut arena: Arena,
         config: EncodeConfig[stats_origin, progress_origin] = EncodeConfig(),
     ) -> Deferred[
-        _AudioEncodeSamplesCall[
-            _UnionOrigin[origin_of(arena), arena.origin], samples_origin, stats_origin, progress_origin
-        ],
+        _AudioEncodeSamplesCall[ImmOrigin(origin_of(arena)), samples_origin, stats_origin, progress_origin],
         _UnionOrigin[Self.origin, samples_origin],
     ]:
         """Submits `ModelVerbs.audio_encode_samples`. Calls `uform_audio_encode_samples`."""
         return {
             self.model[].library,
-            _AudioEncodeSamplesCall[
-                _UnionOrigin[origin_of(arena), arena.origin], samples_origin, stats_origin, progress_origin
-            ](samples, sample_rate, outputs, arena._pointer(), config),
+            _AudioEncodeSamplesCall[ImmOrigin(origin_of(arena)), samples_origin, stats_origin, progress_origin](
+                samples, sample_rate, outputs, Pointer(to=arena), config
+            ),
             self.model[].address,
-            self.executor,
+            self.executor[].address,
         }
 
 

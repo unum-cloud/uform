@@ -26,7 +26,7 @@ func TestModelLoads(t *testing.T) {
 	if _, err := uform.ModelLoadVramBuffer([]byte("uform"), nil); err == nil {
 		t.Fatal("the stub carries no GPU")
 	}
-	model, err := uform.ModelLoadRamBuffer([]byte("uform"), nil)
+	model, err := uform.ModelLoadRamBuffer(uform.CheckpointBytes(t), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
