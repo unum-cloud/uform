@@ -288,6 +288,7 @@ struct ModelTests {
         // The engine refuses an empty path as an argument, and the stub fails to open it.
         #expect([.invalidArgument, .io].contains(failureStatus(of: try Model.loadRam(path: ""))))
         #expect(failureStatus(of: try Model.loadRamBuffer([UInt8]().span.bytes)) == .invalidArgument)
+        guard try gpuDevices.isEmpty else { return }
         #expect(failureStatus(of: try Model.loadVram(path: path)) == .device)
         #expect(failureStatus(of: try Model.loadVramBuffer([UInt8](repeating: 1, count: 8).span.bytes)) == .device)
     }
