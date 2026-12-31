@@ -38,7 +38,7 @@ def test_capabilities_are_reported():
     "name",
     [
         "Status",
-        "Scalar",
+        "DType",
         "Mood",
         "CPUClass",
         "GPUClass",
@@ -65,9 +65,9 @@ def test_enum_values_follow_the_header():
     assert uform.Status.INVALID_ARGUMENT == 17
     assert uform.Status.UNINITIALIZED == 12
     assert issubclass(uform.UninitializedError, uform.Error)
-    assert uform.Scalar.BF16 == 3
-    assert uform.Scalar.E4M3 == 6
-    assert uform.Scalar.U1X8 == 22
+    assert uform.DType.BF16 == 3
+    assert uform.DType.E4M3 == 6
+    assert uform.DType.U1X8 == 22
     assert uform.Modality.AUDIO == 3
     assert uform.Objective.JOINT == 2
     assert uform.MultimemTier.PEER_READ == 1
@@ -100,11 +100,13 @@ def test_gpu_devices_list_the_drivable_ones():
 def test_placements_take_the_vendors_device_names():
     """`devices` reads `cuda:N` beside positions, and refuses a malformed name and a device it cannot drive."""
     with pytest.raises(uform.InvalidArgumentError):
-        uform.Executor.for_vram(["cuda"])
+        uform.Executor.for_vram(devices=["cuda"])
     with pytest.raises(uform.DeviceError):
-        uform.Executor.for_vram([0, "cuda:4096"])
+        uform.Executor.for_vram(devices=[0, "cuda:4096"])
     with pytest.raises(TypeError):
-        uform.Executor.for_vram("cuda:0")
+        uform.Executor.for_vram(devices="cuda:0")
+    with pytest.raises(TypeError):
+        uform.Executor.for_vram([0])
     with pytest.raises(uform.InvalidArgumentError):
         uform.device_from_name("cuda")
     with pytest.raises(uform.DeviceError):
@@ -122,7 +124,7 @@ for devices, options in (
     ([0], {"memory_domains": [4096]}),
 ):
     try:
-        uform.Executor.for_vram(devices, **options)
+        uform.Executor.for_vram(devices=devices, **options)
     except uform.Error:
         continue
     raise SystemExit(f"{devices} with {options} was not refused")
@@ -144,18 +146,18 @@ def test_a_refused_placement_opens_no_gpu():
 
 @pytest.mark.skipif(not uform.gpu_devices or not numpy_available, reason="needs a drivable GPU and NumPy")
 def test_a_named_device_loads_as_its_position_does(checkpoint: Path, residency: uform.Residency):
-    """An executor and a model placed on `cuda:N` compute what the same device's position computes."""
+    """An executor and a model placed on `cuda:N`, or on its entry in `gpu_devices`, compute what its position does."""
     runtimes = {uform.GPUVendor.NVIDIA: "cuda", uform.GPUVendor.AMD: "rocm", uform.GPUVendor.APPLE: "metal"}
     device, *_ = uform.gpu_devices
     name = f"{runtimes[device.vendor]}:{device.vendor_ordinal}"
     assert uform.device_from_name(name) == 0
     outputs = []
-    for named in (0, name):
-        with uform.Executor.for_vram([named]) as gpu:
+    for named in (0, name, device):
+        with uform.Executor.for_vram(devices=[named]) as gpu:
             model = uform.Model.load_vram(checkpoint, devices=[named], executor=gpu)
             arena = uform.Arena(gpu, residency=residency)
             outputs.append(fetched(model.on(gpu).text_encode(["a cat"], arena).embeddings).tobytes())
-    assert outputs[0] == outputs[1]
+    assert outputs[0] == outputs[1] == outputs[2]
 
 
 def test_outputs_is_a_flag_set():
@@ -183,7 +185,7 @@ def test_every_failing_status_raises_its_own_class():
     assert not issubclass(uform.ContendedError, ValueError)
 
 
-@pytest.mark.skipif(not encoder_dtype_compiled(uform.Scalar.BF16), reason="needs bf16 in UFORM_ENCODER_DTYPES")
+@pytest.mark.skipif(not encoder_dtype_compiled(uform.DType.BF16), reason="needs bf16 in UFORM_ENCODER_DTYPES")
 def test_raised_failures_carry_their_status(tmp_path: Path):
     """A failure the library reports raises the subclass of its status, whose `status` names it."""
     with pytest.raises(uform.InputOutputError) as caught:
@@ -195,7 +197,7 @@ def test_raised_failures_carry_their_status(tmp_path: Path):
 def test_unknown_enum_values_are_refused(checkpoint: Path):
     """The library refuses an integer no member holds, and a bool or a string is no member at all."""
     with pytest.raises(uform.InvalidArgumentError):
-        uform.Model.load_ram(checkpoint, quantization=max(uform.Scalar) + 1)
+        uform.Model.load_ram(checkpoint, quantization=max(uform.DType) + 1)
     with pytest.raises(TypeError):
         uform.Model.load_ram(checkpoint, quantization="bf16")
     with pytest.raises(OverflowError):
@@ -297,20 +299,21 @@ def test_executor_is_built_through_its_residency():
 
 def test_a_loaded_model_describes_itself_on_every_receiver(checkpoint: Path):
     """A load from a path answers a model whose description holds its geometry."""
-    model = uform.Model.load_ram(checkpoint, quantization=uform.Scalar.BF16)
+    model = uform.Model.load_ram(checkpoint, quantization=uform.DType.BF16)
     description = model.describe()
     assert description.dimensions > 0
     assert description.context > 0
     assert description.memory_usage > 0
-    assert description.quantization is uform.Scalar.BF16
+    assert description.quantization is uform.DType.BF16
     assert isinstance(description.cpu_class, uform.CPUClass)
     assert description.gpu_class is None
 
 
 def test_a_ceiling_loads_the_best_class_under_it(checkpoint: Path):
-    """Serial and foreign ceilings load what a serial cap runs, or refuse where it is refused."""
+    """A serial or foreign ceiling loads the serial class, or is refused without one, and an executor's caps no load."""
     ceilings = (uform.CPUClass.SERIAL, uform.CPUClass.WASM64_EXTENDED)
-    is_monoversioned = uform.Model.load_ram(checkpoint).describe().cpu_class is uform.CPUClass.MONOVERSIONED
+    uncapped = uform.Model.load_ram(checkpoint).describe().cpu_class
+    is_monoversioned = uncapped is uform.CPUClass.MONOVERSIONED
     try:
         capped = uform.Executor.for_ram(threads=1, cpu_class_ceiling=uform.CPUClass.SERIAL)
     except uform.UnsupportedError:
@@ -319,8 +322,8 @@ def test_a_ceiling_loads_the_best_class_under_it(checkpoint: Path):
             with pytest.raises(uform.UnsupportedError):
                 uform.Model.load_ram(checkpoint, cpu_class_ceiling=ceiling)
     else:
-        floor = uform.Model.load_ram(checkpoint, executor=capped).describe().cpu_class
-        assert floor is (uform.CPUClass.MONOVERSIONED if is_monoversioned else uform.CPUClass.SERIAL)
+        assert uform.Model.load_ram(checkpoint, executor=capped).describe().cpu_class is uncapped
+        floor = uform.CPUClass.MONOVERSIONED if is_monoversioned else uform.CPUClass.SERIAL
         for ceiling in ceilings:
             assert uform.Model.load_ram(checkpoint, cpu_class_ceiling=ceiling).describe().cpu_class is floor
     with pytest.raises(uform.InvalidArgumentError):
@@ -337,23 +340,23 @@ def test_load_ram_buffer_matches_the_path(checkpoint: Path):
 def test_load_refuses_a_quantization_the_blocks_never_run_in(checkpoint: Path):
     """Blocks run in bf16 or e4m3, so f32 is declared but unsupported."""
     with pytest.raises(uform.UnsupportedError):
-        uform.Model.load_ram(checkpoint, quantization=uform.Scalar.F32)
+        uform.Model.load_ram(checkpoint, quantization=uform.DType.F32)
 
 
 @pytest.mark.parametrize(
-    "scalar",
+    "dtype",
     [
         pytest.param(
-            scalar,
-            marks=pytest.mark.skipif(encoder_dtype_compiled(scalar), reason="needs the dtype left out of the build"),
+            dtype,
+            marks=pytest.mark.skipif(encoder_dtype_compiled(dtype), reason="needs the dtype left out of the build"),
         )
-        for scalar in (uform.Scalar.BF16, uform.Scalar.E4M3)
+        for dtype in (uform.DType.BF16, uform.DType.E4M3)
     ],
 )
-def test_load_refuses_a_dtype_the_build_leaves_out(any_checkpoint: Path, scalar: uform.Scalar):
+def test_load_refuses_a_dtype_the_build_leaves_out(any_checkpoint: Path, dtype: uform.DType):
     """A dtype `UFORM_ENCODER_DTYPES` leaves out is known but unsupported."""
     with pytest.raises(uform.UnsupportedError):
-        uform.Model.load_ram(any_checkpoint, quantization=scalar)
+        uform.Model.load_ram(any_checkpoint, quantization=dtype)
 
 
 def test_a_load_runs_through_an_executor(checkpoint: Path, executor: uform.Executor):
@@ -393,11 +396,23 @@ def test_a_raising_handler_reports_and_cancels(checkpoint: Path, unraisable: lis
 def test_vram_residency_reports_its_absence(checkpoint: Path):
     """Where no GPU is listed, every VRAM verb refuses with `DeviceError`."""
     with pytest.raises(uform.DeviceError):
-        uform.Executor.for_vram([0])
+        uform.Executor.for_vram(devices=[0])
     with pytest.raises(uform.DeviceError):
         uform.Model.load_vram(checkpoint, devices=[0])
     with pytest.raises(uform.DeviceError):
-        uform.Model.load_vram_buffer(checkpoint.read_bytes())
+        uform.Model.load_vram_buffer(checkpoint.read_bytes(), devices=[0])
+
+
+def test_a_vram_load_names_its_devices(checkpoint: Path):
+    """No default stands in for the GPUs of a load, and the library refuses an empty list of them."""
+    for load, source in (
+        (uform.Model.load_vram, checkpoint),
+        (uform.Model.load_vram_buffer, checkpoint.read_bytes()),
+    ):
+        with pytest.raises(TypeError):
+            load(source)
+        with pytest.raises(uform.InvalidArgumentError):
+            load(source, devices=[])
 
 
 def test_receivers_answer_alike(model: uform.Model, executor: uform.Executor):

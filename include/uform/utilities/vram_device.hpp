@@ -9,7 +9,7 @@
  *  and declared without its SDK: NVIDIA devices are listed first, then AMD, then Apple, and a
  *  vendor whose runtime is absent contributes no devices. The driver tables, the stream owners, the
  *  executors, the concepts and the spawn sit in the Shared VRAM regions, which every sibling engine
- *  carries word for word, and @c selftest @c --siblings compares.
+ *  also has, and @c selftest @c --siblings lists where they differ.
  */
 #pragma once
 
@@ -23,7 +23,7 @@
 #include <variant>     // `std::variant`, `std::monostate` - one alternative per vendor
 
 #include <forkunion/atomics.hpp> // `fu::standard_atomic_ref` - a device's load stage
-#include <forkunion/locks.hpp>   // `fu::fair_mutex_t` - a Metal compile
+#include <forkunion/locks.hpp>   // `fu::fair_mutex<>` - a Metal compile
 #include <forkunion/types.hpp>   // `fu::standard_yield_t`, `fu::wait_capped_k`
 
 #include "uform/utilities/types.hpp"              // `gpu_device_t`
@@ -132,7 +132,7 @@ struct kernel_tables<metal_module_t> {
                       char const* name,   // vendor-boundary: Metal reads C strings
                       metal_pipeline_state_t& into) noexcept {
         if (find_(device, source, name, into)) return {};
-        st::unique_lock<fu::fair_mutex_t> guard {compiling_};
+        st::unique_lock<fu::fair_mutex<>> guard {compiling_};
         if (find_(device, source, name, into)) return {};
         std::size_t const published = pipelines_count_;
         if (published == pipelines_capacity_k) return {status_code_t::out_of_memory_k, "The Metal pipelines are full"};
@@ -184,7 +184,7 @@ struct kernel_tables<metal_module_t> {
     std::size_t pipelines_count_ = 0;
     library_t libraries_[libraries_capacity_k];
     std::size_t libraries_count_ = 0;
-    fu::fair_mutex_t compiling_;
+    fu::fair_mutex<> compiling_;
 };
 
 #pragma endregion Kernels
@@ -224,16 +224,22 @@ inline metal_contexts_t& driver_of(gpu_drivers_t& drivers, std::type_identity<me
     return drivers.metal_contexts;
 }
 
-/** What the calling thread had current in the runtime of one vendor's executor, which is current
- *  again once the answer dies; Metal selects nothing, and no other runtime is asked, as restoring a
- *  HIP device opens it. */
-inline cuda_caller_context_t caller_of(gpu_drivers_t const& drivers, cuda_executor_t const&) noexcept {
+/** What a calling thread has current in the runtime of @p executor_type_ , which is current again
+ *  once this dies; Metal and the host select no device. */
+template <typename executor_type_>
+using caller_t = std::conditional_t<
+    std::is_same_v<executor_type_, cuda_executor_t>, cuda_caller_context_t,
+    std::conditional_t<std::is_same_v<executor_type_, hip_executor_t>, hip_caller_device_t, std::monostate>>;
+
+/** The @ref caller_t of one vendor's executor; no other runtime is asked, as restoring a HIP device
+ *  opens it. */
+inline cuda_caller_context_t caller_of(gpu_drivers_t const& drivers, std::type_identity<cuda_executor_t>) noexcept {
     return cuda_caller_context_t {drivers.cuda};
 }
-inline hip_caller_device_t caller_of(gpu_drivers_t const& drivers, hip_executor_t const&) noexcept {
+inline hip_caller_device_t caller_of(gpu_drivers_t const& drivers, std::type_identity<hip_executor_t>) noexcept {
     return hip_caller_device_t {drivers.hip};
 }
-inline std::monostate caller_of(gpu_drivers_t const&, metal_executor_t const&) noexcept { return {}; }
+inline std::monostate caller_of(gpu_drivers_t const&, std::type_identity<metal_executor_t>) noexcept { return {}; }
 
 /** Writes into @p into every device @p drivers reach, NVIDIA first, then AMD, then Apple, as each
  *  driver reports it, and answers how many it wrote. */
@@ -280,8 +286,7 @@ using gpu_executor_t = std::variant<std::monostate, cuda_executor_t, hip_executo
  *      @p memory_arguments.
  *
  *  One stream per distinct device over their vendor ordinals, which every shard there shares: the
- *  executor opens it, or adopts the entry of @p streams beside the device, a refused spawn leaving
- *  every one of them the caller's.
+ *  executor opens it, or adopts the device's entry of @p streams, which stays the caller's.
  *
  *  @par Statuses:
  *  - @c invalid_argument_k No device is named, one repeats beside @p streams, or a stream is null
@@ -304,7 +309,7 @@ expected<gpu_executor_t> spawn_gpu_executor(gpu_drivers_t& drivers, std::span<gp
         int const ordinal = static_cast<int>(device.vendor_ordinal);
         std::size_t earlier = 0;
         while (earlier != ordinals_count && ordinals[earlier] != ordinal) ++earlier;
-        // Two adopted streams on one device would leave one of them unowned.
+        // One stream per device drives every shard there, so a second would go unused.
         if (earlier != ordinals_count && !streams.empty())
             return {{}, {status_code_t::invalid_argument_k, "Each adopted stream needs its own device"}};
         if (earlier == ordinals_count) ordinals[ordinals_count++] = ordinal;

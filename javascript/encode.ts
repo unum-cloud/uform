@@ -16,7 +16,7 @@ import type {
   Offsets,
   ProgressCallback,
 } from "./library.js";
-import { Arena, ArenaView, type Call, Executor, Scalar, Status, callOf, fail, scalarCode } from "./types.js";
+import { Arena, ArenaView, type Call, DType, Executor, Status, callOf, dtypeCode, fail } from "./types.js";
 
 /**
  *  The surfaces an encode call keeps, combined with `|`. The C verb fills whichever of
@@ -39,8 +39,8 @@ export enum Outputs {
 export interface EncodeConfig {
   /** The surfaces to keep; absent keeps `Outputs.Embeddings` alone. */
   outputs?: number;
-  /** The scalar every output lands as; absent lands `f32`, which a `Float32Array` reads. */
-  outputsScalar?: Scalar;
+  /** The dtype every output lands as; absent lands `f32`, which a `Float32Array` reads. */
+  outputsDType?: DType;
   /** Hears the items encoded so far and may stop the call by answering `false`; only a model's own
    *  verbs, which run on the calling thread, take one. */
   progress?: ProgressCallback;
@@ -80,8 +80,8 @@ export class Rows extends ArenaView {
   readonly columns: number;
   /** Bytes between consecutive rows. */
   readonly stride: number;
-  /** The scalar kind the rows landed as. */
-  readonly scalar: Scalar;
+  /** The dtype the rows landed as. */
+  readonly dtype: DType;
   readonly #data: ArrayBufferView | null;
 
   /** Made by a verb, never directly. */
@@ -91,7 +91,7 @@ export class Rows extends ArenaView {
     this.rows = landed.rows;
     this.columns = landed.columns;
     this.stride = landed.stride;
-    this.scalar = landed.scalar as Scalar;
+    this.dtype = landed.dtype as DType;
   }
 
   /** Every row, laid `stride` bytes apart. */
@@ -226,12 +226,16 @@ export interface TapeView<Elements extends Uint8Array | Float32Array> {
   offsets: Offsets;
 }
 
-/** Passes a packed tape through as it is, refusing anything that is neither one nor an array of
- *  entries. */
-function packed<Elements extends Uint8Array | Float32Array>(tape: TapeView<Elements>): TapeView<Elements> {
+/** Passes a packed tape of `elements` through as it is, refusing anything that is neither one nor
+ *  an array of entries. */
+function packed<Elements extends Uint8Array | Float32Array>(
+  tape: TapeView<Elements>,
+  elements: new (length: number) => Elements,
+): TapeView<Elements> {
   const offsets = tape?.offsets;
-  if (!ArrayBuffer.isView(tape?.data) || !(offsets instanceof BigUint64Array || offsets instanceof Uint32Array))
+  if (!(tape?.data instanceof elements) || !(offsets instanceof BigUint64Array || offsets instanceof Uint32Array))
     throw fail(Status.InvalidArgument, "A batch is an array of entries, or a tape of data and offsets.");
+  if (!offsets.length) throw fail(Status.InvalidArgument, "A tape holds one more offset than entries.");
   return tape;
 }
 
@@ -254,7 +258,7 @@ function tapeOf<Entry, Elements extends Uint8Array | Float32Array>(
 /** Lays UTF-8 texts or byte runs end to end, so text and every encoded-file verb share one tape, or
  *  passes a packed tape through as it is. */
 export function bytesTape(entries: readonly (string | Uint8Array)[] | TapeView<Uint8Array>): TapeView<Uint8Array> {
-  if (!Array.isArray(entries)) return packed(entries as TapeView<Uint8Array>);
+  if (!Array.isArray(entries)) return packed(entries as TapeView<Uint8Array>, Uint8Array);
   const encoder = new TextEncoder();
   const encoded = entries.map((entry) => (typeof entry === "string" ? encoder.encode(entry) : entry));
   for (const entry of encoded)
@@ -299,7 +303,7 @@ function pixelsTape(images: readonly Pixels[]): TapeView<Uint8Array> & { heights
 /** Lays mono recordings or other runs of floats end to end, or passes a packed tape through as it
  *  is. */
 export function samplesTape(recordings: readonly Float32Array[] | TapeView<Float32Array>): TapeView<Float32Array> {
-  if (!Array.isArray(recordings)) return packed(recordings as TapeView<Float32Array>);
+  if (!Array.isArray(recordings)) return packed(recordings as TapeView<Float32Array>, Float32Array);
   for (const recording of recordings)
     if (!(recording instanceof Float32Array)) throw fail(Status.InvalidArgument, "Every recording is a Float32Array.");
   return tapeOf(
@@ -318,10 +322,10 @@ function encodeCall(
 ): Call<Encoded> {
   if (!(arena instanceof Arena)) throw fail(Status.InvalidArgument, "The 'arena' argument must be an Arena.");
   const outputs = config.outputs ?? Outputs.Embeddings;
-  const scalar = scalarCode(config.outputsScalar ?? Scalar.F32);
+  const dtype = dtypeCode(config.outputsDType ?? DType.F32);
   const { stats } = config;
   return callOf(
-    (completion) => run(completion, arena.compiled, outputs, scalar, config.progress),
+    (completion) => run(completion, arena.compiled, outputs, dtype, config.progress),
     (landed: CompiledEncoded) => {
       if (stats) Object.assign(stats, landed.stats);
       return encodedOf(landed);

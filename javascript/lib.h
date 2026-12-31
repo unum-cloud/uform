@@ -117,7 +117,7 @@ typedef struct uform_js_arena_t {
     uform_arena_t handle;
 
     /** The strong reference keeping its executor's wrapper alive until the arena is freed, as the
-     *  engine refuses to free an executor under its arena; @c NULL when made without one. */
+     *  library reads the executor while it frees the arena; @c NULL when made without one. */
     napi_ref executor_reference;
 
     /** The executor it was made on, @c NULL without one. One driving GPUs is the only one whose
@@ -125,11 +125,11 @@ typedef struct uform_js_arena_t {
      *  other pairings undefined. */
     uform_executor_t executor;
 
-    /** The last call the library took naming it, compared and never read; @c NULL once freed. */
-    struct uform_js_call_t const* holder;
-
     /** Weak references to every @c ArrayBuffer viewing the memory since the last rewind. */
     napi_ref* views;
+
+    /** The library's generation of the memory @c views show; a call rewinding it advances it. */
+    uint64_t generation;
 
     /** References held in @c views. */
     size_t views_count;
@@ -233,6 +233,10 @@ typedef struct uform_js_call_t {
     /** The arena the call lands its outputs in; @c NULL for none. */
     uform_js_arena_t* arena;
 
+    /** The generation a deferred call brings its arena to, past which its outputs are gone; zero
+     *  for a blocking one, which answers before another can take the arena. */
+    uint64_t generation;
+
     /** The executor the call runs on; @c NULL for the calling thread. */
     uform_executor_t executor;
 
@@ -294,11 +298,11 @@ void* uform_js_call_own(napi_env env, uform_js_call_t* call, size_t bytes);
 /** Reads the C @c completion every verb takes beside its executor. */
 bool uform_js_completion_from_value(napi_env env, napi_value value, uform_completion_t* result);
 
-/** Reads a scalar kind from the code @c uform_js_scalars published for its canonical spelling. */
-bool uform_js_scalar_from_value(napi_env env, napi_value value, char const* field, uform_scalar_t* result);
+/** Reads a dtype from the code @c uform_js_dtypes published for its canonical spelling. */
+bool uform_js_dtype_from_value(napi_env env, napi_value value, char const* field, uform_dtype_t* result);
 
-/** Maps every scalar kind's canonical spelling to its code once, through the C name tables. */
-napi_value uform_js_scalars(napi_env env);
+/** Maps every dtype's canonical spelling to its code once, through the C name tables. */
+napi_value uform_js_dtypes(napi_env env);
 
 /** Reads an @b optional CPU class pin through the C name tables; absent derives the CPU's own. */
 bool uform_js_cpu_class_from_value(napi_env env, napi_value value, uform_cpu_class_t* result);
@@ -314,8 +318,8 @@ napi_value uform_js_modalities(napi_env env);
 napi_value uform_js_objectives(napi_env env);
 napi_value uform_js_negatives(napi_env env);
 
-/** Bytes a row of @p columns values of @p scalar takes, sub-byte packing included; else zero. */
-size_t uform_js_row_bytes(uform_scalar_t scalar, size_t columns);
+/** Bytes a row of @p columns values of @p dtype takes, sub-byte packing included; else zero. */
+size_t uform_js_row_bytes(uform_dtype_t dtype, size_t columns);
 
 /**
  *  @brief Reads NUMA node IDs or device positions from an array of numbers.
@@ -427,7 +431,7 @@ napi_value uform_js_arena_view(napi_env env, napi_value arena, napi_typedarray_t
                                size_t bytes, size_t elements);
 
 /** Views @p count rows a call landed inside @p arena as @c {data, rows,
- *  columns, stride, scalar}. */
+ *  columns, stride, dtype}. */
 napi_value uform_js_rows_object(napi_env env, napi_value arena, uform_rows_view_t const* rows, size_t count);
 
 /** Views @p count + 1 @c size_t offsets a call landed inside @p arena, as a @c BigUint64Array
@@ -452,7 +456,7 @@ bool uform_js_sealed(napi_env env, napi_callback_info info, napi_value* self);
 napi_value uform_js_instantiate(napi_env env, napi_ref constructor);
 
 /** Defines a class whose constructor only accepts the seal, and whose instances get a
- *  @c [Symbol.dispose] calling their @c free. */
+ *  @c [Symbol.dispose] calling their @c close. */
 napi_value uform_js_class_define(napi_env env, char const* name, size_t count,
                                  napi_property_descriptor const* properties);
 
@@ -480,8 +484,8 @@ void uform_js_reference_drop(napi_env env, napi_ref* reference);
 /**
  *  @brief Answers a submitted call: a blocking one's finished result, a deferred one's wrapper.
  *
- *  Unless the library refused it as contended, the call rewound its arena, so the views of the call
- *  before it are detached here and the arena remembers this one as its holder.
+ *  The views of the call before it are detached here if this one is still running, as it may rewind
+ *  the arena at any moment, or rewound it; one refused at once leaves them.
  */
 napi_value uform_js_call_answer(napi_env env, uform_js_call_t* call, uform_js_call_t const* local, napi_value arena,
                                 napi_value deferred);
@@ -512,9 +516,11 @@ napi_value uform_js_version(napi_env env, napi_callback_info info);
 /** Answers with the kernel families this build includes, whatever the machine offers. */
 napi_value uform_js_capabilities_compiled(napi_env env, napi_callback_info info);
 
-/** Answers with the mask of block-product dtypes the encoder compiles, bit @c n for scalar
- *  @c n . */
+/** Answers with whether this build includes the training engine. */
 napi_value uform_js_training_compiled(napi_env env, napi_callback_info info);
+
+/** Answers with the mask of block-product dtypes the encoder compiles, bit @c n for dtype
+ *  @c n . */
 napi_value uform_js_encoder_dtypes_compiled(napi_env env, napi_callback_info info);
 
 /** Answers with the kernel families this machine can run, and dispatch picks from. */

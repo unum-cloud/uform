@@ -8,30 +8,31 @@ package uform_test
 
 import (
 	"errors"
+	"io"
 	"testing"
 
 	uform "github.com/unum-cloud/uform/golang"
 )
 
 func TestModelLoads(t *testing.T) {
-	if !keeps(uform.ScalarBF16) {
+	if !keeps(uform.DTypeBF16) {
 		t.Skip("needs bf16 in UFORM_ENCODER_DTYPES")
 	}
-	if _, err := uform.ModelLoadRam("/nonexistent/uform.safetensors", nil); !errors.Is(err, uform.StatusIO) {
+	if _, err := uform.ModelLoadRAM("/nonexistent/uform.safetensors", nil); !errors.Is(err, uform.StatusIO) {
 		t.Fatalf("a missing checkpoint answers %v", err)
 	}
-	if _, err := uform.ModelLoadRamBuffer([]byte("uform"), &uform.ModelLoadRamConfig{Quantization: uform.ScalarF32}); !errors.Is(err, uform.StatusUnsupported) {
+	if _, err := uform.ModelLoadRAMBuffer([]byte("uform"), &uform.ModelLoadRAMConfig{Quantization: uform.DTypeF32}); !errors.Is(err, uform.StatusUnsupported) {
 		t.Fatalf("f32 blocks answer %v", err)
 	}
-	if _, err := uform.ModelLoadVramBuffer([]byte("uform"), nil); err == nil {
-		t.Fatal("the stub carries no GPU")
+	if _, err := uform.ModelLoadVRAMBuffer([]byte("uform"), nil, nil); !errors.Is(err, uform.StatusInvalidArgument) {
+		t.Fatalf("a load naming no GPU answers %v", err)
 	}
-	model, err := uform.ModelLoadRamBuffer(uform.CheckpointBytes(t), nil)
+	model, err := uform.ModelLoadRAMBuffer(uform.CheckpointBytes(t), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	description, err := model.Describe()
-	if err != nil || description.Dimensions == 0 || description.Quantization != uform.ScalarBF16 {
+	if err != nil || description.Dimensions == 0 || description.Quantization != uform.DTypeBF16 {
 		t.Fatalf("a loaded model reads %+v, %v", description, err)
 	}
 	model.Close()
@@ -43,13 +44,13 @@ func TestModelLoads(t *testing.T) {
 
 func TestModelLoadsRefuseLeftOutDTypes(t *testing.T) {
 	leftOut := 0
-	for _, scalar := range []uform.Scalar{uform.ScalarBF16, uform.ScalarE4M3} {
-		if keeps(scalar) {
+	for _, dtype := range []uform.DType{uform.DTypeBF16, uform.DTypeE4M3} {
+		if keeps(dtype) {
 			continue
 		}
 		leftOut++
-		if _, err := uform.ModelLoadRamBuffer([]byte("uform"), &uform.ModelLoadRamConfig{Quantization: scalar}); !errors.Is(err, uform.StatusUnsupported) {
-			t.Fatalf("a left-out %v answers %v", scalar, err)
+		if _, err := uform.ModelLoadRAMBuffer([]byte("uform"), &uform.ModelLoadRAMConfig{Quantization: dtype}); !errors.Is(err, uform.StatusUnsupported) {
+			t.Fatalf("a left-out %v answers %v", dtype, err)
 		}
 	}
 	if leftOut == 0 {
@@ -80,5 +81,19 @@ func TestModelReceivers(t *testing.T) {
 	}
 	if err := call.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A deferred close reaches the nil a refused constructor or verb answers, and handles never opened.
+func TestClosingNothingDoesNothing(t *testing.T) {
+	for _, nothing := range []io.Closer{
+		(*uform.Executor)(nil), (*uform.Arena)(nil), (*uform.Model)(nil), (*uform.Mesh)(nil), (*uform.Trainer)(nil),
+		(*uform.Deferred[uform.ModelDescription])(nil),
+		new(uform.Executor), new(uform.Arena), new(uform.Model), new(uform.Mesh), new(uform.Trainer),
+		new(uform.Deferred[uform.ModelDescription]),
+	} {
+		if err := nothing.Close(); err != nil {
+			t.Errorf("closing a missing %T answers %v", nothing, err)
+		}
 	}
 }

@@ -2,7 +2,7 @@
  *  @file swift/Types.swift
  *  @author Ash Vardanian
  *  @date October 18, 2026
- *  @brief Shared vocabulary of the UForm Swift SDK, mirroring `c/uform/types.h`: statuses, scalars,
+ *  @brief Shared vocabulary of the UForm Swift SDK, mirroring `c/uform/types.h`: statuses, dtypes,
  *      moods, progress, deferred calls, executors, arenas, and the rows calls write into arenas.
  */
 
@@ -10,10 +10,20 @@ import UFormC
 
 // MARK: - Errors
 
+/// Reads `name` through a C `from_name` verb, and nil when it fails with `invalidArgument`.
+func parsed<Raw>(_ name: String, _ read: (uform_bytes_view_t, UnsafeMutablePointer<Raw>?) -> uform_status_t) -> Raw? {
+    withUnsafeTemporaryAllocation(of: Raw.self, capacity: 1) { output in
+        let status = Array(name.utf8).withUnsafeBufferPointer {
+            read(uform_bytes_view_t(data: $0.baseAddress, length: $0.count), output.baseAddress)
+        }
+        return status == uform_status_success_k ? output[0] : nil
+    }
+}
+
 /// What went wrong, in the vocabulary the library and every binding share - one constant per
 /// `uform_status_*_k`, carrying the C enumerator itself.
 ///
-/// A `UFormError` never holds `success` or `deferred`; a `Deferred` call reports both.
+/// An `Error` never holds `success` or `deferred`; a `Deferred` call reports both.
 public struct Status: Hashable, Sendable, CustomStringConvertible {
     /// The C enumerator.
     let raw: uform_status_t
@@ -28,7 +38,7 @@ public struct Status: Hashable, Sendable, CustomStringConvertible {
     public static let shapeMismatch = Status(raw: uform_status_shape_mismatch_k)
     /// A stride or packing the model cannot read.
     public static let unsupportedLayout = Status(raw: uform_status_unsupported_layout_k)
-    /// A scalar, modality or name this build does not know.
+    /// A dtype, modality or name this build does not know.
     public static let unknownKind = Status(raw: uform_status_unknown_kind_k)
     /// A checkpoint file could not be opened, read or written.
     public static let io = Status(raw: uform_status_io_k)
@@ -67,14 +77,16 @@ public struct Status: Hashable, Sendable, CustomStringConvertible {
 }
 
 /// One failed call: a status every caller can branch on, and the detail the status cannot express.
-public struct UFormError: Swift.Error, CustomStringConvertible, Equatable, Sendable {
+public struct Error: Swift.Error, CustomStringConvertible, Equatable, Sendable {
     /// The failure identity, shared with every other SDK.
     public let status: Status
     /// The library's static detail, or this binding's own when it refused the call.
     public let message: String
 
     /// The status and message, as `uform: <status>: <message>`.
-    public var description: String { "uform: \(status): \(message)" }
+    public var description: String {
+        message == status.description ? "uform: \(status)" : "uform: \(status): \(message)"
+    }
 
     init(status: Status, message: String) {
         self.status = status
@@ -88,89 +100,246 @@ public struct UFormError: Swift.Error, CustomStringConvertible, Equatable, Senda
     }
 }
 
-/// Reads `name` through a C `from_name` verb, and nil when it fails with `invalidArgument`.
-func parsed<Raw>(_ name: String, _ read: (uform_bytes_view_t, UnsafeMutablePointer<Raw>?) -> uform_status_t) -> Raw? {
-    withUnsafeTemporaryAllocation(of: Raw.self, capacity: 1) { output in
-        let status = Array(name.utf8).withUnsafeBufferPointer {
-            read(uform_bytes_view_t(data: $0.baseAddress, length: $0.count), output.baseAddress)
-        }
-        return status == uform_status_success_k ? output[0] : nil
-    }
-}
+// MARK: - DTypes
 
-// MARK: - Scalars & Moods
-
-/// A scalar type a model computes in and its outputs land as, numbered as USearch numbers
-/// it, carrying the C enumerator. Sub-byte kinds pack several dimensions per byte, as their
-/// `xN` suffixes spell.
-public struct Scalar: Hashable, Sendable, CustomStringConvertible {
+/// A dtype a model computes in and its outputs land as, numbered as USearch numbers it,
+/// carrying the C enumerator. Sub-byte kinds pack several dimensions per byte, as their `xN`
+/// suffixes spell.
+public struct DType: Hashable, Sendable, CustomStringConvertible {
     /// The C enumerator.
-    let raw: uform_scalar_t
+    let raw: uform_dtype_t
 
-    /// No scalar named - an unset field.
-    public static let unknown = Scalar(raw: uform_scalar_unknown_k)
+    /// No dtype named - an unset field.
+    public static let unknown = DType(raw: uform_dtype_unknown_k)
     /// IEEE-754 binary64.
-    public static let f64 = Scalar(raw: uform_scalar_f64_k)
+    public static let f64 = DType(raw: uform_dtype_f64_k)
     /// IEEE-754 binary32.
-    public static let f32 = Scalar(raw: uform_scalar_f32_k)
+    public static let f32 = DType(raw: uform_dtype_f32_k)
     /// The brain floating-point format.
-    public static let bf16 = Scalar(raw: uform_scalar_bf16_k)
+    public static let bf16 = DType(raw: uform_dtype_bf16_k)
     /// IEEE-754 binary16.
-    public static let f16 = Scalar(raw: uform_scalar_f16_k)
+    public static let f16 = DType(raw: uform_dtype_f16_k)
     /// 8-bit floating point with five exponent bits.
-    public static let e5m2 = Scalar(raw: uform_scalar_e5m2_k)
+    public static let e5m2 = DType(raw: uform_dtype_e5m2_k)
     /// 8-bit floating point with four exponent bits.
-    public static let e4m3 = Scalar(raw: uform_scalar_e4m3_k)
+    public static let e4m3 = DType(raw: uform_dtype_e4m3_k)
     /// 6-bit floating point with three exponent bits.
-    public static let e3m2 = Scalar(raw: uform_scalar_e3m2_k)
+    public static let e3m2 = DType(raw: uform_dtype_e3m2_k)
     /// 6-bit floating point with two exponent bits.
-    public static let e2m3 = Scalar(raw: uform_scalar_e2m3_k)
+    public static let e2m3 = DType(raw: uform_dtype_e2m3_k)
     /// An 8-bit signed integer.
-    public static let i8 = Scalar(raw: uform_scalar_i8_k)
+    public static let i8 = DType(raw: uform_dtype_i8_k)
     /// Two 4-bit signed integers per byte.
-    public static let i4x2 = Scalar(raw: uform_scalar_i4x2_k)
+    public static let i4x2 = DType(raw: uform_dtype_i4x2_k)
     /// A 32-bit signed integer.
-    public static let i32 = Scalar(raw: uform_scalar_i32_k)
+    public static let i32 = DType(raw: uform_dtype_i32_k)
     /// An 8-bit unsigned integer, the element of UTF-8 text and of encoded files.
-    public static let u8 = Scalar(raw: uform_scalar_u8_k)
+    public static let u8 = DType(raw: uform_dtype_u8_k)
     /// Two 4-bit unsigned integers per byte.
-    public static let u4x2 = Scalar(raw: uform_scalar_u4x2_k)
+    public static let u4x2 = DType(raw: uform_dtype_u4x2_k)
     /// Eight single-bit dimensions per byte.
-    public static let u1x8 = Scalar(raw: uform_scalar_u1x8_k)
+    public static let u1x8 = DType(raw: uform_dtype_u1x8_k)
 
-    /// The kind as the library spells it. Calls `uform_scalar_name`.
-    public var description: String { String(cString: uform_scalar_name(raw)) }
+    /// The kind as the library spells it. Calls `uform_dtype_name`.
+    public var description: String { String(cString: uform_dtype_name(raw)) }
 
-    /// Reads a spelling back, and nil for one no kind holds. Calls `uform_scalar_from_name`.
+    /// Reads a spelling back, and nil for one no kind holds. Calls `uform_dtype_from_name`.
     public init?(name: String) {
-        guard let raw = parsed(name, uform_scalar_from_name) else { return nil }
+        guard let raw = parsed(name, uform_dtype_from_name) else { return nil }
         self.raw = raw
     }
 
-    init(raw: uform_scalar_t) { self.raw = raw }
+    init(raw: uform_dtype_t) { self.raw = raw }
 }
 
-/// What an executor does with its threads or streams once it goes idle, carrying the C enumerator.
-public struct Mood: Hashable, Sendable, CustomStringConvertible {
-    /// The C enumerator.
-    let raw: uform_mood_t
+// MARK: - Rows
 
-    /// Idle threads and streams sleep, freeing the core.
-    public static let parked = Mood(raw: uform_mood_parked_k)
-    /// Idle threads and streams poll, trading a core for the lowest wake-up latency.
-    public static let spinning = Mood(raw: uform_mood_spinning_k)
+/// Widens IEEE half precision bits to a single, by hand, since `Float16` is missing on Intel macOS.
+private func widened(half bits: UInt16) -> Float {
+    let sign: Float = bits & 0x8000 == 0 ? 1 : -1
+    let exponent = UInt32(bits >> 10) & 0x1f
+    let mantissa = UInt32(bits & 0x3ff)
+    switch exponent {
+    case 0: return sign * Float(mantissa) * 0x1p-24
+    case 0x1f: return Float(bitPattern: UInt32(bits & 0x8000) << 16 | 0x7f80_0000 | mantissa << 13)
+    default: return Float(bitPattern: UInt32(bits & 0x8000) << 16 | (exponent + 112) << 23 | mantissa << 13)
+    }
+}
 
-    /// The mood as the library spells it. Calls `uform_mood_name`.
-    public var description: String { String(cString: uform_mood_name(raw)) }
+/// A run of rows a call wrote packed into its arena, one per item, read in
+/// place. Mirrors `uform_rows_view_t`.
+///
+/// Rows of `f32`, `bf16` and `f16` read as `Float`; `withUnsafeBytes` hands any dtype on as
+/// stored, such as to a USearch index.
+public struct Rows: RandomAccessCollection {
+    /// The arena the rows live in, and which call wrote them.
+    let write: ArenaWrite
+    /// The first row.
+    let base: UnsafeRawPointer?
+    /// Bytes between the starts of consecutive rows.
+    public let stride: Int
+    /// Values per row, the model's embedding dimensions.
+    public let columns: Int
+    /// The dtype the rows hold.
+    public let dtype: DType
+    /// One past the last row.
+    public let endIndex: Int
 
-    /// Reads a spelling back, and nil for one no mood holds. Calls `uform_mood_from_name`.
-    public init?(name: String) {
-        guard let raw = parsed(name, uform_mood_from_name) else { return nil }
-        self.raw = raw
+    /// The first row's position, which a collection walk starts from.
+    public var startIndex: Int { 0 }
+
+    init(write: ArenaWrite, base: UnsafeRawPointer?, stride: Int, columns: Int, dtype: DType, count: Int) {
+        self.write = write
+        self.base = base
+        self.stride = stride
+        self.columns = columns
+        self.dtype = dtype
+        endIndex = count
     }
 
-    init(raw: uform_mood_t) { self.raw = raw }
+    init(write: ArenaWrite, view: uform_rows_view_t, count: Int) {
+        let dtype = DType(raw: view.dtype)
+        self.init(
+            write: write,
+            base: view.data,
+            stride: view.stride,
+            columns: view.columns,
+            dtype: dtype,
+            count: count
+        )
+    }
+
+    /// One row's values.
+    public subscript(row: Int) -> Row {
+        write.read(row, below: endIndex) {
+            Row(write: write, base: base! + row * stride, dtype: dtype, endIndex: columns)
+        }
+    }
+
+    /// Passes the rows' bytes as stored to `body`, which must not keep the buffer past its return.
+    public func withUnsafeBytes<Result, Failure: Swift.Error>(
+        _ body: (UnsafeRawBufferPointer) throws(Failure) -> Result
+    ) throws(Failure) -> Result {
+        try write.read { () throws(Failure) in
+            try body(UnsafeRawBufferPointer(start: endIndex == 0 ? nil : base, count: endIndex * stride))
+        }
+    }
+
+    /// One row of an arena's values, read in place and widened to `Float`.
+    public struct Row: RandomAccessCollection {
+        /// The arena the row lives in, and which call wrote it.
+        let write: ArenaWrite
+        /// The row's first value.
+        let base: UnsafeRawPointer
+        /// The dtype the row holds.
+        let dtype: DType
+        /// One past the last value in the row.
+        public let endIndex: Int
+
+        /// The first value's position, which a collection walk starts from.
+        public var startIndex: Int { 0 }
+
+        /// The value at a position, widened from the row's dtype.
+        public subscript(position: Int) -> Float {
+            write.read(position, below: endIndex) {
+                switch dtype {
+                case .f32: return base.loadUnaligned(fromByteOffset: position * 4, as: Float.self)
+                case .bf16:
+                    let bits = base.loadUnaligned(fromByteOffset: position * 2, as: UInt16.self)
+                    return Float(bitPattern: UInt32(bits) << 16)
+                case .f16: return widened(half: base.loadUnaligned(fromByteOffset: position * 2, as: UInt16.self))
+                default: preconditionFailure("\(dtype) rows read through withUnsafeBytes")
+                }
+            }
+        }
+    }
 }
+
+/// A ragged run of rows a call wrote into its arena, as many per item as the item had tokens left
+/// after truncation, read in place. Mirrors `uform_rows_tape_view_t`.
+public struct RowsTape: RandomAccessCollection {
+    /// The arena the rows live in, and which call wrote them.
+    let write: ArenaWrite
+    /// The rows and their offsets, both in the arena's memory.
+    let view: uform_rows_tape_view_t
+    /// One past the last item.
+    public let endIndex: Int
+
+    /// The first item's position, which a collection walk starts from.
+    public var startIndex: Int { 0 }
+
+    init(write: ArenaWrite, view: uform_rows_tape_view_t, count: Int) {
+        self.write = write
+        self.view = view
+        endIndex = count
+    }
+
+    /// Every item's rows, end to end.
+    public var rows: Rows {
+        write.read { Rows(write: write, view: view.rows, count: view.offsets?[endIndex] ?? 0) }
+    }
+
+    /// One item's rows, one per token it kept.
+    public subscript(item: Int) -> Rows {
+        write.read(item, below: endIndex) {
+            let first = view.offsets[item]
+            var rows = view.rows
+            rows.data = rows.data.map { $0 + first * rows.stride }
+            return Rows(write: write, view: rows, count: view.offsets[item + 1] - first)
+        }
+    }
+}
+
+/// A ragged run of `f32` values a call wrote into its arena, as many per item as the item asked
+/// for, read in place. Mirrors `uform_tape_view_t`.
+public struct Tape: RandomAccessCollection {
+    /// The arena the values live in, and which call wrote them.
+    let write: ArenaWrite
+    /// The first value; nil when the call wrote none.
+    let base: UnsafeRawPointer?
+    /// One more offset than items, in values.
+    let offsets: UnsafePointer<Int>?
+    /// One past the last item.
+    public let endIndex: Int
+
+    /// The first item's position, which a collection walk starts from.
+    public var startIndex: Int { 0 }
+
+    init(write: ArenaWrite, view: uform_tape_view_t, count: Int) {
+        self.write = write
+        base = view.data
+        offsets = view.offsets
+        endIndex = count
+    }
+
+    /// One item's values.
+    public subscript(item: Int) -> Rows.Row {
+        write.read(item, below: endIndex) {
+            let first = offsets![item]
+            let length = offsets![item + 1] - first
+            // An item asking for nothing may sit on a null base, which its empty row never reads.
+            let start = base.map { $0 + first * MemoryLayout<Float>.stride } ?? UnsafeRawPointer(bitPattern: 4)!
+            return Rows.Row(write: write, base: start, dtype: .f32, endIndex: length)
+        }
+    }
+}
+
+// MARK: - Progress
+
+/// Whether the call a progress handler is watching continues or unwinds.
+public enum Continuation: Sendable {
+    /// Continue to the next unit of work.
+    case `continue`
+    /// Stop, and report `cancelled`.
+    case cancel
+}
+
+/// A periodic report of a long call's advance - units finished and units in total, items for an
+/// encoding, models or GPUs for a load - and the caller's chance to stop it.
+///
+/// Never invoked concurrently, so it needs no synchronization of its own, but it runs on whichever
+/// thread advanced the work, hence `@Sendable`.
+public typealias Progress = @Sendable (_ completed: Int, _ total: Int) -> Continuation
 
 // MARK: - Classes & Devices
 
@@ -227,7 +396,7 @@ public struct CPUClass: Hashable, Sendable, CustomStringConvertible {
     /// Reads a spelling back, and nil for one no class holds. Calls `uform_cpu_class_from_name`.
     public init?(name: String) {
         guard let raw = parsed(name, uform_cpu_class_from_name) else { return nil }
-        self.raw = raw
+        self.init(reported: raw)
     }
 
     /// Lifts a reported class, and nil for none.
@@ -276,7 +445,7 @@ public struct GPUClass: Hashable, Sendable, CustomStringConvertible {
     /// Reads a spelling back, and nil for one no class holds. Calls `uform_gpu_class_from_name`.
     public init?(name: String) {
         guard let raw = parsed(name, uform_gpu_class_from_name) else { return nil }
-        self.raw = raw
+        self.init(reported: raw)
     }
 
     /// Lifts a reported class, and nil for none.
@@ -336,68 +505,6 @@ public struct GPUDevice: Sendable {
     }
 }
 
-/// Every GPU this process can drive, NVIDIA devices first, then AMD, then Apple; empty on a machine
-/// without GPUs. Each read lists them anew and opens every GPU in the listing, while naming one,
-/// such as `cuda:1`, through `device(named:)` and making an executor for it opens that one alone.
-/// Calls `uform_gpu_devices`.
-public var gpuDevices: [GPUDevice] {
-    get throws(UFormError) {
-        let landing = Landing()
-        let count = landing.slots(0)
-        var counting = uform_gpu_devices_t(
-            outcome: landing.outcome,
-            devices: nil,
-            devices_capacity: 0,
-            devices_count: count
-        )
-        uform_gpu_devices(&counting)
-        try landing.read {}
-        let capacity = count.pointee
-        let devices = landing.slots(uform_gpu_device_t(), count: capacity)
-        var listing = uform_gpu_devices_t(
-            outcome: landing.outcome,
-            devices: devices,
-            devices_capacity: capacity,
-            devices_count: count
-        )
-        uform_gpu_devices(&listing)
-        return try landing.read {
-            (0 ..< Swift.min(capacity, count.pointee)).map { GPUDevice(devices[$0]) }
-        }
-    }
-}
-
-/// The position in `gpuDevices` of the GPU its vendor's runtime names: `cuda:N`, `rocm:N` or
-/// `metal:N`, where `N` is its ordinal there. Another spelling throws `.invalidArgument`, and a
-/// device this process cannot drive `.device`. Calls `uform_device_from_name`.
-public func device(named name: String) throws(UFormError) -> Int32 {
-    var position: Int32 = -1
-    let status = Array(name.utf8).withUnsafeBufferPointer {
-        uform_device_from_name(uform_bytes_view_t(data: $0.baseAddress, length: $0.count), &position)
-    }
-    guard status == uform_status_success_k else {
-        throw UFormError(status: Status(raw: status), message: "the name spells no GPU this process drives")
-    }
-    return position
-}
-
-// MARK: - Progress
-
-/// Whether the call a progress handler is watching continues or unwinds.
-public enum Continuation: Sendable {
-    /// Continue to the next unit of work.
-    case `continue`
-    /// Stop, and report `cancelled`.
-    case cancel
-}
-
-/// A periodic report of a long call's advance - units finished and units in total, items for an
-/// encoding and tensors for a load - and the caller's chance to stop it.
-///
-/// Never invoked concurrently, so it needs no synchronization of its own, but it runs on whichever
-/// thread advanced the work, hence `@Sendable`.
-public typealias Progress = @Sendable (_ completed: Int, _ total: Int) -> Continuation
-
 /// A progress handler placed in a landing, since a Swift closure has no stable C representation.
 private final class ProgressState {
     let progress: Progress
@@ -411,7 +518,21 @@ private let progressTrampoline: uform_progress_callback_t = { completed, total, 
     return handler.progress(completed, total) == .cancel ? uform_cancel_k : uform_continue_k
 }
 
-// MARK: - Landings
+/// A call the library accepted, and how to read what it produced.
+enum Submission<Value> {
+    /// A blocking call's result, read once the call returned final.
+    case final(Value)
+    /// A deferred call's landing, and how to read its result once final.
+    case pending(Landing, () throws(Error) -> Value)
+
+    /// Blocks until the call is final, then answers its result or fails as the call did.
+    func wait() throws(Error) -> Value {
+        switch self {
+        case .final(let value): return value
+        case .pending(let landing, let result): return try landing.read(result)
+        }
+    }
+}
 
 /// Everything one call points the library at, held where it cannot move until the call is final.
 ///
@@ -484,7 +605,7 @@ final class Landing {
     /// Lays `items` end to end with Apache Arrow offsets around them, as every ragged input
     /// crosses: the one copy a verb makes, into the landing, so a deferred call may read the tape
     /// after the verb returns.
-    func tape<Item: Collection>(_ items: [Item], _ scalar: Scalar) -> uform_tape_view_t
+    func tape<Item: Collection>(_ items: [Item], _ dtype: DType) -> uform_tape_view_t
     where Item.Element: BitwiseCopyable {
         let offsets = slots(0, count: items.count + 1)
         for (position, item) in items.enumerated() { offsets[position + 1] = offsets[position] + item.count }
@@ -499,7 +620,7 @@ final class Landing {
             _ = UnsafeMutableBufferPointer(start: elements + offsets[position], count: item.count)
                 .initialize(fromContentsOf: item)
         }
-        return uform_tape_view_t(data: UnsafeRawPointer(data), offsets: UnsafePointer(offsets), scalar: scalar.raw)
+        return uform_tape_view_t(data: UnsafeRawPointer(data), offsets: UnsafePointer(offsets), dtype: dtype.raw)
     }
 
     /// Builds the progress every reporting verb takes from an optional handler and its report
@@ -522,41 +643,339 @@ final class Landing {
     }
 
     /// Waits until the call is final, then answers its result or throws its failure.
-    func read<Value>(_ result: () throws(UFormError) -> Value) throws(UFormError) -> Value {
+    func read<Value>(_ result: () throws(Error) -> Value) throws(Error) -> Value {
         let status = uform_outcome_wait(outcome)
-        guard status == uform_status_success_k else { throw UFormError(outcome.pointee) }
+        guard status == uform_status_success_k else { throw Error(outcome.pointee) }
         return try result()
     }
 
     /// The submission of a verb whose result `read` builds once final: at once for a blocking call,
     /// and kept only by a deferred one, so the blocking path forms no escaping closure.
-    func submitted<Value>(_ read: @escaping () throws(UFormError) -> Value) throws(UFormError) -> Submission<Value> {
+    func submitted<Value>(_ read: @escaping () throws(Error) -> Value) throws(Error) -> Submission<Value> {
         try isDeferred ? .pending(self, read) : .final(self.read(read))
     }
 }
 
-/// A call the library accepted, and how to read what it produced.
-enum Submission<Value> {
-    /// A blocking call's result, read once the call returned final.
-    case final(Value)
-    /// A deferred call's landing, and how to read its result once final.
-    case pending(Landing, () throws(UFormError) -> Value)
-
-    /// Blocks until the call is final, then answers its result or throws its failure.
-    func wait() throws(UFormError) -> Value {
-        switch self {
-        case .final(let value): return value
-        case .pending(let landing, let result): return try landing.read(result)
+/// Every GPU this process can drive, NVIDIA devices first, then AMD, then Apple; empty on a machine
+/// without GPUs. Each read lists them anew and opens every GPU in the listing, while naming one,
+/// such as `cuda:1`, through `device(named:)` and making an executor for it opens that one alone.
+/// Calls `uform_gpu_devices`.
+public var gpuDevices: [GPUDevice] {
+    get throws(Error) {
+        let landing = Landing()
+        let count = landing.slots(0)
+        var counting = uform_gpu_devices_t(
+            outcome: landing.outcome,
+            devices: nil,
+            devices_capacity: 0,
+            devices_count: count
+        )
+        uform_gpu_devices(&counting)
+        try landing.read {}
+        let capacity = count.pointee
+        let devices = landing.slots(uform_gpu_device_t(), count: capacity)
+        var listing = uform_gpu_devices_t(
+            outcome: landing.outcome,
+            devices: devices,
+            devices_capacity: capacity,
+            devices_count: count
+        )
+        uform_gpu_devices(&listing)
+        return try landing.read {
+            (0 ..< Swift.min(capacity, count.pointee)).map { GPUDevice(devices[$0]) }
         }
     }
 }
 
+/// The position in `gpuDevices` of the GPU its vendor's runtime names: `cuda:N`, `rocm:N` or
+/// `metal:N`, where `N` is its ordinal there. Another spelling fails `.invalidArgument`, and a
+/// device this process cannot drive `.device`. Calls `uform_device_from_name`.
+public func device(named name: String) throws(Error) -> Int32 {
+    var position: Int32 = -1
+    let status = Array(name.utf8).withUnsafeBufferPointer {
+        uform_device_from_name(uform_bytes_view_t(data: $0.baseAddress, length: $0.count), &position)
+    }
+    guard status == uform_status_success_k else {
+        throw Error(status: Status(raw: status), message: "the name spells no GPU this process drives")
+    }
+    return position
+}
+
+// MARK: - Executors
+
+/// What an executor does with its threads or streams once it goes idle, carrying the C enumerator.
+public struct Mood: Hashable, Sendable, CustomStringConvertible {
+    /// The C enumerator.
+    let raw: uform_mood_t
+
+    /// Idle threads and streams sleep, freeing the core.
+    public static let parked = Mood(raw: uform_mood_parked_k)
+    /// Idle threads and streams poll, trading a core for the lowest wake-up latency.
+    public static let spinning = Mood(raw: uform_mood_spinning_k)
+
+    /// The mood as the library spells it. Calls `uform_mood_name`.
+    public var description: String { String(cString: uform_mood_name(raw)) }
+
+    /// Reads a spelling back, and nil for one no mood holds. Calls `uform_mood_from_name`.
+    public init?(name: String) {
+        guard let raw = parsed(name, uform_mood_from_name) else { return nil }
+        self.raw = raw
+    }
+
+    init(raw: uform_mood_t) { self.raw = raw }
+}
+
 /// The handle a lifecycle call wrote, which its success promises.
-func created<Handle>(_ slot: UnsafeMutablePointer<Handle?>) throws(UFormError) -> Handle {
+func created<Handle>(_ slot: UnsafeMutablePointer<Handle?>) throws(Error) -> Handle {
     guard let handle = slot.pointee else {
-        throw UFormError(status: .internal, message: "the library reported success without a handle")
+        throw Error(status: .internal, message: "the library reported success without a handle")
     }
     return handle
+}
+
+/// The host threads or device streams a call runs on, with the activation scratch and the
+/// staging they use.
+///
+/// One executor serves any number of models of its residency, so several models share one machine's
+/// cores or devices; a mismatch reports `device`. An executor runs one call at a time.
+public final class Executor: @unchecked Sendable {
+    /// The native handle, released by `deinit`.
+    let raw: uform_executor_t
+    /// Where its calls compute: `vram` when it drives GPUs, whose arenas serve only its own calls,
+    /// else `ram`. Calls `uform_executor_residency`.
+    public var residency: Residency { Residency(raw: uform_executor_residency(raw)) }
+
+    private init(raw: uform_executor_t) { self.raw = raw }
+
+    /// Creates an executor of host threads for RAM-resident models, interleaved across the compute
+    /// domains local to `memoryDomains`; an empty list derives every node the process may allocate
+    /// on. Zero `threads` takes 7/8 of the cores those domains span. All wait as the newest class
+    /// at or under `cpuClassCeiling` does, or as the CPU's own for nil. No ceiling here limits a
+    /// model, as a load names its own.
+    /// A zero `scratchLimit` lets each thread's scratch grow to the largest batch, and a call past
+    /// a nonzero one fails `.outOfMemory`.
+    /// Calls `uform_executor_for_ram`.
+    public static func forRAM(
+        memoryDomains: [Int32] = [],
+        cpuClassCeiling: CPUClass? = nil,
+        threads: Int = 0,
+        scratchLimit: Int = 0
+    ) throws(Error) -> Executor {
+        let landing = Landing()
+        let executor = landing.slots(uform_executor_t?.none)
+        var arguments = uform_executor_for_ram_t(
+            executor: executor,
+            outcome: landing.outcome,
+            ram: landing.ram(memoryDomains),
+            cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
+            threads: threads,
+            scratch_limit: scratchLimit
+        )
+        uform_executor_for_ram(&arguments)
+        return try landing.read { () throws(Error) in Executor(raw: try created(executor)) }
+    }
+
+    /// Opens one submission stream on every named device, or adopts the caller's `streams`, one
+    /// per device in `devices` order, an `id<MTLCommandQueue>` on Apple. The stream stays yours:
+    /// the executor waits for it when it closes, and you destroy it after. An empty list drives
+    /// every listed device of a known class from the first vendor that has one. A zero
+    /// `scratchLimit` lets per-device scratch grow as batches ask. A `gpuClassCeiling` limits which
+    /// devices it accepts, all of which must load one class at or under it, and what training runs
+    /// as, never a model, whose load names its own ceiling; nil sets none. The host decoders, the
+    /// caller included, number `threads`, where zero takes the default near the one domain
+    /// `memoryDomains` names, and wait under `cpuClassCeiling`.
+    /// Calls `uform_executor_for_vram`.
+    public static func forVRAM(
+        devices: [Int32] = [],
+        gpuClassCeiling: GPUClass? = nil,
+        streams: [UnsafeMutableRawPointer?]? = nil,
+        memoryDomains: [Int32] = [],
+        cpuClassCeiling: CPUClass? = nil,
+        threads: Int = 0,
+        scratchLimit: Int = 0
+    ) throws(Error) -> Executor {
+        // The C side reads one stream per device behind a pointer that has no count.
+        if let streams, streams.count != devices.count {
+            throw Error(status: .shapeMismatch, message: "the streams must name one per device")
+        }
+        let landing = Landing()
+        let executor = landing.slots(uform_executor_t?.none)
+        let streamHandles = streams.flatMap { landing.copy($0) }
+        var arguments = uform_executor_for_vram_t(
+            executor: executor,
+            outcome: landing.outcome,
+            vram: landing.vram(devices),
+            gpu_class_ceiling: gpuClassCeiling?.raw ?? uform_gpu_class_unknown_k,
+            streams: streamHandles,
+            ram: landing.ram(memoryDomains),
+            cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
+            threads: threads,
+            scratch_limit: scratchLimit
+        )
+        uform_executor_for_vram(&arguments)
+        return try landing.read { () throws(Error) in Executor(raw: try created(executor)) }
+    }
+
+    /// Every arena, mesh and trainer made with it holds it, so ARC frees it after them.
+    /// Calls `uform_executor_free`.
+    deinit { uform_executor_free(raw) }
+
+    /// Waits until no call holds the executor, then releases its threads, devices and streams at
+    /// once, open arenas or not, so every later call on it fails `.uninitialized`; closing again
+    /// does nothing, and `deinit` frees the small handle left. Throws `.device`, the executor
+    /// closed all the same, when a device could not finish its work, as the memory it may still
+    /// write then stays allocated.
+    /// Never call it from a callback of a call holding the executor: the thread serving that call
+    /// gets `.contended`, the executor left open, and any other waits forever.
+    /// Calls `uform_executor_close`.
+    public func close() throws(Error) {
+        let landing = Landing()
+        var arguments = uform_executor_close_t(executor: raw, outcome: landing.outcome)
+        uform_executor_close(&arguments)
+        try landing.read {}
+    }
+
+    /// Waits until no call holds the executor, then applies `mood` until its next call; a
+    /// failure is the executor's own, never one of a drained call. Calls `uform_executor_drain`.
+    public func drain(mood: Mood = .parked) throws(Error) {
+        let landing = Landing()
+        var arguments = uform_executor_drain_t(executor: raw, outcome: landing.outcome, mood: mood.raw)
+        uform_executor_drain(&arguments)
+        try landing.read {}
+    }
+}
+
+// MARK: - Arenas
+
+/// Where an arena's outputs live, or an executor's calls compute, carrying the C enumerator.
+public struct Residency: Hashable, Sendable, CustomStringConvertible {
+    /// The C enumerator.
+    let raw: uform_residency_t
+
+    /// Host pages, page-locked for a GPU executor, which the host reads directly. For an Apple GPU
+    /// they are storage it shares with the host, with no copy.
+    public static let ram = Residency(raw: uform_residency_ram_k)
+    /// One GPU's memory, which the host reads only on an Apple GPU.
+    public static let vram = Residency(raw: uform_residency_vram_k)
+
+    /// The residency as the library spells it. Calls `uform_residency_name`.
+    public var description: String { String(cString: uform_residency_name(raw)) }
+
+    init(raw: uform_residency_t) { self.raw = raw }
+}
+
+/// Memory the library writes every output whose length scales with a call into, reused across calls
+/// so a steady loop allocates once.
+///
+/// Every output verb requires one and answers views reading it in place. Each call given the arena
+/// rewinds it, so the views an earlier call answered stop reading: any read of them traps, as an
+/// out-of-bounds index does. To keep a result past the next call, give that call another arena. An
+/// arena serves one call at a time, deferred ones included, and a call naming it while another
+/// holds it is refused with `contended`. An arena never outlives the executor that made it: it
+/// holds that executor, so ARC releases the arena first. Any read of a view over CUDA or ROCm
+/// device memory traps, as an out-of-bounds index does. Every hold on its outputs must end before
+/// the arena is freed.
+public final class Arena {
+    /// The native handle, released by `deinit`.
+    let raw: uform_arena_t
+    /// The executor that made it, held so the arena is freed first, as the engine insists.
+    let executor: Executor?
+    /// The residency the arena was made with. Calls `uform_arena_residency`.
+    public var residency: Residency { Residency(raw: uform_arena_residency(raw)) }
+
+    /// Whether the host may read the outputs, which it may not in CUDA (2) or ROCm (10) memory.
+    let isReadable: Bool
+
+    /// Throws `.device` where C leaves the pairing undefined: a GPU arena serves only the calls of
+    /// the executor that made it, and host pages none on a GPU. Throws `.uninitialized` instead
+    /// once the arena is closed.
+    func serves(_ caller: Executor?) throws(Error) {
+        let own = executor?.residency == .vram ? executor : nil
+        let call = caller?.residency == .vram ? caller : nil
+        guard own === call else {
+            let held = holdOutputs()
+            if held == .success { uform_arena_release_outputs(raw) }
+            guard held != .uninitialized else {
+                throw Error(status: held, message: "the arena is closed")
+            }
+            throw Error(status: .device, message: "the arena serves another executor's calls")
+        }
+    }
+
+    /// Keeps every call and close off the outputs until `uform_arena_release_outputs`, once it
+    /// answers `.success`. Calls `uform_arena_hold_outputs`.
+    func holdOutputs() -> Status {
+        var outcome = uform_outcome_t()
+        return withUnsafeMutablePointer(to: &outcome) { outcome in
+            var arguments = uform_arena_hold_outputs_t(arena: raw, outcome: outcome)
+            uform_arena_hold_outputs(&arguments)
+            return Status(raw: outcome.pointee.status)
+        }
+    }
+
+    /// Makes host pages for calls on the calling thread. Calls `uform_arena_init`.
+    public convenience init() throws(Error) { try self.init(on: nil, residency: .ram) }
+
+    /// Makes memory for calls on `executor`, or on the calling thread for nil. `ram` is host pages,
+    /// page-locked for a GPU executor, whose calls copy their outputs into them, and `vram` keeps
+    /// the outputs on the GPU, throwing `.device` without a GPU executor. Calls `uform_arena_init`.
+    public init(on executor: Executor?, residency: Residency) throws(Error) {
+        let landing = Landing()
+        let arena = landing.slots(uform_arena_t?.none)
+        var arguments = uform_arena_init_t(
+            arena: arena,
+            executor: executor?.raw,
+            residency: residency.raw,
+            outcome: landing.outcome
+        )
+        uform_arena_init(&arguments)
+        raw = try landing.read { () throws(Error) in try created(arena) }
+        self.executor = executor
+        var (type, device): (Int32, Int64) = (0, 0)
+        uform_arena_device(raw, &type, &device)
+        isReadable = type != 2 && type != 10
+    }
+
+    /// Calls `uform_arena_free`.
+    deinit { uform_arena_free(raw) }
+
+    /// Waits out the calls writing the arena, then releases its memory at once, so every later call
+    /// naming it fails `.uninitialized`; closing again does nothing, and `deinit` frees the small
+    /// handle left. Throws `.contended` while a view of the arena is being read, leaving the arena
+    /// usable, and `.device`, the arena closed all the same, when some memory could not be freed.
+    /// Never call it from a callback of a call naming the arena. Calls `uform_arena_close`.
+    public func close() throws(Error) {
+        let landing = Landing()
+        var arguments = uform_arena_close_t(arena: raw, outcome: landing.outcome)
+        uform_arena_close(&arguments)
+        try landing.read {}
+    }
+}
+
+/// The arena a view reads, and which of the calls given it wrote the view.
+struct ArenaWrite {
+    let arena: Arena
+    let generation: UInt64
+
+    /// Runs `body`, which copies out of the arena, while its outputs are held, so no call takes the
+    /// arena meanwhile. Traps on an arena closed or rewound since the call, or of host-unreadable
+    /// memory.
+    func read<Value, Failure: Swift.Error>(_ body: () throws(Failure) -> Value) throws(Failure) -> Value {
+        precondition(arena.holdOutputs() == .success, "the arena is closed, or a call holds it")
+        defer { uform_arena_release_outputs(arena.raw) }
+        precondition(
+            uform_arena_generation(arena.raw) == generation,
+            "the arena was rewound since this view was written"
+        )
+        precondition(arena.isReadable, "the outputs are memory the host may not read")
+        return try body()
+    }
+
+    /// Reads as `read` does, after refusing a `position` past `count`, as a collection does.
+    func read<Value>(_ position: Int, below count: Int, _ body: () -> Value) -> Value {
+        precondition(position >= 0 && position < count, "the position is out of bounds")
+        return read(body)
+    }
 }
 
 // MARK: - Deferred Calls
@@ -586,9 +1005,9 @@ public final class Deferred<Value> {
         return Status(raw: uform_outcome_status(landing.outcome))
     }
 
-    /// Blocks until the call is final, then answers its result or throws its failure, the same
+    /// Blocks until the call is final, then answers its result or fails as the call did, the same
     /// every time it is asked. Calls `uform_outcome_wait`.
-    public func wait() throws(UFormError) -> Value { try submission.wait() }
+    public func wait() throws(Error) -> Value { try submission.wait() }
 }
 
 // A call reading arena views stays on the arena's thread, so only a Sendable result may travel.
@@ -600,7 +1019,7 @@ extension Deferred {
     /// result is read back in the caller's isolation. A cancelled task stops sleeping and blocks in
     /// `wait`, since the submitted call cannot be abandoned. Binding-only: runs `wait`.
     nonisolated(nonsending) public var value: Value {
-        get async throws(UFormError) {
+        get async throws(Error) {
             var pause = Duration.microseconds(1)
             while status == .deferred {
                 do {
@@ -616,422 +1035,27 @@ extension Deferred {
     }
 }
 
-// MARK: - Executors
-
-/// The host threads or device streams a call runs on, with the activation scratch and the
-/// staging they use.
-///
-/// One executor serves any number of models of its residency, so several models share one machine's
-/// cores or devices; a mismatch reports `device`. An executor runs one call at a time.
-public final class Executor: @unchecked Sendable {
-    /// The native handle, released by `deinit`.
-    let raw: uform_executor_t
-    /// Where its calls compute: `vram` when it drives GPUs, whose arenas serve only its own calls,
-    /// else `ram`. Calls `uform_executor_residency`.
-    public var residency: Residency { Residency(raw: uform_executor_residency(raw)) }
-
-    private init(raw: uform_executor_t) { self.raw = raw }
-
-    /// Creates an executor of host threads for RAM-resident models, interleaved across the compute
-    /// domains local to `memoryDomains`; an empty list derives every node the process may allocate
-    /// on. Zero `threads` takes 7/8 of the cores those domains span. A `cpuClassCeiling`
-    /// dispatches as the newest compiled class the CPU runs at or under it; nil sets no ceiling.
-    /// A zero `scratchLimit` lets each thread's scratch grow to the largest batch, and a call past
-    /// a nonzero one throws `.outOfMemory`.
-    /// Calls `uform_executor_for_ram`.
-    public static func forRam(
-        memoryDomains: [Int32] = [],
-        cpuClassCeiling: CPUClass? = nil,
-        threads: Int = 0,
-        scratchLimit: Int = 0
-    ) throws(UFormError) -> Executor {
-        let landing = Landing()
-        let executor = landing.slots(uform_executor_t?.none)
-        var arguments = uform_executor_for_ram_t(
-            executor: executor,
-            outcome: landing.outcome,
-            ram: landing.ram(memoryDomains),
-            cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
-            threads: threads,
-            scratch_limit: scratchLimit
-        )
-        uform_executor_for_ram(&arguments)
-        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor)) }
-    }
-
-    /// Opens one submission stream on every named device, or adopts the caller's `streams`, one
-    /// per device in `devices` order: a CUDA or HIP stream becomes the executor's, which
-    /// synchronizes and destroys it; a Metal queue is retained, the executor releasing its own
-    /// reference while the caller keeps and releases theirs. An empty list drives every listed
-    /// device of a known class from the first vendor that has one. A zero `scratchLimit` lets
-    /// per-device scratch grow as batches ask. A `gpuClassCeiling` dispatches every device as the
-    /// best class all of them load at or under it; nil sets no ceiling. The host decoders, the
-    /// caller included, number `threads`, where zero takes the default near the one domain
-    /// `memoryDomains` names, and dispatch under `cpuClassCeiling` likewise.
-    /// Calls `uform_executor_for_vram`.
-    public static func forVram(
-        devices: [Int32] = [],
-        gpuClassCeiling: GPUClass? = nil,
-        memoryDomains: [Int32] = [],
-        cpuClassCeiling: CPUClass? = nil,
-        streams: [UnsafeMutableRawPointer?]? = nil,
-        scratchLimit: Int = 0,
-        threads: Int = 0
-    ) throws(UFormError) -> Executor {
-        // The C side reads one stream per device behind a pointer that has no count.
-        if let streams, streams.count != devices.count {
-            throw UFormError(status: .shapeMismatch, message: "the streams must name one per device")
-        }
-        let landing = Landing()
-        let executor = landing.slots(uform_executor_t?.none)
-        let streamHandles = streams.flatMap { landing.copy($0) }
-        var arguments = uform_executor_for_vram_t(
-            executor: executor,
-            outcome: landing.outcome,
-            vram: landing.vram(devices),
-            gpu_class_ceiling: gpuClassCeiling?.raw ?? uform_gpu_class_unknown_k,
-            ram: landing.ram(memoryDomains),
-            cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
-            streams: streamHandles,
-            scratch_limit: scratchLimit,
-            threads: threads
-        )
-        uform_executor_for_vram(&arguments)
-        return try landing.read { () throws(UFormError) in Executor(raw: try created(executor)) }
-    }
-
-    /// Every arena, mesh and trainer made with it holds it, so ARC frees it after them.
-    /// Calls `uform_executor_free`.
-    deinit { uform_executor_free(raw) }
-
-    /// Waits until no call holds the executor, then releases its threads, devices and streams at
-    /// once, or once the last arena it made is freed, so every later call on it throws
-    /// `.uninitialized`; closing again does nothing, and `deinit` frees the small handle left.
-    /// Never call it from a callback of a call holding the executor. Calls `uform_executor_close`.
-    public func close() { uform_executor_close(raw) }
-
-    /// Waits until no call holds the executor, then applies `mood` until its next call; a
-    /// failure is the executor's own, never one of a drained call. Calls `uform_executor_drain`.
-    public func drain(mood: Mood = .parked) throws(UFormError) {
-        let landing = Landing()
-        var arguments = uform_executor_drain_t(executor: raw, outcome: landing.outcome, mood: mood.raw)
-        uform_executor_drain(&arguments)
-        try landing.read {}
-    }
-}
-
-// MARK: - Arenas
-
-/// Where an arena's outputs live, or an executor's calls compute, carrying the C enumerator.
-public struct Residency: Hashable, Sendable {
-    /// The C enumerator.
-    let raw: uform_residency_t
-
-    /// Host pages, page-locked for a GPU executor, which the host reads directly. For an Apple GPU
-    /// they are storage it shares with the host, with no copy.
-    public static let ram = Residency(raw: uform_residency_ram_k)
-    /// One GPU's memory, which the host reads only on an Apple GPU.
-    public static let vram = Residency(raw: uform_residency_vram_k)
-
-    init(raw: uform_residency_t) { self.raw = raw }
-}
-
-/// Memory the library writes every output whose length scales with a call into, reused across calls
-/// so a steady loop allocates once.
-///
-/// Every output verb requires one and answers views reading it in place. Each call given the arena
-/// rewinds it, so the views an earlier call answered stop reading: any read of them traps, as an
-/// out-of-bounds index does. To keep a result past the next call, give that call another arena. An
-/// arena serves one call at a time, deferred ones included, and a call naming it while another
-/// holds it is refused with `contended`. An arena never outlives the executor that made it: it
-/// holds that executor, so ARC releases the arena first. Any read of a view over CUDA or ROCm
-/// device memory traps, as an out-of-bounds index does. The arena must outlive every export opened
-/// on it.
-public final class Arena {
-    /// The native handle, released by `deinit`.
-    let raw: uform_arena_t
-    /// The executor that made it, held so the arena is freed first, as the engine insists.
-    let executor: Executor?
-    /// The residency the arena was made with. Calls `uform_arena_residency`.
-    public var residency: Residency { Residency(raw: uform_arena_residency(raw)) }
-
-    /// Whether the host may read the outputs, which it may not in CUDA (2) or ROCm (10) memory.
-    let isReadable: Bool
-
-    /// Throws `.device` where C leaves the pairing undefined: a GPU arena serves only the calls of
-    /// the executor that made it, and host pages none on a GPU. Throws `.uninitialized` instead
-    /// once the arena is closed.
-    func serves(_ caller: Executor?) throws(UFormError) {
-        let own = executor?.residency == .vram ? executor : nil
-        let call = caller?.residency == .vram ? caller : nil
-        guard own === call else {
-            let opened = Status(raw: uform_arena_export_open(raw))
-            if opened == .success { uform_arena_export_close(raw) }
-            guard opened != .uninitialized else {
-                throw UFormError(status: opened, message: "the arena is closed")
-            }
-            throw UFormError(status: .device, message: "the arena serves another executor's calls")
-        }
-    }
-
-    /// Makes host pages for calls on the calling thread. Calls `uform_arena_init`.
-    public convenience init() throws(UFormError) { try self.init(on: nil, residency: .ram) }
-
-    /// Makes memory for calls on `executor`, or on the calling thread for nil. `ram` is host pages,
-    /// page-locked for a GPU executor, whose calls copy their outputs into them, and `vram` keeps
-    /// the outputs on the GPU, throwing `.device` without a GPU executor. Calls `uform_arena_init`.
-    public init(on executor: Executor?, residency: Residency) throws(UFormError) {
-        let landing = Landing()
-        let arena = landing.slots(uform_arena_t?.none)
-        var arguments = uform_arena_init_t(
-            arena: arena,
-            executor: executor?.raw,
-            residency: residency.raw,
-            outcome: landing.outcome
-        )
-        uform_arena_init(&arguments)
-        raw = try landing.read { () throws(UFormError) in try created(arena) }
-        self.executor = executor
-        var (type, device): (Int32, Int64) = (0, 0)
-        uform_arena_export_device(raw, &type, &device)
-        isReadable = type != 2 && type != 10
-    }
-
-    /// Calls `uform_arena_free`.
-    deinit { uform_arena_free(raw) }
-
-    /// Waits out the calls writing the arena, then releases its memory at once, so every later call
-    /// naming it throws `.uninitialized`; closing again does nothing, and `deinit` frees the small
-    /// handle left. Throws `.contended` while a view of the arena is being read, leaving the arena
-    /// usable, and `.device`, the arena closed all the same, when some memory could not be freed.
-    /// Never call it from a callback of a call naming the arena. Calls `uform_arena_close`.
-    public func close() throws(UFormError) {
-        let released = Status(raw: uform_arena_close(raw))
-        guard released != .contended else {
-            throw UFormError(status: released, message: "a view of the arena is still open")
-        }
-        guard released == .success else {
-            throw UFormError(status: released, message: "the arena's memory could not be freed")
-        }
-    }
-}
-
-/// The arena a view reads, and which of the calls given it wrote the view.
-struct ArenaWrite {
-    let arena: Arena
-    let generation: UInt64
-
-    /// Runs `body`, which copies out of the arena, under an open export, so no call takes the arena
-    /// meanwhile. Traps on an arena closed or rewound since the call, or of host-unreadable memory.
-    func read<Value, Failure: Swift.Error>(_ body: () throws(Failure) -> Value) throws(Failure) -> Value {
-        precondition(
-            uform_arena_export_open(arena.raw) == uform_status_success_k,
-            "the arena is closed, or a call holds it"
-        )
-        defer { uform_arena_export_close(arena.raw) }
-        precondition(
-            uform_arena_generation(arena.raw) == generation,
-            "the arena was rewound since this view was written"
-        )
-        precondition(arena.isReadable, "the outputs are memory the host may not read")
-        return try body()
-    }
-
-    /// Reads as `read` does, after refusing a `position` past `count`, as a collection does.
-    func read<Value>(_ position: Int, below count: Int, _ body: () -> Value) -> Value {
-        precondition(position >= 0 && position < count, "the position is out of bounds")
-        return read(body)
-    }
-}
-
-// MARK: - Rows
-
-/// A run of rows a call wrote packed into its arena, one per item, read in
-/// place. Mirrors `uform_rows_view_t`.
-///
-/// Rows of `f32`, `bf16` and `f16` read as `Float`; `withUnsafeBytes` hands any scalar on as
-/// stored, such as to a USearch index.
-public struct Rows: RandomAccessCollection {
-    /// The arena the rows live in, and which call wrote them.
-    let write: ArenaWrite
-    /// The first row.
-    let base: UnsafeRawPointer?
-    /// Bytes between the starts of consecutive rows.
-    public let stride: Int
-    /// Values per row, the model's embedding dimensions.
-    public let columns: Int
-    /// The scalar type the rows hold.
-    public let scalar: Scalar
-    /// One past the last row.
-    public let endIndex: Int
-
-    /// The first row's position, which a collection walk starts from.
-    public var startIndex: Int { 0 }
-
-    init(write: ArenaWrite, base: UnsafeRawPointer?, stride: Int, columns: Int, scalar: Scalar, count: Int) {
-        self.write = write
-        self.base = base
-        self.stride = stride
-        self.columns = columns
-        self.scalar = scalar
-        endIndex = count
-    }
-
-    init(write: ArenaWrite, view: uform_rows_view_t, count: Int) {
-        let scalar = Scalar(raw: view.scalar)
-        self.init(
-            write: write,
-            base: view.data,
-            stride: view.stride,
-            columns: view.columns,
-            scalar: scalar,
-            count: count
-        )
-    }
-
-    /// One row's values.
-    public subscript(row: Int) -> Row {
-        write.read(row, below: endIndex) {
-            Row(write: write, base: base! + row * stride, scalar: scalar, endIndex: columns)
-        }
-    }
-
-    /// Passes the rows' bytes as stored to `body`, which must not keep the buffer past its return.
-    public func withUnsafeBytes<Result, Failure: Swift.Error>(
-        _ body: (UnsafeRawBufferPointer) throws(Failure) -> Result
-    ) throws(Failure) -> Result {
-        try write.read { () throws(Failure) in
-            try body(UnsafeRawBufferPointer(start: endIndex == 0 ? nil : base, count: endIndex * stride))
-        }
-    }
-
-    /// One row of an arena's values, read in place and widened to `Float`.
-    public struct Row: RandomAccessCollection {
-        /// The arena the row lives in, and which call wrote it.
-        let write: ArenaWrite
-        /// The row's first value.
-        let base: UnsafeRawPointer
-        /// The scalar type the row holds.
-        let scalar: Scalar
-        /// One past the last value in the row.
-        public let endIndex: Int
-
-        /// The first value's position, which a collection walk starts from.
-        public var startIndex: Int { 0 }
-
-        /// The value at a position, widened from the row's scalar.
-        public subscript(position: Int) -> Float {
-            write.read(position, below: endIndex) {
-                switch scalar {
-                case .f32: return base.loadUnaligned(fromByteOffset: position * 4, as: Float.self)
-                case .bf16:
-                    let bits = base.loadUnaligned(fromByteOffset: position * 2, as: UInt16.self)
-                    return Float(bitPattern: UInt32(bits) << 16)
-                case .f16: return widened(half: base.loadUnaligned(fromByteOffset: position * 2, as: UInt16.self))
-                default: preconditionFailure("\(scalar) rows read through withUnsafeBytes")
-                }
-            }
-        }
-    }
-}
-
-/// Widens IEEE half precision bits to a single, by hand, since `Float16` is missing on Intel macOS.
-private func widened(half bits: UInt16) -> Float {
-    let sign: Float = bits & 0x8000 == 0 ? 1 : -1
-    let exponent = UInt32(bits >> 10) & 0x1f
-    let mantissa = UInt32(bits & 0x3ff)
-    switch exponent {
-    case 0: return sign * Float(mantissa) * 0x1p-24
-    case 0x1f: return Float(bitPattern: UInt32(bits & 0x8000) << 16 | 0x7f80_0000 | mantissa << 13)
-    default: return Float(bitPattern: UInt32(bits & 0x8000) << 16 | (exponent + 112) << 23 | mantissa << 13)
-    }
-}
-
-/// A ragged run of rows a call wrote into its arena, as many per item as the item had tokens left
-/// after truncation, read in place. Mirrors `uform_rows_tape_view_t`.
-public struct RowsTape: RandomAccessCollection {
-    /// Every item's rows, end to end.
-    public let rows: Rows
-    /// One more offset than items, in rows.
-    let offsets: UnsafePointer<Int>?
-    /// One past the last item.
-    public let endIndex: Int
-
-    /// The first item's position, which a collection walk starts from.
-    public var startIndex: Int { 0 }
-
-    init(write: ArenaWrite, view: uform_rows_tape_view_t, count: Int) {
-        offsets = view.offsets
-        endIndex = count
-        let total = count == 0 ? 0 : view.offsets?[count] ?? 0
-        rows = Rows(write: write, view: view.rows, count: total)
-    }
-
-    /// One item's rows, one per token it kept.
-    public subscript(item: Int) -> Rows {
-        rows.write.read(item, below: endIndex) {
-            let first = offsets![item]
-            return Rows(
-                write: rows.write,
-                base: rows.base.map { $0 + first * rows.stride },
-                stride: rows.stride,
-                columns: rows.columns,
-                scalar: rows.scalar,
-                count: offsets![item + 1] - first
-            )
-        }
-    }
-}
-
-/// A ragged run of `f32` values a call wrote into its arena, as many per item as the item asked
-/// for, read in place. Mirrors `uform_tape_view_t`.
-public struct Tape: RandomAccessCollection {
-    /// The arena the values live in, and which call wrote them.
-    let write: ArenaWrite
-    /// The first value; nil when the call wrote none.
-    let base: UnsafeRawPointer?
-    /// One more offset than items, in values.
-    let offsets: UnsafePointer<Int>?
-    /// One past the last item.
-    public let endIndex: Int
-
-    /// The first item's position, which a collection walk starts from.
-    public var startIndex: Int { 0 }
-
-    init(write: ArenaWrite, view: uform_tape_view_t, count: Int) {
-        self.write = write
-        base = view.data
-        offsets = view.offsets
-        endIndex = count
-    }
-
-    /// One item's values.
-    public subscript(item: Int) -> Rows.Row {
-        write.read(item, below: endIndex) {
-            let first = offsets![item]
-            let length = offsets![item + 1] - first
-            // An item asking for nothing may sit on a null base, which its empty row never reads.
-            let start = base.map { $0 + first * MemoryLayout<Float>.stride } ?? UnsafeRawPointer(bitPattern: 4)!
-            return Rows.Row(write: write, base: start, scalar: .f32, endIndex: length)
-        }
-    }
-}
-
 // MARK: - Introspection
 
 /// The version of the linked library, like `4.0.0`. Calls `uform_version_name`.
 public var version: String { String(cString: uform_version_name()) }
 
+/// The list `read` writes, in a buffer grown until it fits.
+private func readNames(capacity: Int = 64, _ read: (UnsafeMutablePointer<CChar>?, Int) -> Int) -> String {
+    withUnsafeTemporaryAllocation(of: CChar.self, capacity: capacity) { names in
+        read(names.baseAddress, capacity) + 1 < capacity ? String(cString: names.baseAddress!) : nil
+    } ?? readNames(capacity: 2 * capacity, read)
+}
+
 /// The hardware capabilities the linked binary was compiled with, comma separated. Calls
 /// `uform_capabilities_compiled`.
-public var capabilitiesCompiled: String { String(cString: uform_capabilities_compiled()) }
+public var capabilitiesCompiled: String { readNames(uform_capabilities_compiled) }
 
-/// Whether the linked encoder compiles block products in `scalar`, so a model loads in it. Calls
+/// The block-product dtypes the linked encoder compiles, bit `n` for the dtype the library
+/// numbers `n`; a model load in any other fails `.unsupported`. Calls
 /// `uform_encoder_dtypes_compiled`.
-public func encoderDTypeCompiled(_ scalar: Scalar) -> Bool {
-    uform_encoder_dtypes_compiled() >> UInt64(scalar.raw.rawValue) & 1 == 1
-}
+public var encoderDTypesCompiled: UInt64 { uform_encoder_dtypes_compiled() }
 
 /// The hardware capabilities the current machine offers at runtime, comma separated. Calls
 /// `uform_capabilities_available`.
-public var capabilitiesAvailable: String { String(cString: uform_capabilities_available()) }
+public var capabilitiesAvailable: String { readNames(uform_capabilities_available) }

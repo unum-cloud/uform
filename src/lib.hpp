@@ -61,8 +61,37 @@ namespace nk = ashvardanian::numkong;
 namespace sz = ashvardanian::stringzilla;
 namespace st = ashvardanian::smashtable;
 
-/** Reports a progress handler hears at most when its call names zero steps. */
-inline constexpr std::size_t default_progress_steps_k = 10;
+/** A set of GPU classes, one bit per C enum value. */
+using gpu_class_mask_t = u32_t;
+
+/** A failure the steps of a call report before it is final, with its static message: the outcome
+ *  it finishes with. */
+using failure_t = uform_outcome_t;
+
+/** The memory an arena's outputs land in: host pages, or one vendor's device memory or pages
+ *  page-locked for its devices, which on Apple are the same buffers. */
+using arena_memory_t = std::variant<host_arena_t,                //
+                                    cuda_scratch_t::outputs_t,   //
+                                    cuda_scratch_t::transfers_t, //
+                                    hip_scratch_t::outputs_t,    //
+                                    hip_scratch_t::transfers_t,  //
+                                    metal_scratch_t::activations_t>;
+
+/** Every argument structure that names an executor, so a delegated call runs a copy its caller's
+ *  scope cannot end; whatever the copy points to stays the caller's until final. */
+using deferred_arguments_t = std::variant<                                                        //
+    std::monostate,                                                                               //
+    uform_model_load_ram_t, uform_model_load_ram_buffer_t,                                        //
+    uform_model_load_vram_t, uform_model_load_vram_buffer_t, uform_model_describe_t,              //
+    uform_text_encode_t, uform_text_choose_t, uform_image_encode_t, uform_image_encode_pixels_t,  //
+    uform_video_encode_t, uform_audio_encode_t, uform_audio_encode_samples_t,                     //
+    uform_mesh_bootstrap_t, uform_trainer_init_vram_t, uform_trainer_step_t, uform_trainer_save_t //
+    >;
+
+/** The stream a body leaves its call's device work on, which then finishes the call, or none
+ *  when the body finished it. */
+using lead_stream_t =
+    std::variant<std::monostate, cuda_executor_t::stream_t*, hip_executor_t::stream_t*, metal_executor_t::stream_t*>;
 
 /** A byte run of the C interface, a path or a spelling, as a string view valid while the caller
  *  keeps it. */
@@ -155,40 +184,40 @@ inline constexpr uform_gpu_class_t gpu_classes_k[] {
     uform_gpu_class_apple_metal7_k,     uform_gpu_class_apple_metal9_k,        uform_gpu_class_apple_metal10_k,
 };
 
-/** Every scalar the C enum names, in value order; a value outside it is an invalid argument, while
+/** Every dtype the C enum names, in value order; a value outside it is an invalid argument, while
  *  a listed one a verb cannot take is unsupported. */
-inline constexpr uform_scalar_t scalars_k[] {
-    uform_scalar_unknown_k, uform_scalar_f64_k,  uform_scalar_f32_k,  uform_scalar_bf16_k, uform_scalar_f16_k,
-    uform_scalar_e5m2_k,    uform_scalar_e4m3_k, uform_scalar_e3m2_k, uform_scalar_e2m3_k, uform_scalar_i8_k,
-    uform_scalar_i4x2_k,    uform_scalar_i32_k,  uform_scalar_u8_k,   uform_scalar_u4x2_k, uform_scalar_u1x8_k,
+inline constexpr uform_dtype_t dtypes_k[] {
+    uform_dtype_unknown_k, uform_dtype_f64_k,  uform_dtype_f32_k,  uform_dtype_bf16_k, uform_dtype_f16_k,
+    uform_dtype_e5m2_k,    uform_dtype_e4m3_k, uform_dtype_e3m2_k, uform_dtype_e2m3_k, uform_dtype_i8_k,
+    uform_dtype_i4x2_k,    uform_dtype_i32_k,  uform_dtype_u8_k,   uform_dtype_u4x2_k, uform_dtype_u1x8_k,
 };
 
 /** The quantization a load names to run its blocks in @p precision_ . */
 template <encoder::a_block_precision precision_>
-inline constexpr uform_scalar_t quantization_of = uform_scalar_unknown_k;
+inline constexpr uform_dtype_t quantization_of = uform_dtype_unknown_k;
 template <>
-inline constexpr uform_scalar_t quantization_of<encoder::bf16_block_precision_t> = uform_scalar_bf16_k;
+inline constexpr uform_dtype_t quantization_of<encoder::bf16_block_precision_t> = uform_dtype_bf16_k;
 template <>
-inline constexpr uform_scalar_t quantization_of<encoder::e4m3_block_precision_t> = uform_scalar_e4m3_k;
+inline constexpr uform_dtype_t quantization_of<encoder::e4m3_block_precision_t> = uform_dtype_e4m3_k;
 
-/** The spelling @c uform_scalar_name answers for @p scalar , like @c bf16 . */
-constexpr char const* scalar_name(uform_scalar_t const& scalar) noexcept {
-    switch (stored_enum_value(scalar)) {
-    case uform_scalar_unknown_k: return "unknown";
-    case uform_scalar_f64_k: return "f64";
-    case uform_scalar_f32_k: return "f32";
-    case uform_scalar_bf16_k: return "bf16";
-    case uform_scalar_f16_k: return "f16";
-    case uform_scalar_e5m2_k: return "e5m2";
-    case uform_scalar_e4m3_k: return "e4m3";
-    case uform_scalar_e3m2_k: return "e3m2";
-    case uform_scalar_e2m3_k: return "e2m3";
-    case uform_scalar_i8_k: return "i8";
-    case uform_scalar_i4x2_k: return "i4x2";
-    case uform_scalar_i32_k: return "i32";
-    case uform_scalar_u8_k: return "u8";
-    case uform_scalar_u4x2_k: return "u4x2";
-    case uform_scalar_u1x8_k: return "u1x8";
+/** The spelling @c uform_dtype_name answers for @p dtype , like @c bf16 . */
+constexpr char const* dtype_name(uform_dtype_t const& dtype) noexcept {
+    switch (stored_enum_value(dtype)) {
+    case uform_dtype_unknown_k: return "unknown";
+    case uform_dtype_f64_k: return "f64";
+    case uform_dtype_f32_k: return "f32";
+    case uform_dtype_bf16_k: return "bf16";
+    case uform_dtype_f16_k: return "f16";
+    case uform_dtype_e5m2_k: return "e5m2";
+    case uform_dtype_e4m3_k: return "e4m3";
+    case uform_dtype_e3m2_k: return "e3m2";
+    case uform_dtype_e2m3_k: return "e2m3";
+    case uform_dtype_i8_k: return "i8";
+    case uform_dtype_i4x2_k: return "i4x2";
+    case uform_dtype_i32_k: return "i32";
+    case uform_dtype_u8_k: return "u8";
+    case uform_dtype_u4x2_k: return "u4x2";
+    case uform_dtype_u1x8_k: return "u1x8";
     }
     return "unrecognized";
 }
@@ -530,6 +559,19 @@ struct atomic_ref_for_cpu_class<cpu_class_t::monoversioned_k> {
 };
 #endif
 
+/** The C enum's class as the engine names it; @c uform_cpu_class_unknown_k derives nothing, so
+ *  it names the serial floor. */
+constexpr cpu_class_t cpu_class_of(uform_cpu_class_t const& cpu_class) noexcept {
+    if (!listed_in(cpu_classes_k, cpu_class)) return cpu_class_t::serial_k;
+    return static_cast<cpu_class_t>(cpu_class);
+}
+
+/** What one handle may use: the masks this machine runs, intersected with its ceiling class's. */
+struct cpu_ceiling_t {
+    nk_capability_t compute = nk_cap_serial_k;
+    fu::capabilities_t sync = fu::capabilities_unknown_k;
+};
+
 /** The spin hints every core of an architecture supports - PAUSE, YIELD, Zihintpause and Power's
  *  priority nops: the runtime confirms nothing about them, and a class that differs from another by
  *  one of them alone earns no rung. */
@@ -570,19 +612,6 @@ constexpr fu::capabilities_t forkunion_capabilities_of(cpu_class_t cpu_class) no
     default: return forkunion_capabilities_of<cpu_class_t::serial_k>();
     }
 }
-
-/** The C enum's class as the engine names it; @c uform_cpu_class_unknown_k derives nothing, so
- *  it names the serial floor. */
-constexpr cpu_class_t cpu_class_of(uform_cpu_class_t const& cpu_class) noexcept {
-    if (!listed_in(cpu_classes_k, cpu_class)) return cpu_class_t::serial_k;
-    return static_cast<cpu_class_t>(cpu_class);
-}
-
-/** What one handle may use: the masks this machine runs, intersected with its ceiling class's. */
-struct cpu_ceiling_t {
-    nk_capability_t compute = nk_cap_serial_k;
-    fu::capabilities_t sync = fu::capabilities_unknown_k;
-};
 
 /** Whether @p rung fits under @p ceiling: its kits and waiters need nothing the ceiling lacks. */
 constexpr bool cpu_rung_fits(cpu_class_t rung, cpu_ceiling_t ceiling) noexcept {
@@ -863,19 +892,6 @@ inline bool gpu_class_serves(gpu_class_t gpu_class, uform_gpu_vendor_t vendor, n
     return gpu_class_compiled(gpu_class) && gpu_vendor_of(gpu_class) == vendor && (compiled & kits) == kits;
 }
 
-/** Whether @p gpu_class sits at or under @p ceiling on its lineage, as every class does under no
- *  ceiling. */
-constexpr bool gpu_class_under_ceiling(gpu_class_t gpu_class, uform_gpu_class_t ceiling) noexcept {
-    if (ceiling == uform_gpu_class_unknown_k) return true;
-    for (gpu_class_t rung = static_cast<gpu_class_t>(ceiling);; rung = parent_class_of(rung)) {
-        if (rung == gpu_class) return true;
-        if (rung == gpu_class_t::unknown_k) return false;
-    }
-}
-
-/** A set of GPU classes, one bit per C enum value. */
-using gpu_class_mask_t = u32_t;
-
 /** The bit of @p gpu_class in a @ref gpu_class_mask_t . */
 constexpr gpu_class_mask_t gpu_class_bit(gpu_class_t gpu_class) noexcept {
     return gpu_class_mask_t {1} << static_cast<u32_t>(gpu_class);
@@ -892,6 +908,16 @@ gpu_class_mask_t gpu_classes_loading(gpu_ladder<classes_...>, uform_gpu_vendor_t
     };
     (rung.template operator()<classes_>(), ...);
     return loading;
+}
+
+/** Whether @p gpu_class sits at or under @p ceiling on its lineage, as every class does under no
+ *  ceiling. */
+constexpr bool gpu_class_under_ceiling(gpu_class_t gpu_class, uform_gpu_class_t ceiling) noexcept {
+    if (ceiling == uform_gpu_class_unknown_k) return true;
+    for (gpu_class_t rung = static_cast<gpu_class_t>(ceiling);; rung = parent_class_of(rung)) {
+        if (rung == gpu_class) return true;
+        if (rung == gpu_class_t::unknown_k) return false;
+    }
 }
 
 /** The newest compiled class of @p ladder in @p loaded at or under @p ceiling , or @c unknown_k
@@ -956,10 +982,6 @@ host_verbs_t const& host_verbs() noexcept;
 
 #pragma region Outcomes
 
-/** A failure the steps of a call report before it is final, with its static message: the outcome
- *  it finishes with. */
-using failure_t = uform_outcome_t;
-
 /** The C status a failure of the engine's own vocabulary crosses into, whose values it shares. */
 [[nodiscard]] inline uform_status_t status_of(status_t status) noexcept {
     return static_cast<uform_status_t>(status.code);
@@ -976,14 +998,6 @@ using failure_t = uform_outcome_t;
     case nk_missing_kernel_k: return uform_status_unsupported_k;
     default: return uform_status_device_k;
     }
-}
-
-/** Marks @p outcome deferred until its call is final; no waiter watches for this store, so it is
- *  relaxed. The C layer is compiled once at the baseline, so its shared words go through the
- *  standard reference, which every class's waiter reads. */
-inline void publish_deferred(uform_outcome_t* outcome) noexcept {
-    outcome->message = nullptr;
-    fu::standard_atomic_ref<uform_status_t> {outcome->status}.store(uform_status_deferred_k, std::memory_order_relaxed);
 }
 
 /** The one final write to @p outcome: the message, then the status every waiter acquires. The call
@@ -1025,6 +1039,9 @@ struct slice_t {
     std::size_t end = 0;
 };
 
+/** Reports a progress handler hears at most when its call names zero steps. */
+inline constexpr std::size_t default_progress_steps_k = 10;
+
 /**
  *  @brief One call's reports: the C handler, thinned to the caller's steps, and the slices a batch
  *      verb hands its engine whole. Only the calling thread ticks, between slices its pool joined,
@@ -1032,7 +1049,7 @@ struct slice_t {
  *
  *  Without a handler a batch is one slice and nothing is reported; with one it splits into
  *  @c progress.steps nearly equal slices, ten when zero. A verb counting its own units, a load's
- *  tensors, forwards each tick and only the ones crossing into the next step reach the handler.
+ *  GPUs, forwards each tick and only the ones crossing into the next step reach the handler.
  */
 class progress_ticks_t {
   public:
@@ -1064,35 +1081,30 @@ class progress_ticks_t {
      *  none when empty. */
     [[nodiscard]] std::size_t slices() const noexcept {
         if (!total_) return 0;
-        return progress_.callback ? steps_(total_) : 1;
+        return progress_.callback ? steps_() : 1;
     }
 
     [[nodiscard]] iterator begin() const noexcept { return {0, slices(), total_}; }
     [[nodiscard]] iterator end() const noexcept { return {slices(), slices(), total_}; }
 
-    /** Reports @p completed of the batch's units, reaching the handler only when it closes
-     *  a new step. */
-    continuation_t operator()(std::size_t completed) noexcept { return (*this)(completed, total_); }
-
-    /** The sibling for verbs that know their own population, like a load counting its tensors. A
-     *  slice end @c ⌈i · population/steps⌉ closes exactly step @c i . */
-    continuation_t operator()(std::size_t completed, std::size_t population) noexcept {
+    /** Reports @p completed of the total units, reaching the handler only when it closes a new
+     *  step; a slice end @c ⌈i · total/steps⌉ closes exactly step @c i . */
+    continuation_t operator()(std::size_t completed) noexcept {
         if (!progress_.callback) return continuation_t::continue_k;
-        std::size_t const steps = steps_(population);
-        std::size_t const step = completed >= population ? steps : completed * steps / population;
+        std::size_t const steps = steps_();
+        std::size_t const step = completed >= total_ ? steps : completed * steps / total_;
         if (step <= closed_) return continuation_t::continue_k;
         closed_ = step;
-        return progress_.callback(completed, population, progress_.state) == uform_cancel_k
-                   ? continuation_t::cancel_k
-                   : continuation_t::continue_k;
+        return progress_.callback(completed, total_, progress_.state) == uform_cancel_k ? continuation_t::cancel_k
+                                                                                        : continuation_t::continue_k;
     }
 
   private:
 
-    /** The caller's steps, ten when zero, and never more than @p population units can close. */
-    [[nodiscard]] std::size_t steps_(std::size_t population) const noexcept {
+    /** The caller's steps, ten when zero, and never more than the total units can close. */
+    [[nodiscard]] std::size_t steps_() const noexcept {
         std::size_t const asked = progress_.steps ? progress_.steps : default_progress_steps_k;
-        return asked < population ? asked : (population ? population : 1);
+        return asked < total_ ? asked : (total_ ? total_ : 1);
     }
 
     uform_progress_t progress_;
@@ -1106,14 +1118,16 @@ class progress_ticks_t {
 
 #pragma region Memory
 
-/** The memory an arena's outputs land in: host pages, or one vendor's device memory or pages
- *  page-locked for its devices, which on Apple are the same buffers. */
-using arena_memory_t = std::variant<host_arena_t,                //
-                                    cuda_scratch_t::outputs_t,   //
-                                    cuda_scratch_t::transfers_t, //
-                                    hip_scratch_t::outputs_t,    //
-                                    hip_scratch_t::transfers_t,  //
-                                    metal_scratch_t::activations_t>;
+/** Whether the devices of @p executor_type_ write @p memory , as the arena's placement fixed. */
+template <typename executor_type_>
+[[nodiscard]] bool written_by(arena_memory_t const& memory) noexcept {
+    using scratch_t = typename executor_type_::scratch_t;
+    if constexpr (std::is_same_v<scratch_t, metal_scratch_t>)
+        return std::holds_alternative<typename scratch_t::activations_t>(memory);
+    else
+        return std::holds_alternative<typename scratch_t::outputs_t>(memory) ||
+               std::holds_alternative<typename scratch_t::transfers_t>(memory);
+}
 
 /** Hands out @p count values of @p value_type_ from the reserved @p memory , or null when their
  *  memory is refused. */
@@ -1157,6 +1171,15 @@ inline gpu_runtime_t& gpu_runtime() noexcept {
 
 /** Every vendor's driver, loaded at the first VRAM call. */
 inline gpu_drivers_t& gpu_drivers() noexcept { return gpu_runtime().drivers; }
+
+/** What the calling thread had current in the runtime of the vendor of @p executor_type_ , which is
+ *  current again once the answer dies; a host executor opens no driver. */
+template <typename executor_type_>
+caller_t<executor_type_> caller_of() noexcept {
+    if constexpr (a_gpu_executor<executor_type_>)
+        return caller_of(gpu_drivers(), std::type_identity<executor_type_> {});
+    else return {};
+}
 
 /** Every GPU the drivers report, as the ABI numbers them. */
 inline std::span<gpu_device_t const> gpu_devices() noexcept {
@@ -1247,12 +1270,12 @@ struct vram_replica_t {
 
 #pragma region Outputs
 
-/** Bytes one value of an output @p scalar spans, zero for the scalars outputs never land as. */
-inline std::size_t output_bytes(uform_scalar_t scalar) noexcept {
-    switch (scalar) {
-    case uform_scalar_f32_k: return 4;
-    case uform_scalar_f16_k:
-    case uform_scalar_bf16_k: return 2;
+/** Bytes one value of an output @p dtype spans, zero for the dtypes outputs never land as. */
+inline std::size_t output_bytes(uform_dtype_t dtype) noexcept {
+    switch (dtype) {
+    case uform_dtype_f32_k: return 4;
+    case uform_dtype_f16_k:
+    case uform_dtype_bf16_k: return 2;
     default: return 0;
     }
 }
@@ -1335,22 +1358,6 @@ concept a_call_clearing_outputs = requires(call_type_& call) { clear_outputs(cal
 
 #pragma region Deferred Calls
 
-/** Every argument structure that names an executor, so a delegated call runs a copy its caller's
- *  scope cannot end; whatever the copy points to stays the caller's until final. */
-using deferred_arguments_t = std::variant<                                                        //
-    std::monostate,                                                                               //
-    uform_model_load_ram_t, uform_model_load_ram_buffer_t,                                        //
-    uform_model_load_vram_t, uform_model_load_vram_buffer_t, uform_model_describe_t,              //
-    uform_text_encode_t, uform_text_choose_t, uform_image_encode_t, uform_image_encode_pixels_t,  //
-    uform_video_encode_t, uform_audio_encode_t, uform_audio_encode_samples_t,                     //
-    uform_mesh_bootstrap_t, uform_trainer_init_vram_t, uform_trainer_step_t, uform_trainer_save_t //
-    >;
-
-/** The stream a body leaves its call's device work on, which then finishes the call, or none
- *  when the body finished it. */
-using lead_stream_t =
-    std::variant<std::monostate, cuda_executor_t::stream_t*, hip_executor_t::stream_t*, metal_executor_t::stream_t*>;
-
 /** The outcome of a body path that never reported, which finishes its call rather than hang its
  *  waiters. */
 inline constexpr uform_outcome_t unreported_k {uform_status_internal_k, "The call finished without reporting a status"};
@@ -1406,11 +1413,17 @@ void abandon_arena(uform_arena_handle_t& arena) noexcept;
  *  would rewind; answers the first failure. A RAM executor drives none. */
 status_t drain_streams(uform_executor_handle_t& executor) noexcept;
 
-/** Whether an export of @p arena 's outputs is open; a null arena has none. */
-bool exported(uform_arena_t arena) noexcept;
+/** Whether the devices finished everything the streams of @p executor were given: asks every stream
+ *  while they exist, as a wait that succeeds covers all before it, one that failed included, and
+ *  repeats what the close found once they are gone. Memory a stream may have written is freed only
+ *  after it answers true. */
+bool finished(uform_executor_handle_t& executor) noexcept;
 
-/** Holds @p arena for the calling call, or refuses it while another call holds it or an export
- *  opened since the router's check; the verb refuses a null arena. */
+/** Whether a consumer holds the outputs of @p arena ; a null arena has none. */
+bool outputs_held(uform_arena_t arena) noexcept;
+
+/** Holds @p arena for the calling call, or refuses it while another call holds it, or a consumer
+ *  its outputs since the router's check; the verb refuses a null arena. */
 uform_outcome_t hold_arena(uform_arena_t arena) noexcept;
 
 /** A call inside a handle's lifetime from its construction to the end of its scope; refused once
@@ -1432,12 +1445,16 @@ class lifetime_call_t {
 };
 
 /** Answers into @p placement where a RAM load places its weights: on the NUMA nodes @p ram names, a
- *  repeated one once, else on those of @p executor , else wherever the calling thread allocates. */
-failure_t place_in_ram(uform_ram_options_t const& ram, uform_executor_t executor,
-                       encoder::ram_placement_t& placement) noexcept;
+ *  repeated one once, or in one copy wherever the calling thread allocates when it names none. */
+failure_t place_in_ram(uform_ram_options_t const& ram, encoder::ram_placement_t& placement) noexcept;
 
-/** Opens @p executor , a load's own, over the null stream of every device @p vram names, or of
- *  every GPU of the first vendor when it names none, for the best class under @p ceiling. */
+/** The classes whose bundles load on the device at listing @p position , by what its vendor's
+ *  loader runs there, probed until one does, so the process opens a context only on devices
+ *  something asks about. */
+gpu_class_mask_t gpu_classes_loaded(std::size_t position) noexcept;
+
+/** Opens @p executor , a load's own, over the null stream of every device @p vram names, a
+ *  repeated one once, for the best class under @p ceiling. */
 failure_t on_default_streams(uform_vram_options_t const& vram, uform_gpu_class_t const& ceiling,
                              uform_executor_handle_t& executor) noexcept;
 
@@ -1518,6 +1535,14 @@ status_t reserve_arena(uform_arena_handle_t& arena, std::size_t bytes) noexcept;
 #pragma endregion Deferred Calls
 
 #pragma region Router
+
+/** Marks @p outcome deferred until its call is final; no waiter watches for this store, so it is
+ *  relaxed. The C layer is compiled once at the baseline, so its shared words go through the
+ *  standard reference, which every class's waiter reads. */
+inline void publish_deferred(uform_outcome_t* outcome) noexcept {
+    outcome->message = nullptr;
+    fu::standard_atomic_ref<uform_status_t> {outcome->status}.store(uform_status_deferred_k, std::memory_order_relaxed);
+}
 
 /** The arena @p call names, null for a verb naming none. */
 template <typename call_type_>
@@ -1621,8 +1646,8 @@ void route(call_type_* call) noexcept {
     if (past_last_enumerator(call->completion, uform_completion_deferred_k))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
     uform_arena_t const arena = arena_of(*call);
-    if (exported(arena))
-        return propagate_error(uform_status_contended_k, outcome, "An export of the arena's outputs is open"), void();
+    if (outputs_held(arena))
+        return propagate_error(uform_status_contended_k, outcome, "The arena's outputs are held"), void();
     executor_handle_type_* const executor = call->executor;
     if (!executor) return run_alone<serve_>(call);
     holding_call_t& holding = executor->holding_call;
@@ -1689,21 +1714,18 @@ struct uform_executor_handle_t {
     /** The one call that holds the executor, from its claim to its end. */
     uf::holding_call_t holding_call;
 
-    /** What the threads may run: the machine's masks under the executor's ceiling class. */
-    uf::cpu_ceiling_t cpu_ceiling;
-
     /** Nothing for a RAM executor, or the streams a VRAM executor queues on, one per GPU it drives,
      *  each dying after its stream drained and its scratch was freed. */
     gpu_executor_t device;
+
+    /** What the close found as it drained every stream, which arenas and trainers freed later ask
+     *  instead of the streams; written once, under the claim. */
+    status_t drained;
 
     /** The class every device of a VRAM executor dispatches as: the best class all of them load
      *  under the executor's ceiling, whose capabilities name the vendor every NumKong call
      *  dispatches on; unknown on a RAM executor. */
     uf::gpu_class_t gpu_class = uf::gpu_class_t::unknown_k;
-
-    /** The NUMA nodes a RAM executor was made for, where a load naming none places its weights;
-     *  empty on a VRAM executor. */
-    uf::st::basic_vector<i32_t> memory_domains;
 
     /** A RAM executor's ceiling on each thread's scratch, zero for none. */
     std::size_t scratch_limit = 0;
@@ -1716,9 +1738,8 @@ struct uform_executor_handle_t {
      *  frees the staging pages they write. */
     uf::fu::pool_t threads;
 
-    /** Counts the arenas made with the executor and its inline verbs while inside; closed by
-     *  @c uform_executor_close , after which its calls and new arenas refuse, and released by the
-     *  close or by the free of its last arena. */
+    /** Counts what uses the streams outside the claim, such as a new arena or the free of one;
+     *  closed by @c uform_executor_close , after which its calls and new arenas refuse. */
     uf::fu::lifetime_t lifetime;
 
     uform_executor_handle_t() noexcept = default;
@@ -1753,8 +1774,12 @@ struct uform_arena_handle_t {
     /** Where @ref memory lives, RAM or VRAM, fixed at @c uform_arena_init . */
     uform_residency_t residency = uform_residency_ram_k;
 
-    /** The executor the arena was made with, which counts it until its free. An arena of a VRAM one
-     *  serves no other; host pages it did not make serve any host call. */
+    /** The ordinal of the device that made @ref memory , which @c uform_arena_device names after
+     *  the executor closed; negative for host pages. */
+    int device = -1;
+
+    /** The executor the arena was made with, whose shell outlives it. An arena of a VRAM one serves
+     *  no other; host pages it did not make serve any host call. */
     uform_executor_t executor = nullptr;
 
     /** Whether a call holds the arena, from its claim until just before its final store, or a close
@@ -1765,9 +1790,9 @@ struct uform_arena_handle_t {
     /** Counts the executor calls naming the arena, which its free waits out. */
     uf::fu::lifetime_t lifetime;
 
-    /** Open exports of the outputs, which refuse every call naming the arena and its close; set
-     *  through the standard reference, as a consumer closes one from any thread. */
-    u64_t exports = 0;
+    /** Holds on the outputs, which refuse every call naming the arena and its close; set through
+     *  the standard reference, as a consumer releases one from any thread. */
+    u64_t holds = 0;
 
     /** Rewinds of @ref memory , each counted before its call writes, through the standard
      *  reference; @c uform_arena_generation reads it. */
@@ -1778,7 +1803,7 @@ struct uform_arena_handle_t {
  *  in, and its packed towers, so the checkpoint closes after the load. */
 struct uform_model_handle_t {
     uf::encoder::geometry_t geometry;
-    uform_scalar_t quantization = uform_scalar_bf16_k;
+    uform_dtype_t quantization = uform_dtype_bf16_k;
 
     /** Bytes every tower holds together, by the extents and dtypes of what each packs. */
     std::size_t memory_usage = 0;

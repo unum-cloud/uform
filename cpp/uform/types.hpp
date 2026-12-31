@@ -111,12 +111,16 @@ concept a_scheduler = requires(scheduler_type_& loop, void (*poll)(void*) noexce
     loop.post(poll, state);
 };
 
-template <typename value_type_, a_scheduler scheduler_type_>
+#pragma endregion Shared Core
+
+#pragma region Shared Calls
+
+template <typename call_type_, a_scheduler scheduler_type_>
 class awaiter;
 
 /**
  *  @brief A submitted call: its outcome and its outputs, owned until the call is final, while the
- *      receiver, inputs, arena and handlers it was handed stay allocated and unchanged until then.
+ *      handles, inputs, arena and handlers it was given stay allocated and unchanged until then.
  *
  *  It never moves, as the library writes into it, and its one owner polls @c status, blocks in
  *  @c wait or awaits @c wait on its own loop; destruction waits, so nothing the call writes into
@@ -172,16 +176,20 @@ class [[nodiscard]] deferred {
 
     /** Awaits the call on @p loop, which polls its status until it is final. */
     template <a_scheduler scheduler_type_>
-    awaiter<value_type_, scheduler_type_> wait(scheduler_type_& loop) noexcept {
+    awaiter<deferred, scheduler_type_> wait(scheduler_type_& loop) noexcept {
         return {*this, loop};
     }
 };
 
-/** A @c deferred being awaited, living in the awaiting coroutine's frame: each poll reads the
- *  status word, and one not yet final posts itself again. */
-template <typename value_type_, a_scheduler scheduler_type_>
+#pragma endregion Shared Calls
+
+#pragma region Shared Answers
+
+/** A @p call_type_ being awaited, living in the awaiting coroutine's frame: each poll reads its
+ *  status, and one not yet final posts itself again. */
+template <typename call_type_, a_scheduler scheduler_type_>
 class awaiter {
-    deferred<value_type_>& call_;
+    call_type_& call_;
     scheduler_type_& loop_;
     std::coroutine_handle<> caller_ {};
 
@@ -192,13 +200,13 @@ class awaiter {
     }
 
   public:
-    awaiter(deferred<value_type_>& call, scheduler_type_& loop) noexcept : call_(call), loop_(loop) {}
+    awaiter(call_type_& call, scheduler_type_& loop) noexcept : call_(call), loop_(loop) {}
     bool await_ready() noexcept { return call_.status() != status_code_t::deferred_k; }
     void await_suspend(std::coroutine_handle<> caller) noexcept {
         caller_ = caller;
         loop_.post(&poll_, this);
     }
-    typename deferred<value_type_>::answer_type await_resume() noexcept { return call_.wait(); }
+    auto await_resume() noexcept { return call_.wait(); }
 };
 
 /** Whether @p answer_type_ is a call the caller holds rather than a final answer. */
@@ -248,12 +256,9 @@ answer_type_ answered_(status_t refused) noexcept {
     else return {{}, refused};
 }
 
-/** A handle as the C interface passes one, a pointer to a structure it never defines. */
-template <typename handle_type_>
-concept an_opaque_handle = std::is_pointer_v<handle_type_>;
-
 /** Owns one handle of @p handle_type_, which @p free_ releases, moving it and never copying it. */
-template <an_opaque_handle handle_type_, void (*free_)(handle_type_)>
+template <typename handle_type_, void (*free_)(handle_type_)>
+    requires std::is_pointer_v<handle_type_>
 class owner {
     handle_type_ handle_ = nullptr;
 
@@ -299,7 +304,11 @@ expected<owner_type_> opened_(void (*verb)(arguments_type_*), arguments_type_& a
     return opened;
 }
 
-#pragma endregion Shared Core
+#pragma endregion Shared Answers
+
+/** A handle as the C interface passes one, a pointer to a structure it never defines. */
+template <typename handle_type_>
+concept an_opaque_handle = std::is_pointer_v<handle_type_>;
 
 /** A blocking call's answer, a bare status for void verbs, or a deferred call the caller holds. */
 template <typename value_type_ = void, uform_completion_t completion_ = uform_completion_blocking_k>
@@ -339,7 +348,7 @@ concept a_receiver = requires(receiver_type_ const& receiver) {
 template <typename receiver_type_>
 concept an_owning_receiver = requires(receiver_type_& receiver) { receiver.handle_field(); };
 
-#pragma region Scalars Rows and Tapes
+#pragma region DTypes Rows and Tapes
 
 /** Bit containers for the formats C++ has no arithmetic type for, so a call can still name them. */
 struct bf16_t {
@@ -370,43 +379,43 @@ struct u1x8_t {
     std::uint8_t encoding;
 };
 
-/** The scalar kind a C++ element type names, or @c uform_scalar_unknown_k for none. */
+/** The dtype a C++ element type names, or @c uform_dtype_unknown_k for none. */
 template <typename element_type_>
-inline constexpr uform_scalar_t scalar_of = uform_scalar_unknown_k;
+inline constexpr uform_dtype_t dtype_of = uform_dtype_unknown_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<double> = uform_scalar_f64_k;
+inline constexpr uform_dtype_t dtype_of<double> = uform_dtype_f64_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<float> = uform_scalar_f32_k;
+inline constexpr uform_dtype_t dtype_of<float> = uform_dtype_f32_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<bf16_t> = uform_scalar_bf16_k;
+inline constexpr uform_dtype_t dtype_of<bf16_t> = uform_dtype_bf16_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<f16_t> = uform_scalar_f16_k;
+inline constexpr uform_dtype_t dtype_of<f16_t> = uform_dtype_f16_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<e5m2_t> = uform_scalar_e5m2_k;
+inline constexpr uform_dtype_t dtype_of<e5m2_t> = uform_dtype_e5m2_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<e4m3_t> = uform_scalar_e4m3_k;
+inline constexpr uform_dtype_t dtype_of<e4m3_t> = uform_dtype_e4m3_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<e3m2_t> = uform_scalar_e3m2_k;
+inline constexpr uform_dtype_t dtype_of<e3m2_t> = uform_dtype_e3m2_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<e2m3_t> = uform_scalar_e2m3_k;
+inline constexpr uform_dtype_t dtype_of<e2m3_t> = uform_dtype_e2m3_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<std::int8_t> = uform_scalar_i8_k;
+inline constexpr uform_dtype_t dtype_of<std::int8_t> = uform_dtype_i8_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<i4x2_t> = uform_scalar_i4x2_k;
+inline constexpr uform_dtype_t dtype_of<i4x2_t> = uform_dtype_i4x2_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<std::int32_t> = uform_scalar_i32_k;
+inline constexpr uform_dtype_t dtype_of<std::int32_t> = uform_dtype_i32_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<std::uint8_t> = uform_scalar_u8_k;
+inline constexpr uform_dtype_t dtype_of<std::uint8_t> = uform_dtype_u8_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<char> = uform_scalar_u8_k;
+inline constexpr uform_dtype_t dtype_of<char> = uform_dtype_u8_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<u4x2_t> = uform_scalar_u4x2_k;
+inline constexpr uform_dtype_t dtype_of<u4x2_t> = uform_dtype_u4x2_k;
 template <>
-inline constexpr uform_scalar_t scalar_of<u1x8_t> = uform_scalar_u1x8_k;
+inline constexpr uform_dtype_t dtype_of<u1x8_t> = uform_dtype_u1x8_k;
 
-/** An element type a call can state as the scalar of the tape or rows it passes or reads. */
+/** An element type a call can state as the dtype of the tape or rows it passes or reads. */
 template <typename element_type_>
-concept an_element = scalar_of<element_type_> != uform_scalar_unknown_k;
+concept an_element = dtype_of<element_type_> != uform_dtype_unknown_k;
 
 /** Values one element packs: eight for bit sets, two for nibbles, one otherwise. */
 template <an_element element_type_>
@@ -456,7 +465,7 @@ struct tape_view {
         return {};
     }
 
-    uform_tape_view_t view() const noexcept { return {elements.data(), offsets.data(), scalar_of<element_type_>}; }
+    uform_tape_view_t view() const noexcept { return {elements.data(), offsets.data(), dtype_of<element_type_>}; }
 };
 
 /**
@@ -495,10 +504,10 @@ struct written_rows_t {
      *  keep. */
     std::size_t written = 0;
 
-    /** The row at @p position, below @c written, or empty when the rows hold another scalar. */
+    /** The row at @p position, below @c written, or empty when the rows hold another dtype. */
     template <an_element element_type_>
     std::span<element_type_ const> row(std::size_t position) const noexcept {
-        if (view.scalar != scalar_of<element_type_>) return {};
+        if (view.dtype != dtype_of<element_type_>) return {};
         std::byte const* const first = static_cast<std::byte const*>(view.data) + position * view.stride;
         return {reinterpret_cast<element_type_ const*>(first), view.columns / values_per_element<element_type_>};
     }
@@ -530,7 +539,7 @@ struct written_rows_tape_t {
     }
 };
 
-#pragma endregion Scalars Rows and Tapes
+#pragma endregion DTypes Rows and Tapes
 
 #pragma region Handlers Executors and Arenas
 
@@ -580,9 +589,8 @@ class executor_t {
     }
 
     /** Opens one submission stream on every device @p arguments names, or adopts the caller's
-     *  @c streams : a CUDA or HIP stream becomes the executor's, which synchronizes and destroys
-     *  it; a Metal queue is retained, the executor releasing its own reference while the caller
-     *  keeps and releases theirs. */
+     *  @c streams . The stream stays yours: the executor waits for it when it closes, and you
+     *  destroy it after. */
     static expected<executor_t> for_vram(uform_executor_for_vram_t arguments = {}) noexcept {
         return opened_<executor_t>(uform_executor_for_vram, arguments, &uform_executor_for_vram_t::executor);
     }
@@ -596,10 +604,22 @@ class executor_t {
     }
 };
 
+/** Loads an @p owner_type_ through @p verb, blocking. A given @p executor or @p progress replaces
+ *  the one @p arguments names. */
+template <typename owner_type_, typename arguments_type_, typename handle_type_>
+expected<owner_type_> opened_(void (*verb)(arguments_type_*), arguments_type_& arguments,
+                              handle_type_* arguments_type_::* field, executor_t const& executor,
+                              progress_t progress) noexcept {
+    if (executor.handle()) arguments.executor = executor.handle();
+    if (progress.raw().callback) arguments.progress = progress.raw();
+    arguments.completion = uform_completion_blocking_k;
+    return opened_<owner_type_>(verb, arguments, field);
+}
+
 /** Owns one arena; every call writing outputs into it rewinds it first, ending the previous
  *  call's views. It must not outlive the executor that made it, so declare that executor first;
- *  one made with no executor lives until it is destroyed. Close every export opened on its outputs
- *  before it is destroyed. */
+ *  one made with no executor lives until it is destroyed. Release every hold on its outputs before
+ *  it is destroyed. */
 class arena_t {
     owner<uform_arena_t, uform_arena_free> owner_;
 
@@ -613,8 +633,8 @@ class arena_t {
     }
 
   public:
-    /** The C handle, for @c uform_arena_export_open among others; close every export opened
-     *  through it before this owner dies. */
+    /** The C handle, for @c uform_arena_hold_outputs among others; release every hold taken through
+     *  it before this owner dies. */
     uform_arena_t handle() const noexcept { return owner_.handle(); }
     uform_arena_t* handle_field() noexcept { return owner_.handle_field(); }
 
@@ -628,14 +648,13 @@ class arena_t {
 
     /** Waits until every call naming the arena is final, then releases its outputs, failing with
      *  @c device_k when a driver refused to free their memory or a failed device may still write
-     *  it, which the destructor cannot report. Under an open export it fails with @c contended_k,
-     *  and the arena stays usable. */
+     *  it, which the destructor cannot report. While its outputs are held it fails with
+     *  @c contended_k, and the arena stays usable. */
     status_t close() noexcept {
-        uform_status_t const closed = uform_arena_close(handle());
-        if (closed == uform_status_success_k) return {};
-        if (closed == uform_status_contended_k)
-            return {status_code_t::contended_k, "A view of the arena is still open"};
-        return {static_cast<status_code_t>(closed), "The arena's memory could not be freed"};
+        return answered_<status_t>([&](uform_outcome_t* outcome, outputs<void>*) noexcept {
+            uform_arena_close_t arguments {.arena = owner_.handle(), .outcome = outcome};
+            uform_arena_close(&arguments);
+        });
     }
 
     /** The residency the arena was made with. */
@@ -679,6 +698,18 @@ inline expected<std::int32_t> device_from_name(std::string_view name) noexcept {
 
 /** The linked library's version, a release-candidate suffix included. */
 inline std::string_view version_name() noexcept { return uform_version_name(); }
+
+/** Writes the hardware capabilities the library was compiled with into @p names, comma separated,
+ *  and returns their length; one short of its size, they may be cut. */
+inline std::size_t capabilities_compiled(std::span<char> names) noexcept {
+    return uform_capabilities_compiled(names.data(), names.size());
+}
+
+/** Writes the hardware capabilities this machine offers at runtime, as @ref capabilities_compiled
+ *  does. */
+inline std::size_t capabilities_available(std::span<char> names) noexcept {
+    return uform_capabilities_available(names.data(), names.size());
+}
 
 #pragma endregion Handlers Executors and Arenas
 

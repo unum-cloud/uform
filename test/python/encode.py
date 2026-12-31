@@ -181,18 +181,18 @@ def test_naming_no_output_is_refused(model: uform.Model, arena: uform.Arena):
 
 
 @pytest.mark.parametrize(
-    ("scalar", "format", "item_bytes"),
-    [(uform.Scalar.F32, "f", 4), (uform.Scalar.F16, "e", 2), (uform.Scalar.BF16, "B", 1)],
+    ("dtype", "format", "item_bytes"),
+    [(uform.DType.F32, "f", 4), (uform.DType.F16, "e", 2), (uform.DType.BF16, "B", 1)],
 )
-def test_outputs_scalar_picks_the_exported_format(
-    model: uform.Model, arena: uform.Arena, scalar: uform.Scalar, format: str, item_bytes: int
+def test_outputs_dtype_picks_the_exported_format(
+    model: uform.Model, arena: uform.Arena, dtype: uform.DType, format: str, item_bytes: int
 ):
-    """Formattable scalars export a (count, dimensions) matrix, and `bf16` a (count, row_bytes) run of bytes."""
+    """Formattable dtypes export a (count, dimensions) matrix, and `bf16` a (count, row_bytes) run of bytes."""
     dimensions = model.describe().dimensions
-    view = memoryview(model.text_encode(TEXTS, arena, outputs_scalar=scalar).embeddings)
+    view = memoryview(model.text_encode(TEXTS, arena, outputs_dtype=dtype).embeddings)
     assert view.format == format
     assert view.itemsize == item_bytes
-    assert view.nbytes == len(TEXTS) * dimensions * (2 if scalar != uform.Scalar.F32 else 4)
+    assert view.nbytes == len(TEXTS) * dimensions * (2 if dtype != uform.DType.F32 else 4)
 
 
 def test_texts_past_the_context_are_truncated(model: uform.Model, arena: uform.Arena):
@@ -233,7 +233,7 @@ def test_outputs_cross_as_dlpack(model: uform.Model, arena: uform.Arena):
     del capsule
 
 
-def test_an_arena_with_an_export_open_refuses_calls(model: uform.Model, arena: uform.Arena):
+def test_an_arena_under_a_dlpack_tensor_refuses_calls(model: uform.Model, arena: uform.Arena):
     """A DLPack capsule over an output keeps its arena from rewinding until the consumer lets go."""
     capsule = model.text_encode(TEXTS, arena).embeddings.__dlpack__()
     with pytest.raises(uform.ContendedError):
@@ -243,7 +243,7 @@ def test_an_arena_with_an_export_open_refuses_calls(model: uform.Model, arena: u
 
 
 def test_a_live_buffer_view_refuses_reuse_of_its_arena(model: uform.Model, arena: uform.Arena):
-    """A memoryview counts as an export, so reusing its arena raises ContendedError until the view is released."""
+    """A memoryview holds its arena, so reusing that arena raises ContendedError until the view is released."""
     view = memoryview(model.text_encode(TEXTS, arena).embeddings)
     with pytest.raises(uform.ContendedError):
         model.text_encode(TEXTS, arena)
@@ -326,6 +326,24 @@ def test_an_arena_serves_one_call_at_a_time(model: uform.Model, executor: uform.
     assert refused
     assert all(error.status is uform.Status.CONTENDED for error in refused)
     model.text_encode(TEXTS, arena)
+
+
+def test_a_handler_cannot_close_its_executor(model: uform.Model, executor: uform.Executor, arena: uform.Arena):
+    """The thread serving a call cannot wait for it, so its executor stays open, and what the block raised is kept."""
+    refused: list[uform.Error] = []
+
+    def close(completed: int, total: int) -> bool:
+        try:
+            with executor:
+                raise KeyError(completed)
+        except uform.ContendedError as error:
+            refused.append(error)
+        return True
+
+    assert len(model.on(executor).text_encode(TEXTS, arena, progress=close).embeddings) == len(TEXTS)
+    assert refused
+    assert all(isinstance(error.__context__, KeyError) for error in refused)
+    model.on(executor).text_encode(TEXTS, arena)
 
 
 def test_deferred_matches_blocking(model: uform.Model, executor: uform.Executor, arena: uform.Arena):
@@ -458,6 +476,8 @@ def test_samples_encode_from_buffers_or_a_tape_pair(model: uform.Model, arena: u
     assert gathered == packed
     with pytest.raises(uform.InvalidArgumentError):
         model.audio_encode_samples(recordings, 0, arena)
+    with pytest.raises(OverflowError):
+        model.audio_encode_samples(recordings, 1 << 32, arena)
     with pytest.raises(uform.ShapeMismatchError):
         model.audio_encode_samples([array("d", [0.0])], 16000, arena)
 
@@ -594,7 +614,7 @@ def test_arenas_serve_only_their_executors_calls(
     model: uform.Model, executor: uform.Executor, residency: uform.Residency
 ):
     """A GPU arena serves its own executor alone and host pages no GPU call, which C leaves undefined."""
-    with uform.Executor.for_vram([0]) as gpu, uform.Executor.for_vram([0]) as second:
+    with uform.Executor.for_vram(devices=[0]) as gpu, uform.Executor.for_vram(devices=[0]) as second:
         for receiver, arena in [
             (model, uform.Arena(gpu, residency=residency)),
             (model.on(second), uform.Arena(gpu, residency=residency)),
@@ -639,7 +659,7 @@ def test_closing_an_arena_under_a_view_is_refused(model: uform.Model):
 @pytest.mark.parametrize("stream", [None, 1])
 def test_an_unordered_dropped_export_keeps_its_arena(checkpoint: Path, unraisable: list[object], stream: int | None):
     """A tensor dropped after its executor closed cannot be ordered, so the arena stays allocated and says so."""
-    with uform.Executor.for_vram([0]) as gpu:
+    with uform.Executor.for_vram(devices=[0]) as gpu:
         on_gpu = uform.Model.load_vram(checkpoint, devices=[0], executor=gpu)
         arena = uform.Arena(gpu, residency=uform.Residency.VRAM)
         embeddings = on_gpu.on(gpu).text_encode(TEXTS, arena).embeddings
@@ -661,7 +681,7 @@ def test_gpu_outputs_land_in_either_residency(
 ):
     """A GPU call's rows match the host's, read in place from a `RAM` arena or none, or from `VRAM` after a copy."""
     expected = numpy.asarray(model.text_encode(TEXTS, arena).embeddings)
-    with uform.Executor.for_vram([0]) as gpu:
+    with uform.Executor.for_vram(devices=[0]) as gpu:
         assert gpu.residency is uform.Residency.VRAM
         on_gpu = uform.Model.load_vram(checkpoint, devices=[0], executor=gpu)
         landing = uform.Arena(gpu, residency=residency) if residency is not None else None
@@ -754,6 +774,6 @@ def test_outputs_round_trip_through_arrow(model: uform.Model, arena: uform.Arena
 @pytest.mark.skipif(not pyarrow_available, reason="PyArrow is not installed")
 def test_bf16_rows_have_no_arrow_type(model: uform.Model, arena: uform.Arena):
     """Rows of bf16 cross DLPack and buffers as their bytes, but Arrow names no such type, so it is refused."""
-    embeddings = model.text_encode(TEXTS, arena, outputs_scalar=uform.Scalar.BF16).embeddings
+    embeddings = model.text_encode(TEXTS, arena, outputs_dtype=uform.DType.BF16).embeddings
     with pytest.raises(BufferError):
         pyarrow.array(embeddings)

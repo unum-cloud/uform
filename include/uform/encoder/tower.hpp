@@ -36,7 +36,7 @@
 #include <type_traits> // `std::is_same_v` — the block scalar picks the recipe
 
 #include <numkong/capabilities.h> // `nk_stream_t`, `nk_status_t`
-#include <numkong/memory.hpp>     // `nk::allocator` — packs on NumKong's alignment
+#include <numkong/memory.hpp>     // `nk::policy_allocator` — packs on NumKong's alignment
 
 #include "uform/utilities/safetensors_format.hpp" // `checkpoint_to_load_t`
 #include "uform/encoder/multimodal_batch.hpp"     // `multimodal_batch_view_t`
@@ -118,7 +118,7 @@ struct outputs_t {
 /** An array in the memory a tower runs from: NumKong's aligned heap on the CPU, a device's own
  *  memory on a GPU. */
 template <typename value_type_>
-using placed_array = st::basic_vector<value_type_, nk::allocator<value_type_>>;
+using placed_array = st::basic_vector<value_type_, nk::policy_allocator<value_type_>>;
 
 /** NumKong pack bytes, aligned for every backend. */
 using packed_bytes_t = placed_array<b8_t>;
@@ -231,7 +231,6 @@ inline constexpr std::size_t product_qkv_k = 0, product_out_k = 1, product_gate_
     case nk_unexpected_dimensions_k:
     case nk_missing_kernel_k:
     case nk_misaligned_k: return status_code_t::unsupported_k;
-    case nk_pack_mismatch_k: return {status_code_t::unsupported_k, "A NumKong pack came from another class of kernels"};
     case nk_missing_gpu_k: return {status_code_t::internal_k, "NumKong found no GPU it could use"};
     case nk_device_code_mismatch_k:
         return {status_code_t::internal_k, "A NumKong kernel did not run on the tower's device"};
@@ -338,17 +337,18 @@ struct activations_t {
 template <an_attention_kit attention_kit_type_, an_attention_kit block_attention_kit_type_>
 [[nodiscard]] static expected<std::size_t> keys_values_bytes(geometry_t const& geometry, std::size_t tokens,
                                                              std::size_t segments) noexcept {
-    nk_size_t block_bytes = 0, pool_bytes = 0;
+    nk_workspace_t block_pack {}, pool_pack {};
     nk_status_t status = attention_kit_type_::pack_size(geometry.heads(), geometry.head_width, tokens, segments,
-                                                        &pool_bytes);
+                                                        &pool_pack);
     if constexpr (!std::is_same_v<attention_kit_type_, block_attention_kit_type_>)
         if (status == nk_success_k)
             status = block_attention_kit_type_::pack_size(geometry.heads(), geometry.head_width, tokens, segments,
-                                                          &block_bytes);
+                                                          &block_pack);
     if (status != nk_success_k)
         return expected<std::size_t>::fail(status_code_t::internal_k, "attention pack sizing failed: {}",
                                            nk_status_name(status));
-    return expected<std::size_t> {fu::max_of<std::size_t>(block_bytes, pool_bytes)};
+    return expected<std::size_t> {
+        fu::max_of<std::size_t>(block_pack.device.fastest_bytes, pool_pack.device.fastest_bytes)};
 }
 
 /** The scratch bytes one call over @p tokens live tokens in @p segments items needs. */
@@ -439,13 +439,14 @@ template <a_products_kit products_kit_type_, a_host_elementwise_kit staging_kit_
         weight = bf16r2_view_t {paired.data(), outputs, inputs};
     }
     packed.outputs = outputs, packed.inputs = inputs;
-    nk_size_t bytes = 0;
-    if (nk_status_t const status = products_kit_type_::pack_size(outputs, inputs, &bytes); status != nk_success_k)
+    nk_workspace_t pack {};
+    if (nk_status_t const status = products_kit_type_::pack_size(outputs, inputs, &pack); status != nk_success_k)
         return expected_t::fail(status_code_t::internal_k, "pack sizing [{}x{}] failed: {}", outputs, inputs,
                                 nk_status_name(status));
     packed.bytes = packed_bytes_t {placer.allocator};
-    if (st::failed(packed.bytes.resize(st::assume_uninitialized, bytes)))
-        return expected_t::fail(status_code_t::out_of_memory_k, "pack allocation failed ({} bytes)", bytes);
+    if (st::failed(packed.bytes.resize(st::assume_uninitialized, pack.device.fastest_bytes)))
+        return expected_t::fail(status_code_t::out_of_memory_k, "pack allocation failed ({} bytes)",
+                                pack.device.fastest_bytes);
     std::span<scalar_t const> values;
     st::basic_vector<scalar_t> shadow;
     if constexpr (std::is_same_v<scalar_t, nk_bf16_t>) values = {weight.data(), scalars};

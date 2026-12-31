@@ -14,10 +14,26 @@
 
 #include "lib.h"
 
+bool uform_js_throw(napi_env env, uform_status_t status, char const* message) {
+    napi_throw_error(env, uform_status_name(status), message);
+    return false;
+}
+
+bool uform_js_throw_field(napi_env env, char const* field, char const* expectation) {
+    char message[uform_js_message_capacity_k];
+    snprintf(message, sizeof(message), "The '%s' argument %s", field, expectation);
+    return uform_js_throw(env, uform_status_invalid_argument_k, message);
+}
+
+bool uform_js_succeeded(napi_env env, uform_outcome_t const* outcome) {
+    if (outcome->status == uform_status_success_k) return true;
+    return uform_js_throw(env, outcome->status, outcome->message ? outcome->message : "The operation failed");
+}
+
 #pragma region Naming
 
 static uform_bytes_view_t uform_js_name_view(char const* name) {
-    return (uform_bytes_view_t) {(uint8_t const*)name, strlen(name)};
+    return (uform_bytes_view_t) {(uform_byte_t const*)name, strlen(name)};
 }
 
 /**
@@ -35,26 +51,6 @@ static bool uform_js_name_from_value(napi_env env, napi_value value, char const*
         napi_get_value_string_utf8(env, value, name, uform_js_name_capacity_k, &length) != napi_ok)
         return uform_js_throw_field(env, field, "must be a string");
     return true;
-}
-
-static bool uform_js_mood_from_value(napi_env env, napi_value value, uform_mood_t* result) {
-    char name[uform_js_name_capacity_k];
-    *result = uform_mood_parked_k;
-    if (uform_js_value_absent(env, value)) return true;
-    if (!uform_js_name_from_value(env, value, "mood", name)) return false;
-    uform_status_t const status = uform_mood_from_name(uform_js_name_view(name), result);
-    if (status == uform_status_success_k) return true;
-    return uform_js_throw(env, status, "The 'mood' argument names no mood");
-}
-
-static bool uform_js_residency_from_value(napi_env env, napi_value value, uform_residency_t* result) {
-    char name[uform_js_name_capacity_k];
-    *result = uform_residency_unknown_k;
-    if (uform_js_value_absent(env, value)) return true;
-    if (!uform_js_name_from_value(env, value, "residency", name)) return false;
-    if (strcmp(name, "ram") == 0) return *result = uform_residency_ram_k, true;
-    if (strcmp(name, "vram") == 0) return *result = uform_residency_vram_k, true;
-    return uform_js_throw(env, uform_status_invalid_argument_k, "The 'residency' argument names no residency");
 }
 
 bool uform_js_cpu_class_from_value(napi_env env, napi_value value, uform_cpu_class_t* result) {
@@ -103,11 +99,11 @@ napi_value uform_js_class_name(napi_env env, char const* name) {
     return spelled;
 }
 
-bool uform_js_scalar_from_value(napi_env env, napi_value value, char const* field, uform_scalar_t* result) {
+bool uform_js_dtype_from_value(napi_env env, napi_value value, char const* field, uform_dtype_t* result) {
     uint32_t code = 0;
-    if (napi_get_value_uint32(env, value, &code) != napi_ok || !uform_js_row_bytes((uform_scalar_t)code, 1))
-        return uform_js_throw_field(env, field, "must name a scalar kind");
-    *result = (uform_scalar_t)code;
+    if (napi_get_value_uint32(env, value, &code) != napi_ok || !uform_js_row_bytes((uform_dtype_t)code, 1))
+        return uform_js_throw_field(env, field, "must name a dtype");
+    *result = (uform_dtype_t)code;
     return true;
 }
 
@@ -125,7 +121,7 @@ static napi_value uform_js_codes(napi_env env, int const* codes, size_t count, c
     return table;
 }
 
-static char const* uform_js_scalar_spell(int scalar) { return uform_scalar_name((uform_scalar_t)scalar); }
+static char const* uform_js_dtype_spell(int dtype) { return uform_dtype_name((uform_dtype_t)dtype); }
 
 static char const* uform_js_modality_spell(int modality) { return uform_modality_name((uform_modality_t)modality); }
 
@@ -137,13 +133,13 @@ static char const* uform_js_negatives_spell(int negatives) {
     return uform_negatives_name((uform_negatives_t)negatives);
 }
 
-napi_value uform_js_scalars(napi_env env) {
-    static int const scalars[] = {
-        uform_scalar_f64_k,  uform_scalar_f32_k,  uform_scalar_bf16_k, uform_scalar_f16_k,  uform_scalar_e5m2_k,
-        uform_scalar_e4m3_k, uform_scalar_e3m2_k, uform_scalar_e2m3_k, uform_scalar_i8_k,   uform_scalar_i4x2_k,
-        uform_scalar_i32_k,  uform_scalar_u8_k,   uform_scalar_u4x2_k, uform_scalar_u1x8_k,
+napi_value uform_js_dtypes(napi_env env) {
+    static int const dtypes[] = {
+        uform_dtype_f64_k,  uform_dtype_f32_k,  uform_dtype_bf16_k, uform_dtype_f16_k,  uform_dtype_e5m2_k,
+        uform_dtype_e4m3_k, uform_dtype_e3m2_k, uform_dtype_e2m3_k, uform_dtype_i8_k,   uform_dtype_i4x2_k,
+        uform_dtype_i32_k,  uform_dtype_u8_k,   uform_dtype_u4x2_k, uform_dtype_u1x8_k,
     };
-    return uform_js_codes(env, scalars, sizeof(scalars) / sizeof(scalars[0]), uform_js_scalar_spell);
+    return uform_js_codes(env, dtypes, sizeof(dtypes) / sizeof(dtypes[0]), uform_js_dtype_spell);
 }
 
 napi_value uform_js_modalities(napi_env env) {
@@ -162,22 +158,22 @@ napi_value uform_js_negatives(napi_env env) {
     return uform_js_codes(env, negatives, sizeof(negatives) / sizeof(negatives[0]), uform_js_negatives_spell);
 }
 
-size_t uform_js_row_bytes(uform_scalar_t scalar, size_t columns) {
-    switch (scalar) {
-    case uform_scalar_f64_k: return columns * 8;
-    case uform_scalar_f32_k:
-    case uform_scalar_i32_k: return columns * 4;
-    case uform_scalar_bf16_k:
-    case uform_scalar_f16_k: return columns * 2;
-    case uform_scalar_e5m2_k:
-    case uform_scalar_e4m3_k:
-    case uform_scalar_e3m2_k:
-    case uform_scalar_e2m3_k:
-    case uform_scalar_i8_k:
-    case uform_scalar_u8_k: return columns;
-    case uform_scalar_i4x2_k:
-    case uform_scalar_u4x2_k: return columns / 2 + columns % 2;
-    case uform_scalar_u1x8_k: return columns / 8 + (columns % 8 != 0);
+size_t uform_js_row_bytes(uform_dtype_t dtype, size_t columns) {
+    switch (dtype) {
+    case uform_dtype_f64_k: return columns * 8;
+    case uform_dtype_f32_k:
+    case uform_dtype_i32_k: return columns * 4;
+    case uform_dtype_bf16_k:
+    case uform_dtype_f16_k: return columns * 2;
+    case uform_dtype_e5m2_k:
+    case uform_dtype_e4m3_k:
+    case uform_dtype_e3m2_k:
+    case uform_dtype_e2m3_k:
+    case uform_dtype_i8_k:
+    case uform_dtype_u8_k: return columns;
+    case uform_dtype_i4x2_k:
+    case uform_dtype_u4x2_k: return columns / 2 + columns % 2;
+    case uform_dtype_u1x8_k: return columns / 8 + (columns % 8 != 0);
     default: return 0;
     }
 }
@@ -185,22 +181,6 @@ size_t uform_js_row_bytes(uform_scalar_t scalar, size_t columns) {
 #pragma endregion Naming
 
 #pragma region Argument Parsing
-
-bool uform_js_throw(napi_env env, uform_status_t status, char const* message) {
-    napi_throw_error(env, uform_status_name(status), message);
-    return false;
-}
-
-bool uform_js_throw_field(napi_env env, char const* field, char const* expectation) {
-    char message[uform_js_message_capacity_k];
-    snprintf(message, sizeof(message), "The '%s' argument %s", field, expectation);
-    return uform_js_throw(env, uform_status_invalid_argument_k, message);
-}
-
-bool uform_js_succeeded(napi_env env, uform_outcome_t const* outcome) {
-    if (outcome->status == uform_status_success_k) return true;
-    return uform_js_throw(env, outcome->status, outcome->message ? outcome->message : "The operation failed");
-}
 
 bool uform_js_value_absent(napi_env env, napi_value value) {
     napi_valuetype kind = napi_undefined;
@@ -268,7 +248,7 @@ char* uform_js_string_from_value(napi_env env, napi_value value, char const* fie
         uform_js_throw_field(env, field, "must be a string");
         return NULL;
     }
-    view->data = (uint8_t const*)text;
+    view->data = (uform_byte_t const*)text;
     view->length = length;
     return text;
 }
@@ -411,7 +391,7 @@ bool uform_js_tape_from_value(napi_env env, napi_value data_value, napi_value of
     if (tape->offsets[*count] > elements) // the library reads as far as the last offset says
         return uform_js_throw(env, uform_status_shape_mismatch_k, "The offsets reach past the end of the tape");
     tape->data = data;
-    tape->scalar = element_type == napi_float32_array ? uform_scalar_f32_k : uform_scalar_u8_k;
+    tape->dtype = element_type == napi_float32_array ? uform_dtype_f32_k : uform_dtype_u8_k;
     return true;
 }
 
@@ -427,6 +407,8 @@ bool uform_js_per_item_from_value(napi_env env, napi_value value, char const* fi
     return true;
 }
 
+static void uform_js_arena_detach_rewound(napi_env env, uform_js_arena_t* arena);
+
 /** Calls the JavaScript progress handler in place: @c false from it cancels, and so does a throw,
  *  which goes to the process's uncaught-exception handlers since no caller catches it. */
 static uform_continuation_t uform_js_progress_relay(size_t completed, size_t total, void* state) {
@@ -434,6 +416,7 @@ static uform_continuation_t uform_js_progress_relay(size_t completed, size_t tot
     napi_env const env = call->env;
     napi_value global = NULL, answer = NULL, exception = NULL;
     napi_value const arguments[2] = {uform_js_number(env, completed), uform_js_number(env, total)};
+    if (call->arena) uform_js_arena_detach_rewound(env, call->arena); // before the handler reads one
     if (napi_get_global(env, &global) != napi_ok ||
         napi_call_function(env, global, call->progress, 2, arguments, &answer) != napi_ok) {
         if (napi_get_and_clear_last_exception(env, &exception) == napi_ok && exception)
@@ -543,7 +526,7 @@ static napi_value uform_js_sealed_construct(napi_env env, napi_callback_info inf
     return self;
 }
 
-/** Gives the instances of @p constructor a @c [Symbol.dispose] calling their @c free, as
+/** Gives the instances of @p constructor a @c [Symbol.dispose] calling their @c close, as
  *  @c using expects. */
 static bool uform_js_class_disposable(napi_env env, napi_value constructor) {
     napi_value global = NULL, symbols = NULL, dispose = NULL, prototype = NULL, function = NULL;
@@ -553,7 +536,7 @@ static bool uform_js_class_disposable(napi_env env, napi_value constructor) {
         return false;
     if (uform_js_value_absent(env, dispose)) return true; // a runtime without explicit resource management
     return napi_get_named_property(env, constructor, "prototype", &prototype) == napi_ok &&
-           napi_get_named_property(env, prototype, "free", &function) == napi_ok &&
+           napi_get_named_property(env, prototype, "close", &function) == napi_ok &&
            napi_set_property(env, prototype, dispose, function) == napi_ok;
 }
 
@@ -597,6 +580,61 @@ void* uform_js_self(napi_env env, napi_callback_info info, size_t wanted, napi_v
 
 #pragma endregion Classes
 
+#pragma region GPU Devices
+
+/** @c gpuDevices() → @c [{vendor, vendorOrdinal, gpuClass, computeUnits, memoryBytes, name}],
+ *  counted first and then filled. */
+napi_value uform_js_gpu_devices(napi_env env, napi_callback_info info) {
+    (void)info;
+    uform_outcome_t outcome = {uform_status_success_k, NULL};
+    size_t count = 0;
+    uform_gpu_devices(&(uform_gpu_devices_t) {.outcome = &outcome, .devices_count = &count});
+    if (!uform_js_succeeded(env, &outcome)) return NULL;
+    uform_gpu_device_t* const devices = (uform_gpu_device_t*)calloc(count ? count : 1, sizeof(uform_gpu_device_t));
+    if (!devices) {
+        uform_js_throw(env, uform_status_out_of_memory_k, "Could not allocate the device listing");
+        return NULL;
+    }
+    size_t const capacity = count;
+    uform_gpu_devices(&(uform_gpu_devices_t) {.outcome = &outcome,
+                                              .devices = devices,
+                                              .devices_capacity = capacity,
+                                              .devices_count = &count});
+    napi_value listing = NULL;
+    bool listed = uform_js_succeeded(env, &outcome) && napi_create_array(env, &listing) == napi_ok;
+    if (count > capacity) count = capacity;
+    static char const* const names[] = {"vendor", "vendorOrdinal", "gpuClass", "computeUnits", "memoryBytes", "name"};
+    for (size_t position = 0; listed && position != count; ++position) {
+        uform_gpu_device_t const* const device = &devices[position];
+        napi_value const values[] = {uform_js_static_string(env, uform_gpu_vendor_name(device->vendor)),
+                                     uform_js_number(env, device->vendor_ordinal),
+                                     uform_js_class_name(env, uform_gpu_class_name(device->gpu_class)),
+                                     uform_js_number(env, device->compute_units),
+                                     uform_js_number(env, (size_t)device->memory_bytes),
+                                     uform_js_static_string(env, device->name)};
+        napi_value const entry = uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
+        listed = entry && napi_set_element(env, listing, (uint32_t)position, entry) == napi_ok;
+    }
+    free(devices);
+    return listed ? listing : NULL;
+}
+
+/** @c deviceFromName(name) → the position in the listing of the GPU its vendor's runtime calls
+ *  @c name , like @c "cuda:0" . */
+napi_value uform_js_device_from_name(napi_env env, napi_callback_info info) {
+    napi_value value = NULL;
+    char name[uform_js_name_capacity_k];
+    if (!uform_js_arguments(env, info, 1, &value, NULL) || !uform_js_name_from_value(env, value, "name", name))
+        return NULL;
+    int32_t position = -1;
+    uform_status_t const status = uform_device_from_name(uform_js_name_view(name), &position);
+    if (status == uform_status_success_k) return uform_js_number(env, (size_t)position);
+    uform_js_throw(env, status, "The name spells no GPU this process drives");
+    return NULL;
+}
+
+#pragma endregion GPU Devices
+
 #pragma region Executor
 
 static void uform_js_executor_finalize(napi_env env, void* data, void* hint) {
@@ -625,19 +663,7 @@ static napi_value uform_js_executor_adopt(napi_env env, uform_outcome_t const* o
     return instance;
 }
 
-/** Reads a foreign pointer, crossing as the @c BigInt of its address; absent reads as @c NULL. */
-static bool uform_js_pointer_from_value(napi_env env, napi_value value, char const* field, void** pointer) {
-    *pointer = NULL;
-    if (uform_js_value_absent(env, value)) return true;
-    uint64_t address = 0;
-    bool lossless = false;
-    if (napi_get_value_bigint_uint64(env, value, &address, &lossless) != napi_ok || !lossless)
-        return uform_js_throw_field(env, field, "must be a BigInt address");
-    *pointer = (void*)(uintptr_t)address;
-    return true;
-}
-
-/** <tt>forRam({memoryDomains, cpuClassCeiling, threads, scratchLimit})</tt> → host threads. */
+/** <tt>forRAM({memoryDomains, cpuClassCeiling, threads, scratchLimit})</tt> → host threads. */
 static napi_value uform_js_executor_for_ram(napi_env env, napi_callback_info info) {
     napi_value config = NULL;
     uform_outcome_t outcome = {uform_status_success_k, NULL};
@@ -659,8 +685,20 @@ static napi_value uform_js_executor_for_ram(napi_env env, napi_callback_info inf
     return uform_js_executor_adopt(env, &outcome, handle);
 }
 
-/** <tt>forVram({devices, gpuClassCeiling, memoryDomains, cpuClassCeiling, streams, scratchLimit,
- *  threads})</tt> → a stream per device and host decoders over NUMA nodes. */
+/** Reads a foreign pointer, crossing as the @c BigInt of its address; absent reads as @c NULL. */
+static bool uform_js_pointer_from_value(napi_env env, napi_value value, char const* field, void** pointer) {
+    *pointer = NULL;
+    if (uform_js_value_absent(env, value)) return true;
+    uint64_t address = 0;
+    bool lossless = false;
+    if (napi_get_value_bigint_uint64(env, value, &address, &lossless) != napi_ok || !lossless)
+        return uform_js_throw_field(env, field, "must be a BigInt address");
+    *pointer = (void*)(uintptr_t)address;
+    return true;
+}
+
+/** <tt>forVRAM({devices, gpuClassCeiling, streams, memoryDomains, cpuClassCeiling, threads,
+ *  scratchLimit})</tt> → a stream per device and host decoders over NUMA nodes. */
 static napi_value uform_js_executor_for_vram(napi_env env, napi_callback_info info) {
     napi_value config = NULL;
     uform_outcome_t outcome = {uform_status_success_k, NULL};
@@ -729,6 +767,16 @@ static napi_value uform_js_executor_residency(napi_env env, napi_callback_info i
     return uform_js_static_string(env, uform_residency_name(uform_executor_residency(executor->owned)));
 }
 
+static bool uform_js_mood_from_value(napi_env env, napi_value value, uform_mood_t* result) {
+    char name[uform_js_name_capacity_k];
+    *result = uform_mood_parked_k;
+    if (uform_js_value_absent(env, value)) return true;
+    if (!uform_js_name_from_value(env, value, "mood", name)) return false;
+    uform_status_t const status = uform_mood_from_name(uform_js_name_view(name), result);
+    if (status == uform_status_success_k) return true;
+    return uform_js_throw(env, status, "The 'mood' argument names no mood");
+}
+
 /** @c drain(mood) - waits until no call holds the executor and its devices are idle, then applies
  *  @p mood; absent parks. */
 static napi_value uform_js_executor_drain(napi_env env, napi_callback_info info) {
@@ -748,11 +796,14 @@ static napi_value uform_js_executor_drain(napi_env env, napi_callback_info info)
 }
 
 /** @c close() - waits for the call holding the executor, then releases its threads or streams,
- *  refusing later verbs; a second call is a no-op. */
+ *  refusing later verbs; a second call is a no-op, and one on the thread serving a call of the
+ *  executor throws, changing nothing. */
 static napi_value uform_js_executor_close(napi_env env, napi_callback_info info) {
     uform_js_executor_t* const executor = (uform_js_executor_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!executor) return NULL;
-    uform_executor_close(executor->owned);
+    uform_outcome_t outcome = {uform_status_success_k, NULL};
+    uform_executor_close(&(uform_executor_close_t) {.executor = executor->owned, .outcome = &outcome});
+    if (!uform_js_succeeded(env, &outcome)) return NULL;
     return uform_js_undefined(env);
 }
 
@@ -761,7 +812,8 @@ static napi_value uform_js_executor_close(napi_env env, napi_callback_info info)
 static napi_value uform_js_executor_release(napi_env env, napi_callback_info info) {
     uform_js_executor_t* const executor = (uform_js_executor_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!executor) return NULL;
-    uform_executor_close(executor->owned);
+    uform_outcome_t unreported;
+    uform_executor_close(&(uform_executor_close_t) {.executor = executor->owned, .outcome = &unreported});
     executor->handle = NULL;
     return uform_js_undefined(env);
 }
@@ -795,8 +847,8 @@ napi_value uform_js_executor_define(napi_env env) {
         {"drain", NULL, uform_js_executor_drain, NULL, NULL, NULL, napi_default_method, NULL},
         {"close", NULL, uform_js_executor_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_executor_release, NULL, NULL, NULL, napi_default_method, NULL},
-        {"forRam", NULL, uform_js_executor_for_ram, NULL, NULL, NULL, napi_static, NULL},
-        {"forVram", NULL, uform_js_executor_for_vram, NULL, NULL, NULL, napi_static, NULL},
+        {"forRAM", NULL, uform_js_executor_for_ram, NULL, NULL, NULL, napi_static, NULL},
+        {"forVRAM", NULL, uform_js_executor_for_vram, NULL, NULL, NULL, napi_static, NULL},
     };
     return uform_js_class_define(env, "Executor", sizeof(properties) / sizeof(properties[0]), properties);
 }
@@ -822,6 +874,11 @@ static void uform_js_arena_detach(napi_env env, uform_js_arena_t* arena) {
     uform_js_arena_forget(env, arena);
 }
 
+/** Detaches the views an earlier call left in @p arena once a later one rewound it. */
+static void uform_js_arena_detach_rewound(napi_env env, uform_js_arena_t* arena) {
+    if (uform_arena_generation(arena->handle) != arena->generation) uform_js_arena_detach(env, arena);
+}
+
 /** Lets go of the executor a GPU arena held, once the arena's memory is freed. */
 static void uform_js_arena_unbind(napi_env env, uform_js_arena_t* arena) {
     if (!arena->executor_reference) return;
@@ -838,6 +895,16 @@ static void uform_js_arena_finalize(napi_env env, void* data, void* hint) {
     uform_arena_free(arena->handle);
     uform_js_arena_unbind(env, arena);
     free(arena);
+}
+
+static bool uform_js_residency_from_value(napi_env env, napi_value value, uform_residency_t* result) {
+    char name[uform_js_name_capacity_k];
+    *result = uform_residency_unknown_k;
+    if (uform_js_value_absent(env, value)) return true;
+    if (!uform_js_name_from_value(env, value, "residency", name)) return false;
+    if (strcmp(name, "ram") == 0) return *result = uform_residency_ram_k, true;
+    if (strcmp(name, "vram") == 0) return *result = uform_residency_vram_k, true;
+    return uform_js_throw(env, uform_status_invalid_argument_k, "The 'residency' argument names no residency");
 }
 
 /** <tt>Arena(executor, residency)</tt> - empty memory in the residency named, which the library requires
@@ -885,27 +952,20 @@ static napi_value uform_js_arena_construct(napi_env env, napi_callback_info info
 }
 
 /** @c close() - releases the memory once every deferred call writing it is final, detaching every
- *  view still held into it and refusing later calls; a second call is a no-op, and one under an
- *  open export throws, changing nothing. */
+ *  view still held into it and refusing later calls; a second call is a no-op, and one while its
+ *  outputs are held throws, changing nothing. */
 static napi_value uform_js_arena_close(napi_env env, napi_callback_info info) {
     uform_js_arena_t* const arena = (uform_js_arena_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!arena) return NULL;
-    uform_status_t const status = uform_arena_close(arena->handle);
-    if (status == uform_status_contended_k) {
-        uform_js_throw(env, status, "a view of the arena is still open");
-        return NULL;
-    }
-    uform_js_arena_detach(env, arena);
-    arena->holder = NULL;
-    if (status != uform_status_success_k) {
-        uform_js_throw(env, status, "The driver refused to free the Arena's memory");
-        return NULL;
-    }
+    uform_outcome_t outcome = {uform_status_success_k, NULL};
+    uform_arena_close(&(uform_arena_close_t) {.arena = arena->handle, .outcome = &outcome});
+    if (outcome.status != uform_status_contended_k) uform_js_arena_detach(env, arena);
+    if (!uform_js_succeeded(env, &outcome)) return NULL;
     return uform_js_undefined(env);
 }
 
 /** @c free() - releases the memory now, once every deferred call writing it is final, detaching
- *  every view still held into it; a second call is a no-op, and every export must close first. */
+ *  every view still held into it; a second call is a no-op, and every hold must end first. */
 static napi_value uform_js_arena_release(napi_env env, napi_callback_info info) {
     uform_js_arena_t* const arena = (uform_js_arena_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!arena) return NULL;
@@ -914,7 +974,6 @@ static napi_value uform_js_arena_release(napi_env env, napi_callback_info info) 
     uform_js_arena_detach(env, arena);
     uform_js_arena_unbind(env, arena);
     arena->handle = NULL;
-    arena->holder = NULL;
     return uform_js_undefined(env);
 }
 
@@ -961,7 +1020,7 @@ napi_value uform_js_arena_view(napi_env env, napi_value arena_value, napi_typeda
     }
     int32_t device_type = ARROW_DEVICE_CPU;
     int64_t device_id = -1;
-    uform_arena_export_device(arena->handle, &device_type, &device_id);
+    uform_arena_device(arena->handle, &device_type, &device_id);
     if (device_type == ARROW_DEVICE_CUDA || device_type == ARROW_DEVICE_ROCM) {
         uform_js_throw(env, uform_status_device_k, "the outputs are memory the host may not read");
         return NULL;
@@ -976,6 +1035,7 @@ napi_value uform_js_arena_view(napi_env env, napi_value arena_value, napi_typeda
         arena->views = views;
         arena->views_capacity = capacity;
     }
+    arena->generation = uform_arena_generation(arena->handle);
     napi_property_descriptor const owner = {"arena", NULL, NULL, NULL, NULL, arena_value, napi_default, NULL};
     bool const empty = !data || !bytes;
     napi_status const created = empty ? napi_create_arraybuffer(env, 0, NULL, &buffer)
@@ -990,32 +1050,32 @@ napi_value uform_js_arena_view(napi_env env, napi_value arena_value, napi_typeda
     return array;
 }
 
-/** The @c TypedArray a scalar reads back as; kinds JavaScript spells no element for stay bytes. */
-static napi_typedarray_type uform_js_typedarray_of(uform_scalar_t scalar, size_t* unit_bytes) {
-    switch (scalar) {
-    case uform_scalar_f64_k: *unit_bytes = 8; return napi_float64_array;
-    case uform_scalar_f32_k: *unit_bytes = 4; return napi_float32_array;
+/** The @c TypedArray a dtype reads back as; kinds JavaScript spells no element for stay bytes. */
+static napi_typedarray_type uform_js_typedarray_of(uform_dtype_t dtype, size_t* unit_bytes) {
+    switch (dtype) {
+    case uform_dtype_f64_k: *unit_bytes = 8; return napi_float64_array;
+    case uform_dtype_f32_k: *unit_bytes = 4; return napi_float32_array;
 #ifdef NODE_API_HAS_FLOAT16_ARRAY
-    case uform_scalar_f16_k: *unit_bytes = 2; return napi_float16_array;
+    case uform_dtype_f16_k: *unit_bytes = 2; return napi_float16_array;
 #else
-    case uform_scalar_f16_k: *unit_bytes = 2; return napi_uint16_array;
+    case uform_dtype_f16_k: *unit_bytes = 2; return napi_uint16_array;
 #endif
-    case uform_scalar_bf16_k: *unit_bytes = 2; return napi_uint16_array;
-    case uform_scalar_i8_k: *unit_bytes = 1; return napi_int8_array;
+    case uform_dtype_bf16_k: *unit_bytes = 2; return napi_uint16_array;
+    case uform_dtype_i8_k: *unit_bytes = 1; return napi_int8_array;
     default: *unit_bytes = 1; return napi_uint8_array;
     }
 }
 
 napi_value uform_js_rows_object(napi_env env, napi_value arena, uform_rows_view_t const* rows, size_t count) {
     size_t unit_bytes = 1;
-    napi_typedarray_type const type = uform_js_typedarray_of(rows->scalar, &unit_bytes);
+    napi_typedarray_type const type = uform_js_typedarray_of(rows->dtype, &unit_bytes);
     size_t const bytes = count * rows->stride;
     napi_value const data = uform_js_arena_view(env, arena, type, rows->data, bytes, bytes / unit_bytes);
     if (!data) return NULL;
-    static char const* const names[] = {"data", "rows", "columns", "stride", "scalar"};
+    static char const* const names[] = {"data", "rows", "columns", "stride", "dtype"};
     napi_value const values[] = {data, uform_js_number(env, count), uform_js_number(env, rows->columns),
                                  uform_js_number(env, rows->stride),
-                                 uform_js_static_string(env, uform_scalar_name(rows->scalar))};
+                                 uform_js_static_string(env, uform_dtype_name(rows->dtype))};
     return uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
 }
 
@@ -1052,7 +1112,7 @@ napi_value uform_js_arena_define(napi_env env) {
 
 #pragma endregion Arena
 
-#pragma region Deferred Calls and Library Probes
+#pragma region Deferred Calls
 
 void uform_js_reference_drop(napi_env env, napi_ref* reference) {
     if (*reference) napi_delete_reference(env, *reference);
@@ -1101,10 +1161,22 @@ static napi_value uform_js_deferred_wait(napi_env env, napi_callback_info info) 
     return uform_js_undefined(env);
 }
 
+/** Whether the arena of @p call still holds its outputs, until a later call, a close or a free. */
+static bool uform_js_call_current(uform_js_call_t const* call) {
+    if (!call->generation) return true;
+    uform_arena_t const arena = call->arena->handle;
+    uform_outcome_t held = {uform_status_success_k, NULL};
+    uform_arena_hold_outputs(&(uform_arena_hold_outputs_t) {.arena = arena, .outcome = &held});
+    if (held.status != uform_status_success_k) return false;
+    bool const current = uform_arena_generation(arena) == call->generation;
+    uform_arena_release_outputs(arena);
+    return current;
+}
+
 /** Builds a final call's answer, or throws its failure or stale arena. */
 static napi_value uform_js_call_finish(napi_env env, uform_js_call_t* call, napi_value arena) {
     if (!uform_js_succeeded(env, &call->outcome)) return NULL;
-    if (call->arena && call->arena->holder != call) {
+    if (!uform_js_call_current(call)) {
         uform_js_throw(env, uform_status_invalid_argument_k,
                        "The arena was rewound, closed or freed since this call wrote into it");
         return NULL;
@@ -1187,6 +1259,7 @@ bool uform_js_call_hold(napi_env env, uform_js_call_t* call, uform_js_call_t con
                 uform_js_reference_hold(env, arena, &call->arena_reference);
     for (size_t input = 0; held && input != inputs_count; ++input)
         held = uform_js_reference_hold(env, inputs[input].value, inputs[input].reference);
+    if (call->arena) call->generation = uform_arena_generation(call->arena->handle) + 1;
     if (held && napi_wrap(env, instance, call, uform_js_deferred_finalize, NULL, NULL) == napi_ok) {
         *deferred = instance;
         return true;
@@ -1199,11 +1272,10 @@ bool uform_js_call_hold(napi_env env, uform_js_call_t* call, uform_js_call_t con
 
 napi_value uform_js_call_answer(napi_env env, uform_js_call_t* call, uform_js_call_t const* local, napi_value arena,
                                 napi_value deferred) {
-    uform_js_arena_t* const written = call->arena;
-    if (written && uform_outcome_status(&call->outcome) != uform_status_contended_k) {
-        uform_js_arena_detach(env, written);
-        written->holder = call;
-    }
+    // A running call may rewind the arena at any moment, past which no view may read it
+    if (call->arena && uform_outcome_status(&call->outcome) == uform_status_deferred_k)
+        uform_js_arena_detach(env, call->arena);
+    else if (call->arena) uform_js_arena_detach_rewound(env, call->arena);
     if (call != local) return deferred;
     napi_value const result = uform_js_call_finish(env, call, arena);
     uform_js_call_release(env, call);
@@ -1216,14 +1288,32 @@ void uform_js_call_abandon(uform_js_call_t* call, uform_js_call_t const* local) 
     if (call != local) free(call);
 }
 
+#pragma endregion Deferred Calls
+
+#pragma region Library Probes
+
 napi_value uform_js_version(napi_env env, napi_callback_info info) {
     (void)info;
     return uform_js_static_string(env, uform_version_name());
 }
 
+/** Answers with the list @p read writes, in a buffer grown until it fits. */
+static napi_value uform_js_read_names(napi_env env, size_t (*read)(char*, size_t)) {
+    for (size_t capacity = 64;; capacity *= 2) {
+        char* const names = (char*)malloc(capacity);
+        if (!names) return uform_js_throw(env, uform_status_out_of_memory_k, "Could not allocate the list"), NULL;
+        size_t const length = read(names, capacity);
+        bool const fits = length + 1 < capacity;
+        napi_value list = NULL;
+        if (fits) napi_create_string_utf8(env, names, length, &list);
+        free(names);
+        if (fits) return list;
+    }
+}
+
 napi_value uform_js_capabilities_compiled(napi_env env, napi_callback_info info) {
     (void)info;
-    return uform_js_static_string(env, uform_capabilities_compiled());
+    return uform_js_read_names(env, uform_capabilities_compiled);
 }
 
 napi_value uform_js_training_compiled(napi_env env, napi_callback_info info) {
@@ -1236,64 +1326,13 @@ napi_value uform_js_training_compiled(napi_env env, napi_callback_info info) {
 napi_value uform_js_encoder_dtypes_compiled(napi_env env, napi_callback_info info) {
     napi_value mask = NULL;
     if (napi_get_cb_info(env, info, NULL, NULL, NULL, NULL) == napi_ok)
-        napi_create_double(env, (double)uform_encoder_dtypes_compiled(), &mask);
+        napi_create_bigint_uint64(env, uform_encoder_dtypes_compiled(), &mask);
     return mask;
 }
 
 napi_value uform_js_capabilities_available(napi_env env, napi_callback_info info) {
     (void)info;
-    return uform_js_static_string(env, uform_capabilities_available());
+    return uform_js_read_names(env, uform_capabilities_available);
 }
 
-/** @c gpuDevices() → @c [{vendor, vendorOrdinal, gpuClass, computeUnits, memoryBytes, name}],
- *  counted first and then filled. */
-napi_value uform_js_gpu_devices(napi_env env, napi_callback_info info) {
-    (void)info;
-    uform_outcome_t outcome = {uform_status_success_k, NULL};
-    size_t count = 0;
-    uform_gpu_devices(&(uform_gpu_devices_t) {.outcome = &outcome, .devices_count = &count});
-    if (!uform_js_succeeded(env, &outcome)) return NULL;
-    uform_gpu_device_t* const devices = (uform_gpu_device_t*)calloc(count ? count : 1, sizeof(uform_gpu_device_t));
-    if (!devices) {
-        uform_js_throw(env, uform_status_out_of_memory_k, "Could not allocate the device listing");
-        return NULL;
-    }
-    size_t const capacity = count;
-    uform_gpu_devices(&(uform_gpu_devices_t) {.outcome = &outcome,
-                                              .devices = devices,
-                                              .devices_capacity = capacity,
-                                              .devices_count = &count});
-    napi_value listing = NULL;
-    bool listed = uform_js_succeeded(env, &outcome) && napi_create_array(env, &listing) == napi_ok;
-    if (count > capacity) count = capacity;
-    static char const* const names[] = {"vendor", "vendorOrdinal", "gpuClass", "computeUnits", "memoryBytes", "name"};
-    for (size_t position = 0; listed && position != count; ++position) {
-        uform_gpu_device_t const* const device = &devices[position];
-        napi_value const values[] = {uform_js_static_string(env, uform_gpu_vendor_name(device->vendor)),
-                                     uform_js_number(env, device->vendor_ordinal),
-                                     uform_js_class_name(env, uform_gpu_class_name(device->gpu_class)),
-                                     uform_js_number(env, device->compute_units),
-                                     uform_js_number(env, (size_t)device->memory_bytes),
-                                     uform_js_static_string(env, device->name)};
-        napi_value const entry = uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
-        listed = entry && napi_set_element(env, listing, (uint32_t)position, entry) == napi_ok;
-    }
-    free(devices);
-    return listed ? listing : NULL;
-}
-
-/** @c deviceFromName(name) → the position in the listing of the GPU its vendor's runtime calls
- *  @c name , like @c "cuda:0" . */
-napi_value uform_js_device_from_name(napi_env env, napi_callback_info info) {
-    napi_value value = NULL;
-    char name[uform_js_name_capacity_k];
-    if (!uform_js_arguments(env, info, 1, &value, NULL) || !uform_js_name_from_value(env, value, "name", name))
-        return NULL;
-    int32_t position = -1;
-    uform_status_t const status = uform_device_from_name(uform_js_name_view(name), &position);
-    if (status == uform_status_success_k) return uform_js_number(env, (size_t)position);
-    uform_js_throw(env, status, "The name spells no GPU this process drives");
-    return NULL;
-}
-
-#pragma endregion Deferred Calls and Library Probes
+#pragma endregion Library Probes

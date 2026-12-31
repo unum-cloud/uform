@@ -420,8 +420,7 @@ static void check_step_batch_(u32r1_view_t offsets, u32r1_view_t lengths, u32r1_
     for (u32_t s = 0; s != S; ++s)
         expect_true(offsets[s] + lengths[s] <= offsets[s + 1u], "segment {} ends at {}, past the next one's {}", s,
                     offsets[s] + lengths[s], offsets[s + 1u]);
-    auto [edges, status] = ut::contrastive_edges<nk::aligned_allocator<b8_t>>::make(S,
-                                                                                    ut::relation_edges_capacity(S, 3u));
+    auto [edges, status] = ut::contrastive_edges<nk::heap_allocator<b8_t>>::make(S, ut::relation_edges_capacity(S, 3u));
     if (!expect_true(status, "edges: {}", status.description_)) return;
     if (expected_t related = ut::relate_roles(cliques, roles, lengths, {}, 0u, edges);
         !expect_true(related, "relate: {}", related.description_))

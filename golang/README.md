@@ -22,12 +22,13 @@ The package includes the headers of its own module's `c/` folder and links `libu
 
 ```sh
 cmake --preset library && cmake --build --preset library --target uform_static
-export CGO_LDFLAGS="-L$PWD/build_library/src -lturbojpeg -lpng -lwebp -lavformat -lavcodec -lavutil -lswresample -lswscale"
+export CGO_LDFLAGS="-L$PWD/build_library/src"
 ```
 
-The archive carries UForm and its bundled libraries, while the system image, video and audio codecs its host decoders call stay shared libraries, which cgo links by name as Rust's `build.rs` does; the stand-in needs none of them.
+The archive carries UForm and its bundled libraries.
+It opens the system's libjpeg-turbo, libpng, libwebp and FFmpeg 8 when a call first decodes a file that needs them, so cgo links none of them, and a missing one fails that call alone with `StatusUnsupported`.
 `-D UFORM_ENCODER_DTYPES=bf16` narrows the block-product dtypes the archive compiles from the default `bf16;e4m3`, and a model load in a left-out one fails with `StatusUnsupported`.
-`EncoderDTypesCompiled()` answers the kept ones as a mask, bit `n` standing for the `Scalar` valued `n`.
+`EncoderDTypesCompiled()` answers the kept ones as a mask, bit `n` standing for the `DType` valued `n`.
 
 The module carries no version suffix, so pin a branch or a commit, `@main` or `@<commit>`, which `go.sum` locks as a pseudo-version.
 The suites run against the stand-in library, which answers every verb over the C++ standard library alone:
@@ -54,22 +55,22 @@ import (
 )
 
 func main() {
-	executor, err := uform.ExecutorForRam(nil) // the threads every receiver names
+	executor, err := uform.ExecutorForRAM(nil) // the threads every receiver names
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer executor.Close()
-	textsArena, err := uform.NewArena(executor, uform.ResidencyRam) // a call rewinds its arena, so two outputs need two
+	textsArena, err := uform.NewArena(executor, uform.ResidencyRAM) // a call rewinds its arena, so two outputs need two
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer textsArena.Close()
-	imagesArena, err := uform.NewArena(executor, uform.ResidencyRam)
+	imagesArena, err := uform.NewArena(executor, uform.ResidencyRAM)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer imagesArena.Close()
-	model, err := uform.ModelLoadRam("model.safetensors", nil) // BFloat16 blocks, as the checkpoint stores them
+	model, err := uform.ModelLoadRAM("model.safetensors", nil) // BFloat16 blocks, as the checkpoint stores them
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -80,11 +81,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	texts, err := model.On(executor).TextEncode(uform.TapeOf(captions), uform.OutputsEmbeddings, uform.ScalarF32, textsArena, nil)
+	texts, err := model.On(executor).TextEncode(uform.TapeOf(captions), uform.OutputsEmbeddings, uform.DTypeF32, textsArena, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
-	images, err := model.On(executor).ImageEncode(uform.TapeOf([][]byte{photo}), uform.OutputsEmbeddings, uform.ScalarF32, imagesArena, nil)
+	images, err := model.On(executor).ImageEncode(uform.TapeOf([][]byte{photo}), uform.OutputsEmbeddings, uform.DTypeF32, imagesArena, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -134,7 +135,7 @@ A `TapeView` passes the elements and `count + 1` offsets to the library without 
 
 ```go
 tape := uform.BytesTape([]byte("first documentthe second"), []uint{0, 14, 24})
-encoded, err := model.TextEncode(tape, uform.OutputsStates, uform.ScalarBF16, arena, nil)
+encoded, err := model.TextEncode(tape, uform.OutputsStates, uform.DTypeBF16, arena, nil)
 offsets, err := encoded.States.Offsets() // item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
 second, err := encoded.States.Item(1)    // the rows of one item, as `Rows`
 ```
@@ -149,10 +150,10 @@ config := &uform.EncodeConfig{
 	Stats:    stats,
 	Progress: func(completed, total uint) bool { return completed*2 < total },
 }
-encoded, err := model.TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, config)
+encoded, err := model.TextEncode(texts, uform.OutputsEmbeddings, uform.DTypeF32, arena, config)
 ```
 
-`Rows` reports its `Count`, `Columns`, `Stride` and `Scalar`, and `uform.RowValues[float32](rows, i)` views one row's values, refused with `StatusInvalidArgument` when the rows hold another scalar type.
+`Rows` reports its `Count`, `Columns`, `Stride` and `DType`, and `uform.RowValues[float32](rows, i)` views one row's values, refused with `StatusInvalidArgument` when the rows hold another scalar type.
 `RowsTape` adds the `Offsets` and an `Item` per input.
 A handler answering false stops the call, which fails with `StatusCancelled` and publishes nothing.
 
@@ -171,18 +172,22 @@ Each group is a question type below the model's `ChoiceTemperatureGroups`, and a
 
 ## Models
 
-`ModelLoadRam(path, config)` and `ModelLoadVram(path, config)` copy a safetensors checkpoint into host memory or onto GPUs, and `ModelLoadRamBuffer` and `ModelLoadVramBuffer` take the checkpoint's bytes instead.
-A nil config loads on the calling goroutine with BFloat16 blocks, and the config reaches the executor, the placement and its class ceiling, `ScalarE4M3` quantization and a progress handler:
+`ModelLoadRAM(path, config)` and `ModelLoadVRAM(path, devices, config)` copy a safetensors checkpoint into host memory or onto the GPUs you name, and `ModelLoadRAMBuffer` and `ModelLoadVRAMBuffer` take the checkpoint's bytes instead.
+A nil config loads on the calling goroutine with BFloat16 blocks, and the config reaches the executor, the memory domains, the class ceiling, `DTypeE4M3` quantization and a progress handler:
 
 ```go
-model, err := uform.ModelLoadVram("model.safetensors", &uform.ModelLoadVramConfig{
+// A replica on every GPU named, and naming none is refused
+model, err := uform.ModelLoadVRAM("model.safetensors", []int32{0}, &uform.ModelLoadVRAMConfig{
 	Executor:     executor,
-	Devices:      []int32{0},
-	Quantization: uform.ScalarE4M3,
+	Quantization: uform.DTypeE4M3,
 })
 description, err := model.Describe() // geometry, placement, classes and heads
+
+// Dispatches as the portable floor
+serial, err := uform.ModelLoadRAM("model.safetensors", &uform.ModelLoadRAMConfig{CPUClassCeiling: uform.CPUClassSerial})
 ```
 
+A load's `CPUClassCeiling` or `GPUClassCeiling` caps the model at the best class under it the hardware runs.
 A description reports the `CPUClass` or `GPUClass` the model dispatched as, and the heads the checkpoint carries: a nonzero `TokenWidth` for token vectors, and a nonzero `ChoiceTemperatureGroups` for choices.
 Loads always block, and `Close` waits for every deferred call naming the model.
 
@@ -193,7 +198,7 @@ The configuration arrives as structs mirroring the C ones field by field, and Go
 A count or width left at zero is derived, but a loss or schedule not started from its function trains with zeros or is refused:
 
 ```go
-executor, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0, 1}})
+executor, err := uform.ExecutorForVRAM(&uform.ExecutorForVRAMConfig{Devices: []int32{0, 1}})
 mesh, err := uform.MeshBootstrap(executor, &uform.MeshOptions{
 	HostDomainIndex: rank,
 	HostDomainCount: nodes,
@@ -202,7 +207,7 @@ mesh, err := uform.MeshBootstrap(executor, &uform.MeshOptions{
 })
 schedule := uform.ScheduleDefaults()
 schedule.Steps = 100_000
-trainer, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{
+trainer, err := uform.TrainerInitVRAM(executor, &uform.TrainerInitVRAMConfig{
 	Mesh:      mesh,
 	Depth:     12,
 	Hidden:    512,
@@ -243,7 +248,7 @@ The receiver decides where a verb runs and how it completes, while the verb and 
 A blocking verb answers `(T, error)` directly, so nothing about asynchrony reaches a caller who never asks for it.
 
 ```go
-call, err := model.Deferred(executor).TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
+call, err := model.Deferred(executor).TextEncode(texts, uform.OutputsEmbeddings, uform.DTypeF32, arena, nil)
 if err != nil {
 	return err // refused before anything was submitted
 }
@@ -263,44 +268,44 @@ The rules every binding shares, such as contention and when the library reads in
 
 ## Executors
 
-`ExecutorForRam` spawns host threads, `ExecutorForVram` opens device streams, and a nil `*Executor` runs every call on the calling goroutine:
+`ExecutorForRAM` spawns host threads, `ExecutorForVRAM` opens device streams, and a nil `*Executor` runs every call on the calling goroutine:
 
 ```go
-threads, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{Threads: 8})                           // zero takes 7/8 of the cores
-nearby, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{MemoryDomains: []int32{1}})             // threads spawned near NUMA node 1
-serial, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{CPUClassCeiling: uform.CPUClassSerial}) // dispatches as the portable floor
-capped, err := uform.ExecutorForRam(&uform.ExecutorForRamConfig{ScratchLimit: 64 << 20})                // 64 MB of scratch per thread, past which calls fail
-streams, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0, 1}})             // one stream per device
-var local *uform.Executor                                                                               // owns nothing, runs on the calling goroutine
+threads, err := uform.ExecutorForRAM(&uform.ExecutorForRAMConfig{Threads: 8})               // zero takes 7/8 of the cores
+nearby, err := uform.ExecutorForRAM(&uform.ExecutorForRAMConfig{MemoryDomains: []int32{1}}) // threads spawned near NUMA node 1
+capped, err := uform.ExecutorForRAM(&uform.ExecutorForRAMConfig{ScratchLimit: 64 << 20})    // 64 MB of scratch per thread, past which calls fail
+streams, err := uform.ExecutorForVRAM(&uform.ExecutorForVRAMConfig{Devices: []int32{0, 1}}) // one stream per device
+var local *uform.Executor                                                                   // owns nothing, runs on the calling goroutine
 
 err = threads.Drain(uform.MoodSpinning) // waits until no call holds it, then keeps spinning
 ```
 
 A nil executor config derives every field, as a field left at zero does.
-`CPUClassCeiling` and `GPUClassCeiling` cap dispatch at the best class under them the hardware runs.
+An executor's `CPUClassCeiling` caps how its threads wait, and its `GPUClassCeiling` which GPUs it accepts and the class training runs as, while a model takes its own ceiling from its load.
 Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
-`ExecutorForVram` opens one stream per device, or adopts the caller's `Streams`, one per named device, and `Close` destroys them; naming no devices drives every listed device of the first vendor with a known class.
-`uform.GPUDevices(devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and `ExecutorForVram` and `ModelLoadVram` name a device by its position there.
+`ExecutorForVRAM` opens one stream per device, or adopts the caller's `Streams`, one per named device; naming no devices drives every listed device of the first vendor with a known class.
+A stream you lend stays yours: the executor waits for it when it closes, and you destroy it after.
+`uform.GPUDevices(devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and `ExecutorForVRAM` and `ModelLoadVRAM` name a device by its position there.
 Filling in that list opens every GPU in it, while `uform.DeviceFromName("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
-`executor.Residency()` answers `ResidencyVram` for an executor driving GPUs and `ResidencyRam` for any other, a nil one included, even after `Close`.
+`executor.Residency()` answers `ResidencyVRAM` for an executor driving GPUs and `ResidencyRAM` for any other, a nil one included, even after `Close`.
 `Close` waits until no call holds the executor, and a closed one refuses every later verb with `StatusUninitialized`.
 What an executor owns, and why two overlapping goroutines take one apiece, is in the [C guide](../c/README.md#executors).
 
 ## Arenas
 
 Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `Arena` you pass, and the verb answers views over it without copying.
-`uform.NewArena(executor, uform.ResidencyRam)` places it in host memory, page-locked when the executor drives GPUs, which copy their outputs into it before the call is final, and `uform.NewArena(nil, uform.ResidencyRam)` makes host pages for the calling goroutine.
+`uform.NewArena(executor, uform.ResidencyRAM)` places it in host memory, page-locked when the executor drives GPUs, which copy their outputs into it before the call is final, and `uform.NewArena(nil, uform.ResidencyRAM)` makes host pages for the calling goroutine.
 On an Apple GPU that RAM is storage it shares with the host, with no copy.
 A view read after a later call took its arena fails as `Contended`.
 A slice or segment an accessor returned is valid only until the arena's next call.
-`ResidencyVram` keeps a GPU executor's outputs in device memory, which no Go code may read, so a verb given that arena fails with `StatusDevice` before it runs, except on an Apple GPU, whose memory reads like host pages.
-The Go binding has no pointer accessor or device export that could hand device outputs on unread, so Go reads GPU outputs through `ResidencyRam`.
+`ResidencyVRAM` keeps a GPU executor's outputs in device memory, which no Go code may read, so a verb given that arena fails with `StatusDevice` before it runs, except on an Apple GPU, whose memory reads like host pages.
+The Go binding has no pointer accessor or device export that could hand device outputs on unread, so Go reads GPU outputs through `ResidencyRAM`.
 An arena holds the executor that made it, which is freed only after the arena, so they close in any order, and an arena from a nil executor lives until it is closed.
 
 ```go
-arena, err := uform.NewArena(executor, uform.ResidencyRam)
+arena, err := uform.NewArena(executor, uform.ResidencyRAM)
 for _, batch := range batches {
-	encoded, err := model.On(executor).TextEncode(batch, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
+	encoded, err := model.On(executor).TextEncode(batch, uform.OutputsEmbeddings, uform.DTypeF32, arena, nil)
 	if err != nil {
 		return err
 	}
@@ -316,7 +321,7 @@ Every fallible call answers an `error` whose `*Error` carries a `Status` and the
 The [C guide](../c/README.md#errors) lists what each status means.
 
 ```go
-encoded, err := model.On(executor).TextEncode(texts, uform.OutputsEmbeddings, uform.ScalarF32, arena, nil)
+encoded, err := model.On(executor).TextEncode(texts, uform.OutputsEmbeddings, uform.DTypeF32, arena, nil)
 switch {
 case errors.Is(err, uform.StatusContended):
 	fmt.Println("the arena serves another call")
@@ -328,7 +333,7 @@ default:
 ```
 
 `Status` carries the C enumerators' values, and `StatusDeferred` reaches only `Deferred.Status`.
-`Status`, `Scalar`, `Mood`, `CPUClass`, `GPUClass`, `GPUVendor`, `Modality`, `Objective`, `Negatives`, `MultimemTier`, `PairLossForm` and `LateInteractionSide` print the names the C tables own through `String`, such as `"shape-mismatch"` or `"intel-haswell"`.
+`Status`, `DType`, `Mood`, `CPUClass`, `GPUClass`, `GPUVendor`, `Modality`, `Objective`, `Negatives`, `MultimemTier`, `PairLossForm` and `LateInteractionSide` print the names the C tables own through `String`, such as `"shape-mismatch"` or `"intel-haswell"`.
 A panic inside a progress handler crashes the process, since it cannot unwind through the library.
 
 ## Design

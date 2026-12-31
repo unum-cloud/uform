@@ -97,16 +97,16 @@ struct e4m3_writer_t {
 };
 
 /** The whole tile @p group of @p tile walks: all of its depth, at the column the band places it. */
-inline nk_cross_piece_metal_t whole_piece(constant nk_cross_tile_arguments_metal_t& tile, uint group) {
-    nk_cross_piece_metal_t piece;
+inline nk_dots_piece_metal_t whole_piece(constant nk_dots_tile_arguments_metal_t& tile, uint group) {
+    nk_dots_piece_metal_t piece;
     piece.first_slab = 0, piece.end_slab = tile.depth_slabs, piece.turn_slab = 0;
-    nk_cross_band_tile_metal_(tile, group, piece);
+    nk_dots_band_tile_metal_(tile, group, piece);
     return piece;
 }
 
 /** The SwiGLU product's record: NumKong's tile, then the output's address and view. */
 struct swiglu_product_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     ulong addresses[1];
     view_t silu_up;
 };
@@ -114,7 +114,7 @@ struct swiglu_product_arguments_t {
 /** The residual product's record: NumKong's tile, then the residual's and output's addresses and
  *  views. */
 struct residual_product_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     ulong addresses[2];
     view_t residual, output;
 };
@@ -122,7 +122,7 @@ struct residual_product_arguments_t {
 /** The QK-norm product's record: NumKong's tile, whose tiles are whole heads, then the addresses
  *  and views of the Q|K|V output, the three angle grids and the coordinates, and the epsilon. */
 struct qk_norm_rope_product_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     ulong addresses[5];
     view_t qkv, temporal, height, width, coords;
     float epsilon;
@@ -131,19 +131,19 @@ struct qk_norm_rope_product_arguments_t {
 /** The E4M3 products' records: their BFloat16 twins' addresses and views, then the token scales'
  *  and the descale's addresses and the token scales' view, as the descale is one Float32. */
 struct swiglu_product_e4m3_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     ulong addresses[3];
     view_t silu_up, token_scales;
 };
 
 struct residual_product_e4m3_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     ulong addresses[4];
     view_t residual, output, token_scales;
 };
 
 struct qk_norm_rope_product_e4m3_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     ulong addresses[7];
     view_t qkv, temporal, height, width, coords, token_scales;
     float epsilon;
@@ -161,9 +161,9 @@ template <typename tier_type_, typename arguments_type_, typename prepare_type_>
 void swiglu_product(constant arguments_type_& arguments, prepare_type_ prepare,
                     threadgroup typename tier_type_::shared_t& shared, threadgroup float* strip, uint group,
                     uint thread_index, uint simdgroup, uint lane) {
-    nk_cross_piece_metal_t const piece = whole_piece(arguments.tile, group);
+    nk_dots_piece_metal_t const piece = whole_piece(arguments.tile, group);
     auto accumulators = tier_type_::cleared();
-    nk_cross_tile_position_t position;
+    nk_dots_tile_position_t position;
     tier_type_::mainloop(shared, arguments.tile, piece, accumulators, position, thread_index, simdgroup, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup); // the strip overlays the shared record the mainloop read
     tier_type_::stage(accumulators, strip, thread_index, simdgroup, lane);
@@ -188,9 +188,9 @@ template <typename tier_type_>
 void residual_product(constant residual_product_arguments_t& arguments,
                       threadgroup typename tier_type_::shared_t& shared, threadgroup float* strip, uint group,
                       uint thread_index, uint simdgroup, uint lane) {
-    nk_cross_piece_metal_t const piece = whole_piece(arguments.tile, group);
+    nk_dots_piece_metal_t const piece = whole_piece(arguments.tile, group);
     auto accumulators = tier_type_::cleared();
-    nk_cross_tile_position_t position;
+    nk_dots_tile_position_t position;
     tier_type_::mainloop(shared, arguments.tile, piece, accumulators, position, thread_index, simdgroup, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup); // the strip overlays the shared record the mainloop read
     tier_type_::stage(accumulators, strip, thread_index, simdgroup, lane);
@@ -217,9 +217,9 @@ template <typename tier_type_>
 void residual_product_e4m3(constant residual_product_e4m3_arguments_t& arguments, token_rescale_t rescaled,
                            threadgroup typename tier_type_::shared_t& shared, threadgroup float* strip, uint group,
                            uint thread_index, uint simdgroup, uint lane) {
-    nk_cross_piece_metal_t const piece = whole_piece(arguments.tile, group);
+    nk_dots_piece_metal_t const piece = whole_piece(arguments.tile, group);
     auto accumulators = tier_type_::cleared();
-    nk_cross_tile_position_t position;
+    nk_dots_tile_position_t position;
     tier_type_::mainloop(shared, arguments.tile, piece, accumulators, position, thread_index, simdgroup, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup); // the strip overlays the shared record the mainloop read
     tier_type_::stage(accumulators, strip, thread_index, simdgroup, lane);
@@ -286,13 +286,13 @@ void qk_norm_rope_product(constant arguments_type_& arguments, prepare_type_ pre
                           threadgroup typename tier_type_::shared_t& shared, threadgroup float* strip,
                           threadgroup float (*partials)[head_units_k], threadgroup float* statistics, uint group,
                           uint thread_index, uint simdgroup, uint lane) {
-    nk_cross_piece_metal_t const piece = whole_piece(arguments.tile, group);
+    nk_dots_piece_metal_t const piece = whole_piece(arguments.tile, group);
     ulong const rows_end = arguments.tile.rows_end;
     // Two locals, not an array, as Apple10's cooperative tensors make no array elements
     auto first = tier_type_::cleared(), second = tier_type_::cleared();
-    nk_cross_tile_position_t position;
+    nk_dots_tile_position_t position;
     for (uint tile_half = 0; tile_half != 2; ++tile_half) {
-        nk_cross_piece_metal_t tile_piece = piece;
+        nk_dots_piece_metal_t tile_piece = piece;
         tile_piece.first_column += tile_half * product_tile_k;
         if (tile_half) threadgroup_barrier(mem_flags::mem_threadgroup);
         tier_type_::mainloop(shared, arguments.tile, tile_piece, tile_half ? second : first, position, thread_index,

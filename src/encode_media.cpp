@@ -132,19 +132,19 @@ struct recordings_packer_t {
 static prepared_call_t serve_image_encode(uform_image_encode_t& arguments) noexcept {
     uform_tape_view_t const tape = arguments.images;
     images_packer_t packer {tape_of<b8_t const>(tape, arguments.count)};
-    return encode_call(arguments, packer, tape, uform_scalar_u8_k, {tape.data, tape.offsets});
+    return encode_call(arguments, packer, tape, uform_dtype_u8_k, {tape.data, tape.offsets});
 }
 
 static prepared_call_t serve_video_encode(uform_video_encode_t& arguments) noexcept {
     uform_tape_view_t const tape = arguments.videos;
     videos_packer_t packer {tape_of<b8_t const>(tape, arguments.count)};
-    return encode_call(arguments, packer, tape, uform_scalar_u8_k, {tape.data, tape.offsets});
+    return encode_call(arguments, packer, tape, uform_dtype_u8_k, {tape.data, tape.offsets});
 }
 
 static prepared_call_t serve_audio_encode(uform_audio_encode_t& arguments) noexcept {
     uform_tape_view_t const tape = arguments.recordings;
     recordings_packer_t packer {tape_of<b8_t const>(tape, arguments.count)};
-    return encode_call(arguments, packer, tape, uform_scalar_u8_k, {tape.data, tape.offsets});
+    return encode_call(arguments, packer, tape, uform_dtype_u8_k, {tape.data, tape.offsets});
 }
 
 extern "C" {

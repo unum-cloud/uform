@@ -3,7 +3,7 @@
  *  @author Ash Vardanian
  *  @date October 17, 2026
  *  @brief A stand-in for the @c uform_*_encode C ABI: deterministic rows of the right shape, so a
- *      binding checks offsets, truncation stats, scalars and arena lifetimes without a tower.
+ *      binding checks offsets, truncation stats, dtypes and arena lifetimes without a tower.
  *
  *  Every verb decodes nothing and runs no model. An item's pooled embedding is a run of xorshift
  *  draws seeded by the FNV-1a hash of its bytes, and each of its states is seeded by that hash
@@ -40,23 +40,23 @@ static item_t entry_of(uform_tape_view_t tape, std::size_t item, std::size_t ele
             end - begin};
 }
 
-/** The refusals every encode verb shares: no model or a closed one, an output scalar the enum
+/** The refusals every encode verb shares: no model or a closed one, an output dtype the enum
  *  never names, no output named, token vectors the stand-in's model has no head for, an output
- *  scalar it does not write, and a tape without storage or of another element. */
+ *  dtype it does not write, and a tape without storage or of another element. */
 template <typename arguments_>
-static bool reject_call(arguments_ const& arguments, uform_tape_view_t tape, uform_scalar_t element,
+static bool reject_call(arguments_ const& arguments, uform_tape_view_t tape, uform_dtype_t element,
                         uform_outcome_t* outcome) {
     if (reject_if(missing(arguments.model), uform_status_uninitialized_k, "The model is null or closed", outcome))
         return true;
-    if (reject_if(!names_scalar(arguments.outputs_scalar), uform_status_invalid_argument_k,
-                  "The outputs scalar names no value", outcome))
+    if (reject_if(!names_dtype(arguments.outputs_dtype), uform_status_invalid_argument_k,
+                  "The outputs dtype names no value", outcome))
         return true;
     if (reject_if(!arguments.embeddings && !arguments.states && !arguments.token_vectors,
                   uform_status_invalid_argument_k, "Name the embeddings, the states or the token vectors", outcome))
         return true;
     if (reject_if(arguments.token_vectors, uform_status_unsupported_k, "The model has no token head", outcome))
         return true;
-    if (reject_if(!output_scalar_bytes(arguments.outputs_scalar), uform_status_unsupported_k,
+    if (reject_if(!output_dtype_bytes(arguments.outputs_dtype), uform_status_unsupported_k,
                   "Outputs land as f32, f16 or bf16 only", outcome))
         return true;
     if (reject_if(!tape.offsets || (!tape.data && arguments.count), uform_status_invalid_argument_k,
@@ -66,7 +66,7 @@ static bool reject_call(arguments_ const& arguments, uform_tape_view_t tape, ufo
         if (reject_if(tape.offsets[item + 1] < tape.offsets[item], uform_status_invalid_argument_k,
                       "A tape's offsets descend", outcome))
             return true;
-    if (reject_if(tape.scalar != element, uform_status_unsupported_layout_k, "The tape holds another scalar", outcome))
+    if (reject_if(tape.dtype != element, uform_status_unsupported_layout_k, "The tape holds another dtype", outcome))
         return true;
     return false;
 }
@@ -95,8 +95,8 @@ static void encode(arguments_& arguments, std::initializer_list<void const*> inp
                   "The executor's scratch limit is too low", outcome))
         return;
 
-    uform_scalar_t const scalar = arguments.outputs_scalar;
-    std::size_t const row_bytes = dimensions_k * output_scalar_bytes(scalar);
+    uform_dtype_t const dtype = arguments.outputs_dtype;
+    std::size_t const row_bytes = dimensions_k * output_dtype_bytes(dtype);
     std::size_t const offsets_bytes = arguments.states ? (count + 1) * sizeof(std::size_t) : 0;
     std::size_t const embeddings_bytes = arguments.embeddings ? count * row_bytes : 0;
     std::size_t const states_bytes = arguments.states ? tokens * row_bytes : 0;
@@ -114,8 +114,8 @@ static void encode(arguments_& arguments, std::initializer_list<void const*> inp
             item_t const entry = item_at(item);
             std::uint64_t const seed = fnv1a(entry.data, entry.length);
             std::size_t const kept = fu::min_of(entry.tokens, context_k);
-            if (arguments.embeddings) write_row(embeddings + item * row_bytes, scalar, seed);
-            if (offsets) write_token_rows(states + row * row_bytes, row_bytes, kept, scalar, seed);
+            if (arguments.embeddings) write_row(embeddings + item * row_bytes, dtype, seed);
+            if (offsets) write_token_rows(states + row * row_bytes, row_bytes, kept, dtype, seed);
             if (offsets) offsets[item + 1] = row + kept;
             row += kept;
         }
@@ -124,8 +124,8 @@ static void encode(arguments_& arguments, std::initializer_list<void const*> inp
             return;
     }
 
-    if (arguments.embeddings) *arguments.embeddings = {embeddings, row_bytes, dimensions_k, scalar};
-    if (arguments.states) *arguments.states = {{states, row_bytes, dimensions_k, scalar}, offsets};
+    if (arguments.embeddings) *arguments.embeddings = {embeddings, row_bytes, dimensions_k, dtype};
+    if (arguments.states) *arguments.states = {{states, row_bytes, dimensions_k, dtype}, offsets};
     if (arguments.stats) *arguments.stats = {truncated, tokens};
 }
 
@@ -138,7 +138,7 @@ concept a_file_encoding_call = std::same_as<arguments_, uform_image_encode_t> ||
 /** Encodes a verb whose items are encoded files, a token per 16 of their bytes. */
 template <a_file_encoding_call arguments_>
 static void encode_files(arguments_& arguments, uform_tape_view_t files, uform_outcome_t* outcome) {
-    if (reject_call(arguments, files, uform_scalar_u8_k, outcome)) return;
+    if (reject_call(arguments, files, uform_dtype_u8_k, outcome)) return;
     encode(
         arguments, {files.data, files.offsets},
         [&](std::size_t item) {
@@ -155,7 +155,7 @@ void uform_text_encode(uform_text_encode_t* arguments) {
     if (through_executor<uform_text_encode>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
     uform_tape_view_t const texts = arguments->texts;
-    if (reject_call(*arguments, texts, uform_scalar_u8_k, outcome)) return;
+    if (reject_call(*arguments, texts, uform_dtype_u8_k, outcome)) return;
     encode(
         *arguments, {texts.data, texts.offsets}, [&](std::size_t item) { return entry_of(texts, item, 1); }, outcome);
 }
@@ -178,7 +178,7 @@ void uform_image_encode_pixels(uform_image_encode_pixels_t* arguments) {
     if (through_executor<uform_image_encode_pixels>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
     uform_tape_view_t const pixels = arguments->pixels;
-    if (reject_call(*arguments, pixels, uform_scalar_u8_k, outcome)) return;
+    if (reject_call(*arguments, pixels, uform_dtype_u8_k, outcome)) return;
     std::size_t const count = arguments->count;
     uint32_t const* const heights = arguments->heights;
     uint32_t const* const widths = arguments->widths;
@@ -215,7 +215,7 @@ void uform_audio_encode_samples(uform_audio_encode_samples_t* arguments) {
     if (through_executor<uform_audio_encode_samples>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
     uform_tape_view_t const samples = arguments->samples;
-    if (reject_call(*arguments, samples, uform_scalar_f32_k, outcome)) return;
+    if (reject_call(*arguments, samples, uform_dtype_f32_k, outcome)) return;
     if (reject_if(!arguments->sample_rate, uform_status_invalid_argument_k, "The sample rate must not be zero",
                   outcome))
         return;

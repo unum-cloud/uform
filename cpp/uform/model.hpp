@@ -16,9 +16,8 @@
  *  auto [executor, executor_status] = uf::executor_t::for_ram();
  *  auto [arena, arena_status] = uf::arena_t::make(executor, uform_residency_ram_k);
  *  auto [model, model_status] = uf::model_t::load_ram(
- *      {.path = uf::bytes_view("model.safetensors"), .quantization = uform_scalar_bf16_k});
- *  auto [texts, texts_status] = model.on(executor).text_encode(captions, uf::encode_outputs_t::embeddings_k,
- *                                                              uform_scalar_f32_k, arena);
+ *      {.path = uf::bytes_view("model.safetensors"), .quantization = uform_dtype_bf16_k});
+ *  auto [texts, texts_status] = model.on(executor).text_encode(captions, uf::encode_outputs_t::embeddings_k, arena);
  *  @endcode
  */
 #pragma once
@@ -94,8 +93,8 @@ class model {
 
     /** Encodes UTF-8 @p texts through one forward, a token per byte, keeping the surfaces @p kept
      *  names in @p arena. */
-    deferrable<encoded_t> text_encode(tape_view<char> texts, encode_outputs_t kept, encode_config_t const& config,
-                                      arena_t& arena) const noexcept {
+    deferrable<encoded_t> text_encode(tape_view<char> texts, encode_outputs_t kept, arena_t& arena,
+                                      encode_config_t const& config = {}) const noexcept {
         if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
             return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = texts.check(); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
@@ -108,7 +107,7 @@ class model {
                 .count = texts.count(),
                 .texts = texts.view(),
                 .arena = arena.handle(),
-                .outputs_scalar = config.outputs_scalar,
+                .outputs_dtype = config.outputs_dtype,
                 .progress = config.progress.raw(),
                 .stats = config.stats,
             };
@@ -119,8 +118,8 @@ class model {
 
     /** Scores each item's legal @p choices, one byte each, after its UTF-8 state in @p texts,
      *  answering one probability per choice in @p arena, a softmax over the item's choices. */
-    deferrable<tape_view<float>> text_choose(tape_view<char> texts, tape_view<char> choices,
-                                             text_choose_config_t const& config, arena_t& arena) const noexcept {
+    deferrable<tape_view<float>> text_choose(tape_view<char> texts, tape_view<char> choices, arena_t& arena,
+                                             text_choose_config_t const& config = {}) const noexcept {
         if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
             return answered_<deferrable<tape_view<float>>>(refusal);
         if (status_t const refusal = texts.check(); refusal.failed())
@@ -155,8 +154,8 @@ class model {
 
     /** Decodes and encodes JPEG, PNG or WebP @p images; an undecodable file fails the call with
      *  @c status_code_t::malformed_k. */
-    deferrable<encoded_t> image_encode(tape_view<std::uint8_t> images, encode_outputs_t kept,
-                                       encode_config_t const& config, arena_t& arena) const noexcept {
+    deferrable<encoded_t> image_encode(tape_view<std::uint8_t> images, encode_outputs_t kept, arena_t& arena,
+                                       encode_config_t const& config = {}) const noexcept {
         if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
             return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = images.check(); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
@@ -169,7 +168,7 @@ class model {
                 .count = images.count(),
                 .images = images.view(),
                 .arena = arena.handle(),
-                .outputs_scalar = config.outputs_scalar,
+                .outputs_dtype = config.outputs_dtype,
                 .progress = config.progress.raw(),
                 .stats = config.stats,
             };
@@ -182,7 +181,7 @@ class model {
      *  @p widths [i] pixels. */
     deferrable<encoded_t> image_encode_pixels(tape_view<std::uint8_t> pixels, std::span<std::uint32_t const> heights,
                                               std::span<std::uint32_t const> widths, encode_outputs_t kept,
-                                              encode_config_t const& config, arena_t& arena) const noexcept {
+                                              arena_t& arena, encode_config_t const& config = {}) const noexcept {
         if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
             return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = pixels.check(); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
@@ -201,7 +200,7 @@ class model {
                 .heights = heights.data(),
                 .widths = widths.data(),
                 .arena = arena.handle(),
-                .outputs_scalar = config.outputs_scalar,
+                .outputs_dtype = config.outputs_dtype,
                 .progress = config.progress.raw(),
                 .stats = config.stats,
             };
@@ -211,8 +210,8 @@ class model {
     }
 
     /** Decodes and encodes MP4 or WebM @p videos. */
-    deferrable<encoded_t> video_encode(tape_view<std::uint8_t> videos, encode_outputs_t kept,
-                                       encode_config_t const& config, arena_t& arena) const noexcept {
+    deferrable<encoded_t> video_encode(tape_view<std::uint8_t> videos, encode_outputs_t kept, arena_t& arena,
+                                       encode_config_t const& config = {}) const noexcept {
         if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
             return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = videos.check(); refusal.failed()) return answered_<deferrable<encoded_t>>(refusal);
@@ -225,7 +224,7 @@ class model {
                 .count = videos.count(),
                 .videos = videos.view(),
                 .arena = arena.handle(),
-                .outputs_scalar = config.outputs_scalar,
+                .outputs_dtype = config.outputs_dtype,
                 .progress = config.progress.raw(),
                 .stats = config.stats,
             };
@@ -235,8 +234,8 @@ class model {
     }
 
     /** Decodes and encodes WAV, FLAC, MP3 or Opus @p recordings, resampled to mono. */
-    deferrable<encoded_t> audio_encode(tape_view<std::uint8_t> recordings, encode_outputs_t kept,
-                                       encode_config_t const& config, arena_t& arena) const noexcept {
+    deferrable<encoded_t> audio_encode(tape_view<std::uint8_t> recordings, encode_outputs_t kept, arena_t& arena,
+                                       encode_config_t const& config = {}) const noexcept {
         if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
             return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = recordings.check(); refusal.failed())
@@ -250,7 +249,7 @@ class model {
                 .count = recordings.count(),
                 .recordings = recordings.view(),
                 .arena = arena.handle(),
-                .outputs_scalar = config.outputs_scalar,
+                .outputs_dtype = config.outputs_dtype,
                 .progress = config.progress.raw(),
                 .stats = config.stats,
             };
@@ -262,8 +261,8 @@ class model {
     /** Encodes decoded mono @p samples sharing one @p sample_rate, resampled to the model's rate
      *  where it differs. */
     deferrable<encoded_t> audio_encode_samples(tape_view<float> samples, std::uint32_t sample_rate,
-                                               encode_outputs_t kept, encode_config_t const& config,
-                                               arena_t& arena) const noexcept {
+                                               encode_outputs_t kept, arena_t& arena,
+                                               encode_config_t const& config = {}) const noexcept {
         if (status_t const refusal = arena.serves_(receiver_.executor()); refusal.failed())
             return answered_<deferrable<encoded_t>>(refusal);
         if (status_t const refusal = samples.check(); refusal.failed())
@@ -278,7 +277,7 @@ class model {
                 .samples = samples.view(),
                 .sample_rate = sample_rate,
                 .arena = arena.handle(),
-                .outputs_scalar = config.outputs_scalar,
+                .outputs_dtype = config.outputs_dtype,
                 .progress = config.progress.raw(),
                 .stats = config.stats,
             };
@@ -287,36 +286,39 @@ class model {
         });
     }
 
-    /** Copies a safetensors checkpoint file into host memory and packs it for the CPU, blocking. */
-    static expected<model> load_ram(uform_model_load_ram_t arguments) noexcept
+    /** Copies a safetensors checkpoint file into host memory and packs it for the CPU, blocking. A
+     *  given @p executor or @p progress replaces the one @p arguments names, as in every load. */
+    static expected<model> load_ram(uform_model_load_ram_t arguments, executor_t const& executor = {},
+                                    progress_t progress = {}) noexcept
         requires an_owning_receiver<receiver_type_>
     {
-        arguments.completion = uform_completion_blocking_k;
-        return opened_<model>(uform_model_load_ram, arguments, &uform_model_load_ram_t::model);
+        return opened_<model>(uform_model_load_ram, arguments, &uform_model_load_ram_t::model, executor, progress);
     }
 
     /** Copies a checkpoint held in memory into host memory and packs it for the CPU, blocking. */
-    static expected<model> load_ram_buffer(uform_model_load_ram_buffer_t arguments) noexcept
+    static expected<model> load_ram_buffer(uform_model_load_ram_buffer_t arguments, executor_t const& executor = {},
+                                           progress_t progress = {}) noexcept
         requires an_owning_receiver<receiver_type_>
     {
-        arguments.completion = uform_completion_blocking_k;
-        return opened_<model>(uform_model_load_ram_buffer, arguments, &uform_model_load_ram_buffer_t::model);
+        return opened_<model>(uform_model_load_ram_buffer, arguments, &uform_model_load_ram_buffer_t::model, executor,
+                              progress);
     }
 
     /** Copies a checkpoint file onto the GPUs @p arguments names and packs it there, blocking. */
-    static expected<model> load_vram(uform_model_load_vram_t arguments) noexcept
+    static expected<model> load_vram(uform_model_load_vram_t arguments, executor_t const& executor = {},
+                                     progress_t progress = {}) noexcept
         requires an_owning_receiver<receiver_type_>
     {
-        arguments.completion = uform_completion_blocking_k;
-        return opened_<model>(uform_model_load_vram, arguments, &uform_model_load_vram_t::model);
+        return opened_<model>(uform_model_load_vram, arguments, &uform_model_load_vram_t::model, executor, progress);
     }
 
     /** Copies a checkpoint held in memory onto the GPUs @p arguments names, blocking. */
-    static expected<model> load_vram_buffer(uform_model_load_vram_buffer_t arguments) noexcept
+    static expected<model> load_vram_buffer(uform_model_load_vram_buffer_t arguments, executor_t const& executor = {},
+                                            progress_t progress = {}) noexcept
         requires an_owning_receiver<receiver_type_>
     {
-        arguments.completion = uform_completion_blocking_k;
-        return opened_<model>(uform_model_load_vram_buffer, arguments, &uform_model_load_vram_buffer_t::model);
+        return opened_<model>(uform_model_load_vram_buffer, arguments, &uform_model_load_vram_buffer_t::model, executor,
+                              progress);
     }
 };
 

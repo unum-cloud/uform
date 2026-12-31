@@ -27,14 +27,14 @@
  *      .arena = &arena, .executor = executor, .residency = uform_residency_vram_k, .outcome = &outcome});
  *  uform_model_load_vram(&(uform_model_load_vram_t){
  *      .model = &model, .executor = executor, .outcome = &outcome, .path = {path, path_length}, .vram = vram,
- *      .quantization = uform_scalar_bf16_k});
+ *      .quantization = uform_dtype_bf16_k});
  *
  *  uform_outcome_t encoded = {0};
  *  uform_rows_view_t embeddings = {0};
  *  uform_image_encode(&(uform_image_encode_t){
  *      .model = model, .executor = executor, .outcome = &encoded, .completion = uform_completion_deferred_k,
- *      .count = n, .images = {files, offsets, uform_scalar_u8_k}, .embeddings = &embeddings, .arena = arena,
- *      .outputs_scalar = uform_scalar_bf16_k});
+ *      .count = n, .images = {files, offsets, uform_dtype_u8_k}, .embeddings = &embeddings, .arena = arena,
+ *      .outputs_dtype = uform_dtype_bf16_k});
  *  // ... other work, while the images encode ...
  *  uform_outcome_wait(&encoded);
  *
@@ -63,7 +63,7 @@ typedef struct uform_model_load_ram_t {
     /** Output for the new model, written once the call completes. */
     uform_model_t* model;
 
-    /** The @b optional executor the load runs on; @c NULL loads on the calling thread. */
+    /** Scheduled: the executor runs the load, where @c NULL runs it on the calling thread. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -75,22 +75,24 @@ typedef struct uform_model_load_ram_t {
     /** Path to a safetensors checkpoint, read in full and closed before the load completes. */
     uform_bytes_view_t path;
 
-    /** The memory domains to place one replica on apiece. A replica holds the block weights,
-     *  while the norms, entries and heads beside them stay on the first domain. Naming none takes
-     *  the domains of @c executor, or without one places a single replica wherever the calling
-     *  thread would allocate. */
+    /** The memory domains to place one replica on apiece. A replica holds the block weights, while
+     *  the norms, entries and heads beside them stay on the first domain. Naming none places a
+     *  single replica wherever the calling thread allocates, whatever domains @c executor has. */
     uform_ram_options_t ram;
 
-    /** The newest class to pack and dispatch as, as @c uform_executor_for_ram_t reads it, and
-     *  never above the executor's own; @c uform_cpu_class_unknown_k sets none of its own. */
+    /** The newest class to pack and dispatch as: the newest compiled class whose features both it
+     *  and this CPU have; @c uform_cpu_class_unknown_k takes the best one this CPU runs. The
+     *  ceiling of @c executor limits its threads alone, never the model. A value no class takes
+     *  reports @c uform_status_invalid_argument_k, and a ceiling no compiled class fits
+     *  @c uform_status_unsupported_k. */
     uform_cpu_class_t cpu_class_ceiling;
 
-    /** The scalar the transformer blocks run in: @c uform_scalar_bf16_k as the checkpoint
-     *  stores it, or @c uform_scalar_e4m3_k quantized at load, with BFloat16 entries, attention
-     *  pool and head. */
-    uform_scalar_t quantization;
+    /** The dtype the transformer blocks run in: @c uform_dtype_bf16_k as the checkpoint stores
+     *  it, or @c uform_dtype_e4m3_k quantized at load, with the entries, attention pool and head
+     *  kept in BFloat16. */
+    uform_dtype_t quantization;
 
-    /** The @b optional handler, called with tensors placed. */
+    /** The @b optional handler, called once, with the one model placed. */
     uform_progress_t progress;
 } uform_model_load_ram_t;
 
@@ -104,7 +106,7 @@ typedef struct uform_model_load_ram_buffer_t {
     /** Output for the new model, written once the call completes. */
     uform_model_t* model;
 
-    /** The @b optional executor the load runs on; @c NULL loads on the calling thread. */
+    /** Scheduled: the executor runs the load, where @c NULL runs it on the calling thread. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -117,19 +119,16 @@ typedef struct uform_model_load_ram_buffer_t {
      *  it is kept. */
     uform_bytes_view_t buffer;
 
-    /** The memory domains to place one replica on apiece. A replica holds the block weights,
-     *  while the norms, entries and heads beside them stay on the first domain. Naming none takes
-     *  the domains of @c executor, or without one places a single replica wherever the calling
-     *  thread would allocate. */
+    /** The memory domains to place one replica on apiece, as for @c uform_model_load_ram. */
     uform_ram_options_t ram;
 
     /** The newest class to pack and dispatch as, as for @c uform_model_load_ram. */
     uform_cpu_class_t cpu_class_ceiling;
 
-    /** The scalar the transformer blocks run in, as for @c uform_model_load_ram. */
-    uform_scalar_t quantization;
+    /** The dtype the transformer blocks run in, as for @c uform_model_load_ram. */
+    uform_dtype_t quantization;
 
-    /** The @b optional handler, called with tensors placed. */
+    /** The @b optional handler, as for @c uform_model_load_ram. */
     uform_progress_t progress;
 } uform_model_load_ram_buffer_t;
 
@@ -142,9 +141,8 @@ typedef struct uform_model_load_vram_t {
     /** Output for the new model, written once the call completes. */
     uform_model_t* model;
 
-    /** The @b optional executor the upload runs on, one stream per device; @c NULL runs it on
-     *  each named device's null legacy stream, or on those of every GPU of the first vendor when
-     *  none is named, and synchronizes before returning. */
+    /** Scheduled: the executor runs the upload, one stream per device, where @c NULL runs it on
+     *  each named device's null legacy stream and synchronizes before returning. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -157,17 +155,18 @@ typedef struct uform_model_load_vram_t {
     uform_bytes_view_t path;
 
     /** The devices to place the weights on, replicated on each, since a model is small next to the
-     *  activations it serves. */
+     *  activations it serves. Naming none reports @c uform_status_invalid_argument_k, with an
+     *  executor or without, and one @c executor doesn't drive @c uform_status_device_k. */
     uform_vram_options_t vram;
 
-    /** The newest class every named device packs and dispatches as, as
-     *  @c uform_executor_for_vram_t reads it; @c uform_gpu_class_unknown_k sets no ceiling. */
+    /** The newest class every named device packs and dispatches as: the best class all of them
+     *  load, never above it; @c uform_gpu_class_unknown_k sets no ceiling, not the executor's. */
     uform_gpu_class_t gpu_class_ceiling;
 
-    /** The scalar the transformer blocks run in, as for @c uform_model_load_ram. */
-    uform_scalar_t quantization;
+    /** The dtype the transformer blocks run in, as for @c uform_model_load_ram. */
+    uform_dtype_t quantization;
 
-    /** The @b optional handler, called with tensors placed. */
+    /** The @b optional handler, called with devices loaded out of the distinct ones named. */
     uform_progress_t progress;
 } uform_model_load_vram_t;
 
@@ -180,9 +179,8 @@ typedef struct uform_model_load_vram_buffer_t {
     /** Output for the new model, written once the call completes. */
     uform_model_t* model;
 
-    /** The @b optional executor the upload runs on, one stream per device; @c NULL runs it on
-     *  each named device's null legacy stream, or on those of every GPU of the first vendor when
-     *  none is named, and synchronizes before returning. */
+    /** Scheduled: the executor runs the upload, one stream per device, where @c NULL runs it on
+     *  each named device's null legacy stream and synchronizes before returning. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -195,17 +193,17 @@ typedef struct uform_model_load_vram_buffer_t {
      *  the load completes. */
     uform_bytes_view_t buffer;
 
-    /** The devices to place the weights on, replicated on each. */
+    /** The devices to place the weights on, as for @c uform_model_load_vram. */
     uform_vram_options_t vram;
 
     /** The newest class every named device packs and dispatches as, as for
      *  @c uform_model_load_vram. */
     uform_gpu_class_t gpu_class_ceiling;
 
-    /** The scalar the transformer blocks run in, as for @c uform_model_load_ram. */
-    uform_scalar_t quantization;
+    /** The dtype the transformer blocks run in, as for @c uform_model_load_ram. */
+    uform_dtype_t quantization;
 
-    /** The @b optional handler, called with tensors placed. */
+    /** The @b optional handler, as for @c uform_model_load_vram. */
     uform_progress_t progress;
 } uform_model_load_vram_buffer_t;
 
@@ -222,8 +220,8 @@ typedef struct uform_model_description_t {
      *  or tubes of a clip; an image or a recording takes half of it, in patches or frames. */
     size_t context;
 
-    /** The scalar the transformer blocks run in. */
-    uform_scalar_t quantization;
+    /** The dtype the transformer blocks run in. */
+    uform_dtype_t quantization;
 
     /** Bytes the model holds; activations are the executor's. */
     size_t memory_usage;
@@ -251,7 +249,7 @@ typedef struct uform_model_describe_t {
     /** The model to be described. */
     uform_model_t model;
 
-    /** The executor the report runs on. */
+    /** Scheduled: the executor runs the report, where @c NULL runs it on the calling thread. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -268,11 +266,21 @@ typedef struct uform_model_describe_t {
  *  @brief Reports a model's geometry and placement in one call.
  *
  *  @par Statuses:
- *  - @c uform_status_uninitialized_k A @c NULL or closed model.
+ *  - @c uform_status_uninitialized_k A @c NULL or closed model, or a closed executor.
  *  - @c uform_status_invalid_argument_k A completion that names no value, or a @c NULL description.
  *  - @c uform_status_contended_k Another call holds the executor.
  */
 UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments);
+
+/** The arguments of @c uform_model_close. */
+typedef struct uform_model_close_t {
+
+    /** The model to be closed; @c NULL and one already closed succeed. */
+    uform_model_t model;
+
+    /** Output for the outcome, final on return. */
+    uform_outcome_t* outcome;
+} uform_model_close_t;
 
 /**
  *  @brief Closes a model: waits out the calls already naming it, then releases its weights and
@@ -281,9 +289,10 @@ UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments);
  *
  *  For bindings whose references are shared, where the last reference may die long after the
  *  caller is done; C, C++ and Rust may call @c uform_model_free alone. Never call it from a
- *  callback of a call it holds, such as a progress handler, as the close waits for that call.
+ *  callback of a call it holds, such as a progress handler, as the close waits for that call. The
+ *  outcome is always @c uform_status_success_k .
  */
-UFORM_EXPORT void uform_model_close(uform_model_t model);
+UFORM_EXPORT void uform_model_close(uform_model_close_t* arguments);
 
 /** Frees a model, closing it first if no close did; @c NULL is safe, and it cannot fail, so takes
  *  no outcome. Every call using it must be final. A VRAM model's weights free on their own device,

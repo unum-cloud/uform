@@ -660,9 +660,9 @@ expected<tower_pool_t> tower_pool_t::make(cuda_arena_t& arena, transformer_block
 
     // Live tokens of all segments together never exceed the batch, however they split.
     std::size_t const tokens = fu::min_of<std::size_t>(block.max_tokens, segments * block.max_segment_tokens);
-    nk_size_t packed_bytes = 0;
+    nk_workspace_t pack {};
     if (nk_status_t const status = numerics.of<ue::bf16_block_precision_t>().attention_pack_size(
-            heads, transformer_head_dim_k, tokens, segments, &packed_bytes);
+            heads, transformer_head_dim_k, tokens, segments, &pack);
         status != nk_success_k)
         return result_t::fail(status_code_t::device_k, "pool pack sizing failed: {}", nk_status_name(status));
     st::basic_vector<u32_t> host;
@@ -673,7 +673,7 @@ expected<tower_pool_t> tower_pool_t::make(cuda_arena_t& arena, transformer_block
     cuda_arena_allocator<f32_t> const f32_allocator {arena};
     bool const allocated = allocate_uninitialized(pool.query_offsets_, {segments + 1u},
                                                   cuda_arena_allocator<u32_t> {arena}) &&
-                           allocate_uninitialized(pool.packed_, {static_cast<std::size_t>(packed_bytes)},
+                           allocate_uninitialized(pool.packed_, {static_cast<std::size_t>(pack.device.fastest_bytes)},
                                                   cuda_arena_allocator<b8_t> {arena}) &&
                            allocate_uninitialized(pool.pooled_, {segments, block.hidden}, f32_allocator) &&
                            allocate_uninitialized(pool.log_sum_exp_, {segments, heads}, f32_allocator) &&

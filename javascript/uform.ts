@@ -9,7 +9,7 @@
  *      import `@unum-cloud/uform/wasm` instead.
  */
 import { loadAddon } from "./library.js";
-import { type Scalar, backend, bind, scalarCode } from "./types.js";
+import { bind } from "./types.js";
 
 bind(loadAddon());
 
@@ -17,6 +17,7 @@ export {
   Arena,
   ArenaView,
   Deferred,
+  DType,
   Executor,
   LateInteractionSide,
   Library,
@@ -26,22 +27,21 @@ export {
   Objective,
   PairLossForm,
   Residency,
-  Scalar,
   Status,
   deviceFromName,
 } from "./types.js";
 export type {
-  ExecutorForRamConfig,
-  ExecutorForVramConfig,
+  ExecutorForRAMConfig,
+  ExecutorForVRAMConfig,
   GPUDevice,
   GPUVendor,
   MultimemTier,
-  UFormError,
+  StatusError,
 } from "./types.js";
 export { Outputs, Rows, RowsTape, Tape } from "./encode.js";
 export type { Chosen, EncodeConfig, EncodeStats, Encoded, Pixels, TapeView, TextChooseConfig } from "./encode.js";
 export { Model, ModelDeferredOn, ModelOn } from "./model.js";
-export type { ModelDescription, ModelLoadRamConfig, ModelLoadVramConfig } from "./model.js";
+export type { ModelDescription, ModelLoadRAMConfig, ModelLoadVRAMConfig } from "./model.js";
 export { Mesh, Trainer, TrainerDeferredOn } from "./train.js";
 export type {
   BatchShape,
@@ -60,9 +60,3 @@ export type {
   TrainerStepStats,
 } from "./train.js";
 export type { Offsets, ProgressCallback } from "./library.js";
-
-/** Whether this build's encoder compiles block products in `scalar`, so a
- *  model loads in it. Calls `uform_encoder_dtypes_compiled`. */
-export function encoderDTypeCompiled(scalar: Scalar): boolean {
-  return ((backend().encoderDTypesCompiled() >> scalarCode(scalar)) & 1) === 1;
-}

@@ -20,12 +20,12 @@
 #include <cstdint> // `std::uintptr_t` - a block's address
 #include <cstring> // `std::strcmp`, `std::strncpy`, `std::memcpy`, `std::memset`
 
-#include <limits> // `std::numeric_limits` - no ceiling on activations
+#include <limits>  // `std::numeric_limits` - no ceiling on activations
 #include <span>    // `std::span` - the devices an executor opens over, a listing written
 #include <utility> // `std::exchange`, `std::move`, `std::swap` - the owners' moves
 
 #include <forkunion/atomics.hpp>             // `fu::standard_atomic_ref` - the executor's claim word
-#include <forkunion/locks.hpp>               // `fu::fair_mutex_t` - a context's lock
+#include <forkunion/locks.hpp>               // `fu::fair_mutex<>` - a context's lock
 #include <smashtable/basic_growing_pool.hpp> // `st::basic_growing_pool` - every buffer a device holds
 
 #include "uform/utilities/blocking_files.hpp" // `shared_library_t` - Metal opened at first use
@@ -156,8 +156,12 @@ struct metal_module_t {
         void* error = nullptr;
         module.library_ = metal_send(api, device, "newLibraryWithSource:options:error:",
                                      metal_string(api, reinterpret_cast<char const*>(source.data())), options, &error);
+        bool const compiler_unavailable = !module.library_ && error &&
+                                          metal_send<bool>(api, metal_send(api, error, "localizedDescription"),
+                                                           "containsString:", metal_string(api, "MTLCompilerService"));
         metal_send<void>(api, options, "release");
         api.autorelease_pop(autoreleased);
+        if (compiler_unavailable) return {{}, {status_code_t::device_k, "Metal could not reach MTLCompilerService"}};
         if (!module.library_) return {{}, {status_code_t::device_k, "The device refused the MSL source"}};
         return {std::move(module), status_code_t::success_k};
     }
@@ -251,7 +255,7 @@ struct metal_context_t {
     /** The GPU cores the I/O Registry lists for the device, zero when it lists none. */
     u32_t multiprocessor_count = 0;
 
-    fu::fair_mutex_t lock;
+    fu::fair_mutex<> lock;
 
     /** Every shared buffer UForm allocated on the device, guarded by @c lock : a free finds the
      *  buffer its address names, a launch turns each host address it binds into the buffer's GPU
@@ -437,7 +441,7 @@ using metal_kernels_t = kernel_tables<metal_module_t>*;
 /** Registers @p buffer with @p context , so launches resolve its addresses and a free finds it.
  *  @c out_of_memory_k when the registry is full, which releases the buffer. */
 inline status_t metal_register_(metal_context_t& context, metal_buffer_t&& buffer) noexcept {
-    st::unique_lock<fu::fair_mutex_t> guard {context.lock};
+    st::unique_lock<fu::fair_mutex<>> guard {context.lock};
     auto const index = context.buffers.take();
     if (index == context.buffers.absent_k) return {status_code_t::out_of_memory_k, "The Metal buffer registry is full"};
     context.buffers[index] = std::move(buffer);
@@ -465,7 +469,7 @@ inline expected<std::uintptr_t> metal_allocate_block(metal_context_t& context, s
  *  that binds it keeps it alive until it completes. */
 inline void metal_free_block(metal_context_t& context, std::uintptr_t address) noexcept {
     metal_buffer_t dying;
-    st::unique_lock<fu::fair_mutex_t> guard {context.lock};
+    st::unique_lock<fu::fair_mutex<>> guard {context.lock};
     for (metal_buffer_t& buffer : context.buffers.records()) {
         if (!buffer) continue;
         if (reinterpret_cast<std::uintptr_t>(buffer.host) != address &&
@@ -547,25 +551,25 @@ struct metal_scratch_t {
                                                      : status_t {reserved.code, "The device refused a buffer"};
     }
 
+    /** Frees both arenas, once @p stream finished its work. */
+    template <typename stream_type_>
+    void release([[maybe_unused]] stream_type_& stream) noexcept {
+        activations.reset(), transfers.reset();
+    }
+
     /** Leaves both arenas to a device that failed, whose work may still use them. */
     void abandon() noexcept { activations.abandon(), transfers.abandon(); }
 };
 
 #pragma endregion Scratch
 
-#pragma region Shared VRAM Executor
+#pragma region Shared VRAM Stream
 
 /** The state of a command buffer the device ran, @c MTLCommandBufferStatusCompleted. */
 inline constexpr std::size_t metal_completed_k = 4;
 
-/** Commits @p commands, a retained @c id<MTLCommandBuffer>, then releases it, with @p finish called
- *  on the driver's thread with @p context and the buffer's verdict once the device ran it; defined
- *  in the one Apple unit built with blocks. */
-void commit_with_handler(metal_api_t const& api, void* commands, void (*finish)(void*, status_t) noexcept,
-                         void* context) noexcept;
-
-/** Owned @c id<MTLCommandQueue> on one Apple GPU, the twin of @c cuda_stream_t; null rides the
- *  device's default queue, which its @ref metal_context_t keeps, so the stream names its device
+/** Owned @c id<MTLCommandQueue> on one Apple GPU, the twin of @c cuda_opened_stream_t; null rides
+ *  the device's default queue, which its @ref metal_context_t keeps, so the stream names its device
  *  and context. Every launch of a call encodes into one command buffer the stream keeps open and
  *  commits once, on a wait, a hand-off or its death, so one status covers the call. Move-only, and
  *  released when it dies. */
@@ -640,6 +644,9 @@ struct metal_stream_t {
         return open_;
     }
 
+    /** Whether launches are encoded that the queue hasn't been given yet. */
+    bool encoding() const noexcept { return open_ != nullptr; }
+
     /** Hands over the open buffer and its reference, null when nothing was launched. */
     void* take_commands() noexcept { return std::exchange(open_, nullptr); }
 
@@ -651,17 +658,6 @@ struct metal_stream_t {
         metal_send<void>(*context_->api, commands, "release");
     }
 
-    /** Commits the open buffer with @p finish called on its completion, or answers false when
-     *  nothing was launched. */
-    bool commit_finishing(void (*finish)(void*, status_t) noexcept, void* context) noexcept {
-        void* const commands = std::exchange(open_, nullptr);
-        if (!commands) return false;
-        // The handler may free the executor, and this stream with it, during the commit
-        metal_api_t const& api = *context_->api;
-        commit_with_handler(api, commands, finish, context);
-        return true;
-    }
-
   private:
     metal_context_t* context_ = nullptr;
     void* handle_ = nullptr;
@@ -670,6 +666,10 @@ struct metal_stream_t {
      *  none. */
     void* open_ = nullptr;
 };
+
+#pragma endregion Shared VRAM Stream
+
+#pragma region Shared VRAM Executor
 
 /**
  *  @brief The queues a call commits to, one per entry of the devices it was spawned over, in the
@@ -730,11 +730,12 @@ struct metal_executor_t {
         stream_t(stream_t const&) = delete;
         stream_t& operator=(stream_t const&) = delete;
 
-        /** Waits for an owned queue, giving up its memory when that fails; the memory then dies
-         *  before the queue. A record owning none, a placeholder or the device's default queue,
-         *  waits for nothing. */
+        /** Waits for an owned queue, then releases the memory, or gives it up when the wait fails;
+         *  the queue is released after. A record owning none, a placeholder or the device's default
+         *  queue, waits for nothing. */
         ~stream_t() noexcept {
             if (status_t const ready = handle.owned() ? wait() : bind(); ready.failed()) memory.abandon();
+            else memory.release(*this);
         }
 
         /**
@@ -809,8 +810,16 @@ struct metal_executor_t {
             return copy_async(target, reinterpret_cast<std::uintptr_t>(source.data()), source.size());
         }
 
-        /** Copies memory at @p source into @p target, as @ref copy_async does. */
+        /**
+         *  @brief Copies memory at @p source into @p target once the launches encoded before it
+         *      end, as they may write it; done when it returns.
+         *
+         *  @par Statuses:
+         *  - @c device_k The device failed the launches.
+         */
         status_t download_async(bytes_span_t target, std::uintptr_t source) noexcept {
+            if (handle.encoding())
+                if (status_t const waited = wait(); waited.failed()) return waited;
             return copy_async(reinterpret_cast<std::uintptr_t>(target.data()), source, target.size());
         }
 
@@ -827,8 +836,8 @@ struct metal_executor_t {
     metal_executor_t(metal_executor_t const&) = delete;
     metal_executor_t& operator=(metal_executor_t const&) = delete;
 
-    /** Exchanges the stream records and the ceiling, none of which moves in memory; the hold
-     *  stays, since a move with a call in flight is misuse. */
+    /** Exchanges the stream records, none of which moves in memory; the hold stays, since a move
+     *  with a call in flight is misuse. */
     void swap(metal_executor_t& other) noexcept {
         std::swap(streams_, other.streams_);
         std::swap(streams_count_, other.streams_count_);
@@ -943,6 +952,22 @@ struct metal_executor_t {
 };
 
 #pragma endregion Shared VRAM Executor
+
+/** Commits @p commands, a retained @c id<MTLCommandBuffer>, then releases it, with @p finish called
+ *  on the driver's thread with @p context and the buffer's verdict once the device ran it; defined
+ *  in the one Apple unit built with blocks. */
+void commit_with_handler(metal_api_t const& api, void* commands, void (*finish)(void*, status_t) noexcept,
+                         void* context) noexcept;
+
+/** Commits the open buffer of @p stream with @p finish called on its completion, or answers false
+ *  when nothing was launched. */
+inline bool commit_finishing(metal_stream_t& stream, void (*finish)(void*, status_t) noexcept, void* context) noexcept {
+    void* const commands = stream.take_commands();
+    if (!commands) return false;
+    // The handler may free the executor, and the stream with it, during the commit
+    commit_with_handler(*stream.context()->api, commands, finish, context);
+    return true;
+}
 
 /** The default queue of the device of @p context, which the context keeps, for a call without an
  *  executor; it owns nothing. */

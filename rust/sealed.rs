@@ -6,9 +6,11 @@
 //! Date: November 18, 2026
 
 use core::ffi::c_void;
+use core::ptr;
 
 use crate::types::{
-    Element, Result, Status, fail, uform_completion_t, uform_executor_t, uform_outcome_t, uform_tape_view_t,
+    Arena, Element, Exported, Result, Rows, Status, fail, uform_arena_t, uform_completion_t, uform_executor_t,
+    uform_outcome_t, uform_rows_view_t, uform_tape_view_t,
 };
 
 /// The handles every call names: the model or trainer it reaches and the executor it runs on.
@@ -96,6 +98,48 @@ pub struct Gathered<Value> {
 impl<Value> Default for Gathered<Value> {
     fn default() -> Self {
         Gathered { data: Vec::new(), offsets: Vec::new() }
+    }
+}
+
+/// Where a training step's pooled embeddings land: `()` skips their copy, and an arena takes them,
+/// borrowed until the [`Rows`] it answers are gone.
+pub trait StepOutputs {
+    /// What the step answers.
+    type Embeddings;
+
+    /// Whether the call copies the embeddings out.
+    const KEPT: bool;
+
+    /// The arena the call writes into, null for none.
+    fn serving(&self, handles: &Handles) -> Result<uform_arena_t>;
+
+    /// The embeddings a successful call wrote, `count` rows of `view`.
+    fn embeddings(self, view: uform_rows_view_t, count: usize) -> Self::Embeddings;
+}
+
+impl StepOutputs for () {
+    type Embeddings = ();
+
+    const KEPT: bool = false;
+
+    fn serving(&self, _handles: &Handles) -> Result<uform_arena_t> {
+        Ok(ptr::null_mut())
+    }
+
+    fn embeddings(self, _view: uform_rows_view_t, _count: usize) {}
+}
+
+impl<'arena> StepOutputs for &'arena mut Arena<'_> {
+    type Embeddings = Rows<'arena>;
+
+    const KEPT: bool = true;
+
+    fn serving(&self, handles: &Handles) -> Result<uform_arena_t> {
+        Arena::serving(self, handles)
+    }
+
+    fn embeddings(self, view: uform_rows_view_t, count: usize) -> Rows<'arena> {
+        Rows { arena: self, view: Exported(view), count }
     }
 }
 

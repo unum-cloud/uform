@@ -1231,6 +1231,27 @@ static case_result_t test_choices_replay(world_health_t& health, tier_t tier) {
     return {};
 }
 
+/** The arena reserves what one more row takes, so items packed into one batch a step are charged
+ *  for that one and never for the @c batches_per_fill of a mixture. The batch, 4×256 positions of
+ *  4096 Float32 samples, outweighs the rest of the run. */
+static case_result_t test_items_are_charged_for_one_batch(world_health_t& health, tier_t tier) {
+    if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
+    trainer_config_t config = test_geometry_(test_mixture_t::tokens_k, test_run.settings.seed);
+    config.batch = multimodal_batch_shape_t {4u, 4u, 256u};
+    config.batch.audio = audio_batch_shape_t {4096u, 16000u};
+    config.depth = 1, config.hidden = 128;
+    config.objective = objective_t::contrastive_k;
+    items_source_t source;
+    trainer_t trainer;
+    if (expected_t built = make_trainer_(trainer, tier, config, health, batch_source_of(source));
+        !expect_true(built, "items trainer bring-up: {}", built.description_))
+        return {};
+    // Nothing grows faster than the rows squared, so a fifth row adds less than what four use
+    std::size_t const reserved = trainer.envelope.reserve_bytes, used = trainer.arenas[0].used();
+    expect_true(reserved < 2 * used, "{} bytes reserved for the {} that four rows use", reserved, used);
+    return {};
+}
+
 /** The regularizers ride a contrastive step, and a forced gradient spike fails the next step before
  *  the optimizer moves a weight: a threshold far below one makes every second gradient a spike. */
 static case_result_t test_spectrum_spike(world_health_t& health, tier_t tier) {
@@ -1435,6 +1456,7 @@ int main(int argc, char** argv) {
     run_test_case("test_batches_on_every_gpu", test_batches_on_every_gpu, health, wide);
     run_test_case("test_batches_per_step_resume", test_batches_per_step_resume, health, cheap);
     run_test_case("test_choices_replay", test_choices_replay, health, cheap);
+    run_test_case("test_items_are_charged_for_one_batch", test_items_are_charged_for_one_batch, health, cheap);
     run_test_case("test_spectrum_spike", test_spectrum_spike, health, cheap);
     run_test_case("test_spectrum_world", test_spectrum_world, health, wide, cheap);
     run_test_case(R"(test_base_conformance("tokens"))", test_base_conformance, health, "tokens",

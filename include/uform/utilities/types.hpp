@@ -168,6 +168,17 @@ using bytes_view_t = std::span<b8_t const>;
 /** A writable run of raw bytes. */
 using bytes_span_t = std::span<b8_t>;
 
+/** One raw byte, as the Shared VRAM region spells it in every engine. */
+using byte_t = std::byte;
+
+/** One vocabulary entry's index — the byte-level vocabulary (256 bytes + the special tokens) fits
+ *  16 bits, and every token tape, staging cell, and embedding lookup trades in this width. */
+using token_id_t = u16_t;
+
+/** One raw image / video channel sample, as decoders emit it — 8-bit, interleaved channels;
+ *  normalization is the entry projection's job, inside the differentiated step. */
+using pixel_t = u8_t;
+
 /** @p value as its C caller stored it, which may lie past its enumerators and outside the C++
  *  enum's range, so reading it this way loads no out-of-range enum. */
 template <an_enumeration enum_type_>
@@ -182,9 +193,6 @@ constexpr bool past_last_enumerator(enum_type_ const& value, enum_type_ last) no
     std::underlying_type_t<enum_type_> const stored = stored_enum_value(value);
     return std::cmp_less(stored, 0) || std::cmp_greater(stored, std::to_underlying(last));
 }
-
-/** One raw byte, as the Shared VRAM region spells it in every engine. */
-using byte_t = std::byte;
 
 /** The @p value_type_ stored @p bytes past @p address, on the host and in kernels alike. */
 template <typename value_type_>
@@ -219,14 +227,6 @@ struct alignas(16) uuid128_t {
 
     [[nodiscard]] friend constexpr bool operator==(uuid128_t const&, uuid128_t const&) noexcept = default;
 };
-
-/** One vocabulary entry's index — the byte-level vocabulary (256 bytes + the special tokens) fits
- *  16 bits, and every token tape, staging cell, and embedding lookup trades in this width. */
-using token_id_t = u16_t;
-
-/** One raw image / video channel sample, as decoders emit it — 8-bit, interleaved channels;
- *  normalization is the entry projection's job, inside the differentiated step. */
-using pixel_t = u8_t;
 
 /** Thread count of one CUDA warp — the granularity of every shuffle-based reduction tree. */
 inline constexpr unsigned warp_size_k = 32u;

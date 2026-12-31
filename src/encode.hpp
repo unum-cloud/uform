@@ -72,10 +72,10 @@ inline std::size_t item_cells(modality_t modality, ue::geometry_t const& geometr
     return modality == modality_t::text_k ? geometry.columns : ue::media_cells(modality, geometry.columns);
 }
 
-inline nk_dtype_t output_dtype(uform_scalar_t scalar) noexcept {
-    switch (scalar) {
-    case uform_scalar_f16_k: return nk_f16_k;
-    case uform_scalar_bf16_k: return nk_bf16_k;
+inline nk_dtype_t output_dtype(uform_dtype_t dtype) noexcept {
+    switch (dtype) {
+    case uform_dtype_f16_k: return nk_f16_k;
+    case uform_dtype_bf16_k: return nk_bf16_k;
     default: return nk_f32_k;
     }
 }
@@ -538,29 +538,29 @@ concept a_packer = requires(packer_type_& packer, ue::geometry_t const& geometry
     { packer.plan_and_stage(index, plan, cells, geometry, index) } -> std::same_as<failure_t>;
 };
 
-/** The surfaces a call's arguments name, and the scalar they land as. */
+/** The surfaces a call's arguments name, and the dtype they land as. */
 struct requested_t {
     uform_rows_view_t* embeddings = nullptr;
     uform_rows_tape_view_t* states = nullptr;
     uform_rows_tape_view_t* token_vectors = nullptr;
-    uform_scalar_t scalar = uform_scalar_f32_k;
+    uform_dtype_t dtype = uform_dtype_f32_k;
 };
 
 /** The surfaces @p arguments name; a choice names none of them, as it lands probabilities. */
 template <typename arguments_type_>
 requested_t requested_of(arguments_type_ const& arguments) noexcept {
     if constexpr (a_choice_call<arguments_type_>) return {};
-    else return {arguments.embeddings, arguments.states, arguments.token_vectors, arguments.outputs_scalar};
+    else return {arguments.embeddings, arguments.states, arguments.token_vectors, arguments.outputs_dtype};
 }
 
 /** The refusals @p tape shares with every tape a call reads: storage, ascending offsets and
  *  @p element . */
-inline failure_t validate_tape(uform_tape_view_t const& tape, std::size_t count, uform_scalar_t element) noexcept {
+inline failure_t validate_tape(uform_tape_view_t const& tape, std::size_t count, uform_dtype_t element) noexcept {
     if (!tape.offsets || (!tape.data && count && tape.offsets[count] != tape.offsets[0]))
         return {uform_status_invalid_argument_k, "The tape must name its storage and offsets"};
     if (!offsets_ascend(tape, count)) return {uform_status_invalid_argument_k, "A tape's offsets descend"};
-    if (stored_enum_value(tape.scalar) != element)
-        return {uform_status_unsupported_layout_k, "The tape holds another scalar"};
+    if (stored_enum_value(tape.dtype) != element)
+        return {uform_status_unsupported_layout_k, "The tape holds another dtype"};
     return {};
 }
 
@@ -569,7 +569,7 @@ inline failure_t validate_choices(uform_text_choose_t const& arguments) noexcept
     ue::geometry_t const& geometry = arguments.model->geometry;
     if (!geometry.masked_vocabulary) return {uform_status_unsupported_k, "The model has no byte decoder"};
     if (!arguments.probabilities) return {uform_status_invalid_argument_k, "The probabilities must not be null"};
-    if (failure_t const refused = validate_tape(arguments.choices, arguments.count, uform_scalar_u8_k); refused.message)
+    if (failure_t const refused = validate_tape(arguments.choices, arguments.count, uform_dtype_u8_k); refused.message)
         return refused;
     if (arguments.temperature_groups)
         for (std::size_t item = 0; item != arguments.count; ++item)
@@ -581,12 +581,12 @@ inline failure_t validate_choices(uform_text_choose_t const& arguments) noexcept
 /** The refusals every encode verb shares before it claims its arena. */
 template <typename arguments_type_>
 failure_t validate_call(arguments_type_ const& arguments, uform_tape_view_t const& tape,
-                        uform_scalar_t element) noexcept {
+                        uform_dtype_t element) noexcept {
     if (!arguments.model) return {uform_status_uninitialized_k, "The model is null or closed"};
     // A value the enum never names is malformed; a named one no output lands as is unsupported
     if constexpr (!a_choice_call<arguments_type_>)
-        if (!listed_in(scalars_k, arguments.outputs_scalar))
-            return {uform_status_invalid_argument_k, "The outputs scalar names no value"};
+        if (!listed_in(dtypes_k, arguments.outputs_dtype))
+            return {uform_status_invalid_argument_k, "The outputs dtype names no value"};
     requested_t const requested = requested_of(arguments);
     if constexpr (a_choice_call<arguments_type_>) {
         if (failure_t const refused = validate_choices(arguments); refused.message) return refused;
@@ -595,7 +595,7 @@ failure_t validate_call(arguments_type_ const& arguments, uform_tape_view_t cons
         return {uform_status_invalid_argument_k, "Name the embeddings, the states or the token vectors"};
     if (requested.token_vectors && !arguments.model->geometry.token_width)
         return {uform_status_unsupported_k, "The model has no token head"};
-    if (!output_bytes(requested.scalar)) return {uform_status_unsupported_k, "Outputs land as f32, f16 or bf16 only"};
+    if (!output_bytes(requested.dtype)) return {uform_status_unsupported_k, "Outputs land as f32, f16 or bf16 only"};
     return validate_tape(tape, arguments.count, element);
 }
 
@@ -692,8 +692,8 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     std::size_t tokens = 0, truncated = 0;
 
     requested_t const requested = requested_of(arguments);
-    std::size_t const row_bytes = geometry.hidden * output_bytes(requested.scalar);
-    std::size_t const token_row_bytes = geometry.token_width * output_bytes(requested.scalar);
+    std::size_t const row_bytes = geometry.hidden * output_bytes(requested.dtype);
+    std::size_t const token_row_bytes = geometry.token_width * output_bytes(requested.dtype);
     std::size_t const cell_bytes = packer.cell_bytes(geometry);
     if (wraps_on_multiply(bound, fu::max_of(fu::max_of(row_bytes, token_row_bytes), cell_bytes)) ||
         wraps_on_multiply(count, geometry.masked_vocabulary))
@@ -725,7 +725,7 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
         (requested.token_vectors && !token_vectors) || (a_choice_call<arguments_type_> && !probabilities))
         return {{uform_status_out_of_memory_k, "Failed to allocate the outputs"}};
     std::span<std::size_t> const landed_offsets {landed_offsets_memory, lists ? count + 1 : 0};
-    nk_dtype_t const dtype = output_dtype(requested.scalar);
+    nk_dtype_t const dtype = output_dtype(requested.dtype);
     ue::outputs_t surfaces {{nk::tensor_span<b8_t, 2> {embeddings, count, row_bytes}, dtype},
                             {nk::tensor_span<b8_t, 2> {states, bound, row_bytes}, dtype},
                             {nk::tensor_span<b8_t, 2> {token_vectors, bound, token_row_bytes}, dtype},
@@ -860,14 +860,15 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
             return {{uform_status_cancelled_k, "The caller's handler stopped the call"}};
     }
     // The views and stats land before a stream may finish the call, which clears them on failure
-    uform_scalar_t const scalar = requested.scalar;
-    if (requested.embeddings) *requested.embeddings = {embeddings, row_bytes, geometry.hidden, scalar};
-    if (requested.states) *requested.states = {{states, row_bytes, geometry.hidden, scalar}, landed_offsets.data()};
+    uform_dtype_t const outputs_dtype = requested.dtype;
+    if (requested.embeddings) *requested.embeddings = {embeddings, row_bytes, geometry.hidden, outputs_dtype};
+    if (requested.states)
+        *requested.states = {{states, row_bytes, geometry.hidden, outputs_dtype}, landed_offsets.data()};
     if (requested.token_vectors)
-        *requested.token_vectors = {{token_vectors, token_row_bytes, geometry.token_width, scalar},
+        *requested.token_vectors = {{token_vectors, token_row_bytes, geometry.token_width, outputs_dtype},
                                     landed_offsets.data()};
     if constexpr (a_choice_call<arguments_type_>)
-        *arguments.probabilities = {probabilities, landed_offsets.data(), uform_scalar_f32_k};
+        *arguments.probabilities = {probabilities, landed_offsets.data(), uform_dtype_f32_k};
     if (arguments.stats) *arguments.stats = {truncated, tokens};
     if (may_hand_off) return {{uform_status_success_k, nullptr}, finishing};
     if (failure_t const finished = site.finish(); finished.message) return {finished};
@@ -883,7 +884,7 @@ prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& pack
                                   encoder_verbs<residency_> const& verbs, per_gpu_array<vram_replica_t> const& replicas,
                                   executor_of<residency_>& gpus, uform_executor_handle_t& executor,
                                   uform_arena_handle_t& arena, std::initializer_list<void const*> inputs) noexcept {
-    [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), gpus);
+    [[maybe_unused]] auto const caller = caller_of<executor_of<residency_>>();
     auto& lead = gpus.stream(0);
     executor.staging.clear();
     // The arena and the pinned pages live on the lead device, where the outputs grow first
@@ -908,7 +909,7 @@ prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& pack
 /** Every encode verb's body: refuse, pick where the call computes, rewind the arena, and encode. */
 template <an_encode_call arguments_type_, a_packer packer_type_>
 prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uform_tape_view_t const& tape,
-                            uform_scalar_t element, std::initializer_list<void const*> inputs) noexcept {
+                            uform_dtype_t element, std::initializer_list<void const*> inputs) noexcept {
     if (failure_t const refused = validate_call(arguments, tape, element); refused.message) return {refused};
     if (failure_t const refused = packer.validate(arguments.model->geometry); refused.message) return {refused};
     if (!arguments.arena) return {{uform_status_uninitialized_k, "The arena must not be null"}};
@@ -935,7 +936,7 @@ prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uf
             else {
                 auto* const gpus = executor ? std::get_if<executor_of<residency_>>(&executor->device) : nullptr;
                 if (!gpus) return {{uform_status_device_k, "A VRAM model computes on a VRAM executor of its vendor"}};
-                if (!arena->executor || !std::holds_alternative<executor_of<residency_>>(arena->executor->device))
+                if (!written_by<executor_of<residency_>>(arena->memory))
                     return {{uform_status_device_k, "The GPU cannot write the arena's memory"}};
                 return encode_on_devices(arguments, packer, *verbs, model.towers, *gpus, *executor, *arena, inputs);
             }

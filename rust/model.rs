@@ -2,7 +2,7 @@
 //!
 //! Residency is in the constructor's name: [`Model::load_ram`] copies a checkpoint into host memory
 //! and [`Model::load_vram`] onto devices, each with a `_buffer` twin reading the checkpoint from
-//! memory. Quantization is the runtime [`Scalar`] passed at load, as in C, so a model has no type
+//! memory. Quantization is the runtime [`DType`] passed at load, as in C, so a model has no type
 //! parameter. One model serves every modality it was trained on.
 //!
 //! Every verb comes from [`ModelVerbs`] and [`EncodeVerbs`](crate::EncodeVerbs), written once over
@@ -24,10 +24,10 @@ use core::ptr;
 use std::path::Path;
 
 use crate::types::{
-    Blocking, CPUClass, Calling, Completion, Deferring, Executor, GPUClass, Handles, On, Progress, Result, Scalar,
+    Blocking, CPUClass, Calling, Completion, DType, Deferring, Executor, GPUClass, Handles, On, Progress, Result,
     Status, check, fail, lower_progress, path_view, ram_options, uform_bytes_view_t, uform_completion_blocking_k,
-    uform_completion_t, uform_cpu_class_t, uform_executor_t, uform_gpu_class_t, uform_outcome_t, uform_progress_t,
-    uform_ram_options_t, uform_scalar_t, uform_vram_options_t, vram_options,
+    uform_completion_t, uform_cpu_class_t, uform_dtype_t, uform_executor_t, uform_gpu_class_t, uform_outcome_t,
+    uform_progress_t, uform_ram_options_t, uform_vram_options_t, vram_options,
 };
 
 // region: Raw Declarations
@@ -43,7 +43,7 @@ pub struct uform_model_load_ram_t {
     pub path: uform_bytes_view_t,
     pub ram: uform_ram_options_t,
     pub cpu_class_ceiling: uform_cpu_class_t,
-    pub quantization: uform_scalar_t,
+    pub quantization: uform_dtype_t,
     pub progress: uform_progress_t,
 }
 
@@ -56,7 +56,7 @@ pub struct uform_model_load_ram_buffer_t {
     pub buffer: uform_bytes_view_t,
     pub ram: uform_ram_options_t,
     pub cpu_class_ceiling: uform_cpu_class_t,
-    pub quantization: uform_scalar_t,
+    pub quantization: uform_dtype_t,
     pub progress: uform_progress_t,
 }
 
@@ -69,7 +69,7 @@ pub struct uform_model_load_vram_t {
     pub path: uform_bytes_view_t,
     pub vram: uform_vram_options_t,
     pub gpu_class_ceiling: uform_gpu_class_t,
-    pub quantization: uform_scalar_t,
+    pub quantization: uform_dtype_t,
     pub progress: uform_progress_t,
 }
 
@@ -82,7 +82,7 @@ pub struct uform_model_load_vram_buffer_t {
     pub buffer: uform_bytes_view_t,
     pub vram: uform_vram_options_t,
     pub gpu_class_ceiling: uform_gpu_class_t,
-    pub quantization: uform_scalar_t,
+    pub quantization: uform_dtype_t,
     pub progress: uform_progress_t,
 }
 
@@ -91,7 +91,7 @@ pub struct uform_model_load_vram_buffer_t {
 pub struct uform_model_description_t {
     pub dimensions: usize,
     pub context: usize,
-    pub quantization: uform_scalar_t,
+    pub quantization: uform_dtype_t,
     pub memory_usage: usize,
     pub cpu_class: uform_cpu_class_t,
     pub gpu_class: uform_gpu_class_t,
@@ -132,8 +132,8 @@ pub struct ModelDescription {
     /// Tokens one item may span before it is truncated: bytes of text, patches of an image, tubes
     /// of a clip, frames of a recording.
     pub context: usize,
-    /// The scalar the transformer blocks run in.
-    pub quantization: Scalar,
+    /// The dtype the transformer blocks run in.
+    pub quantization: DType,
     /// Bytes the model holds; activations are the executor's.
     pub memory_usage: usize,
     /// The class a RAM model's tower was packed for; `None` for a VRAM model.
@@ -155,16 +155,17 @@ pub struct ModelLoadRAMConfig<'config> {
     pub path: &'config Path,
     /// The executor the load runs on; `None` loads on the calling thread.
     pub executor: Option<&'config Executor>,
-    /// NUMA node IDs to place a replica of the block weights on apiece; empty takes the executor's,
-    /// or without one a single replica where the load allocates.
+    /// NUMA node IDs to place a replica of the block weights on apiece; empty places a single one
+    /// where the load allocates.
     pub memory_domains: &'config [i32],
     /// The newest class to pack and dispatch as: the load runs the newest compiled class this CPU
     /// runs at or under it, and `None` sets no ceiling.
     pub cpu_class_ceiling: Option<CPUClass>,
-    /// The scalar the transformer blocks run in: [`Scalar::BF16`] as the checkpoint stores it, or
-    /// [`Scalar::E4M3`] quantized at load.
-    pub quantization: Scalar,
-    /// Reports the tensors placed and stops wherever it says to; a stopped load creates no model.
+    /// The dtype the transformer blocks run in: [`DType::BF16`] as the checkpoint stores it, or
+    /// [`DType::E4M3`] quantized at load.
+    pub quantization: DType,
+    /// Reports the one model placed, once, and stops there if it says to; a stopped load creates no
+    /// model.
     pub progress: Option<Progress<'config>>,
     /// Reports the call makes at most, the last at completion; zero derives to ten.
     pub progress_steps: usize,
@@ -177,7 +178,7 @@ impl<'config, Location: AsRef<Path> + ?Sized> From<&'config Location> for ModelL
             executor: None,
             memory_domains: &[],
             cpu_class_ceiling: None,
-            quantization: Scalar::BF16,
+            quantization: DType::BF16,
             progress: None,
             progress_steps: 0,
         }
@@ -186,21 +187,18 @@ impl<'config, Location: AsRef<Path> + ?Sized> From<&'config Location> for ModelL
 
 /// A checkpoint path and how it is copied onto devices; see [`Model::load_vram`].
 ///
-/// Mirrors `uform_model_load_vram_t`.
+/// Mirrors `uform_model_load_vram_t` beside its devices.
 pub struct ModelLoadVRAMConfig<'config> {
     /// A safetensors checkpoint, read in full and closed before the load completes.
     pub path: &'config Path,
     /// The executor the upload runs on, one stream per device; `None` uploads on
     /// each device's null legacy stream.
     pub executor: Option<&'config Executor>,
-    /// Positions in what [`gpu_devices`](crate::gpu_devices) lists, each holding a replica; empty
-    /// places one on every device of the executor, or without one on every GPU of the first vendor.
-    pub devices: &'config [i32],
     /// The newest class every device dispatches as; `None` sets no ceiling.
     pub gpu_class_ceiling: Option<GPUClass>,
-    /// The scalar the transformer blocks run in, as for [`ModelLoadRAMConfig::quantization`].
-    pub quantization: Scalar,
-    /// Reports the tensors placed and stops wherever it says to; a stopped load creates no model.
+    /// The dtype the transformer blocks run in, as for [`ModelLoadRAMConfig::quantization`].
+    pub quantization: DType,
+    /// Reports the GPUs loaded and stops wherever it says to; a stopped load creates no model.
     pub progress: Option<Progress<'config>>,
     /// Reports the call makes at most, the last at completion; zero derives to ten.
     pub progress_steps: usize,
@@ -211,9 +209,8 @@ impl<'config, Location: AsRef<Path> + ?Sized> From<&'config Location> for ModelL
         ModelLoadVRAMConfig {
             path: path.as_ref(),
             executor: None,
-            devices: &[],
             gpu_class_ceiling: None,
-            quantization: Scalar::BF16,
+            quantization: DType::BF16,
             progress: None,
             progress_steps: 0,
         }
@@ -229,14 +226,15 @@ pub struct ModelLoadRAMBufferConfig<'config> {
     pub buffer: &'config [u8],
     /// The executor the load runs on; `None` loads on the calling thread.
     pub executor: Option<&'config Executor>,
-    /// NUMA node IDs to place a replica of the block weights on apiece; empty takes the executor's,
-    /// or without one a single replica where the load allocates.
+    /// NUMA node IDs to place a replica of the block weights on apiece; empty places a single one
+    /// where the load allocates.
     pub memory_domains: &'config [i32],
     /// The newest class to pack and dispatch as, as for [`ModelLoadRAMConfig::cpu_class_ceiling`].
     pub cpu_class_ceiling: Option<CPUClass>,
-    /// The scalar the transformer blocks run in, as for [`ModelLoadRAMConfig::quantization`].
-    pub quantization: Scalar,
-    /// Reports the tensors placed and stops wherever it says to; a stopped load creates no model.
+    /// The dtype the transformer blocks run in, as for [`ModelLoadRAMConfig::quantization`].
+    pub quantization: DType,
+    /// Reports the one model placed, once, and stops there if it says to; a stopped load creates no
+    /// model.
     pub progress: Option<Progress<'config>>,
     /// Reports the call makes at most, the last at completion; zero derives to ten.
     pub progress_steps: usize,
@@ -249,7 +247,7 @@ impl<'config> From<&'config [u8]> for ModelLoadRAMBufferConfig<'config> {
             executor: None,
             memory_domains: &[],
             cpu_class_ceiling: None,
-            quantization: Scalar::BF16,
+            quantization: DType::BF16,
             progress: None,
             progress_steps: 0,
         }
@@ -264,7 +262,7 @@ impl<'config, Bytes: Deref<Target = [u8]>> From<&'config Bytes> for ModelLoadRAM
 
 /// A checkpoint held in memory and how it is copied onto devices; see [`Model::load_vram_buffer`].
 ///
-/// Mirrors `uform_model_load_vram_buffer_t`.
+/// Mirrors `uform_model_load_vram_buffer_t` beside its devices.
 pub struct ModelLoadVRAMBufferConfig<'config> {
     /// The safetensors checkpoint itself, in host or device memory, copied before
     /// the load completes.
@@ -272,15 +270,12 @@ pub struct ModelLoadVRAMBufferConfig<'config> {
     /// The executor the upload runs on, one stream per device; `None` uploads on
     /// each device's null legacy stream.
     pub executor: Option<&'config Executor>,
-    /// Positions in what [`gpu_devices`](crate::gpu_devices) lists, each holding a replica; empty
-    /// places one on every device of the executor, or without one on every GPU of the first vendor.
-    pub devices: &'config [i32],
     /// The newest class every device dispatches as, as for
     /// [`ModelLoadVRAMConfig::gpu_class_ceiling`].
     pub gpu_class_ceiling: Option<GPUClass>,
-    /// The scalar the transformer blocks run in, as for [`ModelLoadRAMConfig::quantization`].
-    pub quantization: Scalar,
-    /// Reports the tensors placed and stops wherever it says to; a stopped load creates no model.
+    /// The dtype the transformer blocks run in, as for [`ModelLoadRAMConfig::quantization`].
+    pub quantization: DType,
+    /// Reports the GPUs loaded and stops wherever it says to; a stopped load creates no model.
     pub progress: Option<Progress<'config>>,
     /// Reports the call makes at most, the last at completion; zero derives to ten.
     pub progress_steps: usize,
@@ -291,9 +286,8 @@ impl<'config> From<&'config [u8]> for ModelLoadVRAMBufferConfig<'config> {
         ModelLoadVRAMBufferConfig {
             buffer,
             executor: None,
-            devices: &[],
             gpu_class_ceiling: None,
-            quantization: Scalar::BF16,
+            quantization: DType::BF16,
             progress: None,
             progress_steps: 0,
         }
@@ -319,7 +313,7 @@ impl<'config, Bytes: Deref<Target = [u8]>> From<&'config Bytes> for ModelLoadVRA
 /// let model = Model::load_ram("model.safetensors")?;
 /// let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
 /// let mut arena = Arena::new_in(&executor, Residency::RAM)?;
-/// let encoded = model.on(&executor).text_encode(&["a caption"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+/// let encoded = model.on(&executor).text_encode(&["a caption"], Outputs::EMBEDDINGS, DType::F32, &mut arena)?;
 /// if let Some(embeddings) = encoded.embeddings {
 ///     println!("{} rows of {}", embeddings.count(), embeddings.columns());
 /// }
@@ -368,7 +362,7 @@ impl Model {
     /// let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
     /// let mut arena = Arena::new_in(&executor, Residency::RAM)?;
     /// let texts = vec![String::from("a caption")];
-    /// let call = model.deferred(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+    /// let call = model.deferred(&executor).text_encode(&texts, Outputs::EMBEDDINGS, DType::F32, &mut arena)?;
     /// # Ok::<(), uform::Error>(())
     /// ```
     ///
@@ -382,7 +376,7 @@ impl Model {
     /// let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
     /// let mut arena = Arena::new_in(&executor, Residency::RAM)?;
     /// let texts = vec![String::from("a caption")];
-    /// let call = model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+    /// let call = model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, DType::F32, &mut arena)?;
     /// let encoded = call.wait()?;
     /// # Ok::<(), uform::Error>(())
     /// ```
@@ -410,7 +404,7 @@ impl Model {
                 path: path_view(config.path)?,
                 ram: ram_options(config.memory_domains),
                 cpu_class_ceiling: config.cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
-                quantization: config.quantization as uform_scalar_t,
+                quantization: config.quantization as uform_dtype_t,
                 progress,
             })
         };
@@ -434,17 +428,19 @@ impl Model {
                 buffer: config.buffer.into(),
                 ram: ram_options(config.memory_domains),
                 cpu_class_ceiling: config.cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
-                quantization: config.quantization as uform_scalar_t,
+                quantization: config.quantization as uform_dtype_t,
                 progress,
             })
         };
         check(outcome).map(|()| model)
     }
 
-    /// Copies a checkpoint file onto the named GPUs and packs its products there.
+    /// Copies a checkpoint file onto the GPUs at `devices`, their positions in what
+    /// [`gpu_devices`](crate::gpu_devices) lists, and packs its products on each; naming none fails
+    /// with [`Status::InvalidArgument`].
     ///
     /// Calls `uform_model_load_vram`.
-    pub fn load_vram<'config>(config: impl Into<ModelLoadVRAMConfig<'config>>) -> Result<Self> {
+    pub fn load_vram<'config>(config: impl Into<ModelLoadVRAMConfig<'config>>, devices: &[i32]) -> Result<Self> {
         let config = config.into();
         let progress = lower_progress(&config.progress, config.progress_steps);
         let mut model = Model::null();
@@ -456,19 +452,23 @@ impl Model {
                 outcome: &mut outcome,
                 completion: uform_completion_blocking_k,
                 path: path_view(config.path)?,
-                vram: vram_options(config.devices),
+                vram: vram_options(devices),
                 gpu_class_ceiling: config.gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
-                quantization: config.quantization as uform_scalar_t,
+                quantization: config.quantization as uform_dtype_t,
                 progress,
             })
         };
         check(outcome).map(|()| model)
     }
 
-    /// Copies a checkpoint held in memory onto the named GPUs and packs its products there.
+    /// Copies a checkpoint held in memory onto the GPUs at `devices`, as [`Model::load_vram`] does
+    /// a file.
     ///
     /// Calls `uform_model_load_vram_buffer`.
-    pub fn load_vram_buffer<'config>(config: impl Into<ModelLoadVRAMBufferConfig<'config>>) -> Result<Self> {
+    pub fn load_vram_buffer<'config>(
+        config: impl Into<ModelLoadVRAMBufferConfig<'config>>,
+        devices: &[i32],
+    ) -> Result<Self> {
         let config = config.into();
         let progress = lower_progress(&config.progress, config.progress_steps);
         let mut model = Model::null();
@@ -480,9 +480,9 @@ impl Model {
                 outcome: &mut outcome,
                 completion: uform_completion_blocking_k,
                 buffer: config.buffer.into(),
-                vram: vram_options(config.devices),
+                vram: vram_options(devices),
                 gpu_class_ceiling: config.gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
-                quantization: config.quantization as uform_scalar_t,
+                quantization: config.quantization as uform_dtype_t,
                 progress,
             })
         };
@@ -578,7 +578,7 @@ impl Calling for ModelDescribe {
             Ok(ModelDescription {
                 dimensions: described.dimensions,
                 context: described.context,
-                quantization: Scalar::from_raw(described.quantization)
+                quantization: DType::from_raw(described.quantization)
                     .ok_or(fail(Status::Internal, "the library reported a quantization this binding cannot name"))?,
                 memory_usage: described.memory_usage,
                 cpu_class: CPUClass::from_raw(described.cpu_class),
@@ -605,13 +605,13 @@ mod tests {
 
     #[test]
     fn a_loaded_model_describes_itself_on_every_receiver() {
-        if !testing::keeps(Scalar::BF16) {
+        if !testing::keeps(DType::BF16) {
             return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
         }
         let checkpoint = testing::checkpoint();
         let model = Model::load_ram_buffer(&checkpoint).unwrap();
         let local = model.describe().unwrap();
-        assert_eq!(local.quantization, Scalar::BF16);
+        assert_eq!(local.quantization, DType::BF16);
         assert!(local.dimensions != 0 && local.context != 0);
 
         let executor = testing::executor();
@@ -619,11 +619,11 @@ mod tests {
         assert_eq!(model.deferred(&executor).describe().unwrap().wait().unwrap(), local);
     }
 
-    /// Serial and a family this CPU does not run cap a load at serial; a build of one class loads
-    /// it or refuses both.
+    /// Serial and a family this CPU does not run cap a load at serial, and a build of one class
+    /// loads it or refuses both, while an executor's ceiling caps no load.
     #[test]
     fn a_ceiling_loads_the_best_class_under_it() {
-        if !testing::keeps(Scalar::BF16) {
+        if !testing::keeps(DType::BF16) {
             return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
         }
         let checkpoint = testing::checkpoint();
@@ -633,29 +633,31 @@ mod tests {
             let description = Model::load_ram_buffer(config).and_then(|model| model.describe());
             description.map(|description| (description.cpu_class, description.gpu_class)).map_err(|error| error.status)
         };
-        let is_monoversioned = class_under(None, None) == Ok((Some(CPUClass::Monoversioned), None));
-        let floor = Executor::for_ram(ExecutorForRAMConfig {
+        let uncapped = class_under(None, None);
+        let is_monoversioned = uncapped == Ok((Some(CPUClass::Monoversioned), None));
+        for ceiling in [CPUClass::Serial, CPUClass::WASM64Extended] {
+            match class_under(None, Some(ceiling)) {
+                Err(status) => assert!(is_monoversioned && status == Status::Unsupported, "{status}"),
+                Ok(classes) => {
+                    let expected = if is_monoversioned { CPUClass::Monoversioned } else { CPUClass::Serial };
+                    assert_eq!(classes, (Some(expected), None));
+                }
+            }
+        }
+        let capped = Executor::for_ram(ExecutorForRAMConfig {
             cpu_class_ceiling: Some(CPUClass::Serial),
             threads: 1,
             ..ExecutorForRAMConfig::default()
-        })
-        .map_err(|error| error.status)
-        .map(|capped| class_under(Some(&capped), None).unwrap());
-        match floor {
-            Err(status) => assert!(is_monoversioned && status == Status::Unsupported, "{status}"),
-            Ok(classes) => {
-                let expected = if is_monoversioned { CPUClass::Monoversioned } else { CPUClass::Serial };
-                assert_eq!(classes, (Some(expected), None));
-            }
-        }
-        for ceiling in [CPUClass::Serial, CPUClass::Wasm64Extended] {
-            assert_eq!(class_under(None, Some(ceiling)), floor);
+        });
+        match capped {
+            Err(error) => assert!(is_monoversioned && error.status == Status::Unsupported, "{error}"),
+            Ok(capped) => assert_eq!(class_under(Some(&capped), None), uncapped),
         }
     }
 
     #[test]
     fn loads_refuse_what_they_cannot_read() {
-        if !testing::keeps(Scalar::BF16) {
+        if !testing::keeps(DType::BF16) {
             return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
         }
         let missing = Model::load_ram("/nonexistent/uform/model.safetensors");
@@ -663,14 +665,16 @@ mod tests {
         let empty = Model::load_ram_buffer(&[0u8; 0][..]);
         assert!(empty.is_err(), "an empty checkpoint holds no model");
         let config =
-            ModelLoadRAMBufferConfig { quantization: Scalar::F64, ..ModelLoadRAMBufferConfig::from(&[1u8; 16][..]) };
+            ModelLoadRAMBufferConfig { quantization: DType::F64, ..ModelLoadRAMBufferConfig::from(&[1u8; 16][..]) };
         assert!(Model::load_ram_buffer(config).is_err(), "blocks run in bf16 or e4m3");
+        let unplaced = Model::load_vram_buffer(&[1u8; 16][..], &[]);
+        assert_eq!(unplaced.unwrap_err().status, Status::InvalidArgument, "a load names its GPUs");
     }
 
     #[test]
     fn loads_refuse_a_dtype_the_build_leaves_out() {
-        let left_out: Vec<Scalar> =
-            [Scalar::BF16, Scalar::E4M3].into_iter().filter(|&scalar| !testing::keeps(scalar)).collect();
+        let left_out: Vec<DType> =
+            [DType::BF16, DType::E4M3].into_iter().filter(|&dtype| !testing::keeps(dtype)).collect();
         if left_out.is_empty() {
             return testing::skipped("needs a dtype UFORM_ENCODER_DTYPES leaves out");
         }
@@ -684,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_stopped_load_creates_no_model() {
-        if !testing::keeps(Scalar::BF16) {
+        if !testing::keeps(DType::BF16) {
             return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
         }
         let checkpoint = testing::checkpoint();

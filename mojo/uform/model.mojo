@@ -68,7 +68,7 @@ struct ModelDescription(Defaultable, ImplicitlyCopyable):
     var context: c_size_t
     """Tokens one item may span before it is truncated: bytes of text, patches, tubes or frames."""
     var quantization: ScalarKind
-    """The scalar the transformer blocks run in."""
+    """The dtype the transformer blocks run in."""
     var memory_usage: c_size_t
     """Bytes the model holds; activations are the executor's."""
     var cpu_class: CPUClass
@@ -210,12 +210,11 @@ struct Model(ModelVerbs, Movable):
         Args:
             executor: The executor the load runs on, whose engine the load also uses.
             path: A safetensors checkpoint, read in full and closed before the load completes.
-            ram: The memory domains to place a replica of the block weights on apiece; none takes the
-                executor's.
-            cpu_class_ceiling: The newest class to pack and dispatch as, never above the executor's;
-                `UNKNOWN` sets none of its own.
+            ram: The memory domains to place a replica of the block weights on apiece; none places one
+                where the load allocates.
+            cpu_class_ceiling: The newest class to pack and dispatch as; `UNKNOWN` sets no ceiling.
             quantization: `BF16` as the checkpoint stores it, or `E4M3` quantized at load.
-            progress: Reports the tensors placed, and stops the load where it says to.
+            progress: Reports the one model placed, and stops the load where it says to.
 
         Raises:
             `Error` if the checkpoint cannot be read or decoded.
@@ -303,7 +302,7 @@ struct Model(ModelVerbs, Movable):
     ](
         executor: Executor,
         path: StringSpan[path_origin],
-        vram: VRAMOptions[vram_origin] = VRAMOptions(),
+        vram: VRAMOptions[vram_origin],
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress[progress_origin] = Progress(),
@@ -311,8 +310,17 @@ struct Model(ModelVerbs, Movable):
         """Copies a checkpoint file onto the named GPUs, replicated on each, and packs its products there,
         all of them as the best class they load at or under `gpu_class_ceiling`. Calls `uform_model_load_vram`.
 
+        Args:
+            executor: The executor the load runs on, which drives every device `vram` names.
+            path: A safetensors checkpoint, read in full and closed before the load completes.
+            vram: The devices to place the model on, which it must name.
+            gpu_class_ceiling: The newest class to pack and dispatch as; `UNKNOWN` sets no ceiling.
+            quantization: `BF16` as the checkpoint stores it, or `E4M3` quantized at load.
+            progress: Reports the devices loaded, and stops the load where it says to.
+
         Raises:
-            `Error` if the checkpoint cannot be read, or with `UNSUPPORTED` in a build without a GPU.
+            `Error` if the checkpoint cannot be read, with `INVALID_ARGUMENT` when `vram` names no device, or with
+            `UNSUPPORTED` in a build without a GPU.
         """
         return Self._load_vram(
             executor.shared[].library,
@@ -332,7 +340,7 @@ struct Model(ModelVerbs, Movable):
     ](
         executor: Executor,
         buffer: Span[UInt8, buffer_origin],
-        vram: VRAMOptions[vram_origin] = VRAMOptions(),
+        vram: VRAMOptions[vram_origin],
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress[progress_origin] = Progress(),
@@ -456,7 +464,7 @@ trait ModelVerbs:
             texts: UTF-8 texts, one item per entry, in bytes.
             outputs: The surfaces to keep from the forward.
             arena: The caller's arena to rewind and refill, which the result points into.
-            config: The scalar every output lands as, and the report slot.
+            config: The dtype every output lands as, and the report slot.
 
         Raises:
             `Error` if the shapes disagree or the model lacks a kept surface.

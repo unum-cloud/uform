@@ -19,7 +19,7 @@
  *      ```js
  *      import { initialize, Arena, Model } from "@unum-cloud/uform/wasm";
  *      await initialize();
- *      const model = Model.loadRamBuffer(await (await fetch(url)).arrayBuffer());
+ *      const model = Model.loadRAMBuffer(await (await fetch(url)).arrayBuffer());
  *      ```
  */
 import type {
@@ -38,9 +38,31 @@ import type {
 } from "./library.js";
 import { Residency, Status, backend, bind, fail } from "./types.js";
 
+/** The C scalar types a wasm32 argument structure holds, every one of them four bytes
+ *  wide and aligned. */
+type Primitive = "pointer" | "size" | "enum" | "u32";
+
+/** Bytes each primitive takes on wasm32, which is also its alignment. */
+const primitiveBytes: Record<Primitive, number> = { pointer: 4, size: 4, enum: 4, u32: 4 };
+
+/** The C dtype codes the name tables are asked about, as `uform_dtype_t` numbers them. */
+const dtypeCodes = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 20, 21, 22];
+
+/** The C modality codes, as `uform_modality_t` numbers them. */
+const modalityCodes = [0, 1, 2, 3];
+
+/** The C objective codes, as `uform_objective_t` numbers them. */
+const objectiveCodes = [0, 1, 2];
+
+/** The C negatives codes, as `uform_negatives_t` numbers them. */
+const negativesCodes = [0, 1];
+
+/** The C CPU class codes past `unknown`, as `uform_cpu_class_t` numbers them. */
+const cpuClassCodes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
+
 /** The Emscripten module surface this backend calls: the heap, the runtime helpers, and the
  *  exported C verbs. */
-export interface WasmModule {
+export interface WASMModule {
   HEAPU8: Uint8Array;
   UTF8ToString(pointer: number): string;
   addFunction(callback: (...values: number[]) => number, signature: string): number;
@@ -48,10 +70,11 @@ export interface WasmModule {
   _malloc(bytes: number): number;
   _free(pointer: number): void;
   _uform_arena_init(arguments_: number): void;
-  _uform_arena_close(arena: number): number;
+  _uform_arena_close(arguments_: number): void;
   _uform_arena_free(arena: number): void;
+  _uform_arena_generation(arena: number): number | bigint;
   _uform_status_name(status: number): number;
-  _uform_scalar_name(scalar: number): number;
+  _uform_dtype_name(dtype: number): number;
   _uform_modality_name(modality: number): number;
   _uform_objective_name(objective: number): number;
   _uform_negatives_name(negatives: number): number;
@@ -59,13 +82,13 @@ export interface WasmModule {
   _uform_gpu_class_name(gpuClass: number): number;
   _uform_device_from_name(name: number, device: number): number;
   _uform_version_name(): number;
-  _uform_capabilities_compiled(): number;
+  _uform_capabilities_compiled(names: number, capacity: number): number;
   _uform_training_compiled(): number;
   _uform_encoder_dtypes_compiled(): number | bigint;
-  _uform_capabilities_available(): number;
+  _uform_capabilities_available(names: number, capacity: number): number;
   _uform_model_load_ram_buffer(arguments_: number): void;
   _uform_model_describe(arguments_: number): void;
-  _uform_model_close(model: number): void;
+  _uform_model_close(arguments_: number): void;
   _uform_model_free(model: number): void;
   _uform_text_encode(arguments_: number): void;
   _uform_image_encode_pixels(arguments_: number): void;
@@ -74,14 +97,7 @@ export interface WasmModule {
 }
 
 /** The ES module factory `uform.mjs` exports by default. */
-export type WasmFactory = (options?: object) => Promise<WasmModule>;
-
-/** The C scalar types a wasm32 argument structure holds, every one of them four bytes
- *  wide and aligned. */
-type Primitive = "pointer" | "size" | "enum" | "u32";
-
-/** Bytes each primitive takes on wasm32, which is also its alignment. */
-const primitiveBytes: Record<Primitive, number> = { pointer: 4, size: 4, enum: 4, u32: 4 };
+export type WASMFactory = (options?: object) => Promise<WASMModule>;
 
 /** A structure's size, alignment, and the offset of every field, nested
  *  ones spelled `outer.inner`. */
@@ -112,9 +128,9 @@ function struct(fields: ReadonlyArray<readonly [string, Primitive | Layout]>): L
 const outcomeLayout = struct([["status", "enum"], ["message", "pointer"]]);
 const bytesViewLayout = struct([["data", "pointer"], ["length", "size"]]);
 const ramOptionsLayout = struct([["memory_domains", "pointer"], ["memory_domains_count", "size"]]);
-const tapeLayout = struct([["data", "pointer"], ["offsets", "pointer"], ["scalar", "enum"]]);
+const tapeLayout = struct([["data", "pointer"], ["offsets", "pointer"], ["dtype", "enum"]]);
 const progressLayout = struct([["callback", "pointer"], ["state", "pointer"], ["steps", "size"]]);
-const rowsLayout = struct([["data", "pointer"], ["stride", "size"], ["columns", "size"], ["scalar", "enum"]]);
+const rowsLayout = struct([["data", "pointer"], ["stride", "size"], ["columns", "size"], ["dtype", "enum"]]);
 const rowsTapeLayout = struct([["rows", rowsLayout], ["offsets", "pointer"]]);
 const encodeStatsLayout = struct([["truncated", "size"], ["tokens", "size"]]);
 const arenaInitLayout = struct([
@@ -123,7 +139,8 @@ const arenaInitLayout = struct([
   ["residency", "enum"],
   ["outcome", "pointer"],
 ]);
-const loadRamBufferLayout = struct([
+const closeLayout = struct([["handle", "pointer"], ["outcome", "pointer"]]);
+const loadRAMBufferLayout = struct([
   ["model", "pointer"],
   ["executor", "pointer"],
   ["outcome", "pointer"],
@@ -166,7 +183,7 @@ const encodeTail = [
   ["states", "pointer"],
   ["token_vectors", "pointer"],
   ["arena", "pointer"],
-  ["outputs_scalar", "enum"],
+  ["outputs_dtype", "enum"],
   ["progress", progressLayout],
   ["stats", "pointer"],
 ] as const;
@@ -190,27 +207,12 @@ const textChooseLayout = struct([
   ["stats", "pointer"],
 ]);
 
-/** The C scalar codes the name tables are asked about, as `uform_scalar_t` numbers them. */
-const scalarCodes = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 20, 21, 22];
-
-/** The C modality codes, as `uform_modality_t` numbers them. */
-const modalityCodes = [0, 1, 2, 3];
-
-/** The C objective codes, as `uform_objective_t` numbers them. */
-const objectiveCodes = [0, 1, 2];
-
-/** The C negatives codes, as `uform_negatives_t` numbers them. */
-const negativesCodes = [0, 1];
-
-/** The C CPU class codes past `unknown`, as `uform_cpu_class_t` numbers them. */
-const cpuClassCodes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
-
 /** The heap blocks one call allocates, freed together once its outputs are copied out. */
 class Frame {
-  readonly #module: WasmModule;
+  readonly #module: WASMModule;
   readonly #blocks: number[] = [];
 
-  constructor(module: WasmModule) {
+  constructor(module: WASMModule) {
     this.#module = module;
   }
 
@@ -246,27 +248,70 @@ class Frame {
   }
 }
 
-/** The array type a scalar reads back as; kinds JavaScript spells no element for stay bytes. */
-function viewOf(scalar: string, buffer: ArrayBuffer): ArrayBufferView {
+/** The array type a dtype reads back as; kinds JavaScript spells no element for stay bytes. */
+function viewOf(dtype: string, buffer: ArrayBuffer): ArrayBufferView {
   const half = (globalThis as { Float16Array?: new (buffer: ArrayBuffer) => ArrayBufferView }).Float16Array;
-  if (scalar === "f64") return new Float64Array(buffer);
-  if (scalar === "f32") return new Float32Array(buffer);
-  if (scalar === "f16") return half ? new half(buffer) : new Uint16Array(buffer);
-  if (scalar === "bf16") return new Uint16Array(buffer);
-  if (scalar === "i8") return new Int8Array(buffer);
+  if (dtype === "f64") return new Float64Array(buffer);
+  if (dtype === "f32") return new Float32Array(buffer);
+  if (dtype === "f16") return half ? new half(buffer) : new Uint16Array(buffer);
+  if (dtype === "bf16") return new Uint16Array(buffer);
+  if (dtype === "i8") return new Int8Array(buffer);
   return new Uint8Array(buffer);
 }
 
 /** Builds the backend over an instantiated module. */
-function wasmBackend(module: WasmModule): Compiled {
+function wasmBackend(module: WASMModule): Compiled {
   const text = (pointer: number) => (pointer ? module.UTF8ToString(pointer) : "");
   const names = (codes: number[], spell: (code: number) => number) =>
     Object.freeze(Object.fromEntries(codes.map((code) => [text(spell(code)), code])));
-  const scalars = names(scalarCodes, module._uform_scalar_name);
+  const dtypes = names(dtypeCodes, module._uform_dtype_name);
   const cpuClasses = names(cpuClassCodes, module._uform_cpu_class_name);
 
   /** Spells a class through `spell`, or answers `null` for the unknown class. */
   const className = (spell: (code: number) => number, code: number) => (code ? text(spell(code)) : null);
+
+  /** Closes `handle` through `verb`, as every close takes its handle, then its outcome, and
+   *  answers the address of that outcome. */
+  function closed(frame: Frame, verb: (arguments_: number) => void, handle: number): number {
+    const outcome = frame.zeroed(outcomeLayout.size);
+    const close = frame.zeroed(closeLayout.size);
+    frame.store(close + closeLayout.at.handle, handle);
+    frame.store(close + closeLayout.at.outcome, outcome);
+    verb(close);
+    return outcome;
+  }
+
+  // region: Executors and Arenas
+
+  /** Refuses an executor that was closed, as the library does where it is told of one. */
+  function refuseClosed(executor: CompiledExecutor | undefined): void {
+    if (executor instanceof WASMExecutor && executor.closed)
+      throw fail(Status.Uninitialized, "The executor was closed");
+  }
+
+  class WASMExecutor implements CompiledExecutor {
+    static forRAM(): CompiledExecutor {
+      return new WASMExecutor();
+    }
+    static forVRAM(): CompiledExecutor {
+      throw fail(Status.Unsupported, "The WebAssembly build has no VRAM residency.");
+    }
+    /** The one residency this build computes in, the module's heap. */
+    get residency(): Residency {
+      return Residency.RAM;
+    }
+    /** Whether the executor refuses every later call, as the library is never told of it. */
+    closed = false;
+    drain(): void {
+      refuseClosed(this);
+    }
+    close(): void {
+      this.closed = true;
+    }
+    free(): void {
+      this.closed = true;
+    }
+  }
 
   /** Throws the failure an outcome at `address` holds. */
   function check(frame: Frame, address: number): void {
@@ -276,53 +321,19 @@ function wasmBackend(module: WasmModule): Compiled {
     throw fail(text(module._uform_status_name(status)) as Status, message);
   }
 
-  /** Runs `call` now and answers a deferred call that is already final. */
-  function settled(run: () => unknown): CompiledDeferred {
-    let value: unknown;
-    let failure: { error: unknown } | undefined;
-    try {
-      value = run();
-    } catch (error) {
-      failure = { error };
-    }
-    return {
-      status: () => (failure ? ((failure.error as { code?: string }).code ?? Status.Internal) : Status.Success),
-      wait: () => undefined,
-      result: () => {
-        if (failure) throw failure.error;
-        return value;
-      },
-    };
-  }
-
-  class WasmExecutor implements CompiledExecutor {
-    static forRam(): CompiledExecutor {
-      return new WasmExecutor();
-    }
-    static forVram(): CompiledExecutor {
-      throw fail(Status.Unsupported, "The WebAssembly build has no VRAM residency.");
-    }
-    /** The one residency this build computes in, the module's heap. */
-    get residency(): Residency {
-      return Residency.Ram;
-    }
-    drain(): void {}
-    close(): void {}
-    free(): void {}
-  }
-
-  class WasmArena implements CompiledArena {
+  class WASMArena implements CompiledArena {
     handle = 0;
     readonly #views: WeakRef<ArrayBuffer>[] = [];
 
     constructor(executor?: CompiledExecutor, residency?: Residency) {
-      if (executor !== undefined && !(executor instanceof WasmExecutor))
+      if (executor !== undefined && !(executor instanceof WASMExecutor))
         throw fail(Status.InvalidArgument, "The 'executor' argument must be an Executor of this backend.");
       // In the order `uform_residency_t` numbers them, whose zero names none. The library is never
       // told of the executor, so an arena on one that names none is refused here
-      const requested = [undefined, Residency.Ram, Residency.Vram].indexOf(residency);
+      const requested = [undefined, Residency.RAM, Residency.VRAM].indexOf(residency);
       if (requested < 0 || (executor && !requested))
         throw fail(Status.InvalidArgument, "The 'residency' argument names no residency");
+      refuseClosed(executor);
       const frame = new Frame(module);
       try {
         const slot = frame.zeroed(4);
@@ -343,13 +354,16 @@ function wasmBackend(module: WasmModule): Compiled {
      *  copies. */
     get residency(): Residency {
       if (!this.handle) throw fail(Status.Uninitialized, "The Arena was already freed");
-      return Residency.Ram;
+      return Residency.RAM;
     }
 
     /** Detaches every copy handed out since the last rewind, as a call rewinding the
      *  arena invalidates them. */
     rewind(): void {
-      for (const view of this.#views) view.deref()?.transfer();
+      for (const view of this.#views) {
+        const buffer = view.deref();
+        if (buffer && !buffer.detached) buffer.transfer(); // the page may have transferred it already
+      }
       this.#views.length = 0;
     }
 
@@ -367,11 +381,15 @@ function wasmBackend(module: WasmModule): Compiled {
 
     close(): void {
       if (!this.handle) return;
-      const status = module._uform_arena_close(this.handle);
-      const reason = text(module._uform_status_name(status)) as Status;
-      if (reason === Status.Contended) throw fail(reason, "a view of the arena is still open");
-      this.rewind();
-      if (status) throw fail(reason, "The driver refused to free the Arena's memory");
+      const frame = new Frame(module);
+      try {
+        const outcome = closed(frame, module._uform_arena_close, this.handle);
+        const status = text(module._uform_status_name(frame.load(outcome + outcomeLayout.at.status)));
+        if (status !== Status.Contended) this.rewind();
+        check(frame, outcome);
+      } finally {
+        frame.free();
+      }
     }
 
     free(): void {
@@ -382,17 +400,21 @@ function wasmBackend(module: WasmModule): Compiled {
     }
   }
 
+  // endregion: Executors and Arenas
+
+  // region: Calls
+
   /** Reads the rows at `address`, `count` of them, into a copy owned by `arena`. */
-  function rowsAt(frame: Frame, arena: WasmArena, address: number, count: number): CompiledRows {
+  function rowsAt(frame: Frame, arena: WASMArena, address: number, count: number): CompiledRows {
     const stride = frame.load(address + rowsLayout.at.stride);
-    const scalar = text(module._uform_scalar_name(frame.load(address + rowsLayout.at.scalar)));
+    const dtype = text(module._uform_dtype_name(frame.load(address + rowsLayout.at.dtype)));
     const data = arena.copy(frame.load(address + rowsLayout.at.data), count * stride);
-    return { data: viewOf(scalar, data), rows: count, columns: frame.load(address + rowsLayout.at.columns), stride, scalar };
+    return { data: viewOf(dtype, data), rows: count, columns: frame.load(address + rowsLayout.at.columns), stride, dtype };
   }
 
   /** Copies the `count + 1` wasm32 `size_t` offsets at `address` into 64-bit words
    *  owned by `arena`. */
-  function offsetsAt(frame: Frame, arena: WasmArena, address: number, count: number): BigUint64Array {
+  function offsetsAt(frame: Frame, arena: WASMArena, address: number, count: number): BigUint64Array {
     const offsets = new BigUint64Array(arena.adopt(new ArrayBuffer((count + 1) * 8)));
     for (let position = 0; position <= count; position++)
       offsets[position] = BigInt(frame.load(address + position * 4));
@@ -400,47 +422,56 @@ function wasmBackend(module: WasmModule): Compiled {
   }
 
   /** Reads the ragged rows at `address`, `count` items of them, into copies owned by `arena`. */
-  function rowsTapeAt(frame: Frame, arena: WasmArena, address: number, count: number): CompiledRowsTape {
+  function rowsTapeAt(frame: Frame, arena: WASMArena, address: number, count: number): CompiledRowsTape {
     const offsets = offsetsAt(frame, arena, frame.load(address + rowsTapeLayout.at.offsets), count);
     return { ...rowsAt(frame, arena, address, Number(offsets[count])), offsets };
   }
 
   /** The tape fields of an encode structure: elements and `size_t` offsets, which a `Uint32Array`
    *  matches on wasm32. */
-  type Inputs = { data: ArrayBufferView; offsets: Offsets; scalar: number };
+  type Inputs = { data: Uint8Array | Float32Array; offsets: Offsets; dtype: number };
 
   /** Lays `inputs` into the tape `tape` of the structure at `call`, narrowing 64-bit offsets
    *  to wasm32's `size_t`. */
   function storeTape(frame: Frame, call: number, layout: Layout, tape: string, inputs: Inputs): void {
-    const offsets = inputs.offsets instanceof BigUint64Array ? Uint32Array.from(inputs.offsets, Number) : inputs.offsets;
+    const given = inputs.offsets.slice(); // copied first, as another thread may write shared memory
+    for (const offset of given)
+      if (offset > inputs.data.length) throw fail(Status.ShapeMismatch, "The offsets reach past the end of the tape");
+    const offsets = given instanceof BigUint64Array ? Uint32Array.from(given, Number) : given;
     frame.store(call + layout.at[`${tape}.data`], frame.copy(inputs.data));
     frame.store(call + layout.at[`${tape}.offsets`], frame.copy(offsets));
-    frame.store(call + layout.at[`${tape}.scalar`], inputs.scalar);
+    frame.store(call + layout.at[`${tape}.dtype`], inputs.dtype);
   }
 
   /** Refuses anything but a live arena of this backend. */
-  function liveArena(arena: CompiledArena): WasmArena {
-    if (!(arena instanceof WasmArena))
+  function liveArena(arena: CompiledArena): WASMArena {
+    if (!(arena instanceof WASMArena))
       throw fail(Status.InvalidArgument, "The 'arena' argument must be an Arena of this backend.");
     if (!arena.handle) throw fail(Status.Uninitialized, "The Arena was already freed");
     return arena;
   }
 
-  /** Rewinds `arena` and runs `verb` on the structure at `call`; a progress handler's throw cancels
-   *  the call and goes to the uncaught-exception handlers, since no caller catches it. */
+  /** Runs `verb` on the structure at `call`, detaching the copies of the call before it once this
+   *  one rewinds `arena`, which a refused one never does; a progress handler's throw cancels the
+   *  call and goes to the uncaught-exception handlers, since no caller catches it. */
   function invoke(
     frame: Frame,
     verb: (arguments_: number) => void,
     call: number,
     layout: Layout,
     outcome: number,
-    arena: WasmArena,
+    arena: WASMArena,
     progress: ProgressCallback | undefined,
   ): void {
+    const generation = module._uform_arena_generation(arena.handle);
+    const detachRewound = () => {
+      if (module._uform_arena_generation(arena.handle) !== generation) arena.rewind();
+    };
     let relay = 0;
     try {
       if (progress) {
         relay = module.addFunction((completed: number, total: number) => {
+          detachRewound();
           try {
             return progress(completed, total) === false ? 1 : 0;
           } catch (error) {
@@ -452,8 +483,8 @@ function wasmBackend(module: WasmModule): Compiled {
         }, "iiii");
         frame.store(call + layout.at["progress.callback"], relay);
       }
-      arena.rewind();
       verb(call);
+      detachRewound();
       check(frame, outcome);
     } finally {
       if (relay) module.removeFunction(relay);
@@ -478,7 +509,7 @@ function wasmBackend(module: WasmModule): Compiled {
     extra: (frame: Frame, arguments_: number) => void,
     arenaValue: CompiledArena,
     outputs: number,
-    outputsScalar: number,
+    outputsDType: number,
     progress: ProgressCallback | undefined,
   ): CompiledEncoded {
     const arena = liveArena(arenaValue);
@@ -499,7 +530,7 @@ function wasmBackend(module: WasmModule): Compiled {
       frame.store(call + layout.at.states, states);
       frame.store(call + layout.at.token_vectors, tokenVectors);
       frame.store(call + layout.at.arena, arena.handle);
-      frame.store(call + layout.at.outputs_scalar, outputsScalar);
+      frame.store(call + layout.at.outputs_dtype, outputsDType);
       frame.store(call + layout.at.stats, stats);
       extra(frame, call);
       invoke(frame, verb, call, layout, outcome, arena, progress);
@@ -518,53 +549,82 @@ function wasmBackend(module: WasmModule): Compiled {
     throw fail(Status.Unsupported, "The WebAssembly build decodes no media; pass decoded pixels or samples instead.");
   }
 
-  /** Runs a blocking call now, or answers it as a deferred call already final. */
-  function complete<Result>(completion: number, run: () => Result): Result | CompiledDeferred {
-    return completion === 1 ? settled(run) : run();
+  /** Runs `call` now and answers a deferred call that is already final. */
+  function settled(run: () => unknown): CompiledDeferred {
+    let value: unknown;
+    let failure: { error: unknown } | undefined;
+    try {
+      value = run();
+    } catch (error) {
+      failure = { error };
+    }
+    return {
+      status: () => (failure ? ((failure.error as { code?: string }).code ?? Status.Internal) : Status.Success),
+      wait: () => undefined,
+      result: () => {
+        if (failure) throw failure.error;
+        return value;
+      },
+    };
   }
 
-  class WasmModel implements CompiledModel {
+  /** Runs a blocking call now, or answers it as a deferred call already final. */
+  function complete<Result>(
+    executor: CompiledExecutor | undefined,
+    completion: number,
+    run: () => Result,
+  ): Result | CompiledDeferred {
+    const open = () => (refuseClosed(executor), run());
+    return completion === 1 ? settled(open) : open();
+  }
+
+  // endregion: Calls
+
+  // region: Models
+
+  class WASMModel implements CompiledModel {
     handle: number;
 
     constructor(handle: number) {
       this.handle = handle;
     }
 
-    static loadRam(): CompiledModel {
-      throw fail(Status.Unsupported, "The WebAssembly build has no filesystem; load the checkpoint with loadRamBuffer.");
+    static loadRAM(): CompiledModel {
+      throw fail(Status.Unsupported, "The WebAssembly build has no filesystem; load the checkpoint with loadRAMBuffer.");
     }
 
-    static loadVram(): CompiledModel {
+    static loadVRAM(): CompiledModel {
       throw fail(Status.Unsupported, "The WebAssembly build has no VRAM residency.");
     }
 
-    static loadVramBuffer(): CompiledModel {
+    static loadVRAMBuffer(): CompiledModel {
       throw fail(Status.Unsupported, "The WebAssembly build has no VRAM residency.");
     }
 
-    static loadRamBuffer(
+    static loadRAMBuffer(
       buffer: ArrayBufferView,
       executor: CompiledExecutor | undefined,
       memoryDomains: number[] | undefined,
       quantization: number,
       cpuClassCeiling: string | undefined,
     ): CompiledModel {
+      refuseClosed(executor);
       const ceiling = cpuClassCeiling === undefined ? 0 : cpuClasses[cpuClassCeiling];
       if (ceiling === undefined) throw fail(Status.UnknownKind, "The 'cpuClassCeiling' argument names no CPU class");
       const frame = new Frame(module);
       try {
         const slot = frame.zeroed(4);
         const outcome = frame.zeroed(outcomeLayout.size);
-        const load = frame.zeroed(loadRamBufferLayout.size);
-        frame.store(load + loadRamBufferLayout.at.model, slot);
-        frame.store(load + loadRamBufferLayout.at.outcome, outcome);
-        frame.store(load + loadRamBufferLayout.at["buffer.data"], frame.copy(buffer));
-        frame.store(load + loadRamBufferLayout.at["buffer.length"], buffer.byteLength);
-        frame.store(load + loadRamBufferLayout.at.cpu_class_ceiling, ceiling);
-        frame.store(load + loadRamBufferLayout.at.quantization, quantization);
+        const load = frame.zeroed(loadRAMBufferLayout.size);
+        frame.store(load + loadRAMBufferLayout.at.model, slot);
+        frame.store(load + loadRAMBufferLayout.at.outcome, outcome);
+        frame.store(load + loadRAMBufferLayout.at["buffer.data"], frame.copy(buffer));
+        frame.store(load + loadRAMBufferLayout.at["buffer.length"], buffer.byteLength);
+        frame.store(load + loadRAMBufferLayout.at.cpu_class_ceiling, ceiling);
+        frame.store(load + loadRAMBufferLayout.at.quantization, quantization);
         module._uform_model_load_ram_buffer(load);
         check(frame, outcome);
-        return new WasmModel(frame.load(slot));
+        return new WASMModel(frame.load(slot));
       } finally {
         frame.free();
       }
@@ -576,7 +636,12 @@ function wasmBackend(module: WasmModule): Compiled {
     }
 
     close(): void {
-      module._uform_model_close(this.handle);
+      const frame = new Frame(module);
+      try {
+        check(frame, closed(frame, module._uform_model_close, this.handle));
+      } finally {
+        frame.free();
+      }
     }
 
     free(): void {
@@ -585,7 +650,7 @@ function wasmBackend(module: WasmModule): Compiled {
     }
 
     describe(executor: CompiledExecutor | undefined, completion: number): CompiledDescription | CompiledDeferred {
-      return complete(completion, () => {
+      return complete(executor, completion, () => {
         const frame = new Frame(module);
         try {
           const outcome = frame.zeroed(outcomeLayout.size);
@@ -599,7 +664,7 @@ function wasmBackend(module: WasmModule): Compiled {
           return {
             dimensions: frame.load(description + descriptionLayout.at.dimensions),
             context: frame.load(description + descriptionLayout.at.context),
-            quantization: text(module._uform_scalar_name(frame.load(description + descriptionLayout.at.quantization))),
+            quantization: text(module._uform_dtype_name(frame.load(description + descriptionLayout.at.quantization))),
             memoryUsage: frame.load(description + descriptionLayout.at.memory_usage),
             cpuClass: className(module._uform_cpu_class_name, frame.load(description + descriptionLayout.at.cpu_class)),
             gpuClass: className(module._uform_gpu_class_name, frame.load(description + descriptionLayout.at.gpu_class)),
@@ -619,21 +684,21 @@ function wasmBackend(module: WasmModule): Compiled {
       offsets: Offsets,
       arena: CompiledArena,
       outputs: number,
-      outputsScalar: number,
+      outputsDType: number,
       progress: ProgressCallback | undefined,
     ): CompiledEncoded | CompiledDeferred {
       const model = this.#live();
-      return complete(completion, () =>
+      return complete(executor, completion, () =>
         encode(
           model,
           module._uform_text_encode,
           textEncodeLayout,
           "texts",
-          { data: bytes, offsets, scalar: scalars.u8 },
+          { data: bytes, offsets, dtype: dtypes.u8 },
           () => undefined,
           arena,
           outputs,
-          outputsScalar,
+          outputsDType,
           progress,
         ),
       );
@@ -648,24 +713,24 @@ function wasmBackend(module: WasmModule): Compiled {
       widths: Uint32Array,
       arena: CompiledArena,
       outputs: number,
-      outputsScalar: number,
+      outputsDType: number,
       progress: ProgressCallback | undefined,
     ): CompiledEncoded | CompiledDeferred {
       const model = this.#live();
-      return complete(completion, () =>
+      return complete(executor, completion, () =>
         encode(
           model,
           module._uform_image_encode_pixels,
           pixelsEncodeLayout,
           "pixels",
-          { data: rgb, offsets, scalar: scalars.u8 },
+          { data: rgb, offsets, dtype: dtypes.u8 },
           (frame, call) => {
             frame.store(call + pixelsEncodeLayout.at.heights, frame.copy(heights));
             frame.store(call + pixelsEncodeLayout.at.widths, frame.copy(widths));
           },
           arena,
           outputs,
-          outputsScalar,
+          outputsDType,
           progress,
         ),
       );
@@ -679,21 +744,21 @@ function wasmBackend(module: WasmModule): Compiled {
       sampleRate: number,
       arena: CompiledArena,
       outputs: number,
-      outputsScalar: number,
+      outputsDType: number,
       progress: ProgressCallback | undefined,
     ): CompiledEncoded | CompiledDeferred {
       const model = this.#live();
-      return complete(completion, () =>
+      return complete(executor, completion, () =>
         encode(
           model,
           module._uform_audio_encode_samples,
           samplesEncodeLayout,
           "samples",
-          { data: samples, offsets, scalar: scalars.f32 },
+          { data: samples, offsets, dtype: dtypes.f32 },
           (frame, call) => frame.store(call + samplesEncodeLayout.at.sample_rate, sampleRate),
           arena,
           outputs,
-          outputsScalar,
+          outputsDType,
           progress,
         ),
       );
@@ -711,7 +776,7 @@ function wasmBackend(module: WasmModule): Compiled {
       progress: ProgressCallback | undefined,
     ): CompiledChosen | CompiledDeferred {
       const model = this.#live();
-      return complete(completion, () => {
+      return complete(executor, completion, () => {
         const arena = liveArena(arenaValue);
         const count = offsets.length - 1;
         if (choiceOffsets.length !== offsets.length)
@@ -725,8 +790,8 @@ function wasmBackend(module: WasmModule): Compiled {
           frame.store(call + textChooseLayout.at.model, model);
           frame.store(call + textChooseLayout.at.outcome, outcome);
           frame.store(call + textChooseLayout.at.count, count);
-          storeTape(frame, call, textChooseLayout, "texts", { data: bytes, offsets, scalar: scalars.u8 });
-          storeTape(frame, call, textChooseLayout, "choices", { data: choices, offsets: choiceOffsets, scalar: scalars.u8 });
+          storeTape(frame, call, textChooseLayout, "texts", { data: bytes, offsets, dtype: dtypes.u8 });
+          storeTape(frame, call, textChooseLayout, "choices", { data: choices, offsets: choiceOffsets, dtype: dtypes.u8 });
           if (temperatureGroups)
             frame.store(call + textChooseLayout.at.temperature_groups, frame.copy(temperatureGroups));
           frame.store(call + textChooseLayout.at.probabilities, probabilities);
@@ -756,6 +821,8 @@ function wasmBackend(module: WasmModule): Compiled {
     }
   }
 
+  // endregion: Models
+
   /** Refuses every name, as this backend drives no GPU: a malformed one first. */
   function deviceFromName(name: string): number {
     const frame = new Frame(module);
@@ -773,25 +840,38 @@ function wasmBackend(module: WasmModule): Compiled {
     }
   }
 
+  /** The list `read` writes, in a heap block grown until it fits. */
+  function readNames(read: (names: number, capacity: number) => number): string {
+    const frame = new Frame(module);
+    try {
+      for (let capacity = 64; ; capacity *= 2) {
+        const names = frame.zeroed(capacity);
+        if (read(names, capacity) + 1 < capacity) return text(names);
+      }
+    } finally {
+      frame.free();
+    }
+  }
+
   const unsupported = () => {
     throw fail(Status.Unsupported, "Training needs GPUs, which the WebAssembly build never reaches.");
   };
 
   return {
-    Executor: WasmExecutor,
-    Arena: WasmArena,
-    CompiledModel: WasmModel,
+    Executor: WASMExecutor,
+    Arena: WASMArena,
+    CompiledModel: WASMModel,
     CompiledMesh: { bootstrap: unsupported },
-    CompiledTrainer: { initVram: unsupported },
-    scalars,
+    CompiledTrainer: { initVRAM: unsupported },
+    dtypes,
     modalities: names(modalityCodes, module._uform_modality_name),
     objectives: names(objectiveCodes, module._uform_objective_name),
     negatives: names(negativesCodes, module._uform_negatives_name),
     version: () => text(module._uform_version_name()),
-    capabilitiesCompiled: () => text(module._uform_capabilities_compiled()),
+    capabilitiesCompiled: () => readNames(module._uform_capabilities_compiled),
     trainingCompiled: () => module._uform_training_compiled() !== 0,
-    encoderDTypesCompiled: () => Number(module._uform_encoder_dtypes_compiled()),
-    capabilitiesAvailable: () => text(module._uform_capabilities_available()),
+    encoderDTypesCompiled: () => BigInt.asUintN(64, BigInt(module._uform_encoder_dtypes_compiled())),
+    capabilitiesAvailable: () => readNames(module._uform_capabilities_available),
     gpuDevices: () => [],
     deviceFromName,
   };
@@ -804,11 +884,11 @@ function wasmBackend(module: WasmModule): Compiled {
  *  @param factory - The `uform.mjs` factory, or the URL to import it from; absent imports the
  *      copy the package ships beside this module.
  */
-export async function initialize(factory?: WasmFactory | string): Promise<void> {
+export async function initialize(factory?: WASMFactory | string): Promise<void> {
   let create = factory;
   if (typeof create !== "function") {
     const specifier: string = create ?? "../wasm/uform.mjs";
-    create = ((await import(specifier)) as { default: WasmFactory }).default;
+    create = ((await import(specifier)) as { default: WASMFactory }).default;
   }
   bind(wasmBackend(await create()));
 }
@@ -817,6 +897,7 @@ export {
   Arena,
   ArenaView,
   Deferred,
+  DType,
   Executor,
   LateInteractionSide,
   Library,
@@ -826,21 +907,20 @@ export {
   Objective,
   PairLossForm,
   Residency,
-  Scalar,
   Status,
   deviceFromName,
 } from "./types.js";
 export type {
-  ExecutorForRamConfig,
-  ExecutorForVramConfig,
+  ExecutorForRAMConfig,
+  ExecutorForVRAMConfig,
   GPUDevice,
   GPUVendor,
   MultimemTier,
-  UFormError,
+  StatusError,
 } from "./types.js";
 export { Outputs, Rows, RowsTape, Tape } from "./encode.js";
 export type { Chosen, EncodeConfig, EncodeStats, Encoded, Pixels, TapeView, TextChooseConfig } from "./encode.js";
 export { Model, ModelDeferredOn, ModelOn } from "./model.js";
-export type { ModelDescription, ModelLoadRamConfig, ModelLoadVramConfig } from "./model.js";
+export type { ModelDescription, ModelLoadRAMConfig, ModelLoadVRAMConfig } from "./model.js";
 export { Mesh, Trainer, TrainerDeferredOn } from "./train.js";
 export type { Offsets, ProgressCallback } from "./library.js";

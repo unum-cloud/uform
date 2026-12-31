@@ -13,12 +13,12 @@ using namespace unum::uform::utilities;
 
 expected<std::size_t> ut::pack_bytes_bf16(std::size_t columns, std::size_t depth,
                                           ut::gpu_numerics_t const& numerics) noexcept {
-    nk_size_t bytes = 0;
-    if (nk_status_t const status = numerics.of<ue::bf16_block_precision_t>().pack_size(columns, depth, &bytes);
+    nk_workspace_t pack {};
+    if (nk_status_t const status = numerics.of<ue::bf16_block_precision_t>().pack_size(columns, depth, &pack);
         status != nk_success_k)
         return expected<std::size_t>::fail(status_code_t::device_k, "pack sizing [{}x{}] failed: {}", columns, depth,
                                            nk_status_name(status));
-    return expected<std::size_t> {static_cast<std::size_t>(bytes)};
+    return expected<std::size_t> {static_cast<std::size_t>(pack.device.fastest_bytes)};
 }
 
 expected<b8r1_tensor_arena_t> ut::allocate_pack_bf16(std::size_t columns, std::size_t depth,
@@ -81,7 +81,7 @@ expected<std::size_t> ut::multiply_workspace_bytes_bf16(std::size_t rows, std::s
                                           "product workspace sizing");
         !sized)
         return expected<std::size_t>::fail(std::move(sized));
-    return expected<std::size_t> {static_cast<std::size_t>(workspace.fastest_bytes)};
+    return expected<std::size_t> {static_cast<std::size_t>(workspace.device.fastest_bytes)};
 }
 
 expected_t ut::weight_gradient_bf16(bf16r2_view_t output_grad, bf16r2_view_t input, bf16r2_span_t weight_grad,

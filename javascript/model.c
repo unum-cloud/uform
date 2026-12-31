@@ -57,8 +57,8 @@ typedef enum uform_js_load_t {
     uform_js_load_vram_buffer_k,
 } uform_js_load_t;
 
-/** <tt>loadRam(path, executor, memoryDomains, quantization, cpuClassCeiling)</tt>,
- *  <tt>loadVram(path, executor, devices, quantization, gpuClassCeiling)</tt>, and their @c Buffer
+/** <tt>loadRAM(path, executor, memoryDomains, quantization, cpuClassCeiling)</tt>,
+ *  <tt>loadVRAM(path, executor, devices, quantization, gpuClassCeiling)</tt>, and their @c Buffer
  *  twins taking any @c TypedArray → a model, the load blocking on @p executor. */
 static napi_value uform_js_model_load(napi_env env, napi_callback_info info, uform_js_load_t load) {
     napi_value arguments[5];
@@ -68,13 +68,13 @@ static napi_value uform_js_model_load(napi_env env, napi_callback_info info, ufo
     void* buffer = NULL;
     uform_bytes_view_t bytes = {NULL, 0};
     uform_executor_t executor = NULL;
-    uform_scalar_t quantization = uform_scalar_unknown_k;
+    uform_dtype_t quantization = uform_dtype_unknown_k;
     int32_t* ordinals = NULL;
     size_t ordinals_count = 0;
     char const* const field = load >= uform_js_load_vram_k ? "devices" : "memoryDomains";
     if (from_path) path = uform_js_string_from_value(env, arguments[0], "path", &bytes);
     else if (uform_js_bytes_from_value(env, arguments[0], "buffer", &buffer, &bytes.length))
-        bytes.data = (uint8_t const*)buffer;
+        bytes.data = (uform_byte_t const*)buffer;
     uform_cpu_class_t cpu_class_ceiling = uform_cpu_class_unknown_k;
     uform_gpu_class_t gpu_class_ceiling = uform_gpu_class_unknown_k;
     bool const read = from_path ? path != NULL : bytes.data != NULL || !bytes.length;
@@ -82,7 +82,7 @@ static napi_value uform_js_model_load(napi_env env, napi_callback_info info, ufo
                             ? uform_js_gpu_class_from_value(env, arguments[4], &gpu_class_ceiling)
                             : uform_js_cpu_class_from_value(env, arguments[4], &cpu_class_ceiling);
     if (!read || !capped || !uform_js_executor_from_value(env, arguments[1], &executor) ||
-        !uform_js_scalar_from_value(env, arguments[3], "quantization", &quantization) ||
+        !uform_js_dtype_from_value(env, arguments[3], "quantization", &quantization) ||
         !uform_js_ordinals_from_value(env, arguments[2], field, &ordinals, &ordinals_count)) {
         free(path);
         return NULL;
@@ -160,7 +160,9 @@ static napi_value uform_js_model_load_vram_buffer(napi_env env, napi_callback_in
 static napi_value uform_js_model_close(napi_env env, napi_callback_info info) {
     uform_js_model_t* const model = (uform_js_model_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!model) return NULL;
-    uform_model_close(model->handle);
+    uform_outcome_t outcome = {uform_status_success_k, NULL};
+    uform_model_close(&(uform_model_close_t) {.model = model->handle, .outcome = &outcome});
+    if (!uform_js_succeeded(env, &outcome)) return NULL;
     return uform_js_undefined(env);
 }
 
@@ -179,7 +181,7 @@ static napi_value uform_js_finish_describe(napi_env env, uform_js_call_t* call, 
                                         "cpuClass",   "gpuClass", "tokenWidth",   "choiceTemperatureGroups"};
     napi_value const values[] = {uform_js_number(env, description->dimensions),
                                  uform_js_number(env, description->context),
-                                 uform_js_static_string(env, uform_scalar_name(description->quantization)),
+                                 uform_js_static_string(env, uform_dtype_name(description->quantization)),
                                  uform_js_number(env, description->memory_usage),
                                  uform_js_class_name(env, uform_cpu_class_name(description->cpu_class)),
                                  uform_js_class_name(env, uform_gpu_class_name(description->gpu_class)),
@@ -216,10 +218,10 @@ napi_value uform_js_model_define(napi_env env) {
         {"close", NULL, uform_js_model_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_model_release, NULL, NULL, NULL, napi_default_method, NULL},
         {"describe", NULL, uform_js_model_describe, NULL, NULL, NULL, napi_default_method, NULL},
-        {"loadRam", NULL, uform_js_model_load_ram, NULL, NULL, NULL, napi_static, NULL},
-        {"loadRamBuffer", NULL, uform_js_model_load_ram_buffer, NULL, NULL, NULL, napi_static, NULL},
-        {"loadVram", NULL, uform_js_model_load_vram, NULL, NULL, NULL, napi_static, NULL},
-        {"loadVramBuffer", NULL, uform_js_model_load_vram_buffer, NULL, NULL, NULL, napi_static, NULL},
+        {"loadRAM", NULL, uform_js_model_load_ram, NULL, NULL, NULL, napi_static, NULL},
+        {"loadRAMBuffer", NULL, uform_js_model_load_ram_buffer, NULL, NULL, NULL, napi_static, NULL},
+        {"loadVRAM", NULL, uform_js_model_load_vram, NULL, NULL, NULL, napi_static, NULL},
+        {"loadVRAMBuffer", NULL, uform_js_model_load_vram_buffer, NULL, NULL, NULL, napi_static, NULL},
     };
     size_t const lifecycle_count = sizeof(lifecycle) / sizeof(lifecycle[0]);
     size_t encode_count = 0;

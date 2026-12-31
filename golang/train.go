@@ -17,6 +17,8 @@ import (
 #cgo nocallback uform_mesh_bootstrap
 #cgo noescape uform_mesh_describe
 #cgo nocallback uform_mesh_describe
+#cgo noescape uform_mesh_close
+#cgo nocallback uform_mesh_close
 #cgo noescape uform_trainer_init_vram
 #cgo noescape uform_trainer_step
 #cgo nocallback uform_trainer_step
@@ -421,12 +423,12 @@ type MeshDescription struct {
 	GPUClass               GPUClass
 }
 
-// TrainerInitVramConfig is the geometry, objectives and schedule of a run. A size left at zero is
+// TrainerInitVRAMConfig is the geometry, objectives and schedule of a run. A size left at zero is
 // derived, while Masking, Contrastive, LateInteraction, Choices and Schedule each start from their
 // Defaults function: one left out trains with zeros or is refused.
 //
 // Mirrors uform_trainer_init_vram_t.
-type TrainerInitVramConfig struct {
+type TrainerInitVRAMConfig struct {
 	// Resume is the path of a checkpoint to continue from; empty starts from Seed.
 	Resume string
 	// Depth is the transformer blocks stacked.
@@ -447,7 +449,7 @@ type TrainerInitVramConfig struct {
 	Choices Choices
 	// Schedule is the learning-rate schedule.
 	Schedule Schedule
-	// Mesh must stay open until the trainer is closed; nil runs this process alone.
+	// Mesh is one made over the same executor; nil runs this process alone.
 	Mesh *Mesh
 	// Seed is the base of every keyed draw.
 	Seed uint64
@@ -518,8 +520,8 @@ type TrainerStepConfig struct {
 	Relations Relations
 	// Arena receives the pooled embeddings the loss scored; nil skips the copy.
 	Arena *Arena
-	// OutputsScalar is the scalar the embeddings land as.
-	OutputsScalar Scalar
+	// OutputsDType is the dtype the embeddings land as.
+	OutputsDType DType
 	// Stats is the report the step overwrites, kept by the caller until it is final; nil skips it.
 	Stats *TrainerStepStats
 }
@@ -569,9 +571,10 @@ func (call *call) edges(edges Edges) C.uform_edges_view_t {
 // region: Mesh
 
 // Mesh is one process's place among the processes of a run, made once and referred to by every
-// trainer, which must be closed first.
+// trainer made over it.
 //
-// Mirrors uform_mesh_t; Close or the collector's finalizer calls uform_mesh_free.
+// Mirrors uform_mesh_t; Close calls uform_mesh_close, and the collector's finalizer calls
+// uform_mesh_free.
 type Mesh struct {
 	handle C.uform_mesh_t
 	// executor is the one the mesh was made over, held so its finalizer runs after the mesh's.
@@ -609,7 +612,7 @@ func MeshBootstrap(executor *Executor, config *MeshOptions) (*Mesh, error) {
 		return nil, err
 	}
 	mesh := &Mesh{handle: joined, executor: executor}
-	runtime.SetFinalizer(mesh, (*Mesh).Close)
+	runtime.SetFinalizer(mesh, (*Mesh).free)
 	return mesh, nil
 }
 
@@ -618,7 +621,7 @@ func MeshBootstrap(executor *Executor, config *MeshOptions) (*Mesh, error) {
 // Calls uform_mesh_describe.
 func (mesh *Mesh) Describe() (MeshDescription, error) {
 	if mesh == nil || mesh.handle == nil {
-		return MeshDescription{}, fail(StatusUninitialized, "the mesh is closed or was never joined")
+		return MeshDescription{}, fail(StatusUninitialized, "the mesh was never joined")
 	}
 	defer runtime.KeepAlive(mesh)
 	var call callWithResult[MeshDescription]
@@ -632,15 +635,25 @@ func (mesh *Mesh) Describe() (MeshDescription, error) {
 	return block(&call, nil)
 }
 
-// Close frees the mesh. It is idempotent, and every trainer made over the mesh must be closed
-// first.
+// Close waits for every call already naming the mesh; every later one refuses with
+// StatusUninitialized, while a trainer already made over it keeps stepping, and the collector frees
+// what remains. It is idempotent and never fails.
 func (mesh *Mesh) Close() error {
-	if mesh == nil || mesh.handle == nil {
+	if mesh == nil {
 		return nil
 	}
+	defer runtime.KeepAlive(mesh)
+	var call callWithResult[struct{}]
+	arguments := open[C.uform_mesh_close_t](&call)
+	*arguments = C.uform_mesh_close_t{mesh: mesh.handle, outcome: call.outcome()}
+	C.uform_mesh_close(arguments)
+	return call.settle()
+}
+
+// free frees what Close left; the finalizer calls it after those of the trainers made over the
+// mesh.
+func (mesh *Mesh) free() {
 	C.uform_mesh_free(mesh.handle)
-	mesh.handle = nil
-	return nil
 }
 
 // endregion: Mesh
@@ -679,11 +692,11 @@ func trainerOf(executor *Executor, mesh *Mesh, handle C.uform_trainer_t, err err
 	return &Trainer{TrainerOn{trainerReceiver{receiver[C.uform_trainer_t]{handle: &held.handle}, executor}}, held}, nil
 }
 
-// TrainerInitVram builds one replica per device of executor and starts or resumes the run; every
+// TrainerInitVRAM builds one replica per device of executor and starts or resumes the run; every
 // process of the run calls it with the same geometry, objective and seed.
 //
 // Calls uform_trainer_init_vram, blocking.
-func TrainerInitVram(executor *Executor, config *TrainerInitVramConfig) (*Trainer, error) {
+func TrainerInitVRAM(executor *Executor, config *TrainerInitVRAMConfig) (*Trainer, error) {
 	options := configOf(config)
 	var call callWithResult[C.uform_trainer_t]
 	handle, err := executor.lower(&call.kept)
@@ -692,9 +705,9 @@ func TrainerInitVram(executor *Executor, config *TrainerInitVramConfig) (*Traine
 	}
 	var mesh C.uform_mesh_t
 	if options.Mesh != nil {
-		// C reads a null mesh as none and trains alone, so only this side sees a closed one.
+		// C reads a null mesh as none and trains alone, so only this side sees one never joined.
 		if options.Mesh.handle == nil {
-			return nil, fail(StatusUninitialized, "the mesh is closed or was never joined")
+			return nil, fail(StatusUninitialized, "the mesh was never joined")
 		}
 		if options.Mesh.executor != executor {
 			return nil, fail(StatusInvalidArgument, "the mesh was made over another executor")
@@ -738,14 +751,19 @@ func TrainerInitVram(executor *Executor, config *TrainerInitVramConfig) (*Traine
 
 // Close waits for every call already naming the trainer, then releases its optimizer state, device
 // buffers and threads at once; every later step or save refuses with StatusUninitialized, and the
-// collector frees what remains. Close it before the mesh and the executor it was made over. It is
-// idempotent and never fails.
+// collector frees what remains. It fails with StatusDevice, the trainer closed all the same, when a
+// GPU could not finish its work, as everything the trainer held stays allocated; closing again does
+// nothing.
 func (trainer *Trainer) Close() error {
-	if trainer != nil {
-		defer runtime.KeepAlive(trainer)
-		C.uform_trainer_close(trainer.held.handle)
+	if trainer == nil || trainer.held == nil {
+		return nil
 	}
-	return nil
+	defer runtime.KeepAlive(trainer)
+	var call callWithResult[struct{}]
+	arguments := open[C.uform_trainer_close_t](&call)
+	*arguments = C.uform_trainer_close_t{trainer: trainer.held.handle, outcome: call.outcome()}
+	C.uform_trainer_close(arguments)
+	return call.settle()
 }
 
 // endregion: Trainer
@@ -808,8 +826,8 @@ func (on TrainerDeferredOn) Step(modalities []Modality, contents TapeView, confi
 	return submitted(deferred, on.step(&deferred.call, C.uform_completion_deferred_k, modalities, contents, config))
 }
 
-// Save writes the weights and the step to a safetensors checkpoint at path, which ModelLoadVram
-// serves and TrainerInitVram resumes; only the process of index zero writes.
+// Save writes the weights and the step to a safetensors checkpoint at path, which ModelLoadVRAM
+// serves and TrainerInitVRAM resumes; only the process of index zero writes.
 //
 // Calls uform_trainer_save.
 func (on TrainerOn) Save(path string, config *TrainerSaveConfig) error {
@@ -880,10 +898,10 @@ func (receiver trainerReceiver) step(call *callWithResult[Rows], completion C.uf
 			repel:   call.edges(relations.Repel),
 			ignore:  call.edges(relations.Ignore),
 		},
-		embeddings:     embeddings,
-		arena:          outputsArena,
-		outputs_scalar: C.uform_scalar_t(options.OutputsScalar),
-		stats:          (*C.uform_trainer_step_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
+		embeddings:    embeddings,
+		arena:         outputsArena,
+		outputs_dtype: C.uform_dtype_t(options.OutputsDType),
+		stats:         (*C.uform_trainer_step_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
 	}
 	C.uform_trainer_step(arguments)
 	return nil

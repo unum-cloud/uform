@@ -25,46 +25,47 @@ import {
   type Arena,
   type Call,
   type Deferred,
+  DType,
   Executor,
-  Scalar,
   Status,
   backend,
   block,
   callOf,
   defer,
+  dtypeCode,
   fail,
-  scalarCode,
 } from "./types.js";
 
 /** Where a checkpoint loaded into host memory lands. Mirrors `uform_model_load_ram_t`. */
-export interface ModelLoadRamConfig {
+export interface ModelLoadRAMConfig {
   /** The executor the load runs on; absent loads on the calling thread. */
   executor?: Executor;
-  /** NUMA node IDs to place a replica of the block weights on apiece; absent takes the
-   *  executor's, or without one a single replica where the load allocates. */
+  /** NUMA node IDs to place a replica of the block weights on apiece; absent places a single
+   *  replica where the calling thread allocates, whatever the executor spans. */
   memoryDomains?: number[];
   /** The newest CPU class to pack the tower for, spelled like "intel-haswell": the load runs
-   *  the newest compiled class the CPU runs at or under it; absent sets no ceiling. */
+   *  the newest compiled class the CPU runs at or under it; absent sets no ceiling, not the
+   *  executor's. */
   cpuClassCeiling?: string;
-  /** The scalar the transformer blocks run in: `bf16` as the checkpoint stores it, the
+  /** The dtype the transformer blocks run in: `bf16` as the checkpoint stores it, the
    *  default, or `e4m3`. */
-  quantization?: Scalar;
+  quantization?: DType;
 }
 
 /** Where a checkpoint loaded into device memory lands. Mirrors `uform_model_load_vram_t`. */
-export interface ModelLoadVramConfig {
+export interface ModelLoadVRAMConfig {
   /** The executor the upload runs on, one stream per device; absent uploads
    *  on each device's null legacy stream. */
   executor?: Executor;
-  /** Positions in `Library.gpuDevices` to replicate the weights on; absent takes
-   *  every device of the executor, or without one every GPU of the first vendor. */
-  devices?: number[];
+  /** Positions in `Library.gpuDevices` to replicate the weights on; an empty list throws
+   *  `invalid-argument`, and one the executor doesn't drive `device`. */
+  devices: number[];
   /** The newest GPU class every replica runs as, spelled like "nvidia-hopper"; absent sets no
-   *  ceiling. */
+   *  ceiling, not the executor's. */
   gpuClassCeiling?: string;
-  /** The scalar the transformer blocks run in: `bf16` as the checkpoint stores it, the
+  /** The dtype the transformer blocks run in: `bf16` as the checkpoint stores it, the
    *  default, or `e4m3`. */
-  quantization?: Scalar;
+  quantization?: DType;
 }
 
 /** What a loaded model reports about itself. Mirrors `uform_model_description_t`. */
@@ -73,8 +74,8 @@ export interface ModelDescription {
   dimensions: number;
   /** Tokens one item may span before it is truncated. */
   context: number;
-  /** The scalar the transformer blocks run in. */
-  quantization: Scalar;
+  /** The dtype the transformer blocks run in. */
+  quantization: DType;
   /** Bytes the model holds; activations are the executor's. */
   memoryUsage: number;
   /** The CPU class a RAM model's tower was packed for, like "intel-haswell"; `null` for
@@ -94,7 +95,7 @@ export interface ModelDescription {
 function modelDescribe(model: CompiledModel, executor: Executor | undefined): Call<ModelDescription> {
   return callOf(
     (completion) => model.describe(executor?.compiled, completion),
-    (described: CompiledDescription) => ({ ...described, quantization: described.quantization as Scalar }),
+    (described: CompiledDescription) => ({ ...described, quantization: described.quantization as DType }),
   );
 }
 
@@ -273,7 +274,7 @@ export class Model implements Disposable {
   /** Reached through the loads. */
   private constructor(seal: symbol, compiledModel: CompiledModel) {
     if (seal !== modelSeal)
-      throw fail(Status.InvalidArgument, "A Model is opened by Model.loadRam, loadRamBuffer, loadVram or loadVramBuffer.");
+      throw fail(Status.InvalidArgument, "A Model is opened by Model.loadRAM, loadRAMBuffer, loadVRAM or loadVRAMBuffer.");
     this.#model = compiledModel;
   }
 
@@ -305,7 +306,7 @@ export class Model implements Disposable {
    *
    *  @param texts - Strings, UTF-8 bytes already encoded, or a tape of them.
    *  @param arena - The memory the outputs land in, rewound by the call.
-   *  @param config - The surfaces, their scalar, and a progress handler.
+   *  @param config - The surfaces, their dtype, and a progress handler.
    *  @returns The outputs, viewed inside `arena`.
    */
   textEncode(
@@ -342,7 +343,7 @@ export class Model implements Disposable {
    *
    *  @param images - One encoded file per item, or a tape of them.
    *  @param arena - The memory the outputs land in, rewound by the call.
-   *  @param config - The surfaces, their scalar, and a progress handler.
+   *  @param config - The surfaces, their dtype, and a progress handler.
    */
   imageEncode(images: readonly Uint8Array[] | TapeView<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
     return block(modelImageEncode(this.#model, undefined, images, arena, config));
@@ -353,7 +354,7 @@ export class Model implements Disposable {
    *
    *  @param images - `ImageData`, or RGB or RGBA bytes with their width and height.
    *  @param arena - The memory the outputs land in, rewound by the call.
-   *  @param config - The surfaces, their scalar, and a progress handler.
+   *  @param config - The surfaces, their dtype, and a progress handler.
    */
   imageEncodePixels(images: readonly Pixels[], arena: Arena, config: EncodeConfig = {}): Encoded {
     return block(modelImageEncodePixels(this.#model, undefined, images, arena, config));
@@ -365,7 +366,7 @@ export class Model implements Disposable {
    *
    *  @param videos - One encoded file per item, or a tape of them.
    *  @param arena - The memory the outputs land in, rewound by the call.
-   *  @param config - The surfaces, their scalar, and a progress handler.
+   *  @param config - The surfaces, their dtype, and a progress handler.
    */
   videoEncode(videos: readonly Uint8Array[] | TapeView<Uint8Array>, arena: Arena, config: EncodeConfig = {}): Encoded {
     return block(modelVideoEncode(this.#model, undefined, videos, arena, config));
@@ -377,7 +378,7 @@ export class Model implements Disposable {
    *
    *  @param recordings - One encoded file per item, or a tape of them.
    *  @param arena - The memory the outputs land in, rewound by the call.
-   *  @param config - The surfaces, their scalar, and a progress handler.
+   *  @param config - The surfaces, their dtype, and a progress handler.
    */
   audioEncode(
     recordings: readonly Uint8Array[] | TapeView<Uint8Array>,
@@ -394,7 +395,7 @@ export class Model implements Disposable {
    *  @param recordings - One run of samples per item, or a tape of them.
    *  @param sampleRate - Samples per second shared by every recording.
    *  @param arena - The memory the outputs land in, rewound by the call.
-   *  @param config - The surfaces, their scalar, and a progress handler.
+   *  @param config - The surfaces, their dtype, and a progress handler.
    */
   audioEncodeSamples(
     recordings: readonly Float32Array[] | TapeView<Float32Array>,
@@ -426,16 +427,16 @@ export class Model implements Disposable {
    *  Copies a safetensors checkpoint file into host memory and packs it for the
    *  CPU. Calls `uform_model_load_ram`.
    *  @param path - The checkpoint, read in full and closed before the load completes.
-   *  @param config - The executor, the NUMA nodes, and the block scalar.
+   *  @param config - The executor, the NUMA nodes, and the block dtype.
    */
-  static loadRam(path: string, config: ModelLoadRamConfig = {}): Model {
+  static loadRAM(path: string, config: ModelLoadRAMConfig = {}): Model {
     return new Model(
       modelSeal,
-      backend().CompiledModel.loadRam(
+      backend().CompiledModel.loadRAM(
         path,
         config.executor?.compiled,
         config.memoryDomains,
-        scalarCode(config.quantization ?? Scalar.BF16),
+        dtypeCode(config.quantization ?? DType.BF16),
         config.cpuClassCeiling,
       ),
     );
@@ -445,16 +446,16 @@ export class Model implements Disposable {
    *  Copies a checkpoint held in memory into host memory, which is how a page loads one it
    *  fetched. Calls `uform_model_load_ram_buffer`.
    *  @param buffer - The checkpoint bytes, copied before the load completes.
-   *  @param config - The executor, the NUMA nodes, and the block scalar.
+   *  @param config - The executor, the NUMA nodes, and the block dtype.
    */
-  static loadRamBuffer(buffer: ArrayBuffer | ArrayBufferView, config: ModelLoadRamConfig = {}): Model {
+  static loadRAMBuffer(buffer: ArrayBuffer | ArrayBufferView, config: ModelLoadRAMConfig = {}): Model {
     return new Model(
       modelSeal,
-      backend().CompiledModel.loadRamBuffer(
+      backend().CompiledModel.loadRAMBuffer(
         bufferOf(buffer),
         config.executor?.compiled,
         config.memoryDomains,
-        scalarCode(config.quantization ?? Scalar.BF16),
+        dtypeCode(config.quantization ?? DType.BF16),
         config.cpuClassCeiling,
       ),
     );
@@ -464,16 +465,16 @@ export class Model implements Disposable {
    *  Copies a checkpoint file onto the named GPUs and packs it
    *  there. Calls `uform_model_load_vram`.
    *  @param path - The checkpoint, read in full and closed before the load completes.
-   *  @param config - The executor, the devices, and the block scalar.
+   *  @param config - The executor, the devices, and the block dtype.
    */
-  static loadVram(path: string, config: ModelLoadVramConfig = {}): Model {
+  static loadVRAM(path: string, config: ModelLoadVRAMConfig): Model {
     return new Model(
       modelSeal,
-      backend().CompiledModel.loadVram(
+      backend().CompiledModel.loadVRAM(
         path,
         config.executor?.compiled,
         config.devices,
-        scalarCode(config.quantization ?? Scalar.BF16),
+        dtypeCode(config.quantization ?? DType.BF16),
         config.gpuClassCeiling,
       ),
     );
@@ -482,16 +483,16 @@ export class Model implements Disposable {
   /**
    *  Copies a checkpoint held in memory onto the named GPUs. Calls `uform_model_load_vram_buffer`.
    *  @param buffer - The checkpoint bytes, copied before the load completes.
-   *  @param config - The executor, the devices, and the block scalar.
+   *  @param config - The executor, the devices, and the block dtype.
    */
-  static loadVramBuffer(buffer: ArrayBuffer | ArrayBufferView, config: ModelLoadVramConfig = {}): Model {
+  static loadVRAMBuffer(buffer: ArrayBuffer | ArrayBufferView, config: ModelLoadVRAMConfig): Model {
     return new Model(
       modelSeal,
-      backend().CompiledModel.loadVramBuffer(
+      backend().CompiledModel.loadVRAMBuffer(
         bufferOf(buffer),
         config.executor?.compiled,
         config.devices,
-        scalarCode(config.quantization ?? Scalar.BF16),
+        dtypeCode(config.quantization ?? DType.BF16),
         config.gpuClassCeiling,
       ),
     );

@@ -37,6 +37,8 @@
 
 #include <algorithm>  // `std::equal`
 #include <array>      // `std::array`
+#include <atomic>     // `std::memory_order` - the order racing closes report in
+#include <barrier>    // `std::barrier` — a close paused in its drain
 #include <bit>        // `std::bit_cast` — BFloat16 steps between two results
 #include <filesystem> // `std::filesystem::exists`, `std::filesystem::remove` — the round trip's files
 #include <limits>     // `std::numeric_limits` — a mismatched non-finite lane's difference
@@ -44,11 +46,12 @@
 #include <random>     // `std::minstd_rand` — the choices' logits
 #include <span>       // `std::span` — the Rust dumps' destination
 #include <string>     // `std::string` — the round trip's path
+#include <thread>     // `std::thread` — racing closes
 #include <utility>    // `std::in_range` — whether a mapping fits the address space
 #include <vector>     // `std::vector`
 
 #include <numkong/capabilities.h>
-#include <numkong/memory.hpp> // `nk::allocator`
+#include <numkong/memory.hpp> // `nk::policy_allocator`
 
 #include "uform/utilities/blocking_files.hpp"
 #include "uform/utilities/safetensors_format.hpp"
@@ -58,7 +61,8 @@
 #include "uform/encoder/tower.hpp"     // `tower_status_of`
 #include "uform/media/video.hpp"       // `demux_video`, `decode_video_frames`
 
-#include "uform/uform.h" // `uform_model_load_ram`, `uform_text_encode` - the class cells' path
+#include "uform/arrow_abi.h" // `ARROW_DEVICE_CUDA`, `ARROW_DEVICE_ROCM` - what an export names
+#include "uform/uform.h"     // `uform_model_load_ram`, `uform_text_encode` - the class cells' path
 
 #include "checkup.hpp"        // `checkup`, the self-check `uform_eval` runs without a task
 #include "encoder_punned.hpp" // `encoder_verbs`, `encoder_class_tables`, `pick_gpu_variant`, `visit_vram_residency`
@@ -100,43 +104,8 @@ struct encoded_t {
     std::vector<float> states, embeddings, token_vectors, masked_logits;
 };
 
-static agreement_t compare(f32r2_view_t tower, f32r2_view_t reference) {
-    agreement_t agreement;
-    double largest_difference = 0, largest_reference = 0;
-    for (std::size_t row = 0; row != tower.extent(0); ++row) {
-        double dot = 0, tower_norm = 0, reference_norm = 0;
-        for (std::size_t column = 0; column != tower.extent(1); ++column) {
-            double const t = tower[row, column], r = reference[row, column];
-            // `fmax` drops NaN, so a non-finite lane is infinitely off unless both match
-            bool const finite = std::isfinite(t) && std::isfinite(r);
-            bool const same_special = t == r || (std::isnan(t) && std::isnan(r));
-            double const difference = finite         ? std::fabs(t - r)
-                                      : same_special ? 0.0
-                                                     : std::numeric_limits<double>::infinity();
-            largest_difference = std::fmax(largest_difference, difference);
-            if (std::isfinite(r)) largest_reference = std::fmax(largest_reference, std::fabs(r));
-            dot += t * r, tower_norm += t * t, reference_norm += r * r;
-        }
-        agreement.cosine = std::fmin(agreement.cosine, dot / std::sqrt(tower_norm * reference_norm));
-    }
-    agreement.relative = largest_difference / largest_reference;
-    return agreement;
-}
-
-/** Reads the Float32 values at @p path into @p values , as many as fit, answering how many the
- *  file holds, none when it is missing. */
-static std::size_t read_floats(char const* path, std::span<float> values) {
-    std::FILE* file = std::fopen(path, "rb");
-    if (!file) return 0;
-    std::size_t count = 0;
-    for (float value; std::fread(&value, sizeof(value), 1, file) == 1; ++count)
-        if (count < values.size()) values[count] = value;
-    std::fclose(file);
-    return count;
-}
-
 /** Whether this build compiles block products in @p quantization , by the query a binding reads. */
-static bool precision_compiled(uform_scalar_t quantization) {
+static bool precision_compiled(uform_dtype_t quantization) {
     return (uform_encoder_dtypes_compiled() >> quantization) & 1;
 }
 
@@ -163,9 +132,9 @@ static case_result_t encode(encoder_verbs<residency_> const& verbs, checkpoint_t
         scratch_policy = entries_kit_of<residency_>::policy(executor);
     if (!expect_true(shared.allocate && scratch_policy.allocate, "allocators: none for the device"))
         return verbs.destroy(tower), case_result_t {};
-    nk::allocator<b8_t> const allocator {shared, stream};
+    nk::policy_allocator<b8_t> const allocator {shared, stream};
 
-    using batch_t = encoder::multimodal_batch<nk::allocator<b8_t>>;
+    using batch_t = encoder::multimodal_batch<nk::policy_allocator<b8_t>>;
     encoder::multimodal_batch_shape_t shape;
     shape.max_rows_per_gpu = items_k, shape.max_segments_per_gpu = items_k,
     shape.max_columns_per_row = geometry.context;
@@ -190,10 +159,11 @@ static case_result_t encode(encoder_verbs<residency_> const& verbs, checkpoint_t
     auto [bytes, measure_status] = verbs.scratch_bytes(tower, tokens, items_k, executor);
     if (!expect_true(measure_status, "scratch: {}", measure_status.description_))
         return verbs.destroy(tower), case_result_t {};
-    st::basic_vector<b8_t, nk::allocator<b8_t>> scratch {nk::allocator<b8_t> {scratch_policy, stream}};
-    using shared_floats_t = st::basic_vector<float, nk::allocator<float>>;
-    shared_floats_t states {nk::allocator<float> {allocator}}, embeddings {nk::allocator<float> {allocator}},
-        token_vectors {nk::allocator<float> {allocator}}, masked_logits {nk::allocator<float> {allocator}};
+    st::basic_vector<b8_t, nk::policy_allocator<b8_t>> scratch {nk::policy_allocator<b8_t> {scratch_policy, stream}};
+    using shared_floats_t = st::basic_vector<float, nk::policy_allocator<float>>;
+    shared_floats_t states {nk::policy_allocator<float> {allocator}},
+        embeddings {nk::policy_allocator<float> {allocator}}, token_vectors {nk::policy_allocator<float> {allocator}},
+        masked_logits {nk::policy_allocator<float> {allocator}};
     bool const allocated = !st::failed(scratch.resize(st::assume_uninitialized, bytes)) &&
                            !st::failed(states.resize(st::assume_uninitialized, tokens * geometry.hidden)) &&
                            !st::failed(embeddings.resize(st::assume_uninitialized, items_k * geometry.hidden)) &&
@@ -217,6 +187,29 @@ static case_result_t encode(encoder_verbs<residency_> const& verbs, checkpoint_t
     return {};
 }
 
+static agreement_t compare(f32r2_view_t tower, f32r2_view_t reference) {
+    agreement_t agreement;
+    double largest_difference = 0, largest_reference = 0;
+    for (std::size_t row = 0; row != tower.extent(0); ++row) {
+        double dot = 0, tower_norm = 0, reference_norm = 0;
+        for (std::size_t column = 0; column != tower.extent(1); ++column) {
+            double const t = tower[row, column], r = reference[row, column];
+            // `fmax` drops NaN, so a non-finite lane is infinitely off unless both match
+            bool const finite = std::isfinite(t) && std::isfinite(r);
+            bool const same_special = t == r || (std::isnan(t) && std::isnan(r));
+            double const difference = finite         ? std::fabs(t - r)
+                                      : same_special ? 0.0
+                                                     : std::numeric_limits<double>::infinity();
+            largest_difference = std::fmax(largest_difference, difference);
+            if (std::isfinite(r)) largest_reference = std::fmax(largest_reference, std::fabs(r));
+            dot += t * r, tower_norm += t * t, reference_norm += r * r;
+        }
+        agreement.cosine = std::fmin(agreement.cosine, dot / std::sqrt(tower_norm * reference_norm));
+    }
+    agreement.relative = largest_difference / largest_reference;
+    return agreement;
+}
+
 /** Checks @p encoded against @p reference within @p tolerance , naming @p who in the message. */
 static void check_agreement(char const* who, encoded_t const& encoded, encoded_t const& reference, std::size_t hidden,
                             double tolerance) {
@@ -234,14 +227,6 @@ static void check_agreement(char const* who, encoded_t const& encoded, encoded_t
     check("embeddings", encoded.embeddings, reference.embeddings, items_k);
     check("token vectors", encoded.token_vectors, reference.token_vectors, rows);
     check("masked logits", encoded.masked_logits, reference.masked_logits, items_k);
-}
-
-/** Copies @p rows rows of @p view , written as Float32, into @p values . */
-static void copy_rows(uform_rows_view_t const& view, std::size_t rows, std::vector<float>& values) {
-    values.resize(rows * view.columns);
-    for (std::size_t row = 0; row != rows; ++row)
-        std::memcpy(values.data() + row * view.columns, static_cast<char const*>(view.data) + row * view.stride,
-                    view.columns * sizeof(float));
 }
 
 /** The exact spelling of each CPU class constant, for labels and messages. */
@@ -278,6 +263,14 @@ static char const* cpu_class_spelling(uform_cpu_class_t value) {
     return "uform_cpu_class_unknown_k";
 }
 
+/** Copies @p rows rows of @p view , written as Float32, into @p values . */
+static void copy_rows(uform_rows_view_t const& view, std::size_t rows, std::vector<float>& values) {
+    values.resize(rows * view.columns);
+    for (std::size_t row = 0; row != rows; ++row)
+        std::memcpy(values.data() + row * view.columns, static_cast<char const*>(view.data) + row * view.stride,
+                    view.columns * sizeof(float));
+}
+
 /** Loads the checkpoint at @p path through the C interface under the ceiling @p class_ , in
  *  @p quantization , and when the load picks that class, encodes the texts through
  *  @c uform_text_encode and compares with the serial floor's @p reference . A ceiling the load
@@ -285,7 +278,7 @@ static char const* cpu_class_spelling(uform_cpu_class_t value) {
  *  repeat that lower class. Where the class has no kits for the precision, a machine running it
  *  answers unsupported with its @p refusal note, as @c pick_cpu_variant ends the walk there. */
 [[maybe_unused]] static case_result_t test_class_parity(char const* path, uform_cpu_class_t class_,
-                                                        uform_scalar_t quantization, char const* refusal,
+                                                        uform_dtype_t quantization, char const* refusal,
                                                         encoded_t const& reference, double tolerance) {
     uform_outcome_t outcome {};
     uform_model_t model = nullptr;
@@ -332,12 +325,12 @@ static char const* cpu_class_spelling(uform_cpu_class_t value) {
     uform_text_encode_t encode {.model = model,
                                 .outcome = &outcome,
                                 .count = items_k,
-                                .texts = {bytes.data(), offsets, uform_scalar_u8_k},
+                                .texts = {bytes.data(), offsets, uform_dtype_u8_k},
                                 .embeddings = &embeddings,
                                 .states = &states,
                                 .token_vectors = description.token_width ? &token_vectors : nullptr,
                                 .arena = arena,
-                                .outputs_scalar = uform_scalar_f32_k};
+                                .outputs_dtype = uform_dtype_f32_k};
     uform_text_encode(&encode);
     encoded_t encoded;
     if (outcome.status == uform_status_success_k) {
@@ -459,7 +452,7 @@ template <vendored_residency_t residency_, typename stream_type_>
 /** Encodes in @p quantization on @p device through every class of its vendor's ladder it runs,
  *  and compares each with the serial floor's @p reference . */
 static case_result_t test_device_parity(checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
-                                        uform_gpu_device_t device, uform_scalar_t quantization,
+                                        uform_gpu_device_t device, uform_dtype_t quantization,
                                         encoded_t const& reference, double tolerance) {
     if (!precision_compiled(quantization)) return case_result_t::skipped(left_out_k);
     nk_capability_t vendor = nk_cap_cuda_k;
@@ -535,15 +528,12 @@ static case_result_t test_expected_value_and_status() {
     return {};
 }
 
-/** A device or pack failure carries a note naming its cause, while memory and shape failures
- *  leave the tower's own sentence in place. */
+/** A device failure carries a note naming its cause, while memory and shape failures leave the
+ *  tower's own sentence in place. */
 static case_result_t test_tower_names_device_causes() {
     for (nk_status_t const device : {nk_missing_gpu_k, nk_device_code_mismatch_k, nk_device_memory_mismatch_k})
         expect_true(tower_status_of(device).code == status_code_t::internal_k && tower_status_of(device).note,
                     "a device failure names its cause");
-    expect_true(tower_status_of(nk_pack_mismatch_k).code == status_code_t::unsupported_k &&
-                    tower_status_of(nk_pack_mismatch_k).note,
-                "a pack mismatch names its cause");
     expect_true(!tower_status_of(nk_bad_alloc_k).note && !tower_status_of(nk_missing_kernel_k).note,
                 "memory and shape failures keep the tower's sentences");
     return {};
@@ -605,57 +595,568 @@ static case_result_t test_arena_reserves() {
     return {};
 }
 
-/** An arena of a GPU executor refuses a second reservation between two rewinds, as growing under
- *  live outputs would free pages a stream still reads. */
-static case_result_t test_gpu_arena_reserved_once() {
+/** A stream of a stand-in driver: its device, and whether its owner destroyed it. */
+struct stand_in_stream_t {
+    int device = 0;
+    bool destroyed = false;
+};
+
+/** What the stand-in drivers of three devices were asked, and what they refuse; a driver's entries
+ *  take no pointer of the caller's, so a case resets this one before it starts. */
+static struct {
+
+    /** The context that is current, its device's number past one, or none. */
+    std::uintptr_t current_context = 0;
+
+    /** The streams the driver opened, how many of them, how many streams it was told to destroy,
+     *  and the calls naming one after its owner destroyed it. */
+    std::array<stand_in_stream_t, 4> streams {};
+    std::size_t opened = 0, destroyed = 0, misnamed = 0;
+
+    /** The waits asked of each device, the first of them it refuses, and the first after that it
+     *  answers again. */
+    std::array<std::size_t, 3> waits {}, refusing {}, answering {};
+
+    /** The chunks still page-locked and still on a device, the unpins and the plain frees the
+     *  driver took, the frees queued on a stream since the last wait, and the bytes handed out. */
+    std::size_t chunks = 0, device_chunks = 0, unpins = 0, frees = 0, undrained = 0, bytes = 0;
+
+    /** Whether the driver refuses every free and unpin. */
+    bool refusing_frees = false;
+
+    /** Where the next wait stops, twice, so a case acts while it lasts; null for nowhere. */
+    std::barrier<>* barrier = nullptr;
+} stand_in;
+
+/** The device of @p stream , counting the call when its owner destroyed the stream before. */
+static int stand_in_device_of(void* stream) noexcept {
+    stand_in_stream_t const& named = *static_cast<stand_in_stream_t const*>(stream);
+    return stand_in.misnamed += named.destroyed, named.device;
+}
+
+/** Whether @p device refuses the wait asked of it, counting it. */
+static bool stand_in_refuses_wait(std::size_t device) noexcept {
+    if (std::barrier<>* const barrier = std::exchange(stand_in.barrier, nullptr))
+        barrier->arrive_and_wait(), barrier->arrive_and_wait();
+    std::size_t const wait = stand_in.waits[device]++;
+    if (wait >= stand_in.refusing[device] && wait < stand_in.answering[device]) return true;
+    return stand_in.undrained = 0, false;
+}
+
+/** What the stand-in drivers hand out, so a chunk given up for good is no leak. */
+alignas(nk_default_alignment_k) static std::byte stand_in_memory[1u << 16];
+
+/** Hands out @p bytes as one of @p chunks , or null without a current context. */
+static void* stand_in_allocates(std::size_t bytes, std::size_t& chunks) noexcept {
+    std::size_t const first = stand_in.bytes, past = first + arena_footprint(bytes);
+    if (!stand_in.current_context || past > sizeof(stand_in_memory)) return nullptr;
+    return ++chunks, stand_in.bytes = past, stand_in_memory + first;
+}
+
+/** Takes back one of @p chunks , counting it in @p returned , unless frees are refused or no
+ *  context is current. */
+static bool stand_in_takes_back(std::size_t& chunks, std::size_t& returned) noexcept {
+    if (!stand_in.current_context || stand_in.refusing_frees) return false;
+    return --chunks, ++returned, true;
+}
+
+/** An NVIDIA driver without a device, whose contexts are their devices' numbers past one, as its
+ *  events are. */
+static cuda_api_t stand_in_driver() noexcept {
     cuda_api_t api;
+    for (fu_memory_domain_id_t& domain : api.memory_domains) domain = no_memory_domain_k;
+    api.get_device = [](int* device, int ordinal) noexcept { return *device = ordinal, cuda_success_k; };
+    api.get_primary_context_state = [](int, unsigned*, int* open) noexcept { return *open = 1, cuda_success_k; };
+    api.retain_primary_context = [](cuda_context_handle_t* context, int device) noexcept {
+        return *context = reinterpret_cast<cuda_context_handle_t>(std::uintptr_t(device) + 1), cuda_success_k;
+    };
+    api.get_current_context = [](cuda_context_handle_t* context) noexcept {
+        return *context = reinterpret_cast<cuda_context_handle_t>(stand_in.current_context), cuda_success_k;
+    };
+    api.set_current_context = [](cuda_context_handle_t context) noexcept {
+        return stand_in.current_context = reinterpret_cast<std::uintptr_t>(context), cuda_success_k;
+    };
+    api.stream_create = [](cuda_stream_handle_t* stream, unsigned) noexcept {
+        stand_in_stream_t& opened = stand_in.streams[stand_in.opened++];
+        opened.device = static_cast<int>(stand_in.current_context) - 1;
+        return *stream = reinterpret_cast<cuda_stream_handle_t>(&opened), cuda_success_k;
+    };
+    api.stream_destroy = [](cuda_stream_handle_t stream) noexcept {
+        stand_in_device_of(stream);
+        return reinterpret_cast<stand_in_stream_t*>(stream)->destroyed = true, ++stand_in.destroyed, cuda_success_k;
+    };
+    api.stream_get_context = [](cuda_stream_handle_t stream, cuda_context_handle_t* context) noexcept {
+        std::uintptr_t const device = static_cast<std::uintptr_t>(stand_in_device_of(stream));
+        return *context = reinterpret_cast<cuda_context_handle_t>(device + 1), cuda_success_k;
+    };
+    api.stream_synchronize = [](cuda_stream_handle_t stream) noexcept {
+        return stand_in_refuses_wait(stand_in_device_of(stream)) ? cuda_error_not_ready_k : cuda_success_k;
+    };
+    api.event_create = [](cuda_event_handle_t* event, unsigned) noexcept {
+        return *event = reinterpret_cast<cuda_event_handle_t>(stand_in.current_context), cuda_success_k;
+    };
+    api.event_destroy = [](cuda_event_handle_t) noexcept { return cuda_success_k; };
+    api.event_record = [](cuda_event_handle_t, cuda_stream_handle_t stream) noexcept {
+        return stand_in_device_of(stream), cuda_success_k;
+    };
+    api.event_synchronize = [](cuda_event_handle_t event) noexcept {
+        return stand_in_refuses_wait(reinterpret_cast<std::uintptr_t>(event) - 1) ? cuda_error_not_ready_k
+                                                                                  : cuda_success_k;
+    };
     api.allocate_host = [](void** pages, std::size_t bytes, unsigned) noexcept {
-        *pages = forkunion_allocator<> {}.allocate(bytes);
-        return cuda_success_k;
+        *pages = stand_in_allocates(bytes, stand_in.chunks);
+        return *pages ? cuda_success_k : cuda_error_not_initialized_k;
     };
-    api.free_host = [](void* pages) noexcept {
-        forkunion_allocator<> {}.deallocate(static_cast<std::byte*>(pages), 0);
-        return cuda_result_t {1};
+    api.free_host = [](void*) noexcept {
+        return stand_in_takes_back(stand_in.chunks, stand_in.unpins) ? cuda_success_k : cuda_error_not_initialized_k;
     };
-    cuda_stream_t const stream {api, nullptr};
-    uform_arena_handle_t arena;
-    auto& pages = arena.memory.emplace<cuda_scratch_t::transfers_t>(
-        cuda_allocators_t::pinned_allocator<> {&stream, &arena.refused});
-    if (!expect_true(pages.reserve(64).succeeded() && pages.allocate(64, 64), "the outputs land")) return {};
-    expect_true(reserve_arena(arena, 64) == status_code_t::internal_k, "a second reservation is refused");
-    pages.reset();
-    expect_true(arena.refused == status_code_t::device_k, "a refused free reaches the arena");
+    api.register_host = [](void const*, std::size_t, unsigned) noexcept { return ++stand_in.chunks, cuda_success_k; };
+    api.unregister_host = [](void const*) noexcept {
+        return stand_in_takes_back(stand_in.chunks, stand_in.unpins) ? cuda_success_k : cuda_error_not_initialized_k;
+    };
+    api.allocate = [](cuda_device_address_t* address, std::size_t bytes) noexcept {
+        *address = reinterpret_cast<cuda_device_address_t>(stand_in_allocates(bytes, stand_in.device_chunks));
+        return *address ? cuda_success_k : cuda_error_not_initialized_k;
+    };
+    api.free = [](cuda_device_address_t) noexcept {
+        return stand_in_takes_back(stand_in.device_chunks, stand_in.frees) ? cuda_success_k
+                                                                           : cuda_error_not_initialized_k;
+    };
+    api.allocate_async = [](cuda_device_address_t* address, std::size_t bytes, cuda_stream_handle_t stream) noexcept {
+        stand_in_device_of(stream);
+        *address = reinterpret_cast<cuda_device_address_t>(stand_in_allocates(bytes, stand_in.device_chunks));
+        return *address ? cuda_success_k : cuda_error_not_initialized_k;
+    };
+    api.free_async = [](cuda_device_address_t, cuda_stream_handle_t stream) noexcept {
+        stand_in_device_of(stream);
+        return stand_in_takes_back(stand_in.device_chunks, stand_in.undrained) ? cuda_success_k
+                                                                               : cuda_error_not_initialized_k;
+    };
+    api.launch_kernel = [](cuda_launch_config_t const*, cuda_function_handle_t, void**, void**) noexcept {
+        return cuda_error_not_initialized_k;
+    };
+    return api;
+}
+
+/** The AMD twin of @ref stand_in_driver , over the same counts. */
+static hip_api_t stand_in_runtime() noexcept {
+    hip_api_t api;
+    for (fu_memory_domain_id_t& domain : api.memory_domains) domain = no_memory_domain_k;
+    api.get_current_device = [](int* device) noexcept {
+        return *device = static_cast<int>(stand_in.current_context) - 1, hip_success_k;
+    };
+    api.get_primary_context_state = [](int device, unsigned*, int* active) noexcept {
+        return *active = device >= 0, hip_success_k;
+    };
+    api.set_device = [](int device) noexcept {
+        return stand_in.current_context = static_cast<std::uintptr_t>(device) + 1, hip_success_k;
+    };
+    api.stream_create_with_flags = [](hip_stream_handle_t* stream, unsigned) noexcept {
+        stand_in_stream_t& opened = stand_in.streams[stand_in.opened++];
+        opened.device = static_cast<int>(stand_in.current_context) - 1;
+        return *stream = reinterpret_cast<hip_stream_handle_t>(&opened), hip_success_k;
+    };
+    api.stream_destroy = [](hip_stream_handle_t stream) noexcept {
+        stand_in_device_of(stream);
+        return reinterpret_cast<stand_in_stream_t*>(stream)->destroyed = true, ++stand_in.destroyed, hip_success_k;
+    };
+    api.stream_get_device = [](hip_stream_handle_t stream, int* device) noexcept {
+        return *device = stand_in_device_of(stream), hip_success_k;
+    };
+    api.stream_synchronize = [](hip_stream_handle_t stream) noexcept {
+        return stand_in_refuses_wait(stand_in_device_of(stream)) ? hip_error_not_ready_k : hip_success_k;
+    };
+    api.event_create_with_flags = [](hip_event_handle_t* event, unsigned) noexcept {
+        return *event = reinterpret_cast<hip_event_handle_t>(stand_in.current_context), hip_success_k;
+    };
+    api.event_destroy = [](hip_event_handle_t) noexcept { return hip_success_k; };
+    api.event_record = [](hip_event_handle_t, hip_stream_handle_t stream) noexcept {
+        return stand_in_device_of(stream), hip_success_k;
+    };
+    api.event_synchronize = [](hip_event_handle_t event) noexcept {
+        return stand_in_refuses_wait(reinterpret_cast<std::uintptr_t>(event) - 1) ? hip_error_not_ready_k
+                                                                                  : hip_success_k;
+    };
+    api.host_malloc = [](void** pages, std::size_t bytes, unsigned) noexcept {
+        *pages = stand_in_allocates(bytes, stand_in.chunks);
+        return *pages ? hip_success_k : hip_error_not_initialized_k;
+    };
+    api.host_free = [](void*) noexcept {
+        return stand_in_takes_back(stand_in.chunks, stand_in.unpins) ? hip_success_k : hip_error_not_initialized_k;
+    };
+    api.host_register = [](void*, std::size_t, unsigned) noexcept { return ++stand_in.chunks, hip_success_k; };
+    api.host_unregister = [](void*) noexcept {
+        return stand_in_takes_back(stand_in.chunks, stand_in.unpins) ? hip_success_k : hip_error_not_initialized_k;
+    };
+    api.malloc = [](void** address, std::size_t bytes) noexcept {
+        *address = stand_in_allocates(bytes, stand_in.device_chunks);
+        return *address ? hip_success_k : hip_error_not_initialized_k;
+    };
+    api.free = [](void*) noexcept {
+        return stand_in_takes_back(stand_in.device_chunks, stand_in.frees) ? hip_success_k
+                                                                           : hip_error_not_initialized_k;
+    };
+    api.malloc_async = [](void** address, std::size_t bytes, hip_stream_handle_t stream) noexcept {
+        stand_in_device_of(stream);
+        *address = stand_in_allocates(bytes, stand_in.device_chunks);
+        return *address ? hip_success_k : hip_error_not_initialized_k;
+    };
+    api.free_async = [](void*, hip_stream_handle_t stream) noexcept {
+        stand_in_device_of(stream);
+        return stand_in_takes_back(stand_in.device_chunks, stand_in.undrained) ? hip_success_k
+                                                                               : hip_error_not_initialized_k;
+    };
+    api.module_launch_kernel = [](hip_function_handle_t, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                                  unsigned, hip_stream_handle_t, void**,
+                                  void**) noexcept { return hip_error_not_initialized_k; };
+    return api;
+}
+
+/** Runs @p check over the stand-in driver of each vendor, no context being current. */
+template <typename check_type_>
+static void check_on_stand_ins(check_type_ const& check) {
+    cuda_api_t cuda = stand_in_driver();
+    hip_api_t hip = stand_in_runtime();
+    stand_in = {};
+    check.template operator()<cuda_executor_t>(cuda);
+    stand_in = {};
+    check.template operator()<hip_executor_t>(hip);
+}
+
+/** Opens @p devices of the stand-in @p api , over @p streams unless empty, as
+ *  @c uform_executor_for_vram does but without decoders. */
+template <typename executor_type_, typename api_type_>
+static uform_executor_t open_stand_in_executor(api_type_& api, std::span<int const> devices,
+                                               std::span<void* const> streams = {}) {
+    std::size_t no_limit = 0;
+    auto [spawned, status] = executor_type_::spawn(api, devices, streams, gpu_runtime(), no_limit);
+    expect_true(status.succeeded(), "the stand-in opens its streams");
+    auto executor = allocate_unique<uform_executor_handle_t>(st::default_allocator_t {});
+    executor->device.template emplace<executor_type_>(std::move(spawned));
+    return executor.release();
+}
+
+/** Makes an arena of @p executor in @p residency and puts 64 bytes in it, as a call does. */
+static uform_arena_t fill_arena(uform_executor_t executor, uform_residency_t residency) {
+    uform_arena_t arena = nullptr;
+    uform_outcome_t outcome {};
+    uform_arena_init_t init {&arena, executor, residency, &outcome};
+    uform_arena_init(&init);
+    expect_true(outcome.status == uform_status_success_k && reserve_arena(*arena, arena_footprint(64)).succeeded() &&
+                    allocate_values<std::byte>(arena->memory, 64),
+                "the outputs land");
+    return arena;
+}
+
+/** Closes @p executor , answering what its outcome holds on return. */
+static uform_status_t close_executor(uform_executor_t executor) {
+    uform_outcome_t outcome {.status = uform_status_deferred_k};
+    uform_executor_close_t closing {.executor = executor, .outcome = &outcome};
+    uform_executor_close(&closing);
+    return outcome.status;
+}
+
+/** Closes @p arena , answering what its outcome holds on return. */
+static uform_status_t close_arena(uform_arena_t arena) {
+    uform_outcome_t outcome {.status = uform_status_deferred_k};
+    uform_arena_close_t closing {.arena = arena, .outcome = &outcome};
+    uform_arena_close(&closing);
+    return outcome.status;
+}
+
+/** An arena of a GPU executor refuses a second reservation between two rewinds, as growing under
+ *  live outputs would free pages a stream still reads, and its close reports a refused free. */
+static case_result_t test_gpu_arena_reserved_once() {
+    check_on_stand_ins([]<typename executor_type_>(auto& api) {
+        int const devices[] {0};
+        uform_executor_t const executor = open_stand_in_executor<executor_type_>(api, devices);
+        uform_arena_t const arena = fill_arena(executor, uform_residency_ram_k);
+        expect_true(reserve_arena(*arena, 64) == status_code_t::internal_k, "a second reservation is refused");
+        stand_in.refusing_frees = true;
+        expect_true(close_arena(arena) == uform_status_device_k, "a refused free reaches the close");
+        uform_arena_free(arena), uform_executor_free(executor);
+    });
     return {};
 }
 
-/** Pages of the first memory domain that @p allocator 's driver refuses to unpin stay mapped, and
- *  are freed once it lets go of them. */
+/** Pages of the first memory domain that the driver of @p allocator refuses to unpin stay mapped,
+ *  and are freed once it lets go of them. */
 template <typename allocator_type_>
-static void check_refused_unpin_keeps_pages(allocator_type_ allocator, status_t& refused,
-                                            std::size_t const& unpins) noexcept {
+static void check_refused_unpin_keeps_pages(allocator_type_ allocator, status_t const& refused) noexcept {
+    stand_in = {};
     std::byte* const page = allocator.allocate(4096);
     if (!expect_true(page != nullptr, "the pages pin")) return;
+    stand_in.refusing_frees = true;
     allocator.deallocate(page, 4096);
-    expect_true(refused == status_code_t::device_k && unpins == 1, "the refusal is reported");
+    expect_true(refused == status_code_t::device_k && stand_in.chunks == 1, "the refusal is reported");
     page[0] = std::byte {1};
+    stand_in.refusing_frees = false;
     allocator.deallocate(page, 4096);
-    expect_true(unpins == 2, "the pages unpin once the driver allows it");
+    expect_true(stand_in.unpins == 1 && !stand_in.chunks, "the pages unpin once the driver allows it");
 }
 
 static case_result_t test_refused_unpin_keeps_pages() {
-    static std::size_t unpins = 0;
-    cuda_api_t cuda;
-    cuda.register_host = [](void const*, std::size_t, unsigned) noexcept { return cuda_success_k; };
-    cuda.unregister_host = [](void const*) noexcept { return unpins++ ? cuda_success_k : cuda_result_t {1}; };
-    hip_api_t hip;
-    hip.host_register = [](void*, std::size_t, unsigned) noexcept { return hip_success_k; };
-    hip.host_unregister = [](void*) noexcept { return unpins++ ? hip_success_k : hip_result_t {1}; };
-    cuda_stream_t const cuda_stream {cuda, nullptr};
-    hip_stream_t const hip_stream {hip, nullptr};
-    status_t refused;
-    check_refused_unpin_keeps_pages(cuda_allocators_t::pinned_allocator<> {&cuda_stream, &refused, 0}, refused, unpins);
-    unpins = 0, refused = {};
-    check_refused_unpin_keeps_pages(hip_pinned_allocator<> {&hip_stream, &refused, 0}, refused, unpins);
+    cuda_api_t cuda = stand_in_driver();
+    hip_api_t hip = stand_in_runtime();
+    status_t cuda_refused, hip_refused;
+    expect_true(cuda.retain_device(0) == cuda_success_k, "the device opens");
+    check_refused_unpin_keeps_pages(cuda_allocators_t::pinned_allocator<> {&cuda, 0, &cuda_refused, 0}, cuda_refused);
+    check_refused_unpin_keeps_pages(hip_pinned_allocator<> {&hip, 0, &hip_refused, 0}, hip_refused);
+    return {};
+}
+
+/** A caller's stream is idle and theirs once the executor over it closed, so they may destroy it
+ *  while an arena is open, which is then freed through no stream. */
+static case_result_t test_adopted_streams_stay_the_callers() {
+    check_on_stand_ins([]<typename executor_type_>(auto& api) {
+        int const devices[] {2};
+        stand_in_stream_t callers_stream {devices[0]};
+        void* const streams[] {&callers_stream};
+        uform_executor_t const executor = open_stand_in_executor<executor_type_>(api, devices, streams);
+        uform_arena_t const arena = fill_arena(executor, uform_residency_vram_k);
+        auto& stream = std::get<executor_type_>(executor->device).stream(0);
+        expect_true(stream.bind().succeeded() && stream.memory.reserve(stream, 64).succeeded(),
+                    "the scratch grows on the caller's stream");
+        expect_true(close_executor(executor) == uform_status_success_k, "the streams drain");
+        expect_true(!stand_in.undrained && !stand_in.destroyed, "the scratch's free is waited for");
+        expect_true(stand_in.device_chunks == 1 && !stand_in.frees, "the arena stays");
+        callers_stream.destroyed = true;
+        expect_true(close_arena(arena) == uform_status_success_k && stand_in.frees == 1, "one plain free");
+        uform_arena_free(arena), uform_executor_free(executor);
+        expect_true(!stand_in.misnamed && !stand_in.destroyed && !stand_in.device_chunks,
+                    "nothing names the stream again");
+    });
+    return {};
+}
+
+/** Refuses every request, as a full heap does. */
+template <typename value_type_>
+struct refusing_allocator {
+    using value_type = value_type_;
+    value_type_* allocate(std::size_t) noexcept { return nullptr; }
+    void deallocate(value_type_*, std::size_t) noexcept {}
+};
+
+/** A stream whose record found no room, or no event, is destroyed once where the executor opened it
+ *  and left alone where the caller did. */
+static case_result_t test_refused_records_let_go_of_streams() {
+    check_on_stand_ins([]<typename executor_type_>(auto& api) {
+        using record_t = typename executor_type_::stream_t;
+        using opened_t = std::conditional_t<std::is_same_v<executor_type_, cuda_executor_t>, cuda_opened_stream_t,
+                                            hip_opened_stream_t>;
+        stand_in.current_context = 1;
+        {
+            auto [owned, status] = opened_t::open(api);
+            expect_true(!allocate_unique<record_t>(refusing_allocator<record_t> {}, std::size_t {0}, std::move(owned)),
+                        "the record finds no room");
+        }
+        expect_true(stand_in.destroyed == 1, "the refused record's stream is destroyed once");
+
+        if constexpr (std::is_same_v<executor_type_, cuda_executor_t>)
+            api.event_create = [](cuda_event_handle_t*, unsigned) noexcept { return cuda_error_not_initialized_k; };
+        else
+            api.event_create_with_flags = [](hip_event_handle_t*, unsigned) noexcept {
+                return hip_error_not_initialized_k;
+            };
+        std::size_t no_limit = 0;
+        int const devices[] {0};
+        stand_in_stream_t callers_stream;
+        void* const streams[] {&callers_stream};
+        for (std::span<void* const> const named : {std::span<void* const> {}, std::span<void* const> {streams}})
+            expect_true(executor_type_::spawn(api, devices, named, gpu_runtime(), no_limit).status_.failed(),
+                        "a stream without an event is refused");
+        expect_true(stand_in.opened == 2 && stand_in.destroyed == 2 && !callers_stream.destroyed,
+                    "only opened streams go");
+    });
+    return {};
+}
+
+/** Which of an executor and the arenas it made closes first. */
+enum class closing_order_t { executor_k, arenas_k };
+
+/** Two devices fill the arenas of an executor, and the second refuses some of its waits. The
+ *  arenas' memory goes back once where the wait that decides saw both finish, and never otherwise.
+ *  A close decides for good, as nothing can ask the streams after it, whatever they would say. */
+static case_result_t test_arenas_outlive_failed_drains() {
+    static constexpr std::size_t never_k = (std::numeric_limits<std::size_t>::max)();
+    struct drain_t {
+        std::size_t refusing, answering;
+        closing_order_t first;
+        std::size_t freed;
+    };
+    static constexpr drain_t drains_k[] = {
+        {0, 0, closing_order_t::executor_k, 1},       //
+        {0, 1, closing_order_t::executor_k, 0},       //
+        {0, never_k, closing_order_t::executor_k, 0}, //
+        {1, never_k, closing_order_t::executor_k, 1}, //
+        {0, 0, closing_order_t::arenas_k, 1},         //
+        {0, never_k, closing_order_t::arenas_k, 0},   //
+    };
+    check_on_stand_ins([]<typename executor_type_>(auto& api) {
+        for (drain_t const& drain : drains_k) {
+            stand_in = {};
+            stand_in.refusing[1] = drain.refusing, stand_in.answering[1] = drain.answering;
+            int const devices[] {0, 1};
+            uform_executor_t const executor = open_stand_in_executor<executor_type_>(api, devices);
+            uform_arena_t const arenas[] {fill_arena(executor, uform_residency_ram_k),
+                                          fill_arena(executor, uform_residency_vram_k)};
+            uform_status_t const answered = drain.freed ? uform_status_success_k : uform_status_device_k;
+            if (drain.first == closing_order_t::executor_k) {
+                expect_true(close_executor(executor) == answered, "waits {} to {} refused", drain.refusing,
+                            drain.answering);
+                expect_true(close_executor(executor) == uform_status_success_k, "a second close finds nothing left");
+            }
+            for (uform_arena_t const arena : arenas)
+                expect_true(close_arena(arena) == answered, "waits {} to {} refused", drain.refusing, drain.answering);
+            expect_true(stand_in.waits[0] && stand_in.waits[1], "both devices are waited for");
+            expect_true(finished(*executor) == (drain.freed != 0), "a trainer is told what the arenas were");
+            for (uform_arena_t const arena : arenas) uform_arena_free(arena);
+            uform_executor_free(executor);
+            expect_true(stand_in.unpins == drain.freed && stand_in.frees == drain.freed, "{} unpins and {} frees",
+                        stand_in.unpins, stand_in.frees);
+            expect_true(stand_in.chunks == 1 - drain.freed && stand_in.device_chunks == 1 - drain.freed,
+                        "a failed device keeps both");
+        }
+    });
+    return {};
+}
+
+/** A close finding another one draining the streams returns only once they are gone. */
+static case_result_t test_racing_closes_return_after_the_release() {
+    if (!(fu::comptime_capabilities() & fu::capability_os_threads_k)) return case_result_t::skipped("needs threads");
+    check_on_stand_ins([]<typename executor_type_>(auto& api) {
+        int const devices[] {0};
+        uform_executor_t const executor = open_stand_in_executor<executor_type_>(api, devices);
+        std::barrier<> draining {2};
+        stand_in.barrier = &draining;
+        u32_t started_closes = 0, returned_closes = 0;
+        fu::standard_atomic_ref<u32_t> const started {started_closes}, returned {returned_closes};
+        std::size_t destroyed[2] {};
+        auto const close = [&](std::size_t closer) {
+            started.fetch_add(1, std::memory_order_acq_rel);
+            expect_true(close_executor(executor) == uform_status_success_k, "both closes succeed");
+            destroyed[closer] = stand_in.destroyed;
+            returned.fetch_add(1, std::memory_order_acq_rel);
+        };
+        std::thread first {close, 0};
+        draining.arrive_and_wait();
+        std::thread second {close, 1};
+        while (started.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+        // Turns enough for a close that waits for nothing to return
+        for (std::size_t turn = 0; turn != 10000 && !returned.load(std::memory_order_acquire); ++turn)
+            std::this_thread::yield();
+        expect_true(!returned.load(std::memory_order_acquire), "neither close returns before the drain");
+        draining.arrive_and_wait();
+        first.join(), second.join();
+        expect_true(destroyed[0] == 1 && destroyed[1] == 1, "both closes return after the one release");
+        uform_executor_free(executor);
+        expect_true(stand_in.destroyed == 1 && !stand_in.misnamed, "the free finds nothing left");
+    });
+    return {};
+}
+
+/** Reports its progress once, as the load of one model does. */
+static prepared_call_t report_progress(uform_model_load_ram_t& call) noexcept {
+    call.progress.callback(1, 1, call.progress.state);
+    return {{uform_status_success_k, nullptr}};
+}
+
+/** A progress handler frees another arena of its executor while a second thread closes it, which
+ *  waits for the handler's call, so the handler must not wait for the close. */
+static case_result_t test_handler_frees_an_arena_under_a_close() {
+    if (!(fu::comptime_capabilities() & fu::capability_os_threads_k)) return case_result_t::skipped("needs threads");
+    check_on_stand_ins([]<typename executor_type_>(auto& api) {
+        struct handler_t {
+            uform_executor_t executor = nullptr;
+            uform_arena_t arena = nullptr;
+            std::thread closer;
+        } handler;
+        int const devices[] {0};
+        handler.executor = open_stand_in_executor<executor_type_>(api, devices);
+        handler.arena = fill_arena(handler.executor, uform_residency_vram_k);
+        uform_outcome_t outcome {};
+        uform_model_t model = nullptr;
+        uform_model_load_ram_t load {.model = &model, .executor = handler.executor, .outcome = &outcome};
+        load.progress.state = &handler;
+        load.progress.callback = [](std::size_t, std::size_t, void* state) -> uform_continuation_t {
+            handler_t& handler = *static_cast<handler_t*>(state);
+            handler.closer = std::thread {close_executor, handler.executor};
+            while (!closed(handler.executor->lifetime)) std::this_thread::yield();
+            expect_true(close_arena(handler.arena) == uform_status_success_k && stand_in.frees == 1,
+                        "the handler frees the arena");
+            return uform_continue_k;
+        };
+        route<&report_progress>(&load);
+        handler.closer.join();
+        expect_true(outcome.status == uform_status_success_k && stand_in.destroyed == 1, "the close follows the call");
+        uform_arena_free(handler.arena), uform_executor_free(handler.executor);
+    });
+    return {};
+}
+
+/** Outputs held before their executor's close still name the GPU after it, and stay allocated until
+ *  they are released. */
+static case_result_t test_held_outputs_outlive_their_executor() {
+    check_on_stand_ins([]<typename executor_type_>(auto& api) {
+        int const devices[] {1};
+        uform_executor_t const executor = open_stand_in_executor<executor_type_>(api, devices);
+        uform_arena_t const arena = fill_arena(executor, uform_residency_vram_k);
+        uform_outcome_t held {};
+        uform_arena_hold_outputs_t hold {.arena = arena, .outcome = &held};
+        uform_arena_hold_outputs(&hold);
+        expect_true(held.status == uform_status_success_k, "the outputs are held");
+        expect_true(close_executor(executor) == uform_status_success_k, "the executor closes under them");
+        std::int32_t device_type = 0;
+        std::int64_t device_id = -1;
+        uform_arena_device(arena, &device_type, &device_id);
+        bool const nvidia = std::is_same_v<executor_type_, cuda_executor_t>;
+        expect_true(device_type == (nvidia ? ARROW_DEVICE_CUDA : ARROW_DEVICE_ROCM) && device_id == devices[0],
+                    "the arena names device {} of type {}", device_id, device_type);
+        expect_true(close_arena(arena) == uform_status_contended_k && !stand_in.frees, "the hold keeps it open");
+        uform_arena_release_outputs(arena);
+        expect_true(close_arena(arena) == uform_status_success_k && stand_in.frees == 1, "then it goes");
+        uform_arena_free(arena), uform_executor_free(executor);
+    });
+    return {};
+}
+
+/** An encode on an NVIDIA GPU refuses memory it cannot write: host pages, and an AMD GPU's arena,
+ *  its executor closed or not. */
+static case_result_t test_gpu_encode_refuses_unwritable_arenas() {
+    if constexpr (!gpu_vendor_compiled(nk_cap_cuda_k)) return case_result_t::skipped("needs a CUDA build");
+    cuda_api_t cuda = stand_in_driver();
+    hip_api_t hip = stand_in_runtime();
+    stand_in = {};
+    int const devices[] {0};
+    uform_executor_t const executor = open_stand_in_executor<cuda_executor_t>(cuda, devices);
+    uform_executor_t const foreign = open_stand_in_executor<hip_executor_t>(hip, devices);
+    uform_arena_t const arenas[] {fill_arena(nullptr, uform_residency_ram_k),
+                                  fill_arena(foreign, uform_residency_vram_k)};
+    uform_model_handle_t model;
+    model.tables = static_cast<encoder_verbs<vendored_residency_t::vram_nvidia_k> const*>(nullptr);
+    std::size_t const offsets[] {0, 1};
+    uform_outcome_t outcome {};
+    uform_rows_view_t embeddings {};
+    uform_text_encode_t call {.model = &model,
+                              .executor = executor,
+                              .outcome = &outcome,
+                              .count = 1,
+                              .texts = {"a", offsets, uform_dtype_u8_k},
+                              .embeddings = &embeddings,
+                              .outputs_dtype = uform_dtype_f32_k};
+    for (bool const closed : {false, true}) {
+        if (closed) expect_true(close_executor(foreign) == uform_status_success_k, "the AMD executor closes");
+        for (uform_arena_t const arena : arenas) {
+            call.arena = arena;
+            uform_text_encode(&call);
+            expect_true(outcome.status == uform_status_device_k &&
+                            sz::string_view_t {outcome.message} == "The GPU cannot write the arena's memory",
+                        "refused as: {}", outcome.message ? outcome.message : "nothing");
+            expect_true(!uform_arena_generation(arena), "the refused call keeps the arena's outputs");
+        }
+    }
+    for (uform_arena_t const arena : arenas) uform_arena_free(arena);
+    uform_executor_free(foreign), uform_executor_free(executor);
     return {};
 }
 
@@ -737,13 +1238,25 @@ static case_result_t test_broken_display_order_decodes_in_full() {
 
 #endif
 
+/** Reads the Float32 values at @p path into @p values , as many as fit, answering how many the
+ *  file holds, none when it is missing. */
+static std::size_t read_floats(char const* path, std::span<float> values) {
+    std::FILE* file = std::fopen(path, "rb");
+    if (!file) return 0;
+    std::size_t count = 0;
+    for (float value; std::fread(&value, sizeof(value), 1, file) == 1; ++count)
+        if (count < values.size()) values[count] = value;
+    std::fclose(file);
+    return count;
+}
+
 /** Compares the serial floor's BFloat16 @p reference with the Rust crate's dumps at @p states_path
  *  and @p embeddings_path , which skips without them. */
 static case_result_t test_rust_parity(char const* states_path, char const* embeddings_path, encoded_t const& reference,
                                       std::size_t hidden) {
     if (states_path == nullptr || embeddings_path == nullptr)
         return case_result_t::skipped("needs the states and embeddings dumps, through --states and --embeddings");
-    if (!precision_compiled(uform_scalar_bf16_k)) return case_result_t::skipped(left_out_k);
+    if (!precision_compiled(uform_dtype_bf16_k)) return case_result_t::skipped(left_out_k);
     encoded_t rust;
     rust.states.resize(reference.states.size()), rust.embeddings.resize(reference.embeddings.size());
     std::size_t const states_count = read_floats(states_path, rust.states);
@@ -759,7 +1272,7 @@ static case_result_t test_rust_parity(char const* states_path, char const* embed
 /** Checks every token vector of the serial floor's @p reference has unit length at
  *  the BFloat16 floor. */
 static case_result_t test_token_vectors_unit_length(encoded_t const& reference, std::size_t width) {
-    if (!precision_compiled(uform_scalar_bf16_k)) return case_result_t::skipped(left_out_k);
+    if (!precision_compiled(uform_dtype_bf16_k)) return case_result_t::skipped(left_out_k);
     if (reference.token_vectors.empty()) return case_result_t::skipped("needs a checkpoint with a token head");
     f32r2_view_t const vectors {reference.token_vectors.data(), reference.token_vectors.size() / width, width};
     double worst = 0;
@@ -779,7 +1292,7 @@ static case_result_t test_token_vectors_unit_length(encoded_t const& reference, 
  *  them, and nothing else moved. */
 template <typename encode_type_>
 static case_result_t test_token_head_wider_than_blocks(checkpoint_to_load_t const& checkpoint, std::string const& path,
-                                                       uform_scalar_t quantization, std::size_t blocks_widest,
+                                                       uform_dtype_t quantization, std::size_t blocks_widest,
                                                        encoded_t const& reference,
                                                        encode_type_ const& encode_on_floor) {
     if constexpr (UFORM_OS_WASI_) return case_result_t::skipped("needs durable saves, which WASI refuses");
@@ -835,9 +1348,9 @@ static case_result_t test_checkup(char const* path, char const* expected_cpu_cla
     bool checked = false, matched = false;
     char const* refused = nullptr;
     char const* picked = "none";
-    for (uform_scalar_t const quantization : {uform_scalar_bf16_k, uform_scalar_e4m3_k}) {
+    for (uform_dtype_t const quantization : {uform_dtype_bf16_k, uform_dtype_e4m3_k}) {
         if (!precision_compiled(quantization)) continue;
-        char const* const name = uform_scalar_name(quantization);
+        char const* const name = uform_dtype_name(quantization);
         uform_outcome_t outcome {};
         tools::checkup_model_t host;
         uform_model_load_ram_t load {.model = &host.model,
@@ -1102,8 +1615,9 @@ static case_result_t test_fused_products() {
     std::vector<std::vector<b8_t>> packs;
     auto const packed_of = [&](std::size_t columns, std::size_t depth) {
         std::vector<scalar_t> const weights = narrowed(columns * depth);
-        nk_size_t bytes = 0;
-        [[maybe_unused]] nk_status_t const sized = products_kit_type_::pack_size(columns, depth, &bytes);
+        nk_workspace_t pack {};
+        [[maybe_unused]] nk_status_t const sized = products_kit_type_::pack_size(columns, depth, &pack);
+        std::size_t const bytes = pack.device.fastest_bytes;
         std::vector<b8_t>& buffer = packs.emplace_back(bytes + 64);
         void* aligned = buffer.data();
         std::size_t room = buffer.size();
@@ -1323,9 +1837,9 @@ static case_result_t test_threads_read_their_near_copy() {
     constexpr std::size_t rows = 4 * product_tile_rows_k, width = 64;
     std::vector<nk_bf16_t> ones(rows * width, nk_bf16_t {0x3F80}), twos(width * width, nk_bf16_t {0x4000});
     auto const pack = [&](std::vector<nk_bf16_t> const& weights, packed_bytes_t& bytes) {
-        nk_size_t size = 0;
-        return products_t::pack_size(width, width, &size) == nk_success_k &&
-               !st::failed(bytes.resize(st::assume_uninitialized, size)) &&
+        nk_workspace_t sizes {};
+        return products_t::pack_size(width, width, &sizes) == nk_success_k &&
+               !st::failed(bytes.resize(st::assume_uninitialized, sizes.device.fastest_bytes)) &&
                products_t::pack(weights.data(), width, width, width * sizeof(nk_bf16_t), bytes.data(), 0, width,
                                 nullptr) == nk_success_k;
     };
@@ -1333,8 +1847,8 @@ static case_result_t test_threads_read_their_near_copy() {
     packed_weight_t weight;
     if (!expect_true(nk_allocator_init_heap(&heap, nk_default_alignment_k) == nk_success_k, "no heap policy"))
         return {};
-    weight.bytes = packed_bytes_t {nk::allocator<b8_t> {heap, nullptr}};
-    packed_bytes_t doubled {nk::allocator<b8_t> {heap, nullptr}};
+    weight.bytes = packed_bytes_t {nk::policy_allocator<b8_t> {heap, nullptr}};
+    packed_bytes_t doubled {nk::policy_allocator<b8_t> {heap, nullptr}};
     if (!expect_true(
             pack(ones, weight.bytes) && pack(twos, doubled) && !st::failed(weight.copies.push_back(std::move(doubled))),
             "the copies failed to pack"))
@@ -1368,20 +1882,20 @@ static void run_class_parity(cpu_ladder<classes_...>, char const* path, encoded_
     auto rung = [&]<cpu_class_t class_>() {
         if constexpr (cpu_class_compiled(class_)) {
             using tables_t = encoder_class_tables<vendored_residency_t::ram_k, class_>;
-            auto [bf16, bf16_status] = tables_t::find(uform_scalar_bf16_k);
+            auto [bf16, bf16_status] = tables_t::find(uform_dtype_bf16_k);
             if constexpr (class_ == cpu_class_t::wasm32_v128_k)
-                if (precision_compiled(uform_scalar_bf16_k))
+                if (precision_compiled(uform_dtype_bf16_k))
                     expect_true(bf16_status && bf16, "wasm32-v128 needs BFloat16 kernels");
             if constexpr (class_ == cpu_ladder_floor_k) return;
             uform_cpu_class_t const ceiling = static_cast<uform_cpu_class_t>(class_);
             std::string const label = fmt::format("test_class_parity({}, ", cpu_class_spelling(ceiling));
-            run_test_case((label + "uform_scalar_bf16_k)").c_str(), test_class_parity, path, ceiling,
-                          uform_scalar_bf16_k, bf16_status.status_.note, bf16_reference, 5e-2);
+            run_test_case((label + "uform_dtype_bf16_k)").c_str(), test_class_parity, path, ceiling, uform_dtype_bf16_k,
+                          bf16_status.status_.note, bf16_reference, 5e-2);
             char const* const e4m3_refusal = class_ == cpu_class_t::wasm32_v128_k
                                                  ? "The wasm32-v128 class has no kernels for e4m3 blocks"
-                                                 : tables_t::find(uform_scalar_e4m3_k).status_.note;
-            run_test_case((label + "uform_scalar_e4m3_k)").c_str(), test_class_parity, path, ceiling,
-                          uform_scalar_e4m3_k, e4m3_refusal, e4m3_reference, 1e-1);
+                                                 : tables_t::find(uform_dtype_e4m3_k).status_.note;
+            run_test_case((label + "uform_dtype_e4m3_k)").c_str(), test_class_parity, path, ceiling, uform_dtype_e4m3_k,
+                          e4m3_refusal, e4m3_reference, 1e-1);
         }
     };
     (rung.template operator()<classes_>(), ...);
@@ -1402,12 +1916,19 @@ int main(int argc, char** argv) {
     run_test_case("test_arena_reserves", test_arena_reserves);
     run_test_case("test_gpu_arena_reserved_once", test_gpu_arena_reserved_once);
     run_test_case("test_refused_unpin_keeps_pages", test_refused_unpin_keeps_pages);
+    run_test_case("test_adopted_streams_stay_the_callers", test_adopted_streams_stay_the_callers);
+    run_test_case("test_refused_records_let_go_of_streams", test_refused_records_let_go_of_streams);
+    run_test_case("test_arenas_outlive_failed_drains", test_arenas_outlive_failed_drains);
+    run_test_case("test_racing_closes_return_after_the_release", test_racing_closes_return_after_the_release);
+    run_test_case("test_handler_frees_an_arena_under_a_close", test_handler_frees_an_arena_under_a_close);
+    run_test_case("test_held_outputs_outlive_their_executor", test_held_outputs_outlive_their_executor);
+    run_test_case("test_gpu_encode_refuses_unwritable_arenas", test_gpu_encode_refuses_unwritable_arenas);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
     run_test_case("test_failed_step_leaves_no_stats", test_failed_step_leaves_no_stats);
     run_test_case("test_checkup", test_checkup, path, setting_text(argc, argv, "UFORM_TEST_CPU_CLASS", "--cpu-class"));
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
-    run_test_case("test_fused_products(uform_scalar_bf16_k)", test_fused_products<bf16_serial_products_kit_t>);
-    run_test_case("test_fused_products(uform_scalar_e4m3_k)", test_fused_products<e4m3_serial_products_kit_t>);
+    run_test_case("test_fused_products(uform_dtype_bf16_k)", test_fused_products<bf16_serial_products_kit_t>);
+    run_test_case("test_fused_products(uform_dtype_e4m3_k)", test_fused_products<e4m3_serial_products_kit_t>);
     run_test_case("test_rescale_edges", test_rescale_edges);
 #if UFORM_WITH_CODECS
     run_test_case("test_broken_display_order_decodes_in_full", test_broken_display_order_decodes_in_full);
@@ -1428,7 +1949,7 @@ int main(int argc, char** argv) {
     [[maybe_unused]] nk_status_t const heaped = nk_allocator_init_heap(&heap, nk_default_alignment_k);
     // A precision this build leaves out, or the floor has no kits for, leaves its reference empty
     auto const encode_on_floor = [&](checkpoint_to_load_t const& checkpoint, geometry_t const& geometry,
-                                     uform_scalar_t quantization, encoded_t& encoded) {
+                                     uform_dtype_t quantization, encoded_t& encoded) {
         using floor_tables_t = encoder_class_tables<vendored_residency_t::ram_k, cpu_ladder_floor_k>;
         auto [floor, status] = floor_tables_t::find(quantization);
         if (!precision_compiled(quantization))
@@ -1439,8 +1960,8 @@ int main(int argc, char** argv) {
         if (!expect_true(floor != nullptr, "tower: the floor has no variant")) return case_result_t {};
         return encode(*floor, checkpoint, geometry, pool, nullptr, heap, [] { return true; }, encoded);
     };
-    case_result_t const bf16_encoded = encode_on_floor(checkpoint, geometry, uform_scalar_bf16_k, bf16_reference);
-    case_result_t const e4m3_encoded = encode_on_floor(checkpoint, geometry, uform_scalar_e4m3_k, e4m3_reference);
+    case_result_t const bf16_encoded = encode_on_floor(checkpoint, geometry, uform_dtype_bf16_k, bf16_reference);
+    case_result_t const e4m3_encoded = encode_on_floor(checkpoint, geometry, uform_dtype_e4m3_k, e4m3_reference);
     if (!expect_true((bf16_encoded.skip_reason || !bf16_reference.states.empty()) &&
                          (e4m3_encoded.skip_reason || !e4m3_reference.states.empty()),
                      "the floor encodes in every precision it does not skip"))
@@ -1448,26 +1969,25 @@ int main(int argc, char** argv) {
     run_test_case("test_token_vectors_unit_length", test_token_vectors_unit_length, bf16_reference,
                   geometry.token_width);
     std::size_t const blocks_widest = fu::max_of<std::size_t>(3 * geometry.hidden, 2 * geometry.ffn());
-    run_test_case("test_token_head_wider_than_blocks(uform_scalar_bf16_k)", [&] {
-        return test_token_head_wider_than_blocks(checkpoint, std::string {path} + ".wide", uform_scalar_bf16_k,
+    run_test_case("test_token_head_wider_than_blocks(uform_dtype_bf16_k)", [&] {
+        return test_token_head_wider_than_blocks(checkpoint, std::string {path} + ".wide", uform_dtype_bf16_k,
                                                  blocks_widest, bf16_reference, encode_on_floor);
     });
-    run_test_case("test_token_head_wider_than_blocks(uform_scalar_e4m3_k)", [&] {
-        return test_token_head_wider_than_blocks(checkpoint, std::string {path} + ".wide", uform_scalar_e4m3_k,
+    run_test_case("test_token_head_wider_than_blocks(uform_dtype_e4m3_k)", [&] {
+        return test_token_head_wider_than_blocks(checkpoint, std::string {path} + ".wide", uform_dtype_e4m3_k,
                                                  blocks_widest, e4m3_reference, encode_on_floor);
     });
     run_class_parity(cpu_ladder_t {}, path, bf16_reference, e4m3_reference);
     per_gpu_array<uform_gpu_device_t> const listed = listed_gpu_devices();
     for (i32_t const device : test_run.settings.devices) {
-        run_test_case(fmt::format("test_device_parity({}, uform_scalar_bf16_k)", device).c_str(), test_device_parity,
-                      checkpoint, geometry, listed[device], uform_scalar_bf16_k, bf16_reference, 5e-2);
+        run_test_case(fmt::format("test_device_parity({}, uform_dtype_bf16_k)", device).c_str(), test_device_parity,
+                      checkpoint, geometry, listed[device], uform_dtype_bf16_k, bf16_reference, 5e-2);
         if (e4m3_encoded.skip_reason)
-            run_test_case(fmt::format("test_device_parity({}, uform_scalar_e4m3_k)", device).c_str(),
+            run_test_case(fmt::format("test_device_parity({}, uform_dtype_e4m3_k)", device).c_str(),
                           [&] { return case_result_t::skipped(e4m3_encoded.skip_reason); });
         else
-            run_test_case(fmt::format("test_device_parity({}, uform_scalar_e4m3_k)", device).c_str(),
-                          test_device_parity, checkpoint, geometry, listed[device], uform_scalar_e4m3_k, e4m3_reference,
-                          1e-1);
+            run_test_case(fmt::format("test_device_parity({}, uform_dtype_e4m3_k)", device).c_str(), test_device_parity,
+                          checkpoint, geometry, listed[device], uform_dtype_e4m3_k, e4m3_reference, 1e-1);
     }
     if (test_run.settings.devices.size() == 0)
         run_test_case("test_device_parity", [] { return case_result_t::skipped(no_gpu_device_k); });

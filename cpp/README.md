@@ -28,7 +28,7 @@ target_link_libraries(your_target PRIVATE uform::cpp)
 
 Inside a superbuild, `add_subdirectory` of the repository gives the same `uform::cpp`.
 `-D UFORM_ENCODER_DTYPES=bf16` narrows the block-product dtypes the library compiles from the default `bf16;e4m3`, and a model load in a left-out one answers `status_code_t::unsupported_k`.
-`uform_encoder_dtypes_compiled()` from `c/uform/types.h` answers the kept ones as a mask, bit `n` standing for the `uform_scalar_t` valued `n`.
+`uform_encoder_dtypes_compiled()` from `c/uform/types.h` answers the kept ones as a mask, bit `n` standing for the `uform_dtype_t` valued `n`.
 `uform::cpp` reaches only `c/uform/*.h` and the standard library, so the compiler refuses any SDK include of the engine.
 `-D UFORM_BUILD_STUB=ON -D UFORM_BUILD_TEST=ON` builds a stand-in that answers every verb over the standard library alone, and the suite against it:
 
@@ -58,7 +58,7 @@ int main() {
     // A call rewinds its arena, so two outputs need two
     auto [images_arena, images_arena_status] = uf::arena_t::make(executor, uform_residency_ram_k);
     auto [model, model_status] = uf::model_t::load_ram( // BFloat16 blocks, as the checkpoint stores them
-        {.path = uf::bytes_view("model.safetensors"), .quantization = uform_scalar_bf16_k});
+        {.path = uf::bytes_view("model.safetensors"), .quantization = uform_dtype_bf16_k});
     if (model_status.failed()) return 1;
 
     std::string_view const captions[] = {"a cat on a mat", "a sunrise over the bay"};
@@ -68,10 +68,9 @@ int main() {
     std::size_t offsets[3];
     char elements[64];
     auto [captions_tape, gather_status] = uf::gathered<char>(captions, offsets, elements); // one copy, end to end
-    auto [texts, texts_status] = model.text_encode(captions_tape, uf::encode_outputs_t::embeddings_k, // the calling thread
-                                                   uform_scalar_f32_k, texts_arena);
+    auto [texts, texts_status] = model.text_encode(captions_tape, uf::encode_outputs_t::embeddings_k, texts_arena); // the calling thread
     auto [images, images_status] = model.on(executor).image_encode({photo, photo_offsets}, uf::encode_outputs_t::embeddings_k,
-                                                                   uform_scalar_f32_k, images_arena); // blocks on the executor
+                                                                   images_arena); // blocks on the executor
     if (texts_status.failed() || images_status.failed()) return 1;
 
     std::span<float const> const image = images.embeddings.row<float>(0); // zero-copy from the arena; embeddings come unnormalized
@@ -92,7 +91,7 @@ int main() {
 
 ## Encoding
 
-One verb per input form, each spelled as in C, and each taking its inputs, the `encode_outputs_t` to keep, a config, and last the arena:
+One verb per input form, each spelled as in C, and each taking its inputs, the `encode_outputs_t` to keep, the arena, and last a config, which defaults to `float` outputs:
 
 - `text_encode(texts, ..)` takes UTF-8 texts as a `tape_view<char>`, a byte per token, since models are tokenizer-free.
 - `image_encode(files, ..)` takes JPEG, PNG or WebP files as a `tape_view<std::uint8_t>`.
@@ -107,25 +106,25 @@ Separate items gather into memory the caller owns with one copy, through `gather
 ```cpp
 std::string_view const joined = "first documentthe second";
 std::size_t const offsets[] = {0, 14, 24};
-auto [encoded, status] = model.text_encode({joined, offsets}, uf::encode_outputs_t::states_k, uform_scalar_bf16_k, arena);
+auto [encoded, status] = model.text_encode({joined, offsets}, uf::encode_outputs_t::states_k, arena, uform_dtype_bf16_k);
 std::span<std::size_t const> const items = encoded.states.offsets(); // item `i` spans rows `items[i]` up to `items[i + 1]`
 uf::written_rows_t const second = encoded.states.item(1);            // the rows of one item
 ```
 
 `encode_outputs_t::embeddings_k`, `states_k` and `token_vectors_k` join with `|`, and a surface left out answers an empty view and costs nothing past the final norm.
 Token vectors are the token head's unit rows, one per state, which late-interaction rerankers score; a model without the head answers `status_code_t::unsupported_k`.
-A bare `uform_scalar_t` converts into the verb's config, the scalar every output lands as; the config's other fields reach the knobs:
+A bare `uform_dtype_t` converts into the verb's config, the scalar every output lands as; the config's other fields reach the knobs:
 
 ```cpp
 uform_encode_stats_t stats {};
 auto handler = [](std::size_t completed, std::size_t total) noexcept {
     return completed * 2 < total ? uform_continue_k : uform_cancel_k;
 };
-uf::encode_config_t const config {uform_scalar_f32_k, {handler}, &stats};
-auto [encoded, status] = model.text_encode(texts, uf::encode_outputs_t::embeddings_k, config, arena);
+uf::encode_config_t const config {uform_dtype_f32_k, {handler}, &stats};
+auto [encoded, status] = model.text_encode(texts, uf::encode_outputs_t::embeddings_k, arena, config);
 ```
 
-`written_rows_t` holds the C `view`, its `stride`, `columns` and `scalar`, beside the rows `written`, and `row<float>(i)` reads one row, empty when the rows hold another scalar type.
+`written_rows_t` holds the C `view`, its `stride`, `columns` and `dtype`, beside the rows `written`, and `row<float>(i)` reads one row, empty when the rows hold another scalar type.
 `written_rows_tape_t` adds the `offsets()` and an `item(i)` per input.
 A handler answering `uform_cancel_k` stops the call, which fails with `status_code_t::cancelled_k` and publishes nothing.
 
@@ -135,7 +134,7 @@ A handler answering `uform_cancel_k` stops the call, which fails with `status_co
 
 ```cpp
 std::uint32_t const groups[] = {0, 1};
-auto [probabilities, status] = model.text_choose(states, choices, {.temperature_groups = groups}, arena);
+auto [probabilities, status] = model.text_choose(states, choices, arena, {.temperature_groups = groups});
 std::span<float const> const expand = probabilities.entry(1); // the probabilities of 'A' through 'D'
 ```
 
@@ -144,21 +143,25 @@ Each group is a question type below the model's `choice_temperature_groups`, and
 ## Models
 
 `model_t::load_ram` and `model_t::load_vram` copy a safetensors checkpoint into host memory or onto GPUs, and `load_ram_buffer` and `load_vram_buffer` take the checkpoint's bytes instead.
-Each takes the C argument struct, which reaches the executor, the placement and its class ceiling, the quantization and a progress handler, and always loads blocking:
+Each takes the C argument struct, which reaches the placement, its class ceiling and the quantization, then the executor, or none to load on the calling thread, and a progress handler, and always loads blocking:
 
 ```cpp
 std::int32_t const device = 0;
 auto [model, model_status] = uf::model_t::load_vram({
-    .executor = executor.handle(),
     .path = uf::bytes_view("model.safetensors"),
-    .vram = {.devices = &device, .devices_count = 1},
-    .quantization = uform_scalar_e4m3_k,
+    .vram = {.devices = &device, .devices_count = 1}, // a load naming no GPU is refused
+    .quantization = uform_dtype_e4m3_k,
+}, executor);
+auto [serial, serial_status] = uf::model_t::load_ram({
+    .path = uf::bytes_view("model.safetensors"),
+    .cpu_class_ceiling = uform_cpu_class_serial_k, // the newest class to run as, which an executor's own ceiling never sets
+    .quantization = uform_dtype_bf16_k,
 });
 auto [description, describe_status] = model.on(executor).describe(); // geometry, placement, classes and heads
 ```
 
 A description reports the `cpu_class` or `gpu_class` the model dispatched as, and the heads the checkpoint carries: a nonzero `token_width` for token vectors, and a nonzero `choice_temperature_groups` for choices.
-Blocks run in `uform_scalar_bf16_k`, as the checkpoint stores them, or `uform_scalar_e4m3_k` quantized at load, and a zero quantization is refused.
+Blocks run in `uform_dtype_bf16_k`, as the checkpoint stores them, or `uform_dtype_e4m3_k` quantized at load, and a zero quantization is refused.
 
 ## Training
 
@@ -217,7 +220,7 @@ Each class spells that choice once, as its `deferrable<T>`, which names a `defer
 
 ```cpp
 uf::deferred<uf::encoded_t> call =
-    model.deferred(executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena); // running now
+    model.deferred(executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, arena); // running now
 other_work();
 auto [encoded, status] = call.wait(); // blocks until final; destruction waits too
 ```
@@ -229,12 +232,10 @@ app::task encode_both(uf::model_t const& model, uf::executor_t const& east_execu
                       uf::tape_view<char> texts, app::loop& loop) {
     auto [east_arena, east_arena_status] = uf::arena_t::make(east_executor, uform_residency_ram_k);
     auto [west_arena, west_arena_status] = uf::arena_t::make(west_executor, uform_residency_ram_k);
-    uf::deferred<uf::encoded_t> east_call = model.deferred(east_executor)
-                                                .text_encode(texts, uf::encode_outputs_t::embeddings_k,
-                                                             uform_scalar_f32_k, east_arena);
-    uf::deferred<uf::encoded_t> west_call = model.deferred(west_executor)
-                                                .text_encode(texts, uf::encode_outputs_t::embeddings_k,
-                                                             uform_scalar_f32_k, west_arena);
+    uf::deferred<uf::encoded_t> east_call =
+        model.deferred(east_executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, east_arena);
+    uf::deferred<uf::encoded_t> west_call =
+        model.deferred(west_executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, west_arena);
     auto [east_encoded, east_status] = co_await east_call.wait(loop); // both calls were already running
     auto [west_encoded, west_status] = co_await west_call.wait(loop);
     if (east_status.failed() || west_status.failed()) co_return;
@@ -261,7 +262,6 @@ The rules every binding shares, such as contention and when the library reads in
 auto [threads, threads_status] = uf::executor_t::for_ram({.threads = 8});         // eight threads, where zero takes 7/8 of the cores less one
 std::int32_t const domains[] = {1};
 auto [numa, numa_status] = uf::executor_t::for_ram({.ram = {.memory_domains = domains, .memory_domains_count = 1}});
-auto [serial, serial_status] = uf::executor_t::for_ram({.cpu_class_ceiling = uform_cpu_class_serial_k});
 auto [capped, capped_status] = uf::executor_t::for_ram({.scratch_limit = 64 << 20}); // 64 MB of scratch per thread, past which calls fail
 std::int32_t const devices[] = {0, 1};
 auto [streams, streams_status] = uf::executor_t::for_vram({.vram = {.devices = devices, .devices_count = 2}});
@@ -272,19 +272,22 @@ uf::status_t const drained = threads.drain(uform_mood_spinning_k);     // waits 
 
 Every factory takes the C argument struct by designator, so a field left out is zero, which the library derives everywhere but in the training losses and schedule.
 Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
-`for_vram` opens one stream per device, or adopts the caller's `streams`, one per named device, and the executor destroys them; naming no devices drives every listed device of the first vendor with a known class.
+`for_vram` opens one stream per device, or adopts the caller's `streams`, one per named device; naming no devices drives every listed device of the first vendor with a known class.
+A stream you lend stays yours: the executor waits for it when it closes, and you destroy it after.
 `executor.residency()` answers `uform_residency_vram_k` when the executor drives GPUs, else `uform_residency_ram_k`.
 `uf::gpu_devices(devices)` fills a span of `uform_gpu_device_t` and answers how many GPUs the process can drive, and `for_vram` and `load_vram` name a device by its position there.
 Filling in that list opens every GPU in it, while `uf::device_from_name("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 `uf::version_name()` spells the linked library's version.
-Destroying an executor waits until no call holds it, and asserts in Debug builds that no arena made with it lives.
+`uf::capabilities_compiled()` and `uf::capabilities_available()` write the names of the hardware capabilities it was compiled for and this machine offers into your span.
+When they fill it, the list may be cut, so grow it and call again.
+Destroying an executor waits until no call holds it, so destroy the arenas, meshes and trainers made with it first.
 What an executor owns, and why two overlapping threads take one apiece, is in the [C guide](../c/README.md#executors).
 
 ## Arenas
 
 Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `arena_t` you pass, and the verb answers views over it without copying.
 `arena_t::make()` makes host pages for the calling thread, and `arena_t::make(executor, residency)` serves an executor's calls and names where their outputs land.
-`uform_residency_ram_k` makes host pages near a RAM executor, and page-locked ones on a VRAM executor, which its GPU copies the outputs into before the call is final, so host code reads them in place.
+`uform_residency_ram_k` makes host pages for a RAM executor, and page-locked ones on a VRAM executor, which its GPU copies the outputs into before the call is final, so host code reads them in place.
 On an Apple GPU that RAM is storage it shares with the host, with no copy.
 `uform_residency_vram_k` keeps a VRAM executor's outputs in device memory, which host code must not read, while `view.data` still hands the rows to another library, such as a USearch VRAM index.
 Views are plain spans that nothing invalidates, so host code reads those of an arena whose `residency()` is `uform_residency_ram_k`, and copies what it keeps instead of holding a span across calls.
@@ -292,12 +295,12 @@ Views are plain spans that nothing invalidates, so host code reads those of an a
 ```cpp
 auto [arena, arena_status] = uf::arena_t::make(executor, uform_residency_ram_k);
 for (uf::tape_view<char> const batch : batches) {
-    auto [encoded, status] = model.on(executor).text_encode(batch, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena);
+    auto [encoded, status] = model.on(executor).text_encode(batch, uf::encode_outputs_t::embeddings_k, arena);
     consume(encoded.embeddings); // rewinds next iteration
 }
 ```
 
-An arena never outlives the executor that made it, so declare the executor before the arena and scope exit destroys the arena first, and an arena from `arena_t::make()` lives until it is destroyed.
+An arena must not outlive the executor that made it, whose handle its destructor still reads, so declare the executor before the arena and scope exit destroys the arena first, and an arena from `arena_t::make()` lives until it is destroyed.
 The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
 
 ## Errors
@@ -308,14 +311,14 @@ Recovery branches on the code, while the note names the broken invariant, step o
 The [C guide](../c/README.md#errors) lists what each status means.
 
 ```cpp
-auto [encoded, status] = model.on(executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena);
+auto [encoded, status] = model.on(executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, arena);
 if (status == uf::status_code_t::contended_k) retry();
 else if (status.failed()) fmt::println(stderr, "{}", status.note);
 else fmt::println("{} items", encoded.embeddings.written);
 ```
 
 `status_code_t` carries the C enumerators' values, and `status_code_t::deferred_k` reaches only `deferred::status`.
-The C name tables, such as `uform_status_name` and `uform_scalar_from_name`, are called directly, since every SDK header includes its C header.
+The C name tables, such as `uform_status_name` and `uform_dtype_from_name`, are called directly, since every SDK header includes its C header.
 A handler is a `noexcept` callable, so no fault unwinds through the library.
 
 ## Design

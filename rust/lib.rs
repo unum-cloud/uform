@@ -9,7 +9,7 @@
 //! let mut arena = Arena::new_in(&executor, Residency::RAM)?;
 //! let model = Model::load_ram("model.safetensors")?;
 //! let texts = ["a photo of a cat", "a dog on the beach"];
-//! let encoded = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+//! let encoded = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, DType::F32, &mut arena)?;
 //! if let Some(embeddings) = encoded.embeddings {
 //!     let values: &[f32] = embeddings.values()?;
 //!     println!("{} embeddings of {} dimensions", embeddings.count(), embeddings.columns());
@@ -48,8 +48,8 @@ pub use train::{
     TrainerStepConfig, TrainerStepStats, VideoShape,
 };
 pub use types::{
-    Arena, Blocking, CPUClass, Deferred, Deferring, Element, Error, Executor, ExecutorForRAMConfig,
+    Arena, Blocking, CPUClass, DType, Deferred, Deferring, Element, Error, Executor, ExecutorForRAMConfig,
     ExecutorForVRAMConfig, GPUClass, GPUDevice, GPUVendor, Mood, On, Progress, Residency, Result, Rows, RowsTape,
-    Scalar, Status, Tape, WithInputs, capabilities_available, capabilities_compiled, device_from_name,
-    encoder_dtypes_compiled, gpu_devices, training_compiled, version,
+    Status, Tape, WithInputs, capabilities_available, capabilities_compiled, device_from_name, encoder_dtypes_compiled,
+    gpu_devices, training_compiled, version,
 };

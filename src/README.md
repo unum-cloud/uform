@@ -32,14 +32,15 @@ static prepared_call_t serve_text_encode(uform_text_encode_t& arguments) noexcep
 UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&serve_text_encode>(arguments); }
 ```
 
-- `route<serve>` clears the call's outputs through the `clear_outputs` overload of its arguments, refuses an unknown completion and an arena with an open export, then claims the executor, enters the named handles' counts, refusing a closed one before any body runs, and holds the arena.
+- `route<serve>` clears the call's outputs through the `clear_outputs` overload of its arguments, refuses an unknown completion and an arena whose outputs are held, then claims the executor, enters the named handles' counts, refusing a closed one before any body runs, and holds the arena.
   Each body checks its own arguments, as the verbs check different fields and the engine below already refuses some values.
 - A blocking call, or any call on a caller-inclusive pool, runs its body on the submitting thread; a deferred one on a caller-exclusive pool is handed to the pool, whose first thread runs `serve_delegated` over the copy of the arguments in the executor's `holding_call`.
 - A body answers a `prepared_call_t`: a final outcome, or a lead stream that `hand_to_stream` arms once the body unwound, so the stream's callback finishes the call and clears the held copy's outputs on failure.
 - `end_call` releases the arena, frees the executor, and only then stores the status, so a path that forgot to report finishes `uform_status_internal_k` rather than hanging its waiters.
   It lowers the named handles' counts last, so a close waiting on one returns once the outcome is final.
 - A call without an executor runs alone: `run_alone` enters the named handles' counts, holds its arena, serves it, lets go of the arena, stores the status, then lets go of the counts.
-- Only the claim holder joins or parks the pool: the router joins the slice the last call's first thread may still be leaving after it holds the arena, and `uform_executor_drain`, `uform_executor_free` and the last arena's free of a closed executor take the claim through `take_idle_claim`, which joins it too.
+- Only the claim holder joins or parks the pool: the router joins the slice the last call's first thread may still be leaving after it holds the arena, and `uform_executor_drain` and `uform_executor_close` take the claim through `take_idle_claim`, which joins it too.
+- A close records what its last drain found before it destroys the streams, and `finished` answers with that for an arena or a trainer freed later, so memory a failed device may still write is never freed.
 - `rewind_arena` refuses inputs inside the arena, then rewinds it for the call's outputs and advances its generation once; each verb first refuses a null arena and one in memory it cannot write, and one of another executor is the caller's undefined behavior.
 
 A verb runs the variant its model picked at load through that variant's table, and never asks which residency or vendor the model holds.
@@ -80,7 +81,7 @@ Rubin compiles no unit of its own, so its devices pick `nvidia_blackwell`.
 A monoversioned build keeps one class per vendor, and `compiled_rungs` asserts each ladder compiles at most one rung.
 
 - `pick_cpu_ceiling` is the one caller of NumKong's and ForkUnion's CPU detection: it reads the detected masks, grants the AMX tiles there and drops them where the kernel refuses, then intersects them with the masks of the ceiling class, refusing a value no class takes as an invalid argument and an intersection no compiled class fits as unsupported, so a ceiling above the machine runs as the machine.
-- `host_verbs()` picks once per process the `host_verbs_t` of the newest class the machine admits, which every wait of the C layer goes through, while `uform_executor_for_ram` and `uform_executor_for_vram` keep their own ceiling.
+- `host_verbs()` picks once per process the `host_verbs_t` of the newest class the machine admits, which every wait of the C layer goes through, while `uform_executor_for_ram` and `uform_executor_for_vram` spawn their threads under their own ceiling.
 - `uform_model_load_ram` passes the block precision to `pick_cpu_variant`, which asks each compiled class under the load's ceiling for its table, newest first.
   The first fitting class without kits for the precision ends the walk, and the load answers unsupported with its note, naming the class and the precision.
 - A monoversioned build compiles no `serial` unit and no named class, so a ceiling below its masks is refused rather than run on them.

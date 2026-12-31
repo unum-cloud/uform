@@ -1,4 +1,4 @@
-//! Shared vocabulary of every UForm verb: statuses, scalars, tapes, rows, executors and arenas.
+//! Shared vocabulary of every UForm verb: statuses, dtypes, tapes, rows, executors and arenas.
 //!
 //! An [`On`] is the receiver every verb runs through: it refers to a model or a trainer and an
 //! executor, which both outlive it, and its completion decides whether a verb answers what the
@@ -24,6 +24,8 @@ use core::ptr;
 use core::str::FromStr;
 use core::task::{Context, Poll};
 use std::path::{Path, PathBuf};
+
+pub(crate) use crate::sealed::{Accepts, Batch, Calling, Completion, Gathered, Handles, StepOutputs, TapeView};
 
 // region: Raw Declarations
 
@@ -67,7 +69,7 @@ impl Default for uform_outcome_t {
     }
 }
 
-pub type uform_scalar_t = c_int;
+pub type uform_dtype_t = c_int;
 
 /// A run of rows along a call's batch axis, written packed into an arena.
 #[repr(C)]
@@ -76,12 +78,12 @@ pub struct uform_rows_view_t {
     pub data: *const c_void,
     pub stride: usize,
     pub columns: usize,
-    pub scalar: uform_scalar_t,
+    pub dtype: uform_dtype_t,
 }
 
 impl Default for uform_rows_view_t {
     fn default() -> Self {
-        uform_rows_view_t { data: ptr::null(), stride: 0, columns: 0, scalar: 0 }
+        uform_rows_view_t { data: ptr::null(), stride: 0, columns: 0, dtype: 0 }
     }
 }
 
@@ -91,12 +93,12 @@ impl Default for uform_rows_view_t {
 pub struct uform_tape_view_t {
     pub data: *const c_void,
     pub offsets: *const usize,
-    pub scalar: uform_scalar_t,
+    pub dtype: uform_dtype_t,
 }
 
 impl Default for uform_tape_view_t {
     fn default() -> Self {
-        uform_tape_view_t { data: ptr::null(), offsets: ptr::null(), scalar: 0 }
+        uform_tape_view_t { data: ptr::null(), offsets: ptr::null(), dtype: 0 }
     }
 }
 
@@ -187,11 +189,11 @@ pub struct uform_executor_for_vram_t {
     pub outcome: *mut uform_outcome_t,
     pub vram: uform_vram_options_t,
     pub gpu_class_ceiling: uform_gpu_class_t,
+    pub streams: *const *mut c_void,
     pub ram: uform_ram_options_t,
     pub cpu_class_ceiling: uform_cpu_class_t,
-    pub streams: *const *mut c_void,
-    pub scratch_limit: usize,
     pub threads: usize,
+    pub scratch_limit: usize,
 }
 
 pub type uform_mood_t = c_int;
@@ -229,12 +231,12 @@ unsafe extern "C" {
     pub fn uform_arena_free(arena: uform_arena_t);
     pub fn uform_arena_residency(arena: uform_arena_t) -> uform_residency_t;
     pub fn uform_executor_residency(executor: uform_executor_t) -> uform_residency_t;
-    pub fn uform_arena_export_device(arena: uform_arena_t, device_type: *mut i32, device_id: *mut i64);
+    pub fn uform_arena_device(arena: uform_arena_t, device_type: *mut i32, device_id: *mut i64);
 
     pub fn uform_status_name(status: uform_status_t) -> *const c_char;
     pub fn uform_status_from_name(name: uform_bytes_view_t, status: *mut uform_status_t) -> uform_status_t;
-    pub fn uform_scalar_name(scalar: uform_scalar_t) -> *const c_char;
-    pub fn uform_scalar_from_name(name: uform_bytes_view_t, scalar: *mut uform_scalar_t) -> uform_status_t;
+    pub fn uform_dtype_name(dtype: uform_dtype_t) -> *const c_char;
+    pub fn uform_dtype_from_name(name: uform_bytes_view_t, dtype: *mut uform_dtype_t) -> uform_status_t;
     pub fn uform_mood_name(mood: uform_mood_t) -> *const c_char;
     pub fn uform_mood_from_name(name: uform_bytes_view_t, mood: *mut uform_mood_t) -> uform_status_t;
     pub fn uform_cpu_class_name(cpu_class: uform_cpu_class_t) -> *const c_char;
@@ -248,120 +250,15 @@ unsafe extern "C" {
     pub fn uform_gpu_devices(arguments: *mut uform_gpu_devices_t);
 
     pub fn uform_version_name() -> *const c_char;
-    pub fn uform_capabilities_compiled() -> *const c_char;
+    pub fn uform_capabilities_compiled(names: *mut c_char, capacity: usize) -> usize;
     pub fn uform_training_compiled() -> c_int;
     pub fn uform_encoder_dtypes_compiled() -> u64;
-    pub fn uform_capabilities_available() -> *const c_char;
+    pub fn uform_capabilities_available(names: *mut c_char, capacity: usize) -> usize;
 }
 
 // endregion: Raw Declarations
 
-// region: Sealed Traits
-
-pub(crate) use crate::sealed::{Accepts, Batch, Calling, Completion, Gathered, Handles, TapeView};
-
-/// A scalar type a tape holds or a run of rows reads as, tied to the [`Scalar`] the C interface
-/// tags its buffers with.
-///
-/// Rust-only.
-///
-/// # Safety
-///
-/// The associated scalar must describe the type's in-memory encoding exactly; the library
-/// reads raw buffers under that tag.
-pub unsafe trait Element: Copy + 'static {
-    /// The tag the C interface knows this type by.
-    const SCALAR: Scalar;
-}
-
-unsafe impl Element for f64 {
-    const SCALAR: Scalar = Scalar::F64;
-}
-
-unsafe impl Element for f32 {
-    const SCALAR: Scalar = Scalar::F32;
-}
-
-unsafe impl Element for i8 {
-    const SCALAR: Scalar = Scalar::I8;
-}
-
-unsafe impl Element for i32 {
-    const SCALAR: Scalar = Scalar::I32;
-}
-
-unsafe impl Element for u8 {
-    const SCALAR: Scalar = Scalar::U8;
-}
-
-impl<Value: Element, Item: AsRef<[Value]>> TapeView<Value> for [Item] {
-    fn tape(&self, gathered: &mut Gathered<Value>) -> Result<Batch> {
-        // A deferred call asks twice, at creation and at submission, and gathers once.
-        if gathered.offsets.len() != self.len() + 1 {
-            gathered.data.clear();
-            gathered.offsets.clear();
-            gathered.offsets.reserve(self.len() + 1);
-            gathered.offsets.push(0);
-            for item in self {
-                gathered.data.extend_from_slice(item.as_ref());
-                gathered.offsets.push(gathered.data.len());
-            }
-        }
-        Ok(Batch {
-            tape: uform_tape_view_t {
-                data: gathered.data.as_ptr().cast(),
-                offsets: gathered.offsets.as_ptr(),
-                scalar: Value::SCALAR as uform_scalar_t,
-            },
-            count: self.len(),
-        })
-    }
-}
-
-impl<Value: Element, Item: AsRef<[Value]>> TapeView<Value> for Vec<Item> {
-    fn tape(&self, gathered: &mut Gathered<Value>) -> Result<Batch> {
-        self.as_slice().tape(gathered)
-    }
-}
-
-impl<Value: Element, Item: AsRef<[Value]>, const COUNT: usize> TapeView<Value> for [Item; COUNT] {
-    fn tape(&self, gathered: &mut Gathered<Value>) -> Result<Batch> {
-        self.as_slice().tape(gathered)
-    }
-}
-
-impl<Value: Element, Data: AsRef<[Value]>, Offsets: AsRef<[usize]>> TapeView<Value> for (Data, Offsets) {
-    fn tape(&self, _: &mut Gathered<Value>) -> Result<Batch> {
-        let (data, offsets) = (self.0.as_ref(), self.1.as_ref());
-        let Some((&last, _)) = offsets.split_last() else {
-            return Err(fail(Status::InvalidArgument, "a tape holds one more offset than items"));
-        };
-        if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
-            return Err(fail(Status::Malformed, "the tape's offsets must not decrease"));
-        }
-        if last > data.len() {
-            return Err(fail(Status::ShapeMismatch, "the tape's last offset runs past its data"));
-        }
-        Ok(Batch {
-            tape: uform_tape_view_t {
-                data: data.as_ptr().cast(),
-                offsets: offsets.as_ptr(),
-                scalar: Value::SCALAR as uform_scalar_t,
-            },
-            count: offsets.len() - 1,
-        })
-    }
-}
-
-impl<Value: Element, Tape: TapeView<Value> + ?Sized> TapeView<Value> for &Tape {
-    fn tape(&self, gathered: &mut Gathered<Value>) -> Result<Batch> {
-        (**self).tape(gathered)
-    }
-}
-
-// endregion: Sealed Traits
-
-// region: Errors and Introspection
+// region: Errors
 
 /// Every value the C status word takes besides success, numbered alike.
 ///
@@ -381,7 +278,7 @@ pub enum Status {
     ShapeMismatch = 3,
     /// A stride or packing the model cannot read.
     UnsupportedLayout = 4,
-    /// A scalar, modality, or name this build does not know.
+    /// A dtype, modality, or name this build does not know.
     UnknownKind = 5,
     /// A checkpoint file could not be opened, read, or written.
     IO = 7,
@@ -435,11 +332,46 @@ impl Status {
     }
 }
 
+/// Reads a static null-terminated string the library owns.
+///
+/// Every such string is ASCII by construction, so its bytes are read as UTF-8 unchecked.
+pub(crate) unsafe fn static_string(raw: *const c_char) -> &'static str {
+    unsafe {
+        if raw.is_null() {
+            return "";
+        }
+        core::str::from_utf8_unchecked(CStr::from_ptr(raw).to_bytes())
+    }
+}
+
+/// Spells an enumerator through its C `uform_*_name`.
+pub(crate) fn spelling(name: unsafe extern "C" fn(c_int) -> *const c_char, value: c_int) -> &'static str {
+    unsafe { static_string(name(value)) }
+}
+
 impl fmt::Display for Status {
     /// Calls `uform_status_name`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(spelling(uform_status_name, *self as c_int))
     }
+}
+
+/// Reports a failure the binding caught before the call crossed the boundary, under the same
+/// status the library would have used had the ABI let it see the same thing.
+pub(crate) fn fail(status: Status, message: &'static str) -> Error {
+    Error { status, message }
+}
+
+/// Reads a spelling back through its C `uform_*_from_name`, passing on the status it fails with.
+pub(crate) fn read_spelling<Value>(
+    text: &str,
+    from_name: unsafe extern "C" fn(uform_bytes_view_t, *mut c_int) -> uform_status_t,
+    lift: fn(c_int) -> Option<Value>,
+) -> Result<Value> {
+    let mut value: c_int = 0;
+    let status = unsafe { from_name(text.as_bytes().into(), &mut value) };
+    Status::from_raw(status).map_err(|status| fail(status, "no enumerator is spelled that way"))?;
+    lift(value).ok_or(fail(Status::InvalidArgument, "no enumerator is spelled that way"))
 }
 
 impl FromStr for Status {
@@ -466,8 +398,14 @@ pub struct Error {
 }
 
 impl fmt::Display for Error {
+    /// Writes the status and then the message, where it says more than the status.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.message)
+        let status = spelling(uform_status_name, self.status as c_int);
+        match self.message {
+            "" => formatter.write_str(status),
+            message if message == status => formatter.write_str(status),
+            message => write!(formatter, "{status}: {message}"),
+        }
     }
 }
 
@@ -485,90 +423,21 @@ pub(crate) fn check(outcome: uform_outcome_t) -> Result<()> {
     }
 }
 
-/// Reports a failure the binding caught before the call crossed the boundary, under the same
-/// status the library would have used had the ABI let it see the same thing.
-pub(crate) fn fail(status: Status, message: &'static str) -> Error {
-    Error { status, message }
-}
+// endregion: Errors
 
-/// Reads a static null-terminated string the library owns.
-///
-/// Every such string is ASCII by construction, so its bytes are read as UTF-8 unchecked.
-pub(crate) unsafe fn static_string(raw: *const c_char) -> &'static str {
-    unsafe {
-        if raw.is_null() {
-            return "";
-        }
-        core::str::from_utf8_unchecked(CStr::from_ptr(raw).to_bytes())
-    }
-}
+// region: DTypes
 
-/// Spells an enumerator through its C `uform_*_name`.
-pub(crate) fn spelling(name: unsafe extern "C" fn(c_int) -> *const c_char, value: c_int) -> &'static str {
-    unsafe { static_string(name(value)) }
-}
-
-/// Reads a spelling back through its C `uform_*_from_name`, passing on the status it fails with.
-pub(crate) fn read_spelling<Value>(
-    text: &str,
-    from_name: unsafe extern "C" fn(uform_bytes_view_t, *mut c_int) -> uform_status_t,
-    lift: fn(c_int) -> Option<Value>,
-) -> Result<Value> {
-    let mut value: c_int = 0;
-    let status = unsafe { from_name(text.as_bytes().into(), &mut value) };
-    Status::from_raw(status).map_err(|status| fail(status, "no enumerator is spelled that way"))?;
-    lift(value).ok_or(fail(Status::InvalidArgument, "no enumerator is spelled that way"))
-}
-
-/// The version of the linked library.
-///
-/// Calls `uform_version_name`.
-pub fn version() -> &'static str {
-    unsafe { static_string(uform_version_name()) }
-}
-
-/// Comma-separated hardware capabilities the library was compiled with.
-///
-/// Calls `uform_capabilities_compiled`.
-pub fn capabilities_compiled() -> &'static str {
-    unsafe { static_string(uform_capabilities_compiled()) }
-}
-
-/// The block-product dtypes this build's encoder compiles, bit `n` standing for the [`Scalar`]
-/// valued `n`.
-///
-/// Calls `uform_encoder_dtypes_compiled`.
-pub fn encoder_dtypes_compiled() -> u64 {
-    unsafe { uform_encoder_dtypes_compiled() }
-}
-
-/// Whether the linked library was built with training. Calls `uform_training_compiled`.
-pub fn training_compiled() -> bool {
-    unsafe { uform_training_compiled() != 0 }
-}
-
-/// Comma-separated hardware capabilities this machine offers at runtime.
-///
-/// Calls `uform_capabilities_available`.
-pub fn capabilities_available() -> &'static str {
-    unsafe { static_string(uform_capabilities_available()) }
-}
-
-// endregion: Errors and Introspection
-
-// region: Scalars
-
-/// Scalar types a model computes in and its outputs land as, numbered as USearch numbers them, so
+/// The dtypes a model computes in and its outputs land as, numbered as USearch numbers them, so
 /// a run of embeddings is a run USearch indexes without conversion.
 ///
 /// Sub-byte kinds pack several dimensions per byte, as their `xN` suffixes spell. The C enum
 /// reserves the numbering gaps for kinds that have not landed yet, so this one is open.
 ///
-/// Mirrors `uform_scalar_t`.
+/// Mirrors `uform_dtype_t`.
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[non_exhaustive]
-pub enum Scalar {
+pub enum DType {
     /// IEEE-754 binary64.
     F64 = 1,
     /// IEEE-754 binary32.
@@ -602,46 +471,381 @@ pub enum Scalar {
     U1x8 = 22,
 }
 
-impl Scalar {
-    pub(crate) fn from_raw(value: uform_scalar_t) -> Option<Self> {
-        let scalar = match value {
-            1 => Scalar::F64,
-            2 => Scalar::F32,
-            3 => Scalar::BF16,
-            4 => Scalar::F16,
-            5 => Scalar::E5M2,
-            6 => Scalar::E4M3,
-            7 => Scalar::E3M2,
-            8 => Scalar::E2M3,
-            10 => Scalar::I8,
-            11 => Scalar::I4x2,
-            12 => Scalar::I32,
-            20 => Scalar::U8,
-            21 => Scalar::U4x2,
-            22 => Scalar::U1x8,
+impl DType {
+    pub(crate) fn from_raw(value: uform_dtype_t) -> Option<Self> {
+        let dtype = match value {
+            1 => DType::F64,
+            2 => DType::F32,
+            3 => DType::BF16,
+            4 => DType::F16,
+            5 => DType::E5M2,
+            6 => DType::E4M3,
+            7 => DType::E3M2,
+            8 => DType::E2M3,
+            10 => DType::I8,
+            11 => DType::I4x2,
+            12 => DType::I32,
+            20 => DType::U8,
+            21 => DType::U4x2,
+            22 => DType::U1x8,
             _ => return None,
         };
-        Some(scalar)
+        Some(dtype)
     }
 }
 
-impl fmt::Display for Scalar {
-    /// Calls `uform_scalar_name`.
+impl fmt::Display for DType {
+    /// Calls `uform_dtype_name`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(spelling(uform_scalar_name, *self as c_int))
+        formatter.write_str(spelling(uform_dtype_name, *self as c_int))
     }
 }
 
-impl FromStr for Scalar {
+impl FromStr for DType {
     type Err = Error;
 
-    /// Calls `uform_scalar_from_name`.
+    /// Calls `uform_dtype_from_name`.
     fn from_str(text: &str) -> Result<Self> {
-        read_spelling(text, uform_scalar_from_name, Scalar::from_raw)
+        read_spelling(text, uform_dtype_from_name, DType::from_raw)
     }
 }
 
-// endregion: Scalars
+/// A scalar type a tape holds or a run of rows reads as, tied to the [`DType`] the C interface
+/// tags its buffers with.
+///
+/// Rust-only.
+///
+/// # Safety
+///
+/// The associated dtype must describe the type's in-memory encoding exactly; the library
+/// reads raw buffers under that tag.
+pub unsafe trait Element: Copy + 'static {
+    /// The tag the C interface knows this type by.
+    const DTYPE: DType;
+}
+
+unsafe impl Element for f64 {
+    const DTYPE: DType = DType::F64;
+}
+
+unsafe impl Element for f32 {
+    const DTYPE: DType = DType::F32;
+}
+
+unsafe impl Element for i8 {
+    const DTYPE: DType = DType::I8;
+}
+
+unsafe impl Element for i32 {
+    const DTYPE: DType = DType::I32;
+}
+
+unsafe impl Element for u8 {
+    const DTYPE: DType = DType::U8;
+}
+
+// endregion: DTypes
+
+// region: Rows and Tapes
+
+impl<Value: Element, Item: AsRef<[Value]>> TapeView<Value> for [Item] {
+    fn tape(&self, gathered: &mut Gathered<Value>) -> Result<Batch> {
+        // A deferred call asks twice, at creation and at submission, and gathers once.
+        if gathered.offsets.len() != self.len() + 1 {
+            gathered.data.clear();
+            gathered.offsets.clear();
+            gathered.offsets.reserve(self.len() + 1);
+            gathered.offsets.push(0);
+            for item in self {
+                gathered.data.extend_from_slice(item.as_ref());
+                gathered.offsets.push(gathered.data.len());
+            }
+        }
+        Ok(Batch {
+            tape: uform_tape_view_t {
+                data: gathered.data.as_ptr().cast(),
+                offsets: gathered.offsets.as_ptr(),
+                dtype: Value::DTYPE as uform_dtype_t,
+            },
+            count: self.len(),
+        })
+    }
+}
+
+impl<Value: Element, Item: AsRef<[Value]>> TapeView<Value> for Vec<Item> {
+    fn tape(&self, gathered: &mut Gathered<Value>) -> Result<Batch> {
+        self.as_slice().tape(gathered)
+    }
+}
+
+impl<Value: Element, Item: AsRef<[Value]>, const COUNT: usize> TapeView<Value> for [Item; COUNT] {
+    fn tape(&self, gathered: &mut Gathered<Value>) -> Result<Batch> {
+        self.as_slice().tape(gathered)
+    }
+}
+
+impl<Value: Element, Data: AsRef<[Value]>, Offsets: AsRef<[usize]>> TapeView<Value> for (Data, Offsets) {
+    fn tape(&self, _: &mut Gathered<Value>) -> Result<Batch> {
+        let (data, offsets) = (self.0.as_ref(), self.1.as_ref());
+        let Some((&last, _)) = offsets.split_last() else {
+            return Err(fail(Status::InvalidArgument, "a tape holds one more offset than items"));
+        };
+        if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
+            return Err(fail(Status::Malformed, "the tape's offsets must not decrease"));
+        }
+        if last > data.len() {
+            return Err(fail(Status::ShapeMismatch, "the tape's last offset runs past its data"));
+        }
+        Ok(Batch {
+            tape: uform_tape_view_t {
+                data: data.as_ptr().cast(),
+                offsets: offsets.as_ptr(),
+                dtype: Value::DTYPE as uform_dtype_t,
+            },
+            count: offsets.len() - 1,
+        })
+    }
+}
+
+impl<Value: Element, Tape: TapeView<Value> + ?Sized> TapeView<Value> for &Tape {
+    fn tape(&self, gathered: &mut Gathered<Value>) -> Result<Batch> {
+        (**self).tape(gathered)
+    }
+}
+
+/// Views `length` values a finished call wrote into a host arena; a call that wrote none may
+/// leave a null base, which an empty run never reads.
+fn exported_slice<'arena, Value>(data: *const Value, length: usize) -> Result<&'arena [Value]> {
+    match (data.is_null(), length) {
+        (_, 0) => Ok(&[]),
+        (true, _) => Err(fail(Status::Internal, "the library exported rows without a base")),
+        // Safety: the arena the view refers to holds a finished call's output in host memory.
+        (false, length) => Ok(unsafe { core::slice::from_raw_parts(data, length) }),
+    }
+}
+
+/// Rows a call wrote into its arena, one per item, packed.
+///
+/// Mirrors `uform_rows_view_t`.
+pub struct Rows<'arena> {
+    pub(crate) arena: &'arena Arena<'arena>,
+    pub(crate) view: Exported<uform_rows_view_t>,
+    pub(crate) count: usize,
+}
+
+impl<'arena> Rows<'arena> {
+    /// Rows the call wrote.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Values per row, the model's embedding dimensions.
+    pub fn columns(&self) -> usize {
+        self.view.0.columns
+    }
+
+    /// Bytes between the starts of consecutive rows.
+    pub fn stride(&self) -> usize {
+        self.view.0.stride
+    }
+
+    /// The dtype the rows hold.
+    pub fn dtype(&self) -> Option<DType> {
+        DType::from_raw(self.view.0.dtype)
+    }
+
+    /// The first row, in host or device memory, for handing to another library as it is.
+    pub fn as_ptr(&self) -> *const c_void {
+        self.view.0.data
+    }
+
+    /// Every row's bytes end to end, refused with [`Status::Device`] over device memory.
+    pub fn as_bytes(&self) -> Result<&'arena [u8]> {
+        self.arena.host()?;
+        exported_slice(self.view.0.data.cast::<u8>(), self.count * self.view.0.stride)
+    }
+
+    /// Every row's values end to end, refused with [`Status::InvalidArgument`] when the rows hold
+    /// another dtype, and with [`Status::Device`] over device memory.
+    pub fn values<Value: Element>(&self) -> Result<&'arena [Value]> {
+        self.arena.host()?;
+        let view = self.view.0;
+        if self.dtype() != Some(Value::DTYPE) {
+            return Err(fail(Status::InvalidArgument, "the rows hold another dtype"));
+        }
+        if view.stride != view.columns * core::mem::size_of::<Value>() || !view.data.cast::<Value>().is_aligned() {
+            return Err(fail(Status::UnsupportedLayout, "the rows are padded or misaligned"));
+        }
+        exported_slice(view.data.cast::<Value>(), self.count * view.columns)
+    }
+
+    /// Each row's bytes in order, refused with [`Status::Device`] over device memory.
+    pub fn iter(&self) -> Result<impl ExactSizeIterator<Item = &'arena [u8]> + use<'arena>> {
+        let bytes = self.as_bytes()?;
+        let stride = self.view.0.stride;
+        Ok((0..self.count).map(move |row| &bytes[row * stride..(row + 1) * stride]))
+    }
+}
+
+/// Rows a call wrote into its arena, as many per item as the item had tokens left
+/// after truncation, end to end, with one more offset than items.
+///
+/// Mirrors `uform_rows_tape_view_t`.
+pub struct RowsTape<'arena> {
+    pub(crate) arena: &'arena Arena<'arena>,
+    pub(crate) view: Exported<uform_rows_tape_view_t>,
+    pub(crate) count: usize,
+}
+
+impl<'arena> RowsTape<'arena> {
+    /// Items the call encoded.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The call's count plus one non-decreasing offsets, in rows, refused with [`Status::Device`]
+    /// over device memory.
+    pub fn offsets(&self) -> Result<&'arena [usize]> {
+        self.arena.host()?;
+        exported_slice(self.view.0.offsets, self.count + 1)
+    }
+
+    /// Every item's rows end to end, refused with [`Status::Device`] over device memory.
+    pub fn rows(&self) -> Result<Rows<'arena>> {
+        let offsets = self.offsets()?;
+        Ok(Rows { arena: self.arena, view: Exported(self.view.0.rows), count: offsets.last().copied().unwrap_or(0) })
+    }
+
+    /// The rows of one item, refused with [`Status::InvalidArgument`] when `item` is not below
+    /// [`RowsTape::count`], and with [`Status::Device`] over device memory.
+    pub fn item(&self, item: usize) -> Result<Rows<'arena>> {
+        let offsets = self.offsets()?;
+        let (Some(&start), Some(&end)) = (offsets.get(item), offsets.get(item + 1)) else {
+            return Err(fail(Status::InvalidArgument, "the item is not below the call's count"));
+        };
+        let rows = self.view.0.rows;
+        Ok(Rows {
+            arena: self.arena,
+            view: Exported(uform_rows_view_t {
+                data: rows.data.cast::<u8>().wrapping_add(start * rows.stride).cast(),
+                ..rows
+            }),
+            count: end - start,
+        })
+    }
+}
+
+/// Values a call wrote into its arena, a ragged run per item, end to end, with one more
+/// offset than items.
+///
+/// Mirrors `uform_tape_view_t`.
+pub struct Tape<'arena> {
+    pub(crate) arena: &'arena Arena<'arena>,
+    pub(crate) view: Exported<uform_tape_view_t>,
+    pub(crate) count: usize,
+}
+
+impl<'arena> Tape<'arena> {
+    /// Items the call wrote.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The dtype the values are.
+    pub fn dtype(&self) -> Option<DType> {
+        DType::from_raw(self.view.0.dtype)
+    }
+
+    /// The call's count plus one non-decreasing offsets, in values, refused with [`Status::Device`]
+    /// over device memory.
+    pub fn offsets(&self) -> Result<&'arena [usize]> {
+        self.arena.host()?;
+        exported_slice(self.view.0.offsets, self.count + 1)
+    }
+
+    /// Every item's values end to end, refused with [`Status::InvalidArgument`] when the tape holds
+    /// another dtype, and with [`Status::Device`] over device memory.
+    pub fn values<Value: Element>(&self) -> Result<&'arena [Value]> {
+        let length = self.offsets()?.last().copied().unwrap_or(0);
+        if self.dtype() != Some(Value::DTYPE) {
+            return Err(fail(Status::InvalidArgument, "the tape holds another dtype"));
+        }
+        exported_slice(self.view.0.data.cast::<Value>(), length)
+    }
+
+    /// The values of one item, refused with [`Status::InvalidArgument`] when `item` is not
+    /// below [`Tape::count`] or the tape holds another dtype, and with [`Status::Device`]
+    /// over device memory.
+    pub fn item<Value: Element>(&self, item: usize) -> Result<&'arena [Value]> {
+        let offsets = self.offsets()?;
+        let (Some(&start), Some(&end)) = (offsets.get(item), offsets.get(item + 1)) else {
+            return Err(fail(Status::InvalidArgument, "the item is not below the call's count"));
+        };
+        self.values()?.get(start..end).ok_or(fail(Status::Internal, "the library exported offsets past its values"))
+    }
+}
+
+// endregion: Rows and Tapes
+
+// region: Callbacks
+
+/// A periodic report of finished and total units, lowered to the C struct every reporting verb
+/// takes; `Break` stops the call at the next slice.
+///
+/// The handler runs on whichever thread advanced the work, never on two at once, so it owes `Send`
+/// and may be `FnMut`. A panic inside it aborts the process, as it cannot unwind through C.
+///
+/// Mirrors `uform_progress_t`.
+pub struct Progress<'handler> {
+    raw: uform_progress_t,
+    handler: PhantomData<&'handler mut ()>,
+}
+
+// Safety: it points at a `Send` handler it holds by `&mut`.
+unsafe impl Send for Progress<'_> {}
+
+/// # Safety
+///
+/// `state` must address the `Handler` of a [`Progress`] passed to the call.
+unsafe extern "C" fn progress_trampoline<Handler: FnMut(usize, usize) -> ControlFlow<()>>(
+    finished: usize,
+    total: usize,
+    state: *mut c_void,
+) -> c_int {
+    unsafe {
+        let handler = &mut *state.cast::<Handler>();
+        c_int::from(handler(finished, total).is_break())
+    }
+}
+
+impl<'handler> Progress<'handler> {
+    /// Wraps `handler`, called with the units finished so far and the total the call finishes.
+    pub fn new<Handler: FnMut(usize, usize) -> ControlFlow<()> + Send>(handler: &'handler mut Handler) -> Self {
+        let raw = uform_progress_t {
+            callback: Some(progress_trampoline::<Handler>),
+            state: ptr::from_mut(handler).cast(),
+            steps: 0,
+        };
+        Progress { raw, handler: PhantomData }
+    }
+}
+
+/// Lowers an optional progress and its step count as reporting verbs take them; `None` lowers to
+/// nulls.
+pub(crate) fn lower_progress(progress: &Option<Progress>, steps: usize) -> uform_progress_t {
+    match progress {
+        Some(progress) => uform_progress_t { steps, ..progress.raw },
+        None => uform_progress_t { callback: None, state: ptr::null_mut(), steps },
+    }
+}
+
+/// Lowers an optional output slot, a reference or owned, to the pointer the library overwrites;
+/// `None` lowers to null.
+pub(crate) fn output_slot<Value, Slot: BorrowMut<Value>>(slot: &mut Option<Slot>) -> *mut Value {
+    slot.as_mut().map_or(ptr::null_mut(), |slot| ptr::from_mut(slot.borrow_mut()))
+}
+
+// endregion: Callbacks
 
 // region: Classes
 
@@ -694,9 +898,9 @@ pub enum CPUClass {
     /// `pause_short` waits.
     IBMPower10 = 18,
     /// WebAssembly every engine loads: 32-bit, single-threaded, the fixed-width simd128 tier.
-    Wasm32V128 = 19,
+    WASM32V128 = 19,
     /// WebAssembly with relaxed SIMD, shared memory for real thread pools, and 64-bit addressing.
-    Wasm64Extended = 20,
+    WASM64Extended = 20,
     /// Loongson 3A6000 and other LA664 cores, with LSX and the 256-bit LASX.
     Loongson3A6000 = 21,
 }
@@ -721,8 +925,8 @@ impl CPUClass {
             16 => CPUClass::NVIDIAVera,
             17 => CPUClass::AlibabaC930,
             18 => CPUClass::IBMPower10,
-            19 => CPUClass::Wasm32V128,
-            20 => CPUClass::Wasm64Extended,
+            19 => CPUClass::WASM32V128,
+            20 => CPUClass::WASM64Extended,
             21 => CPUClass::Loongson3A6000,
             _ => return None,
         };
@@ -963,183 +1167,7 @@ pub fn device_from_name(name: &str) -> Result<i32> {
 
 // endregion: Classes
 
-// region: Rows
-
-/// Views `length` values a finished call wrote into a host arena; a call that wrote none may
-/// leave a null base, which an empty run never reads.
-fn exported_slice<'arena, Value>(data: *const Value, length: usize) -> Result<&'arena [Value]> {
-    match (data.is_null(), length) {
-        (_, 0) => Ok(&[]),
-        (true, _) => Err(fail(Status::Internal, "the library exported rows without a base")),
-        // Safety: the arena the view refers to holds a finished call's output in host memory.
-        (false, length) => Ok(unsafe { core::slice::from_raw_parts(data, length) }),
-    }
-}
-
-/// Rows a call wrote into its arena, one per item, packed.
-///
-/// Mirrors `uform_rows_view_t`.
-pub struct Rows<'arena> {
-    pub(crate) arena: &'arena Arena<'arena>,
-    pub(crate) view: Exported<uform_rows_view_t>,
-    pub(crate) count: usize,
-}
-
-impl<'arena> Rows<'arena> {
-    /// Rows the call wrote.
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    /// Values per row, the model's embedding dimensions.
-    pub fn columns(&self) -> usize {
-        self.view.0.columns
-    }
-
-    /// Bytes between the starts of consecutive rows.
-    pub fn stride(&self) -> usize {
-        self.view.0.stride
-    }
-
-    /// The scalar type the rows hold.
-    pub fn scalar(&self) -> Option<Scalar> {
-        Scalar::from_raw(self.view.0.scalar)
-    }
-
-    /// The first row, in host or device memory, for handing to another library as it is.
-    pub fn as_ptr(&self) -> *const c_void {
-        self.view.0.data
-    }
-
-    /// Every row's bytes end to end, refused with [`Status::Device`] over device memory.
-    pub fn as_bytes(&self) -> Result<&'arena [u8]> {
-        self.arena.host()?;
-        exported_slice(self.view.0.data.cast::<u8>(), self.count * self.view.0.stride)
-    }
-
-    /// Every row's values end to end, refused with [`Status::InvalidArgument`] when the rows hold
-    /// another scalar type, and with [`Status::Device`] over device memory.
-    pub fn values<Value: Element>(&self) -> Result<&'arena [Value]> {
-        self.arena.host()?;
-        let view = self.view.0;
-        if self.scalar() != Some(Value::SCALAR) {
-            return Err(fail(Status::InvalidArgument, "the rows hold another scalar type"));
-        }
-        if view.stride != view.columns * core::mem::size_of::<Value>() || !view.data.cast::<Value>().is_aligned() {
-            return Err(fail(Status::UnsupportedLayout, "the rows are padded or misaligned"));
-        }
-        exported_slice(view.data.cast::<Value>(), self.count * view.columns)
-    }
-
-    /// Each row's bytes in order, refused with [`Status::Device`] over device memory.
-    pub fn iter(&self) -> Result<impl ExactSizeIterator<Item = &'arena [u8]> + use<'arena>> {
-        let bytes = self.as_bytes()?;
-        let stride = self.view.0.stride;
-        Ok((0..self.count).map(move |row| &bytes[row * stride..(row + 1) * stride]))
-    }
-}
-
-/// Rows a call wrote into its arena, as many per item as the item had tokens left
-/// after truncation, end to end, with one more offset than items.
-///
-/// Mirrors `uform_rows_tape_view_t`.
-pub struct RowsTape<'arena> {
-    pub(crate) arena: &'arena Arena<'arena>,
-    pub(crate) view: Exported<uform_rows_tape_view_t>,
-    pub(crate) count: usize,
-}
-
-impl<'arena> RowsTape<'arena> {
-    /// Items the call encoded.
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    /// The call's count plus one non-decreasing offsets, in rows, refused with [`Status::Device`]
-    /// over device memory.
-    pub fn offsets(&self) -> Result<&'arena [usize]> {
-        self.arena.host()?;
-        exported_slice(self.view.0.offsets, self.count + 1)
-    }
-
-    /// Every item's rows end to end, refused with [`Status::Device`] over device memory.
-    pub fn rows(&self) -> Result<Rows<'arena>> {
-        let offsets = self.offsets()?;
-        Ok(Rows { arena: self.arena, view: Exported(self.view.0.rows), count: offsets.last().copied().unwrap_or(0) })
-    }
-
-    /// The rows of one item, refused with [`Status::InvalidArgument`] when `item` is not below
-    /// [`RowsTape::count`], and with [`Status::Device`] over device memory.
-    pub fn item(&self, item: usize) -> Result<Rows<'arena>> {
-        let offsets = self.offsets()?;
-        let (Some(&start), Some(&end)) = (offsets.get(item), offsets.get(item + 1)) else {
-            return Err(fail(Status::InvalidArgument, "the item is not below the call's count"));
-        };
-        let rows = self.view.0.rows;
-        Ok(Rows {
-            arena: self.arena,
-            view: Exported(uform_rows_view_t {
-                data: rows.data.cast::<u8>().wrapping_add(start * rows.stride).cast(),
-                ..rows
-            }),
-            count: end - start,
-        })
-    }
-}
-
-/// Values a call wrote into its arena, a ragged run per item, end to end, with one more
-/// offset than items.
-///
-/// Mirrors `uform_tape_view_t`.
-pub struct Tape<'arena> {
-    pub(crate) arena: &'arena Arena<'arena>,
-    pub(crate) view: Exported<uform_tape_view_t>,
-    pub(crate) count: usize,
-}
-
-impl<'arena> Tape<'arena> {
-    /// Items the call wrote.
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    /// The scalar type the values are.
-    pub fn scalar(&self) -> Option<Scalar> {
-        Scalar::from_raw(self.view.0.scalar)
-    }
-
-    /// The call's count plus one non-decreasing offsets, in values, refused with [`Status::Device`]
-    /// over device memory.
-    pub fn offsets(&self) -> Result<&'arena [usize]> {
-        self.arena.host()?;
-        exported_slice(self.view.0.offsets, self.count + 1)
-    }
-
-    /// Every item's values end to end, refused with [`Status::InvalidArgument`] when the tape holds
-    /// another scalar type, and with [`Status::Device`] over device memory.
-    pub fn values<Value: Element>(&self) -> Result<&'arena [Value]> {
-        let length = self.offsets()?.last().copied().unwrap_or(0);
-        if self.scalar() != Some(Value::SCALAR) {
-            return Err(fail(Status::InvalidArgument, "the tape holds another scalar type"));
-        }
-        exported_slice(self.view.0.data.cast::<Value>(), length)
-    }
-
-    /// The values of one item, refused with [`Status::InvalidArgument`] when `item` is not
-    /// below [`Tape::count`] or the tape holds another scalar type, and with [`Status::Device`]
-    /// over device memory.
-    pub fn item<Value: Element>(&self, item: usize) -> Result<&'arena [Value]> {
-        let offsets = self.offsets()?;
-        let (Some(&start), Some(&end)) = (offsets.get(item), offsets.get(item + 1)) else {
-            return Err(fail(Status::InvalidArgument, "the item is not below the call's count"));
-        };
-        self.values()?.get(start..end).ok_or(fail(Status::Internal, "the library exported offsets past its values"))
-    }
-}
-
-// endregion: Rows
-
-// region: Placements
+// region: Executors
 
 /// The memory domains a RAM placement or executor names.
 pub(crate) fn ram_options(memory_domains: &[i32]) -> uform_ram_options_t {
@@ -1166,70 +1194,6 @@ pub(crate) fn path_view(path: &Path) -> Result<uform_bytes_view_t> {
         Ok(path.as_bytes().into())
     }
 }
-
-// endregion: Placements
-
-// region: Callbacks
-
-/// A periodic report of finished and total units, lowered to the C struct every reporting verb
-/// takes; `Break` stops the call at the next slice.
-///
-/// The handler runs on whichever thread advanced the work, never on two at once, so it owes `Send`
-/// and may be `FnMut`. A panic inside it aborts the process, as it cannot unwind through C.
-///
-/// Mirrors `uform_progress_t`.
-pub struct Progress<'handler> {
-    raw: uform_progress_t,
-    handler: PhantomData<&'handler mut ()>,
-}
-
-// Safety: it points at a `Send` handler it holds by `&mut`.
-unsafe impl Send for Progress<'_> {}
-
-impl<'handler> Progress<'handler> {
-    /// Wraps `handler`, called with the units finished so far and the total the call finishes.
-    pub fn new<Handler: FnMut(usize, usize) -> ControlFlow<()> + Send>(handler: &'handler mut Handler) -> Self {
-        let raw = uform_progress_t {
-            callback: Some(progress_trampoline::<Handler>),
-            state: ptr::from_mut(handler).cast(),
-            steps: 0,
-        };
-        Progress { raw, handler: PhantomData }
-    }
-}
-
-/// # Safety
-///
-/// `state` must address the `Handler` of a [`Progress`] passed to the call.
-unsafe extern "C" fn progress_trampoline<Handler: FnMut(usize, usize) -> ControlFlow<()>>(
-    finished: usize,
-    total: usize,
-    state: *mut c_void,
-) -> c_int {
-    unsafe {
-        let handler = &mut *state.cast::<Handler>();
-        c_int::from(handler(finished, total).is_break())
-    }
-}
-
-/// Lowers an optional progress and its step count as reporting verbs take them; `None` lowers to
-/// nulls.
-pub(crate) fn lower_progress(progress: &Option<Progress>, steps: usize) -> uform_progress_t {
-    match progress {
-        Some(progress) => uform_progress_t { steps, ..progress.raw },
-        None => uform_progress_t { callback: None, state: ptr::null_mut(), steps },
-    }
-}
-
-/// Lowers an optional output slot, a reference or owned, to the pointer the library overwrites;
-/// `None` lowers to null.
-pub(crate) fn output_slot<Value, Slot: BorrowMut<Value>>(slot: &mut Option<Slot>) -> *mut Value {
-    slot.as_mut().map_or(ptr::null_mut(), |slot| ptr::from_mut(slot.borrow_mut()))
-}
-
-// endregion: Callbacks
-
-// region: Executors
 
 /// What an executor does with its threads or streams once it goes idle.
 ///
@@ -1270,38 +1234,17 @@ impl FromStr for Mood {
     }
 }
 
-/// Where an [`Arena`] keeps the outputs written into it.
-///
-/// Mirrors `uform_residency_t`.
-#[repr(i32)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-#[non_exhaustive]
-pub enum Residency {
-    /// Host pages, which the host reads directly, page-locked for the first device of a GPU
-    /// executor, whose calls copy their outputs into them before they are final. For an Apple GPU
-    /// they are storage it shares with the host, with no copy.
-    RAM = 1,
-    /// One GPU's memory, which only device code reads.
-    VRAM = 2,
-}
-
-impl fmt::Display for Residency {
-    /// Calls `uform_residency_name`.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(spelling(uform_residency_name, *self as c_int))
-    }
-}
-
 /// The host threads an executor spawns, 7/8 of the machine's cores by default; see
 /// [`Executor::for_ram`].
 ///
 /// Mirrors `uform_executor_for_ram_t`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExecutorForRAMConfig<'config> {
-    /// NUMA nodes whose local cores the threads interleave across, the same list the models were
-    /// loaded with; empty derives every node the process may allocate on.
+    /// NUMA nodes whose local cores the threads interleave across; empty derives every node the
+    /// process may allocate on. Models name their own when they load.
     pub memory_domains: &'config [i32],
-    /// The newest class calls may dispatch as; `None` sets no ceiling.
+    /// The newest class the threads wait as, which caps no model loaded on them; `None` sets no
+    /// ceiling.
     pub cpu_class_ceiling: Option<CPUClass>,
     /// Threads to spawn; zero takes 7/8 of the cores near the one domain `memory_domains` names, or
     /// of the whole machine for none or several.
@@ -1319,17 +1262,18 @@ pub struct ExecutorForVRAMConfig<'config> {
     /// Positions in what [`gpu_devices`] lists, one stream each; empty drives every device of the
     /// first vendor with a known class.
     pub devices: &'config [i32],
-    /// The best class the devices may dispatch as; `None` sets no ceiling.
+    /// The newest class training runs as, refusing devices that load none under it; it caps no
+    /// model loaded on them, and `None` sets no ceiling.
     pub gpu_class_ceiling: Option<GPUClass>,
     /// The one domain the default count of decoders is taken near; empty derives it.
     pub memory_domains: &'config [i32],
-    /// The newest class the host decoders may dispatch as; `None` sets no ceiling.
+    /// The newest class the host decoders wait as; `None` sets no ceiling.
     pub cpu_class_ceiling: Option<CPUClass>,
+    /// Host decoders, the caller included; zero takes the default.
+    pub threads: usize,
     /// Bytes of scratch per device, past which a call fails with [`Status::OutOfMemory`]; zero lets
     /// it grow to the largest batch.
     pub scratch_limit: usize,
-    /// Host decoders, the caller included; zero takes the default.
-    pub threads: usize,
 }
 
 /// The host threads or device streams an [`On`] runs its calls on, with the activation scratch and
@@ -1372,6 +1316,15 @@ impl Default for Executor {
     }
 }
 
+/// `executor` when its calls compute on GPUs, else null, as host pages serve every call on the
+/// host.
+fn on_gpu(executor: uform_executor_t) -> uform_executor_t {
+    match unsafe { uform_executor_residency(executor) } == Residency::VRAM as uform_residency_t {
+        true => executor,
+        false => ptr::null_mut(),
+    }
+}
+
 impl Executor {
     /// Creates an executor of host threads for RAM-resident models.
     ///
@@ -1402,17 +1355,15 @@ impl Executor {
     }
 
     /// Drives the devices `config` names through the caller's own `streams`, one per device in
-    /// `devices` order, or opens its own when there are none.
-    ///
-    /// On success a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it;
-    /// a Metal queue is retained, the executor releasing its own reference while the caller keeps
-    /// and releases theirs. On failure every stream stays the caller's.
+    /// `devices` order, or opens its own when there are none: CUDA or HIP streams, or
+    /// `id<MTLCommandQueue>` on Apple.
     ///
     /// Calls `uform_executor_for_vram`.
     ///
     /// # Safety
     ///
-    /// Every stream must be live and on its device, and no one else may destroy a CUDA or HIP one.
+    /// Every stream must be live on its device until the executor closes. The stream stays yours:
+    /// the executor waits for it when it closes, and you destroy it after.
     pub unsafe fn for_vram_adopting(config: ExecutorForVRAMConfig<'_>, streams: &[*mut c_void]) -> Result<Self> {
         if !streams.is_empty() && streams.len() != config.devices.len() {
             return Err(fail(Status::ShapeMismatch, "pass no streams or one per device"));
@@ -1425,15 +1376,15 @@ impl Executor {
                 outcome: &mut outcome,
                 vram: vram_options(config.devices),
                 gpu_class_ceiling: config.gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
-                ram: ram_options(config.memory_domains),
-                cpu_class_ceiling: config.cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
                 // The C side reads one stream per device from any non-null pointer.
                 streams: match streams.is_empty() {
                     true => ptr::null(),
                     false => streams.as_ptr(),
                 },
-                scratch_limit: config.scratch_limit,
+                ram: ram_options(config.memory_domains),
+                cpu_class_ceiling: config.cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
                 threads: config.threads,
+                scratch_limit: config.scratch_limit,
             })
         };
         check(outcome).map(|()| executor)
@@ -1475,18 +1426,31 @@ impl Drop for Executor {
     }
 }
 
-/// `executor` when its calls compute on GPUs, else null, as host pages serve every call on the
-/// host.
-fn on_gpu(executor: uform_executor_t) -> uform_executor_t {
-    match unsafe { uform_executor_residency(executor) } == Residency::VRAM as uform_residency_t {
-        true => executor,
-        false => ptr::null_mut(),
-    }
-}
-
 // endregion: Executors
 
 // region: Arenas
+
+/// Where an [`Arena`] keeps the outputs written into it.
+///
+/// Mirrors `uform_residency_t`.
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[non_exhaustive]
+pub enum Residency {
+    /// Host pages, which the host reads directly, page-locked for the first device of a GPU
+    /// executor, whose calls copy their outputs into them before they are final. For an Apple GPU
+    /// they are storage it shares with the host, with no copy.
+    RAM = 1,
+    /// One GPU's memory, which only device code reads.
+    VRAM = 2,
+}
+
+impl fmt::Display for Residency {
+    /// Calls `uform_residency_name`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(spelling(uform_residency_name, *self as c_int))
+    }
+}
 
 /// Memory the library writes every output whose length scales with a call into,
 /// reused across calls.
@@ -1496,12 +1460,12 @@ fn on_gpu(executor: uform_executor_t) -> uform_executor_t {
 /// refills it, invalidating the previous call's outputs, so a steady loop allocates once. Every
 /// verb, blocking or deferred, takes it as `&mut Arena` and answers outputs that refer to it in
 /// turn. An arena of [`Residency::VRAM`] holds device memory, so the host accessors of its outputs
-/// refuse with [`Status::Device`], unless the GPU shares that memory with the host. It grows, fills
-/// and frees on the first stream of the executor that made it, so it serves only calls on that
-/// executor, and `'executor` keeps it from outliving that executor.
+/// refuse with [`Status::Device`], unless the GPU shares that memory with the host. It fills on the
+/// first stream of the executor that made it, so it serves only calls on that executor, and
+/// `'executor` keeps it from outliving that executor.
 ///
 /// Mirrors `uform_arena_t`; dropping it calls `uform_arena_free`, which waits for the calls
-/// still writing into it, so the arena must outlive every export opened on it.
+/// still writing into it, so the arena must outlive every hold on its outputs.
 #[derive(Debug)]
 pub struct Arena<'executor> {
     pub(crate) handle: uform_arena_t,
@@ -1525,14 +1489,6 @@ impl Arena<'static> {
 }
 
 impl<'executor> Arena<'executor> {
-    /// Makes an arena in `residency`, serving the calls of a host executor, or only those on
-    /// `executor` itself when it computes on GPUs, which alone make a [`Residency::VRAM`] one.
-    ///
-    /// Calls `uform_arena_init`.
-    pub fn new_in(executor: &'executor Executor, residency: Residency) -> Result<Self> {
-        Arena::made_by(executor.handle, residency)
-    }
-
     /// The arena `maker` places, where null places it for the calling thread.
     fn made_by(maker: uform_executor_t, residency: Residency) -> Result<Self> {
         let mut arena = Arena { handle: ptr::null_mut(), maker, executor: PhantomData };
@@ -1546,6 +1502,14 @@ impl<'executor> Arena<'executor> {
             })
         };
         check(outcome).map(|()| arena)
+    }
+
+    /// Makes an arena in `residency`, serving the calls of a host executor, or only those on
+    /// `executor` itself when it computes on GPUs, which alone make a [`Residency::VRAM`] one.
+    ///
+    /// Calls `uform_arena_init`.
+    pub fn new_in(executor: &'executor Executor, residency: Residency) -> Result<Self> {
+        Arena::made_by(executor.handle, residency)
     }
 
     /// The residency the arena was made with.
@@ -1572,7 +1536,7 @@ impl Arena<'_> {
     /// Refuses outputs in memory the host may not read with [`Status::Device`].
     pub(crate) fn host(&self) -> Result<()> {
         let (mut device_type, mut device_id) = (0, 0);
-        unsafe { uform_arena_export_device(self.handle, &mut device_type, &mut device_id) };
+        unsafe { uform_arena_device(self.handle, &mut device_type, &mut device_id) };
         match device_type {
             ARROW_DEVICE_CUDA | ARROW_DEVICE_ROCM => {
                 Err(fail(Status::Device, "the outputs are memory the host may not read"))
@@ -1584,7 +1548,7 @@ impl Arena<'_> {
 
 impl Drop for Arena<'_> {
     fn drop(&mut self) {
-        // This crate opens no export, so none is open here.
+        // This crate holds no outputs, so nothing holds them here.
         unsafe { uform_arena_free(self.handle) }
     }
 }
@@ -1649,6 +1613,21 @@ impl<Input> Accepts<Input> for Blocking {}
 #[derive(Debug)]
 pub struct Deferring;
 
+/// How far a [`Deferred`] got: built, handed to the library, or answered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Unsubmitted,
+    Submitted,
+    Answered,
+}
+
+/// What the library reads and writes while a call is in flight, reached only through raw pointers.
+struct Call<Verb: Calling> {
+    outcome: uform_outcome_t,
+    arguments: MaybeUninit<Verb::Arguments>,
+    verb: ManuallyDrop<Verb>,
+}
+
 impl Completion for Deferring {
     type Deferrable<'handle, Verb: Calling> = Result<Deferred<'handle, Verb>>;
 
@@ -1676,21 +1655,6 @@ impl Accepts<String> for Deferring {}
 impl Accepts<&'static str> for Deferring {}
 impl Accepts<&'static Path> for Deferring {}
 
-/// How far a [`Deferred`] got: built, handed to the library, or answered.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Stage {
-    Unsubmitted,
-    Submitted,
-    Answered,
-}
-
-/// What the library reads and writes while a call is in flight, reached only through raw pointers.
-struct Call<Verb: Calling> {
-    outcome: uform_outcome_t,
-    arguments: MaybeUninit<Verb::Arguments>,
-    verb: ManuallyDrop<Verb>,
-}
-
 /// A call submitted on its first poll or on [`Deferred::wait`], at the address it is pinned at, so
 /// its outcome, arguments, inputs and output slots live inline and need no allocation.
 ///
@@ -1709,7 +1673,7 @@ struct Call<Verb: Calling> {
 /// let mut handler = |_: usize, _: usize| core::ops::ControlFlow::Continue(());
 /// let config = EncodeConfig {
 ///     progress: Some(Progress::new(&mut handler)),
-///     ..EncodeConfig::from(Scalar::F32)
+///     ..EncodeConfig::from(DType::F32)
 /// };
 /// let call = model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, config, &mut arena)?;
 /// let encoded = call.wait()?;
@@ -1724,8 +1688,8 @@ struct Call<Verb: Calling> {
 /// let model = Model::load_ram("model.safetensors")?;
 /// let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
 /// let mut arena = Arena::new_in(&executor, Residency::RAM)?;
-/// let first = model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
-/// let second = model.deferred(&executor).text_encode(vec!["b"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+/// let first = model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, DType::F32, &mut arena)?;
+/// let second = model.deferred(&executor).text_encode(vec!["b"], Outputs::EMBEDDINGS, DType::F32, &mut arena)?;
 /// first.wait()?;
 /// second.wait()?;
 /// # Ok::<(), uform::Error>(())
@@ -1870,39 +1834,63 @@ impl<Verb: Calling> fmt::Debug for WithInputs<'_, Verb> {
 
 // endregion: Receivers
 
+// region: Introspection
+
+/// The version of the linked library.
+///
+/// Calls `uform_version_name`.
+pub fn version() -> &'static str {
+    unsafe { static_string(uform_version_name()) }
+}
+
+/// The list that `read` writes, in a buffer grown until it fits.
+fn read_names(read: unsafe extern "C" fn(*mut c_char, usize) -> usize) -> String {
+    let mut names = vec![0u8; 64];
+    loop {
+        let length = unsafe { read(names.as_mut_ptr().cast(), names.len()) };
+        if length + 1 < names.len() {
+            names.truncate(length);
+            return String::from_utf8(names).expect("capability names are ASCII");
+        }
+        names.resize(names.len() * 2, 0);
+    }
+}
+
+/// Comma-separated hardware capabilities the library was compiled with.
+///
+/// Calls `uform_capabilities_compiled`.
+pub fn capabilities_compiled() -> String {
+    read_names(uform_capabilities_compiled)
+}
+
+/// The block-product dtypes this build's encoder compiles, bit `n` standing for the [`DType`]
+/// valued `n`.
+///
+/// Calls `uform_encoder_dtypes_compiled`.
+pub fn encoder_dtypes_compiled() -> u64 {
+    unsafe { uform_encoder_dtypes_compiled() }
+}
+
+/// Whether the linked library was built with training. Calls `uform_training_compiled`.
+pub fn training_compiled() -> bool {
+    unsafe { uform_training_compiled() != 0 }
+}
+
+/// Comma-separated hardware capabilities this machine offers at runtime.
+///
+/// Calls `uform_capabilities_available`.
+pub fn capabilities_available() -> String {
+    read_names(uform_capabilities_available)
+}
+
+// endregion: Introspection
+
 // region: Tests
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing;
-
-    #[test]
-    fn scalar_kinds_round_trip_through_their_tags() {
-        let scalars = [
-            Scalar::F64,
-            Scalar::F32,
-            Scalar::BF16,
-            Scalar::F16,
-            Scalar::E5M2,
-            Scalar::E4M3,
-            Scalar::E3M2,
-            Scalar::E2M3,
-            Scalar::I8,
-            Scalar::I4x2,
-            Scalar::I32,
-            Scalar::U8,
-            Scalar::U4x2,
-            Scalar::U1x8,
-        ];
-        for scalar in scalars {
-            assert_eq!(Scalar::from_raw(scalar as i32), Some(scalar));
-            assert_eq!(scalar.to_string().parse(), Ok(scalar), "{scalar:?}");
-        }
-        // The C enum's numbering gaps are reserved, not assigned.
-        assert_eq!(Scalar::from_raw(0), None);
-        assert_eq!(Scalar::from_raw(9), None);
-    }
 
     /// Every C inverse answers a default for a name it does not know, which must not read back
     /// as that default.
@@ -1912,12 +1900,15 @@ mod tests {
         assert_eq!("cancelled".parse(), Ok(Status::Cancelled));
         assert_eq!("invalid-argument".parse(), Ok(Status::InvalidArgument));
         assert_eq!("uninitialized".parse(), Ok(Status::Uninitialized));
+        assert_eq!(fail(Status::ShapeMismatch, "too long").to_string(), "shape-mismatch: too long");
+        assert_eq!(fail(Status::ShapeMismatch, "").to_string(), "shape-mismatch");
+        assert_eq!(fail(Status::ShapeMismatch, "shape-mismatch").to_string(), "shape-mismatch");
         assert_eq!(Mood::Spinning.to_string(), "spinning");
         assert_eq!("parked".parse(), Ok(Mood::Parked));
 
         assert!("success".parse::<Status>().is_err(), "success names no failure");
         assert!("shape mismatch".parse::<Status>().is_err());
-        assert!("unknown".parse::<Scalar>().is_err());
+        assert!("unknown".parse::<DType>().is_err());
         assert!("parking".parse::<Mood>().is_err());
     }
 
@@ -1955,16 +1946,43 @@ mod tests {
     }
 
     #[test]
+    fn dtypes_round_trip_through_their_tags() {
+        let dtypes = [
+            DType::F64,
+            DType::F32,
+            DType::BF16,
+            DType::F16,
+            DType::E5M2,
+            DType::E4M3,
+            DType::E3M2,
+            DType::E2M3,
+            DType::I8,
+            DType::I4x2,
+            DType::I32,
+            DType::U8,
+            DType::U4x2,
+            DType::U1x8,
+        ];
+        for dtype in dtypes {
+            assert_eq!(DType::from_raw(dtype as i32), Some(dtype));
+            assert_eq!(dtype.to_string().parse(), Ok(dtype), "{dtype:?}");
+        }
+        // The C enum's numbering gaps are reserved, not assigned.
+        assert_eq!(DType::from_raw(0), None);
+        assert_eq!(DType::from_raw(9), None);
+    }
+
+    #[test]
     fn separate_items_gather_into_one_tape() {
         let mut gathered = Gathered::default();
         let batch = TapeView::<u8>::tape(&["", "uform", "ab"], &mut gathered).unwrap();
         assert_eq!(batch.count, 3);
         assert_eq!(gathered.offsets, [0, 0, 5, 7]);
         assert_eq!(gathered.data, b"uformab");
-        assert_eq!(batch.tape.scalar, Scalar::U8 as i32);
+        assert_eq!(batch.tape.dtype, DType::U8 as i32);
 
         let batch = TapeView::<f32>::tape(&vec![vec![0.5f32; 3], vec![]], &mut Gathered::default()).unwrap();
-        assert_eq!((batch.count, batch.tape.scalar), (2, Scalar::F32 as i32));
+        assert_eq!((batch.count, batch.tape.dtype), (2, DType::F32 as i32));
     }
 
     /// A `(data, offsets)` tape reaches the library as it is, so offsets that would read past its
@@ -1987,6 +2005,51 @@ mod tests {
             let refusal = TapeView::<u8>::tape(&(data, offsets), &mut gathered).err().map(|error| error.status);
             assert_eq!(refusal, Some(status), "{offsets:?}");
         }
+    }
+
+    #[test]
+    fn classes_round_trip_through_the_library() {
+        assert_eq!(CPUClass::IntelHaswell.to_string(), "intel-haswell");
+        assert_eq!("wasm64-extended".parse(), Ok(CPUClass::WASM64Extended));
+        assert_eq!("loongson-3a6000".parse(), Ok(CPUClass::Loongson3A6000));
+        assert_eq!(GPUClass::NVIDIAHopper.to_string(), "nvidia-hopper");
+        assert_eq!("apple-metal10".parse(), Ok(GPUClass::AppleMetal10));
+        assert!("unknown".parse::<CPUClass>().is_err());
+        assert!("intel".parse::<GPUClass>().is_err());
+        assert_eq!(Residency::RAM.to_string(), "ram");
+        assert_eq!(CPUClass::from_raw(0), None);
+        assert_eq!(GPUClass::from_raw(13), None);
+        assert_eq!(GPUVendor::NVIDIA.to_string(), "nvidia");
+    }
+
+    /// A machine without GPUs, or a build without their vendors, lists none and still succeeds.
+    #[test]
+    fn listed_devices_never_outnumber_their_count() {
+        let mut devices = [GPUDevice::default(); 4];
+        let count = gpu_devices(&mut devices).unwrap();
+        assert_eq!(gpu_devices(&mut []).unwrap(), count);
+        for device in &devices[..count.min(devices.len())] {
+            assert!(device.vendor().is_some_and(|vendor| vendor != GPUVendor::Unknown), "{device:?}");
+            assert!(!device.name().is_empty(), "{device:?}");
+        }
+        let status = |name: &str| device_from_name(name).unwrap_err().status;
+        assert_eq!((status("cuda"), status("cuda:4096")), (Status::InvalidArgument, Status::Device));
+        if let Some(device) = devices[..count.min(1)].first() {
+            let runtime = match device.vendor() {
+                Some(GPUVendor::AMD) => "rocm",
+                Some(GPUVendor::Apple) => "metal",
+                _ => "cuda",
+            };
+            assert_eq!(device_from_name(&format!("{runtime}:{}", device.vendor_ordinal())).unwrap(), 0);
+        }
+    }
+
+    /// Streams that do not pair with the devices are refused.
+    #[test]
+    fn executors_refuse_malformed_placements() {
+        let config = ExecutorForVRAMConfig { devices: &[0, 1], ..ExecutorForVRAMConfig::default() };
+        let mismatched = unsafe { Executor::for_vram_adopting(config, &[ptr::null_mut()]) };
+        assert_eq!(mismatched.unwrap_err().status, Status::ShapeMismatch);
     }
 
     /// An arena lives where it was asked to, and serves only calls of the executor that made it.
@@ -2032,55 +2095,10 @@ mod tests {
         }
     }
 
-    /// Streams that do not pair with the devices are refused.
     #[test]
-    fn executors_refuse_malformed_placements() {
-        let config = ExecutorForVRAMConfig { devices: &[0, 1], ..ExecutorForVRAMConfig::default() };
-        let mismatched = unsafe { Executor::for_vram_adopting(config, &[ptr::null_mut()]) };
-        assert_eq!(mismatched.unwrap_err().status, Status::ShapeMismatch);
-    }
-
-    #[test]
-    fn classes_round_trip_through_the_library() {
-        assert_eq!(CPUClass::IntelHaswell.to_string(), "intel-haswell");
-        assert_eq!("wasm64-extended".parse(), Ok(CPUClass::Wasm64Extended));
-        assert_eq!("loongson-3a6000".parse(), Ok(CPUClass::Loongson3A6000));
-        assert_eq!(GPUClass::NVIDIAHopper.to_string(), "nvidia-hopper");
-        assert_eq!("apple-metal10".parse(), Ok(GPUClass::AppleMetal10));
-        assert!("unknown".parse::<CPUClass>().is_err());
-        assert!("intel".parse::<GPUClass>().is_err());
-        assert_eq!(Residency::RAM.to_string(), "ram");
-        assert_eq!(CPUClass::from_raw(0), None);
-        assert_eq!(GPUClass::from_raw(13), None);
-        assert_eq!(GPUVendor::NVIDIA.to_string(), "nvidia");
-    }
-
-    /// A machine without GPUs, or a build without their vendors, lists none and still succeeds.
-    #[test]
-    fn listed_devices_never_outnumber_their_count() {
-        let mut devices = [GPUDevice::default(); 4];
-        let count = gpu_devices(&mut devices).unwrap();
-        assert_eq!(gpu_devices(&mut []).unwrap(), count);
-        for device in &devices[..count.min(devices.len())] {
-            assert!(device.vendor().is_some_and(|vendor| vendor != GPUVendor::Unknown), "{device:?}");
-            assert!(!device.name().is_empty(), "{device:?}");
-        }
-        let status = |name: &str| device_from_name(name).unwrap_err().status;
-        assert_eq!((status("cuda"), status("cuda:4096")), (Status::InvalidArgument, Status::Device));
-        if let Some(device) = devices[..count.min(1)].first() {
-            let runtime = match device.vendor() {
-                Some(GPUVendor::AMD) => "rocm",
-                Some(GPUVendor::Apple) => "metal",
-                _ => "cuda",
-            };
-            assert_eq!(device_from_name(&format!("{runtime}:{}", device.vendor_ordinal())).unwrap(), 0);
-        }
-    }
-
-    #[test]
-    fn introspection_reads_static_strings() {
-        assert!(!capabilities_compiled().is_empty());
-        assert!(!capabilities_available().is_empty());
+    fn library_names_its_capabilities() {
+        assert!(capabilities_compiled().starts_with("serial"));
+        assert!(capabilities_available().starts_with("serial"));
     }
 }
 

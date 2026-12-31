@@ -58,14 +58,14 @@ struct ram_placer_t {
     /** Host products read their weights in checkpoint order. */
     static constexpr pack_order_t pack_order_k = pack_order_t::checkpoint_k;
 
-    [[no_unique_address]] nk::allocator<b8_t> allocator {};
+    [[no_unique_address]] nk::policy_allocator<b8_t> allocator {};
     nk_stream_t stream = nullptr;
 
     /** Copy @p values into @p target , a fresh array in host memory. */
     template <typename value_type_>
     [[nodiscard]] expected_t place(std::span<value_type_ const> values, placed_array<value_type_>& target,
                                    sz::string_view_t what) const noexcept {
-        target = placed_array<value_type_> {nk::allocator<value_type_> {allocator}};
+        target = placed_array<value_type_> {nk::policy_allocator<value_type_> {allocator}};
         if (values.empty()) return {};
         if (st::failed(target.resize(st::assume_uninitialized, values.size())))
             return expected_t::fail(status_code_t::out_of_memory_k, "{} allocation failed ({} bytes)", what,
@@ -316,7 +316,7 @@ struct ram_tower {
             return expected<ram_tower>::fail(tower_status_of(status), "tower memory setup failed: {}",
                                              nk_status_name(status));
         if (!domains.empty()) policy = memory_domain_policy(domains.front());
-        ram_placer_t const placer {nk::allocator<b8_t> {policy, nullptr}, nullptr};
+        ram_placer_t const placer {nk::policy_allocator<b8_t> {policy, nullptr}, nullptr};
         auto [weights, pack_status] = pack_weights<products_kit_type_, block_products_kit_type_, elementwise_kit_type_>(
             checkpoint, geometry, placer);
         if (!pack_status) return expected<ram_tower>::fail(std::move(pack_status));
@@ -361,7 +361,7 @@ struct ram_tower {
     [[nodiscard]] static expected_t copy_products(tower_weights_t& weights, nk_allocator_t policy) noexcept {
         for (block_weights_t& block : weights.blocks)
             for (packed_weight_t& product : block.products) {
-                packed_bytes_t copy {nk::allocator<b8_t> {policy, nullptr}};
+                packed_bytes_t copy {nk::policy_allocator<b8_t> {policy, nullptr}};
                 if (st::failed(copy.resize(st::assume_uninitialized, product.bytes.size())))
                     return expected_t::fail(status_code_t::out_of_memory_k, "pack copy allocation failed ({} bytes)",
                                             product.bytes.size());

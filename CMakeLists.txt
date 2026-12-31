@@ -125,7 +125,7 @@ option(UFORM_BUILD_LIBRARIES "Compile uform_static and uform_shared in the defau
 option(UFORM_BUILD_STUB "Build uform_static_stub and uform_shared_stub" OFF)
 option(UFORM_BUILD_PYTHON "Build the CPython extension, set by scikit-build" OFF)
 option(UFORM_BUILD_NODE "Build the Node addon, set by cmake-js" OFF)
-option(UFORM_BUILD_SWIFT "Package the static library for SwiftPM, as an XCFramework or an artifact bundle" OFF)
+option(UFORM_BUILD_SWIFT "Package the static library as the artifact bundle SwiftPM links" OFF)
 option(UFORM_BUILD_TEST "Compile the conformance suites in test/" OFF)
 option(UFORM_BUILD_TOOLS "Compile the trainer in tools/" OFF)
 option(UFORM_BUILD_BENCH "Compile the benchmarks in bench/" OFF)
@@ -310,49 +310,39 @@ target_compile_definitions(uform_header INTERFACE ${uform_large_file_definitions
 target_compile_features(uform_header INTERFACE cxx_std_23)
 # The C++ SDK over the C headers and the libraries, with the suites that test it against the engine and the stand-in.
 add_subdirectory(cpp)
-# The C library as SwiftPM links it: an XCFramework on Apple platforms and an SE-0482 artifact bundle elsewhere, packed
-# by NumKong's script beside the C headers and a module map over their umbrella. Each build adds its target to the
-# artifact in UFORM_SWIFT_DIRECTORY, so a release fills one artifact from a build per target. With UFORM_BUILD_STUB the
-# artifact packs the stand-in, which the Swift suite runs against.
+# The C library as SwiftPM links it: an SE-0482 artifact bundle, packed by NumKong's script beside the C headers and
+# their module map. Each build adds its target to the bundle in UFORM_SWIFT_DIRECTORY, so a release fills one bundle
+# from a build per target. With UFORM_BUILD_STUB the bundle packs the stand-in, which the Swift suite runs against.
 if (UFORM_BUILD_SWIFT)
     set(UFORM_SWIFT_DIRECTORY
         "${PROJECT_BINARY_DIR}"
         CACHE PATH "Where the Swift artifact lands"
     )
-    set(UFORM_SWIFT_SDK
-        ""
-        CACHE STRING "The Apple SDK the archive targets, like `macosx` or `iphonesimulator`"
-    )
+    if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        set(uform_swift_system_ "apple-macosx")
+    else ()
+        set(uform_swift_system_ "unknown-linux-gnu")
+    endif ()
     set(UFORM_SWIFT_TRIPLES
-        "${CMAKE_SYSTEM_PROCESSOR}-unknown-linux-gnu"
+        "${CMAKE_SYSTEM_PROCESSOR}-${uform_swift_system_}"
         CACHE STRING "Swift target triples the artifact bundle serves"
     )
-    if (APPLE)
-        set(uform_swift_target_ -D "NUMKONG_SWIFT_SDK=${UFORM_SWIFT_SDK}" -D
-                                "NUMKONG_SWIFT_ARCHITECTURE=${CMAKE_OSX_ARCHITECTURES}"
-        )
-    else ()
-        set(uform_swift_target_ -D "NUMKONG_SWIFT_TRIPLES=$<JOIN:${UFORM_SWIFT_TRIPLES},,>" -D
-                                "NUMKONG_SWIFT_VERSION=${PROJECT_VERSION}"
-        )
-    endif ()
     if (UFORM_BUILD_STUB)
         set(uform_swift_archive_ uform_static_stub)
     else ()
         set(uform_swift_archive_ uform_static)
     endif ()
     set(uform_swift_headers_ "${PROJECT_BINARY_DIR}/swift_headers")
-    file(WRITE "${uform_swift_headers_}/module.modulemap"
-         "module UFormC {\n    header \"uform/uform.h\"\n    export *\n}\n"
-    )
     add_custom_target(
         uform_swift ALL
         COMMAND "${CMAKE_COMMAND}" -E copy_directory "${PROJECT_SOURCE_DIR}/c/uform" "${uform_swift_headers_}/uform"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${PROJECT_SOURCE_DIR}/c/module.modulemap" "${uform_swift_headers_}"
         COMMAND
             "${CMAKE_COMMAND}" -D NUMKONG_SWIFT_MODULE=UFormC -D
             "NUMKONG_SWIFT_ARCHIVE=$<TARGET_FILE:${uform_swift_archive_}>" -D
             "NUMKONG_SWIFT_HEADERS=${uform_swift_headers_}" -D "NUMKONG_SWIFT_DIRECTORY=${UFORM_SWIFT_DIRECTORY}"
-            ${uform_swift_target_} -P "${numkong_SOURCE_DIR}/cmake/numkong_swift_artifact.cmake"
+            -D "NUMKONG_SWIFT_TRIPLES=$<JOIN:${UFORM_SWIFT_TRIPLES},,>" -D "NUMKONG_SWIFT_VERSION=${PROJECT_VERSION}"
+            -P "${numkong_SOURCE_DIR}/cmake/numkong_swift_artifact.cmake"
         DEPENDS ${uform_swift_archive_}
         VERBATIM
     )

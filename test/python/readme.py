@@ -80,10 +80,12 @@ def test_readme_blocks_run_in_order(workspace: Path):
         lacking = (
             ("pyarrow" in source and not pyarrow_available)
             or ("text_choose" in source and not namespace["model"].describe().choice_temperature_groups)
-            or ("Scalar.E4M3" in source and not encoder_dtype_compiled(uform.Scalar.E4M3))
-            or ("for_vram" in source and len(uform.gpu_devices) < 2)
+            or ("DType.E4M3" in source and not encoder_dtype_compiled(uform.DType.E4M3))
+            or "Mesh.bootstrap" in source  # joins the reader's own cluster
         )
         if lacking:
+            if "pyarrow" in source:
+                namespace["texts"] = ["first document", "the second"]  # later blocks encode this one's texts
             continue
         code = compile(source, "python/README.md", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
         if code.co_flags & inspect.CO_COROUTINE:

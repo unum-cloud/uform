@@ -20,7 +20,7 @@
 #include <bit> // `std::bit_cast` — device addresses
 
 #include <numkong/capabilities.h> // `nk_capabilities_detected_cuda`, `nk_capabilities_compiled_cuda`
-#include <numkong/dots/serial.h>  // `nk_cross_packed_buffer_header_t` — the packed operands' sizes
+#include <numkong/dots/serial.h>  // `nk_dots_packed_buffer_header_t` - the packed operands' sizes
 
 #include "uform/encoder/vram_kits.hpp" // `vram_nvidia_entries_kit_t`, `segment_layout_t`, `entries_block_threads_k`
 
@@ -59,7 +59,7 @@ static char const* const kernel_names_k[] = {
 };
 
 /** The leading kernels of @ref kernel_names_k the bundle carries, the E4M3 ones only when kept. */
-static constexpr std::size_t bundled_kernels_k = uf::encoder_dtype_compiled(uform_scalar_e4m3_k)
+static constexpr std::size_t bundled_kernels_k = uf::encoder_dtype_compiled(uform_dtype_e4m3_k)
                                                      ? std::size(kernel_names_k)
                                                      : static_cast<std::size_t>(kernel_t::quantize_bf16_tokens_k);
 
@@ -168,7 +168,7 @@ static_assert(std::size(product_names_k) == std::size(blackwell_product_names_k)
               "Every fused product has one entry per tier in a tower's table");
 
 /** The leading products of @ref product_names_k the bundle carries, with E4M3 only when kept. */
-static constexpr std::size_t bundled_products_k = uf::encoder_dtype_compiled(uform_scalar_e4m3_k)
+static constexpr std::size_t bundled_products_k = uf::encoder_dtype_compiled(uform_dtype_e4m3_k)
                                                       ? std::size(product_names_k)
                                                       : static_cast<std::size_t>(product_t::swiglu_e4m3_k);
 
@@ -186,9 +186,9 @@ static constexpr unsigned ampere_threads_k = 128, hopper_threads_k = 256;
 
 /** Whether a packed B operand of @p packed bytes holds at least NumKong's header, and every one of
  *  @p views starts and strides its rows on 16 bytes, as the products' copies need. */
-template <nk::a_readable_tensor... view_types_>
+template <nk::a_tensor_layout... view_types_>
 [[nodiscard]] static nk_status_t product_operands_(b8r1_view_t packed, view_types_ const&... views) noexcept {
-    if (packed.extent(0) < sizeof(nk_cross_packed_buffer_header_t)) return nk_unexpected_dimensions_k;
+    if (packed.extent(0) < sizeof(nk_dots_packed_buffer_header_t)) return nk_unexpected_dimensions_k;
     std::uintptr_t const addresses = (std::bit_cast<std::uintptr_t>(packed.data()) | ... |
                                       (std::bit_cast<std::uintptr_t>(views.data()) | views.stride_bytes(0)));
     return addresses & 15 ? nk_misaligned_k : nk_success_k;
@@ -332,14 +332,14 @@ nk_status_t ue::vram_nvidia_entries_kit_t::choose_bytes(f32r2_view_t logits, off
 
 nk_status_t ue::vram_nvidia_entries_kit_t::quantize_tokens_e4m3(bf16r2_view_t values, e4m3r2_span_t shadow,
                                                                 f32r1_span_t token_scales, stream_t& stream) noexcept {
-    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    if constexpr (!uf::encoder_dtype_compiled(uform_dtype_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     return launch_(kernel_t::quantize_bf16_tokens_k, static_cast<unsigned>(values.extent(0)), entries_block_threads_k,
                    stream, values, shadow, token_scales);
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::quantize_tokens_e4m3(f32r2_view_t values, e4m3r2_span_t shadow,
                                                                 f32r1_span_t token_scales, stream_t& stream) noexcept {
-    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    if constexpr (!uf::encoder_dtype_compiled(uform_dtype_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     return launch_(kernel_t::quantize_f32_tokens_k, static_cast<unsigned>(values.extent(0)), entries_block_threads_k,
                    stream, values, shadow, token_scales);
 }
@@ -347,7 +347,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::quantize_tokens_e4m3(f32r2_view_t val
 nk_status_t ue::vram_nvidia_entries_kit_t::rescale_tokens(f32r2_view_t products, f32r1_view_t token_scales,
                                                           f32_t weight_descale, bf16r2_view_t residual,
                                                           bf16r2_span_t values, stream_t& stream) noexcept {
-    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    if constexpr (!uf::encoder_dtype_compiled(uform_dtype_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     return launch_(kernel_t::rescale_tokens_k, stride_blocks_(values.extent(0) * values.extent(1)),
                    entries_block_threads_k, stream, products, token_scales, weight_descale, residual, values);
 }
@@ -476,7 +476,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t const&
                                                                ue::scaled_rows_view<nk_e4m3_t> a,
                                                                ue::scaled_pack_view_t packed, bf16r2_span_t silu_up,
                                                                f32r2_span_t gate_up, stream_t& stream) noexcept {
-    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    if constexpr (!uf::encoder_dtype_compiled(uform_dtype_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     std::size_t const tokens = a.values.extent(0), features = silu_up.extent(1);
     if (silu_up.extent(0) != tokens || a.scales.extent(0) < tokens || packed.descale.extent(0) != 1 ||
         (2 * features) % product_tile_k != 0 || !gate_up.empty())
@@ -492,7 +492,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_e4m3(products_t cons
                                                                  ue::scaled_rows_view<nk_e4m3_t> a,
                                                                  ue::scaled_pack_view_t packed, bf16r2_view_t residual,
                                                                  bf16r2_span_t output, stream_t& stream) noexcept {
-    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    if constexpr (!uf::encoder_dtype_compiled(uform_dtype_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     std::size_t const tokens = a.values.extent(0), columns = output.extent(1);
     if (output.extent(0) != tokens || residual.extent(0) != tokens || residual.extent(1) != columns ||
         a.scales.extent(0) < tokens || packed.descale.extent(0) != 1 || columns % product_tile_k != 0)
@@ -509,7 +509,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3(
     products_t const& products, ue::scaled_rows_view<nk_e4m3_t> a, ue::scaled_pack_view_t packed,
     f32r2_view_t temporal_angles, f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
     f32_t epsilon, e4m3r2_span_t qkv, f32r2_span_t inverse_rms, stream_t& stream) noexcept {
-    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    if constexpr (!uf::encoder_dtype_compiled(uform_dtype_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     std::size_t const tokens = a.values.extent(0), heads = qkv.extent(1) / (3 * product_tile_k);
     if (qkv.extent(0) != tokens || qkv.extent(1) != 3 * heads * product_tile_k || a.scales.extent(0) < tokens ||
         packed.descale.extent(0) != 1 || coords.extent(0) < tokens || coords.extent(1) < 3 || !inverse_rms.empty())

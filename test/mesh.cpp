@@ -56,62 +56,6 @@ using namespace unum::uform::utilities;
 using namespace unum::uform::test;
 namespace fs = std::filesystem;
 
-/** One host_domain's facts in the exact line-oriented wire format `build_facts_` emits — what a
- *  peer publishes under its `mesh` key for the lead to read. */
-static sz::string_t facts_payload(sz::string_view_t job, u32_t index, u32_t count, u32_t multimem, u32_t devices,
-                                  sz::string_view_t hostname, sz::string_view_t device_name, u32_t gpu_class) {
-    sz::string_t text;
-    expect_true(format_into(text,
-                            "schema {}\njob {}\nhost_domain_index {}\nhost_domain_count {}\n" //
-                            "multimem {}\ngpu_class {}\nhostname {}\ndevices {}\ndevice_name {}\nuuids",
-                            mesh_schema_k, job, index, count, multimem, gpu_class, hostname, devices, device_name),
-                "the text should format");
-    // Synthetic per-GPU UUIDs, distinct across host_domains and never colliding with a real GPU id,
-    // so the lead's world-uniqueness check sees this faux peer's devices as its own disjoint set.
-    for (u32_t gpu = 0; gpu != devices; ++gpu)
-        expect_true(format_into(text, " fa11ba55fa11ba55fa11ba55{:08x}", (index << 16) | gpu),
-                    "the text should format");
-    return text;
-}
-
-/** A merged manifest in the wire format `build_manifest_` emits — what the lead publishes for
- *  every follower to adopt; every row holds @p device_name so a follower's self-row agrees
- *  with its probe. */
-static sz::string_t manifest_payload(sz::string_view_t job, u32_t multimem, u32_t rows, u32_t devices,
-                                     sz::string_view_t device_name) {
-    sz::string_t text;
-    expect_true(format_into(text, "schema {}\njob {}\nmultimem {}\n", mesh_schema_k, job, multimem),
-                "the text should format");
-    for (u32_t row = 0; row != rows; ++row)
-        expect_true(format_into(text, "host_domain {} hostname faux-{} devices {} device_name {}\n", row, row, devices,
-                                device_name),
-                    "the text should format");
-    return text;
-}
-
-/** Write @p content into @p path — one simulated peer's exchange file, planted before the bootstrap
- *  under test reads it. Uses stdio, never a `std::*stream`. */
-static void plant(fs::path const& path, sz::string_view_t content) {
-    std::FILE* file = std::fopen(path.c_str(), "wb");
-    if (file == nullptr) return;
-    expect_true(std::fwrite(content.data(), 1, content.size(), file) == content.size(), "planting {} should write it",
-                path.c_str());
-    std::fclose(file);
-}
-
-/** The device-0 model name with spaces replaced by underscores — exactly what
- *  `probe_local_host_domain_` records, so a planted peer's `device_name` matches this box's probe
- *  and the uniformity check passes. */
-static bool probe_local_device_name(sz::string_t& name) {
-    CUdevice device = 0;
-    if (cuDeviceGet(&device, 0) != CUDA_SUCCESS) return false;
-    char raw[64] = {};
-    if (cuDeviceGetName(raw, sizeof(raw) - 1, device) != CUDA_SUCCESS) return false;
-    for (char* character = raw; *character != '\0'; ++character)
-        if (*character == ' ') *character = '_';
-    return sz::succeeded(name.assign(sz::string_view_t {raw}));
-}
-
 /** The durable exchange round-trips a payload byte-for-byte: `publish_text` writes it
  *  atomically (temp + rename, no leftover), `await_text` reads it whole, and a second publish
  *  replaces the first — the primitive every wiring phase sends its coordinates over.
@@ -221,6 +165,62 @@ static case_result_t test_single_box_world(u32_t local_devices) {
     expect_true(topology.exchange_directory.empty(), "a single-box world should not touch the filesystem");
     expect_true(!fs::exists(base / "single_box"), "a single-box world should create no exchange files");
     return {};
+}
+
+/** One host_domain's facts in the exact line-oriented wire format @c build_facts_ emits — what a
+ *  peer publishes under its @c mesh key for the lead to read. */
+static sz::string_t facts_payload(sz::string_view_t job, u32_t index, u32_t count, u32_t multimem, u32_t devices,
+                                  sz::string_view_t hostname, sz::string_view_t device_name, u32_t gpu_class) {
+    sz::string_t text;
+    expect_true(format_into(text,
+                            "schema {}\njob {}\nhost_domain_index {}\nhost_domain_count {}\n" //
+                            "multimem {}\ngpu_class {}\nhostname {}\ndevices {}\ndevice_name {}\nuuids",
+                            mesh_schema_k, job, index, count, multimem, gpu_class, hostname, devices, device_name),
+                "the text should format");
+    // Synthetic per-GPU UUIDs, distinct across host_domains and never colliding with a real GPU ID,
+    // so the lead's world-uniqueness check sees this faux peer's devices as its own disjoint set.
+    for (u32_t gpu = 0; gpu != devices; ++gpu)
+        expect_true(format_into(text, " fa11ba55fa11ba55fa11ba55{:08x}", (index << 16) | gpu),
+                    "the text should format");
+    return text;
+}
+
+/** A merged manifest in the wire format @c build_manifest_ emits — what the lead publishes for
+ *  every follower to adopt; every row holds @p device_name so a follower's self-row agrees
+ *  with its probe. */
+static sz::string_t manifest_payload(sz::string_view_t job, u32_t multimem, u32_t rows, u32_t devices,
+                                     sz::string_view_t device_name) {
+    sz::string_t text;
+    expect_true(format_into(text, "schema {}\njob {}\nmultimem {}\n", mesh_schema_k, job, multimem),
+                "the text should format");
+    for (u32_t row = 0; row != rows; ++row)
+        expect_true(format_into(text, "host_domain {} hostname faux-{} devices {} device_name {}\n", row, row, devices,
+                                device_name),
+                    "the text should format");
+    return text;
+}
+
+/** Write @p content into @p path — one simulated peer's exchange file, planted before the bootstrap
+ *  under test reads it. Uses stdio, never a <tt>std::*stream</tt>. */
+static void plant(fs::path const& path, sz::string_view_t content) {
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (file == nullptr) return;
+    expect_true(std::fwrite(content.data(), 1, content.size(), file) == content.size(), "planting {} should write it",
+                path.c_str());
+    std::fclose(file);
+}
+
+/** The device-0 model name with spaces replaced by underscores — exactly what
+ *  @c probe_local_host_domain_ records, so a planted peer's @c device_name matches this box's probe
+ *  and the uniformity check passes. */
+static bool probe_local_device_name(sz::string_t& name) {
+    CUdevice device = 0;
+    if (cuDeviceGet(&device, 0) != CUDA_SUCCESS) return false;
+    char raw[64] = {};
+    if (cuDeviceGetName(raw, sizeof(raw) - 1, device) != CUDA_SUCCESS) return false;
+    for (char* character = raw; *character != '\0'; ++character)
+        if (*character == ' ') *character = '_';
+    return sz::succeeded(name.assign(sz::string_view_t {raw}));
 }
 
 /** The substance: a lead reads a peer's published facts, validates agreement, and assembles the

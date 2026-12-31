@@ -61,19 +61,6 @@ uform_status_t uform_negatives_from_name(uform_bytes_view_t name, uform_negative
                                         uform_negatives_name, negatives);
 }
 
-char const* uform_multimem_tier_name(uform_multimem_tier_t tier) {
-    switch (stored_enum_value(tier)) {
-    case uform_multimem_tier_switch_reduced_k: return "switch-reduced";
-    case uform_multimem_tier_peer_read_k: return "peer-read";
-    }
-    return "unrecognized";
-}
-
-uform_status_t uform_multimem_tier_from_name(uform_bytes_view_t name, uform_multimem_tier_t* tier) {
-    return read_name<uform_multimem_tier_t>(
-        name, {uform_multimem_tier_switch_reduced_k, uform_multimem_tier_peer_read_k}, uform_multimem_tier_name, tier);
-}
-
 char const* uform_pair_loss_form_name(uform_pair_loss_form_t form) {
     switch (stored_enum_value(form)) {
     case uform_pair_loss_form_derived_k: return "derived";
@@ -115,11 +102,29 @@ void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) {
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
+char const* uform_multimem_tier_name(uform_multimem_tier_t tier) {
+    switch (stored_enum_value(tier)) {
+    case uform_multimem_tier_switch_reduced_k: return "switch-reduced";
+    case uform_multimem_tier_peer_read_k: return "peer-read";
+    }
+    return "unrecognized";
+}
+
+uform_status_t uform_multimem_tier_from_name(uform_bytes_view_t name, uform_multimem_tier_t* tier) {
+    return read_name<uform_multimem_tier_t>(
+        name, {uform_multimem_tier_switch_reduced_k, uform_multimem_tier_peer_read_k}, uform_multimem_tier_name, tier);
+}
+
 void uform_mesh_describe(uform_mesh_describe_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
     clear_outputs(*arguments);
     if (reject_if(!arguments->mesh, uform_status_uninitialized_k, "The mesh must not be null", outcome)) return;
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
+}
+
+void uform_mesh_close(uform_mesh_close_t* arguments) {
+    deferred_outcome_t const outcome(arguments->outcome);
+    wait_for_calls_using(arguments->mesh);
 }
 
 void uform_mesh_free(uform_mesh_t mesh) {
@@ -147,9 +152,11 @@ void uform_trainer_save(uform_trainer_save_t* arguments) {
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
-/** Refuses later calls naming @p trainer and waits out those running; the stand-in holds nothing
+/** Refuses later calls naming the trainer and waits out those running; the stand-in holds nothing
  *  more to release. */
-void uform_trainer_close(uform_trainer_t trainer) {
+void uform_trainer_close(uform_trainer_close_t* arguments) {
+    deferred_outcome_t const outcome(arguments->outcome);
+    uform_trainer_t const trainer = arguments->trainer;
     if (!trainer) return;
     if (trainer->lifetime.close<serial_waiter_t, serial_atomic_ref>())
         trainer->lifetime.settle<serial_waiter_t, serial_atomic_ref>();

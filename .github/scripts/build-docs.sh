@@ -16,10 +16,8 @@ cp python/uform/lib.pyi "$out/python/"
 UFORM_LIBRARY_DIR=$PWD/build/docs-scratch/library RUSTC_BOOTSTRAP=1 \
     cargo rustdoc --lib -- -Z unstable-options --output-format json
 cp "${CARGO_TARGET_DIR:-target}/doc/uform.json" "$out/rust/"
-# CMake writes this module map only into a Swift artifact; here it points at the checkout's headers instead.
-printf 'module UFormC {\n    header "../../c/uform/uform.h"\n    export *\n}\n' > build/docs-scratch/module.modulemap
 swiftc -emit-module -emit-module-path build/docs-scratch/UForm.swiftmodule -module-name UForm \
-    -package-name UForm -parse-as-library -I build/docs-scratch -I c \
+    -package-name UForm -parse-as-library -I c \
     -emit-symbol-graph -emit-symbol-graph-dir "$out/swift" swift/{Types,Model,Encode,Train}.swift
 cp javascript/*.ts "$out/javascript/"
 cp golang/*.go go.mod "$out/go/" && rm -f "$out"/go/*_test.go

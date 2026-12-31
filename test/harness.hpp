@@ -47,6 +47,7 @@
 #include <regex>           // `std::regex`, `std::regex_search`
 #include <source_location> // `std::source_location`
 #include <span>            // `std::span` — the oracles' host staging
+#include <string>          // `std::string`
 #include <string_view>     // `std::string_view`
 #include <system_error>    // `std::errc`, `std::error_code`
 #include <thread>          // `std::this_thread::sleep_for`, `std::this_thread::yield`
@@ -103,6 +104,15 @@ namespace nk = ashvardanian::numkong;
 namespace sz = ashvardanian::stringzilla;
 namespace st = ashvardanian::smashtable;
 
+/** The Float64 views the host oracles read, beside the core's Float32 ones. */
+using f64r1_view_t = nk::tensor_view<f64_t, 1>;
+using f64r2_view_t = nk::tensor_view<f64_t, 2>;
+using f64r2_span_t = nk::tensor_span<f64_t, 2>;
+using f64r3_view_t = nk::tensor_view<f64_t, 3>;
+using f64r3_span_t = nk::tensor_span<f64_t, 3>;
+using f64r4_view_t = nk::tensor_view<f64_t, 4>;
+using f64r4_span_t = nk::tensor_span<f64_t, 4>;
+
 /** The harness's stand-in for the library's GPU runtime, which the training tests cannot reach, as
  *  they link the training stack alone: the CUDA driver table and the kernels the harness's own
  *  executors launch, loaded once by the first test that opens a stream. */
@@ -127,30 +137,25 @@ inline expected<cuda_executor_t> spawn_test_executor(std::span<int const> device
     return cuda_executor_t::spawn(harness.cuda, devices, {}, harness, harness.scratch_limit);
 }
 
-/** Stops in an attached debugger, or dumps core without one; crash handlers leave SIGTRAP alone. */
-inline void trap_into_debugger() noexcept {
-#if UFORM_OS_WINDOWS_
-    __debugbreak();
-#elif UFORM_OS_POSIX_
-    std::raise(SIGTRAP);
-#else
-    __builtin_trap();
-#endif
-}
-
-/** Arms the crash handlers, which name the case a crash ends. */
-inline void install_test_signal_handlers() noexcept;
-
 /** The library's version and the capabilities it was compiled for and finds on this machine. */
 struct machine_t {
     char const* version = "";
-    char const* compiled = "";
-    char const* available = "";
+    std::string compiled;
+    std::string available;
 };
+
+/** The list @p read writes, in text grown until it fits. */
+[[nodiscard]] inline std::string read_names(std::size_t (*read)(char*, std::size_t)) noexcept {
+    std::string names(64, '\0');
+    std::size_t length = 0;
+    while ((length = read(names.data(), names.size())) + 1 >= names.size()) names.resize(2 * names.size());
+    names.resize(length);
+    return names;
+}
 
 /** Reads @ref machine_t through the C interface. */
 [[nodiscard]] inline machine_t probe_machine() noexcept {
-    return {uform_version_name(), uform_capabilities_compiled(), uform_capabilities_available()};
+    return {uform_version_name(), read_names(uform_capabilities_compiled), read_names(uform_capabilities_available)};
 }
 
 /** Prints the version line, then the capabilities as "- Compiled for:" and "- This machine:". */
@@ -346,35 +351,6 @@ struct split_mix_generator_t {
     return listed;
 }
 
-/** The ordinals @p text lists, comma-separated, or the first listed device of every vendor when it
- *  is null; exits with status 1 on text that does not parse or names a device past the listing. */
-[[nodiscard]] inline per_gpu_array<i32_t> parse_devices(char const* text) noexcept {
-    per_gpu_array<uform_gpu_device_t> const listed = listed_gpu_devices();
-    std::size_t const listed_count = listed.size();
-    per_gpu_array<i32_t> devices;
-    if (!text) {
-        for (std::size_t ordinal = 0; ordinal != listed_count; ++ordinal) {
-            if (ordinal != 0 && listed[ordinal - 1].vendor == listed[ordinal].vendor) continue;
-            [[maybe_unused]] status_t const pushed = devices.push_back(static_cast<i32_t>(ordinal));
-        }
-        return devices;
-    }
-    std::string_view const spelled {text};
-    for (std::size_t begin = 0; begin <= spelled.size();) {
-        std::size_t const end = fu::min_of(spelled.find(',', begin), spelled.size());
-        u32_t ordinal = 0;
-        auto const [parsed_end, parse_status] = std::from_chars(spelled.data() + begin, spelled.data() + end, ordinal);
-        if (parse_status != std::errc {} || parsed_end != spelled.data() + end)
-            exit_unparsed("UFORM_DEVICES", text, "unsigned integers like 0,1");
-        if (ordinal >= listed_count || devices.push_back(static_cast<i32_t>(ordinal)) != status_code_t::success_k) {
-            fmt::println(stderr, "UFORM_DEVICES names device {}, past the {} listed", ordinal, listed_count);
-            std::exit(1);
-        }
-        begin = end + 1;
-    }
-    return devices;
-}
-
 /** What a suite reads: the common settings, the run's own, and the GPUs its device cases run on. */
 struct test_settings_t : common_settings_t {
     double scale = 1.0;
@@ -387,6 +363,20 @@ struct test_settings_t : common_settings_t {
 
 /** Reads every @ref test_settings_t field, exiting with status 1 on the first unparsable one. */
 inline test_settings_t read_test_settings(int argc, char** argv) noexcept;
+
+/** Arms the crash handlers, which name the case a crash ends. */
+inline void install_test_signal_handlers() noexcept;
+
+/** Stops in an attached debugger, or dumps core without one; crash handlers leave SIGTRAP alone. */
+inline void trap_into_debugger() noexcept {
+#if UFORM_OS_WINDOWS_
+    __debugbreak();
+#elif UFORM_OS_POSIX_
+    std::raise(SIGTRAP);
+#else
+    __builtin_trap();
+#endif
+}
 
 #pragma region Shared Run
 
@@ -554,6 +544,35 @@ inline int finish_test_run() noexcept {
 
 #pragma endregion Shared Run
 
+/** The ordinals @p text lists, comma-separated, or the first listed device of every vendor when it
+ *  is null; exits with status 1 on text that does not parse or names a device past the listing. */
+[[nodiscard]] inline per_gpu_array<i32_t> parse_devices(char const* text) noexcept {
+    per_gpu_array<uform_gpu_device_t> const listed = listed_gpu_devices();
+    std::size_t const listed_count = listed.size();
+    per_gpu_array<i32_t> devices;
+    if (!text) {
+        for (std::size_t ordinal = 0; ordinal != listed_count; ++ordinal) {
+            if (ordinal != 0 && listed[ordinal - 1].vendor == listed[ordinal].vendor) continue;
+            [[maybe_unused]] status_t const pushed = devices.push_back(static_cast<i32_t>(ordinal));
+        }
+        return devices;
+    }
+    std::string_view const spelled {text};
+    for (std::size_t begin = 0; begin <= spelled.size();) {
+        std::size_t const end = fu::min_of(spelled.find(',', begin), spelled.size());
+        u32_t ordinal = 0;
+        auto const [parsed_end, parse_status] = std::from_chars(spelled.data() + begin, spelled.data() + end, ordinal);
+        if (parse_status != std::errc {} || parsed_end != spelled.data() + end)
+            exit_unparsed("UFORM_DEVICES", text, "unsigned integers like 0,1");
+        if (ordinal >= listed_count || devices.push_back(static_cast<i32_t>(ordinal)) != status_code_t::success_k) {
+            fmt::println(stderr, "UFORM_DEVICES names device {}, past the {} listed", ordinal, listed_count);
+            std::exit(1);
+        }
+        begin = end + 1;
+    }
+    return devices;
+}
+
 inline test_settings_t read_test_settings(int argc, char** argv) noexcept {
     test_settings_t settings;
     settings.seed = read_seed_setting(argc, argv, "UFORM_SEED", "--seed");
@@ -705,15 +724,6 @@ inline void install_test_signal_handlers() noexcept {
 #endif // UFORM_OS_WINDOWS_
 }
 
-/** The Float64 views the host oracles read, beside the core's Float32 ones. */
-using f64r1_view_t = nk::tensor_view<f64_t, 1>;
-using f64r2_view_t = nk::tensor_view<f64_t, 2>;
-using f64r2_span_t = nk::tensor_span<f64_t, 2>;
-using f64r3_view_t = nk::tensor_view<f64_t, 3>;
-using f64r3_span_t = nk::tensor_span<f64_t, 3>;
-using f64r4_view_t = nk::tensor_view<f64_t, 4>;
-using f64r4_span_t = nk::tensor_span<f64_t, 4>;
-
 /** Factory function to allocate zeroed tensors, aborting on exhaustion. */
 template <typename tensor_type_>
 [[nodiscard]] tensor_type_ make_zeros(std::initializer_list<std::size_t> extents,
@@ -755,9 +765,9 @@ template <typename tensor_type_>
 
 /** Widen the BFloat16 bit patterns of a device download in @p staging into @p values . */
 [[nodiscard]] inline bool widen_from_bf16(std::span<bf16_t const> staging, std::span<f64_t> values) noexcept {
-    auto const [narrow, narrow_status] = nk::view_of<nk::bf16_t>(staging);
     auto [wide, wide_status] = nk::span_of<nk::f64_t>(values);
-    return nk::succeeded(narrow_status) && nk::succeeded(wide_status) && nk::succeeded(nk::cast(narrow, wide));
+    return nk::succeeded(wide_status) &&
+           nk::succeeded(nk::cast(nk::as_values<nk::bf16_t>(std::as_bytes(staging)), wide));
 }
 #endif
 

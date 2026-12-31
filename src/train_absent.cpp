@@ -7,7 +7,7 @@
  *
  *  Every verb is routed like any call. A @c NULL trainer or mesh is refused with
  *  @c uform_status_uninitialized_k, and all other calls with @c uform_status_unsupported_k.
- *  The frees stay callable.
+ *  The closes and frees stay callable, and find nothing to release.
  */
 #include "lib.hpp"
 #include "train_defaults.hpp" // `uform_masking_defaults` & kin
@@ -41,6 +41,10 @@ UFORM_EXPORT void uform_mesh_describe(uform_mesh_describe_t* arguments) {
     propagate_error(uform_status_unsupported_k, arguments->outcome, "This build trains on no GPU");
 }
 
+UFORM_EXPORT void uform_mesh_close(uform_mesh_close_t* arguments) {
+    propagate_error(uform_status_success_k, arguments->outcome, nullptr);
+}
+
 UFORM_EXPORT void uform_mesh_free(uform_mesh_t) {}
 
 UFORM_EXPORT void uform_trainer_init_vram(uform_trainer_init_vram_t* arguments) {
@@ -55,7 +59,9 @@ UFORM_EXPORT void uform_trainer_save(uform_trainer_save_t* arguments) {
     route<&refuse<uform_trainer_save_t>>(arguments);
 }
 
-UFORM_EXPORT void uform_trainer_close(uform_trainer_t) {}
+UFORM_EXPORT void uform_trainer_close(uform_trainer_close_t* arguments) {
+    propagate_error(uform_status_success_k, arguments->outcome, nullptr);
+}
 
 UFORM_EXPORT void uform_trainer_free(uform_trainer_t) {}
 

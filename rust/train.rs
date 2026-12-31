@@ -26,10 +26,10 @@ use core::str::FromStr;
 use std::path::Path;
 
 use crate::types::{
-    Accepts, Arena, Calling, Completion, Deferring, Error, Executor, Exported, GPUClass, Gathered, Handles, On,
-    Progress, Result, Rows, Scalar, Status, TapeView, check, fail, lower_progress, output_slot, path_view,
+    Accepts, Arena, Calling, Completion, DType, Deferring, Error, Executor, Exported, GPUClass, Gathered, Handles, On,
+    Progress, Result, Status, StepOutputs, TapeView, check, fail, lower_progress, output_slot, path_view,
     read_spelling, spelling, uform_arena_t, uform_bytes_view_t, uform_completion_blocking_k, uform_completion_t,
-    uform_executor_t, uform_gpu_class_t, uform_outcome_t, uform_progress_t, uform_rows_view_t, uform_scalar_t,
+    uform_dtype_t, uform_executor_t, uform_gpu_class_t, uform_outcome_t, uform_progress_t, uform_rows_view_t,
     uform_status_t, uform_tape_view_t,
 };
 
@@ -158,7 +158,7 @@ pub struct uform_trainer_step_t {
     pub relations: uform_relations_view_t,
     pub embeddings: *mut uform_rows_view_t,
     pub arena: uform_arena_t,
-    pub outputs_scalar: uform_scalar_t,
+    pub outputs_dtype: uform_dtype_t,
     pub stats: *mut uform_trainer_step_stats_t,
 }
 
@@ -990,7 +990,7 @@ fn lower_choices(
 /// [`Deferred::with_inputs`](crate::Deferred::with_inputs) hands them back.
 ///
 /// Mirrors `uform_trainer_step_t`.
-pub struct TrainerStepConfig<'config, 'arena, 'executor, Stats = &'config mut TrainerStepStats> {
+pub struct TrainerStepConfig<'config, Stats = &'config mut TrainerStepStats> {
     /// The clique of each item, items sharing a clique landing on one device; empty keeps every
     /// item its own clique.
     pub cliques: &'config [u32],
@@ -1010,16 +1010,13 @@ pub struct TrainerStepConfig<'config, 'arena, 'executor, Stats = &'config mut Tr
     pub choice_targets: (&'config [f32], &'config [usize]),
     /// The contrastive targets, read unless the objective is masked alone.
     pub relations: Relations<'config>,
-    /// The arena the pooled embeddings land in, as the contrastive loss scored them before the
-    /// update; `None` skips the copy, and the step answers no rows.
-    pub arena: Option<&'arena mut Arena<'executor>>,
-    /// The scalar type the embeddings land as, read only with an arena.
-    pub outputs_scalar: Scalar,
+    /// The dtype the embeddings land as, read only with an arena.
+    pub outputs_dtype: DType,
     /// Where the losses land, overwritten by the call; `None` skips their readback too.
     pub stats: Option<Stats>,
 }
 
-impl Default for TrainerStepConfig<'_, '_, '_> {
+impl Default for TrainerStepConfig<'_> {
     fn default() -> Self {
         TrainerStepConfig {
             cliques: &[],
@@ -1028,14 +1025,13 @@ impl Default for TrainerStepConfig<'_, '_, '_> {
             choices: (&[], &[]),
             choice_targets: (&[], &[]),
             relations: Relations::default(),
-            arena: None,
-            outputs_scalar: Scalar::F32,
+            outputs_dtype: DType::F32,
             stats: None,
         }
     }
 }
 
-impl<'config> From<Relations<'config>> for TrainerStepConfig<'config, '_, '_> {
+impl<'config> From<Relations<'config>> for TrainerStepConfig<'config> {
     fn from(relations: Relations<'config>) -> Self {
         TrainerStepConfig { relations, ..TrainerStepConfig::default() }
     }
@@ -1063,7 +1059,7 @@ impl<Location: AsRef<Path>> From<Location> for TrainerSaveConfig<'_, Location> {
     }
 }
 
-impl<Stats: 'static> Accepts<TrainerStepConfig<'static, '_, '_, Stats>> for Deferring {}
+impl<Stats: 'static> Accepts<TrainerStepConfig<'static, Stats>> for Deferring {}
 impl<Location> Accepts<TrainerSaveConfig<'static, Location>> for Deferring where Deferring: Accepts<Location> {}
 
 // endregion: Configs
@@ -1182,7 +1178,7 @@ impl<'executor> Mesh<'executor> {
 /// })?;
 /// let mut stats = TrainerStepStats::default();
 /// let config = TrainerStepConfig { stats: Some(&mut stats), ..TrainerStepConfig::default() };
-/// trainer.on(&executor).step([Modality::Text], ["a caption"], config)?;
+/// trainer.on(&executor).step([Modality::Text], ["a caption"], config, ())?;
 /// trainer.on(&executor).save("checkpoint.safetensors")?;
 /// # Ok::<(), uform::Error>(())
 /// ```
@@ -1283,25 +1279,25 @@ pub trait TrainVerbs<'trainer>: Copy {
     /// backward, the world gradient reduction, and the update. Every process of the run calls it
     /// once per step, with one modality per item and each item's bytes in `contents`.
     ///
-    /// Answers the pooled embeddings when the config names an arena.
+    /// The pooled embeddings land in `outputs` as the contrastive loss scored them before the
+    /// update: an [`Arena`] answers them as its [`Rows`](crate::Rows), and `()` skips the copy.
     ///
     /// Calls `uform_trainer_step`.
     fn step<
         'config,
-        'arena,
-        'executor,
         Modalities: AsRef<[Modality]>,
         Contents: TapeView<u8>,
         Stats: BorrowMut<TrainerStepStats>,
+        Outputs: StepOutputs,
     >(
         self,
         modalities: Modalities,
         contents: Contents,
-        config: impl Into<TrainerStepConfig<'config, 'arena, 'executor, Stats>>,
-    ) -> Deferrable<'trainer, Self, TrainerStep<'config, 'arena, 'executor, Modalities, Contents, Stats>>
+        config: impl Into<TrainerStepConfig<'config, Stats>>,
+        outputs: Outputs,
+    ) -> Deferrable<'trainer, Self, TrainerStep<'config, Modalities, Contents, Stats, Outputs>>
     where
-        Self::Completion:
-            Accepts<Modalities> + Accepts<Contents> + Accepts<TrainerStepConfig<'config, 'arena, 'executor, Stats>>,
+        Self::Completion: Accepts<Modalities> + Accepts<Contents> + Accepts<TrainerStepConfig<'config, Stats>>,
     {
         <Self::Completion as Completion>::answer(TrainerStep {
             handles: self.handles(),
@@ -1309,6 +1305,7 @@ pub trait TrainVerbs<'trainer>: Copy {
             contents,
             gathered: Gathered::default(),
             config: config.into(),
+            outputs,
             embeddings: Exported::default(),
             count: 0,
         })
@@ -1344,28 +1341,28 @@ impl<'trainer, Completion: crate::types::Completion> TrainVerbs<'trainer> for On
 /// One optimizer step; see [`TrainVerbs::step`].
 ///
 /// Calls `uform_trainer_step`.
-pub struct TrainerStep<'config, 'arena, 'executor, Modalities, Contents, Stats> {
+pub struct TrainerStep<'config, Modalities, Contents, Stats, Outputs> {
     handles: Handles,
     modalities: Modalities,
     contents: Contents,
     gathered: Gathered<u8>,
-    config: TrainerStepConfig<'config, 'arena, 'executor, Stats>,
+    config: TrainerStepConfig<'config, Stats>,
+    outputs: Outputs,
     embeddings: Exported<uform_rows_view_t>,
     count: usize,
 }
 
 impl<
     'config,
-    'arena,
-    'executor,
     Modalities: AsRef<[Modality]>,
     Contents: TapeView<u8>,
     Stats: BorrowMut<TrainerStepStats>,
-> Calling for TrainerStep<'config, 'arena, 'executor, Modalities, Contents, Stats>
+    Outputs: StepOutputs,
+> Calling for TrainerStep<'config, Modalities, Contents, Stats, Outputs>
 {
     type Arguments = uform_trainer_step_t;
-    type Output = Option<Rows<'arena>>;
-    type Inputs = (Modalities, Contents, TrainerStepConfig<'config, 'arena, 'executor, Stats>);
+    type Output = Outputs::Embeddings;
+    type Inputs = (Modalities, Contents, TrainerStepConfig<'config, Stats>);
 
     fn arguments(&mut self, outcome: *mut uform_outcome_t, completion: uform_completion_t) -> Result<Self::Arguments> {
         self.handles.owned()?;
@@ -1412,15 +1409,12 @@ impl<
             choices,
             choice_targets,
             relations,
-            embeddings: match config.arena {
-                Some(_) => ptr::from_mut(&mut self.embeddings.0),
-                None => ptr::null_mut(),
+            embeddings: match Outputs::KEPT {
+                true => ptr::from_mut(&mut self.embeddings.0),
+                false => ptr::null_mut(),
             },
-            arena: match config.arena.as_deref() {
-                Some(arena) => arena.serving(&self.handles)?,
-                None => ptr::null_mut(),
-            },
-            outputs_scalar: config.outputs_scalar as uform_scalar_t,
+            arena: self.outputs.serving(&self.handles)?,
+            outputs_dtype: config.outputs_dtype as uform_dtype_t,
             stats: output_slot(&mut config.stats),
         })
     }
@@ -1429,11 +1423,9 @@ impl<
         unsafe { uform_trainer_step(arguments) }
     }
 
-    fn finish(self, status: Result<()>) -> (Result<Option<Rows<'arena>>>, Self::Inputs) {
-        let TrainerStep { modalities, contents, mut config, embeddings, count, .. } = self;
-        // The rows hold the arena, so only a refused step's config comes back with it.
-        let rows = status.map(|()| config.arena.take().map(|arena| Rows { arena, view: embeddings, count }));
-        (rows, (modalities, contents, config))
+    fn finish(self, status: Result<()>) -> (Result<Outputs::Embeddings>, Self::Inputs) {
+        let TrainerStep { modalities, contents, config, outputs, embeddings, count, .. } = self;
+        (status.map(|()| outputs.embeddings(embeddings.0, count)), (modalities, contents, config))
     }
 }
 
@@ -1569,20 +1561,18 @@ mod tests {
         assert_eq!(status_of(Trainer::init_vram(&executor, config)), Some(training_refusal));
     }
 
-    /// A refused step wrote no rows, so its config comes back with the arena still in it.
+    /// A refused step wrote no rows, so its arena serves the next one.
     #[test]
-    fn a_refused_step_hands_its_arena_back() {
+    fn a_refused_step_lets_go_of_its_arena() {
         let trainer = null_trainer();
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
-        let config = TrainerStepConfig::<&'static mut TrainerStepStats> {
-            arena: Some(&mut arena),
-            ..TrainerStepConfig::default()
-        };
-        let step = trainer.deferred(&executor).step([Modality::Text], [b"a caption".to_vec()], config).unwrap();
-        let (answer, (_, _, config)) = step.with_inputs().wait();
-        assert!(answer.is_err());
-        assert!(config.arena.is_some());
+        for _ in 0..2 {
+            let contents = [b"a caption".to_vec()];
+            let config = TrainerStepConfig::default();
+            let step = trainer.deferred(&executor).step([Modality::Text], contents, config, &mut arena).unwrap();
+            assert!(step.wait().is_err());
+        }
     }
 
     /// The library reads every list a step names for its count of items, so a list of another
@@ -1595,20 +1585,20 @@ mod tests {
         let modalities = [Modality::Text, Modality::Image];
         let contents = ["a caption".as_bytes(), b"\xff\xd8\xff".as_slice()];
 
-        let unpaired = receiver.step([Modality::Text], contents, TrainerStepConfig::default());
+        let unpaired = receiver.step([Modality::Text], contents, TrainerStepConfig::default(), ());
         assert_eq!(status_of(unpaired), Some(Status::ShapeMismatch));
         let cliques = TrainerStepConfig { cliques: &[0], ..TrainerStepConfig::default() };
-        assert_eq!(status_of(receiver.step(modalities, contents, cliques)), Some(Status::ShapeMismatch));
+        assert_eq!(status_of(receiver.step(modalities, contents, cliques, ())), Some(Status::ShapeMismatch));
         let sides = TrainerStepConfig { sides: &[LateInteractionSide::Query], ..TrainerStepConfig::default() };
-        assert_eq!(status_of(receiver.step(modalities, contents, sides)), Some(Status::ShapeMismatch));
+        assert_eq!(status_of(receiver.step(modalities, contents, sides, ())), Some(Status::ShapeMismatch));
         let untargeted = TrainerStepConfig {
             choices: (b"yn", &[0, 2, 2]),
             choice_targets: (&[1.0], &[0, 1, 1]),
             ..TrainerStepConfig::default()
         };
-        assert_eq!(status_of(receiver.step(modalities, contents, untargeted)), Some(Status::ShapeMismatch));
+        assert_eq!(status_of(receiver.step(modalities, contents, untargeted, ())), Some(Status::ShapeMismatch));
         let unpaired_targets = TrainerStepConfig { choices: (b"yn", &[0, 2, 2]), ..TrainerStepConfig::default() };
-        assert_eq!(status_of(receiver.step(modalities, contents, unpaired_targets)), Some(Status::InvalidArgument));
+        assert_eq!(status_of(receiver.step(modalities, contents, unpaired_targets, ())), Some(Status::InvalidArgument));
 
         fn edges(offsets: &'static [usize], ids: &'static [u32]) -> Relations<'static> {
             Relations { attract: Edges { offsets, ids, weights: &[] }, ..Relations::default() }
@@ -1620,21 +1610,19 @@ mod tests {
             (edges(&[], &[1]), Status::InvalidArgument),
         ];
         for (relations, status) in refusals {
-            assert_eq!(status_of(receiver.step(modalities, contents, relations)), Some(status));
+            assert_eq!(status_of(receiver.step(modalities, contents, relations, ())), Some(status));
         }
 
         // A well-formed step reaches the library, which refuses the null trainer before the RAM
         // executor.
         let refused = Some(Status::Uninitialized);
         let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
-        let config = TrainerStepConfig {
-            relations: edges(&[0, 1, 2], &[1, 0]),
-            arena: Some(&mut arena),
-            ..TrainerStepConfig::default()
-        };
-        assert_eq!(status_of(receiver.step(modalities, contents, config)), refused);
-        let deferred =
-            trainer.deferred(&executor).step(vec![Modality::Text], vec!["a"], TrainerStepConfig::default()).unwrap();
+        let relations = edges(&[0, 1, 2], &[1, 0]);
+        assert_eq!(status_of(receiver.step(modalities, contents, relations, &mut arena)), refused);
+        let deferred = trainer
+            .deferred(&executor)
+            .step(vec![Modality::Text], vec!["a"], TrainerStepConfig::default(), ())
+            .unwrap();
         assert_eq!(status_of(deferred.wait()), refused);
         assert_eq!(status_of(receiver.save("/tmp/uform-rust.safetensors")), refused);
 
@@ -1642,19 +1630,14 @@ mod tests {
         let elsewhere = Trainer { executor: executor.handle, ..null_trainer() };
         let other = testing::executor();
         let foreign = elsewhere.on(&other);
-        let step = foreign.step(modalities, contents, TrainerStepConfig::default());
+        let step = foreign.step(modalities, contents, TrainerStepConfig::default(), ());
         assert_eq!(status_of(step), Some(Status::InvalidArgument));
         assert_eq!(status_of(foreign.save("/tmp/uform-rust.safetensors")), Some(Status::InvalidArgument));
     }
 
-    /// A deferred step polls pending while its GPU works, and the next one's report counts it.
-    #[test]
-    fn a_deferred_step_returns_before_its_gpu_ends() {
-        let gpu = match Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() })
-        {
-            Ok(gpu) if crate::training_compiled() => gpu,
-            _ => return testing::skipped("needs training and a GPU"),
-        };
+    /// A run of two small steps under `objective`, or `None` where nothing can train it.
+    fn short_run(objective: Objective) -> Option<(Executor, TrainerInitVRAMConfig<'static, 'static>)> {
+        let gpu = Executor::for_vram(ExecutorForVRAMConfig { devices: &[0], ..ExecutorForVRAMConfig::default() });
         let config = TrainerInitVRAMConfig {
             depth: 4,
             hidden: 512,
@@ -1664,14 +1647,23 @@ mod tests {
                 max_columns_per_row: 1024,
                 ..BatchShape::default()
             },
-            objective: Objective::Masked,
+            objective,
             schedule: Schedule { steps: 2, ..Schedule::default() },
             ..TrainerInitVRAMConfig::default()
+        };
+        gpu.ok().filter(|_| crate::training_compiled()).map(|gpu| (gpu, config))
+    }
+
+    /// A deferred step polls pending while its GPU works, and the next one's report counts it.
+    #[test]
+    fn a_deferred_step_returns_before_its_gpu_ends() {
+        let Some((gpu, config)) = short_run(Objective::Masked) else {
+            return testing::skipped("needs training and a GPU");
         };
         let trainer = Trainer::init_vram(&gpu, config).unwrap();
         {
             let step =
-                trainer.deferred(&gpu).step(vec![Modality::Text], vec!["a caption"], TrainerStepConfig::default());
+                trainer.deferred(&gpu).step(vec![Modality::Text], vec!["a caption"], TrainerStepConfig::default(), ());
             let mut step = core::pin::pin!(step.unwrap());
             let mut context = core::task::Context::from_waker(core::task::Waker::noop());
             assert!(step.as_mut().poll(&mut context).is_pending());
@@ -1679,8 +1671,23 @@ mod tests {
         }
         let mut stats = TrainerStepStats::default();
         let config = TrainerStepConfig { stats: Some(&mut stats), ..TrainerStepConfig::default() };
-        trainer.on(&gpu).step([Modality::Text], ["a caption"], config).unwrap();
+        trainer.on(&gpu).step([Modality::Text], ["a caption"], config, ()).unwrap();
         assert_eq!(stats.step, 2);
+    }
+
+    /// A step whose loss pools its items answers one row per item of the arena it is given.
+    #[test]
+    fn a_pooling_step_answers_rows_on_a_gpu() {
+        let Some((gpu, config)) = short_run(Objective::Joint) else {
+            return testing::skipped("needs training and a GPU");
+        };
+        let trainer = Trainer::init_vram(&gpu, config).unwrap();
+        let mut arena = Arena::new_in(&gpu, Residency::RAM).unwrap();
+        let items = ["a caption", "another caption"];
+        let attract = Edges { offsets: &[0, 1, 2], ids: &[1, 0], weights: &[] };
+        let relations = Relations { attract, ..Relations::default() };
+        let rows = trainer.on(&gpu).step([Modality::Text; 2], items, relations, &mut arena).unwrap();
+        assert_eq!((rows.count(), rows.columns()), (2, 512));
     }
 }
 

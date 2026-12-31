@@ -37,8 +37,8 @@ type ModelDescription struct {
 	// Context is the tokens one item may span before it is truncated: bytes of text, patches of an
 	// image, tubes of a clip, frames of a recording.
 	Context uint
-	// Quantization is the scalar the transformer blocks run in.
-	Quantization Scalar
+	// Quantization is the dtype the transformer blocks run in.
+	Quantization DType
 	// MemoryUsage is the bytes the model holds; activations are the executor's.
 	MemoryUsage uint
 	// CPUClass is the class a RAM model's tower was packed for, CPUClassUnknown for a VRAM model.
@@ -52,43 +52,41 @@ type ModelDescription struct {
 	ChoiceTemperatureGroups uint
 }
 
-// ModelLoadRamConfig is how ModelLoadRam and ModelLoadRamBuffer copy a checkpoint into host
+// ModelLoadRAMConfig is how ModelLoadRAM and ModelLoadRAMBuffer copy a checkpoint into host
 // memory; nil derives every field.
 //
 // Mirrors uform_model_load_ram_t and uform_model_load_ram_buffer_t beside their path or buffer.
-type ModelLoadRamConfig struct {
+type ModelLoadRAMConfig struct {
 	// Executor is the one the load runs on; nil loads on the calling goroutine.
 	Executor *Executor
 	// MemoryDomains are the NUMA nodes to place a replica of the block weights on apiece; empty
-	// takes the executor's, or without one a single replica where the load allocates.
+	// places a single one where the load allocates.
 	MemoryDomains []int32
 	// CPUClassCeiling is the newest class to pack and dispatch as; zero sets no ceiling.
 	CPUClassCeiling CPUClass
-	// Quantization is the scalar the transformer blocks run in: ScalarBF16 as the checkpoint
-	// stores it, or ScalarE4M3 quantized at load; zero keeps ScalarBF16.
-	Quantization Scalar
-	// Progress hears the tensors placed and may stop the load, which then creates no model.
+	// Quantization is the dtype the transformer blocks run in: DTypeBF16 as the checkpoint
+	// stores it, or DTypeE4M3 quantized at load; zero keeps DTypeBF16.
+	Quantization DType
+	// Progress hears once of the one model placed and may stop the load, which then creates none.
 	Progress ProgressCallback
 	// ProgressSteps is the reports the load makes at most; zero derives ten.
 	ProgressSteps uint
 }
 
-// ModelLoadVramConfig is how ModelLoadVram and ModelLoadVramBuffer copy a checkpoint onto GPUs;
+// ModelLoadVRAMConfig is how ModelLoadVRAM and ModelLoadVRAMBuffer copy a checkpoint onto GPUs;
 // nil derives every field.
 //
-// Mirrors uform_model_load_vram_t and uform_model_load_vram_buffer_t beside their path or buffer.
-type ModelLoadVramConfig struct {
+// Mirrors uform_model_load_vram_t and uform_model_load_vram_buffer_t beside their path or buffer
+// and their devices.
+type ModelLoadVRAMConfig struct {
 	// Executor is the one the upload runs on, one stream per device; nil uploads on
 	// each device's null legacy stream.
 	Executor *Executor
-	// Devices are positions in what GPUDevices lists, each holding a replica; empty places one on
-	// every device of the executor, or without one on every GPU of the first vendor.
-	Devices []int32
 	// GPUClassCeiling is the newest class every device dispatches as; zero sets no ceiling.
 	GPUClassCeiling GPUClass
-	// Quantization is the scalar the transformer blocks run in, as for ModelLoadRamConfig.
-	Quantization Scalar
-	// Progress hears the tensors placed and may stop the load, which then creates no model.
+	// Quantization is the dtype the transformer blocks run in, as for ModelLoadRAMConfig.
+	Quantization DType
+	// Progress hears the GPUs loaded and may stop the load, which then creates no model.
 	Progress ProgressCallback
 	// ProgressSteps is the reports the load makes at most; zero derives ten.
 	ProgressSteps uint
@@ -97,12 +95,12 @@ type ModelLoadVramConfig struct {
 // Every struct the library writes in place matches its C twin byte for byte.
 var _ = [1]byte{}[unsafe.Sizeof(ModelDescription{})-C.sizeof_uform_model_description_t]
 
-// blocks is the scalar a load runs its blocks in: the one asked for, or the checkpoint's own.
-func blocks(quantization Scalar) C.uform_scalar_t {
-	if quantization == ScalarUnknown {
-		return C.uform_scalar_bf16_k
+// blocks is the dtype a load runs its blocks in: the one asked for, or the checkpoint's own.
+func blocks(quantization DType) C.uform_dtype_t {
+	if quantization == DTypeUnknown {
+		return C.uform_dtype_bf16_k
 	}
-	return C.uform_scalar_t(quantization)
+	return C.uform_dtype_t(quantization)
 }
 
 // endregion: Configs
@@ -138,11 +136,11 @@ func modelOf(handle C.uform_model_t, err error) (*Model, error) {
 	return &Model{ModelOn{modelReceiver{receiver[C.uform_model_t]{handle: &held.handle}}}, held}, nil
 }
 
-// ModelLoadRam copies a safetensors checkpoint file into host memory and packs it for the CPU.
+// ModelLoadRAM copies a safetensors checkpoint file into host memory and packs it for the CPU.
 // The checkpoint carries the model's geometry.
 //
 // Calls uform_model_load_ram, blocking.
-func ModelLoadRam(path string, config *ModelLoadRamConfig) (*Model, error) {
+func ModelLoadRAM(path string, config *ModelLoadRAMConfig) (*Model, error) {
 	options := configOf(config)
 	var call callWithResult[C.uform_model_t]
 	executor, err := options.Executor.lower(&call.kept)
@@ -164,11 +162,11 @@ func ModelLoadRam(path string, config *ModelLoadRamConfig) (*Model, error) {
 	return modelOf(block(&call, nil))
 }
 
-// ModelLoadRamBuffer copies a checkpoint held in memory into host memory and packs it for the CPU;
+// ModelLoadRAMBuffer copies a checkpoint held in memory into host memory and packs it for the CPU;
 // nothing of buffer is kept.
 //
 // Calls uform_model_load_ram_buffer, blocking.
-func ModelLoadRamBuffer(buffer []byte, config *ModelLoadRamConfig) (*Model, error) {
+func ModelLoadRAMBuffer(buffer []byte, config *ModelLoadRAMConfig) (*Model, error) {
 	options := configOf(config)
 	var call callWithResult[C.uform_model_t]
 	executor, err := options.Executor.lower(&call.kept)
@@ -190,11 +188,12 @@ func ModelLoadRamBuffer(buffer []byte, config *ModelLoadRamConfig) (*Model, erro
 	return modelOf(block(&call, nil))
 }
 
-// ModelLoadVram copies a checkpoint file onto the named GPUs and packs it there, replicated on
-// each, since a model is small next to the activations it serves.
+// ModelLoadVRAM copies a checkpoint file onto the GPUs at devices, their positions in what
+// GPUDevices lists, and packs it there, replicated on each, since a model is small next to the
+// activations it serves. Naming none fails with StatusInvalidArgument.
 //
 // Calls uform_model_load_vram, blocking.
-func ModelLoadVram(path string, config *ModelLoadVramConfig) (*Model, error) {
+func ModelLoadVRAM(path string, devices []int32, config *ModelLoadVRAMConfig) (*Model, error) {
 	options := configOf(config)
 	var call callWithResult[C.uform_model_t]
 	executor, err := options.Executor.lower(&call.kept)
@@ -207,7 +206,7 @@ func ModelLoadVram(path string, config *ModelLoadVramConfig) (*Model, error) {
 		executor:          executor,
 		outcome:           call.outcome(),
 		path:              call.text(path),
-		vram:              call.vram(options.Devices),
+		vram:              call.vram(devices),
 		gpu_class_ceiling: C.uform_gpu_class_t(options.GPUClassCeiling),
 		quantization:      blocks(options.Quantization),
 		progress:          call.progress(options.Progress, options.ProgressSteps),
@@ -216,10 +215,11 @@ func ModelLoadVram(path string, config *ModelLoadVramConfig) (*Model, error) {
 	return modelOf(block(&call, nil))
 }
 
-// ModelLoadVramBuffer copies a checkpoint held in memory onto the named GPUs and packs it there.
+// ModelLoadVRAMBuffer copies a checkpoint held in memory onto the GPUs at devices, as ModelLoadVRAM
+// does a file.
 //
 // Calls uform_model_load_vram_buffer, blocking.
-func ModelLoadVramBuffer(buffer []byte, config *ModelLoadVramConfig) (*Model, error) {
+func ModelLoadVRAMBuffer(buffer []byte, devices []int32, config *ModelLoadVRAMConfig) (*Model, error) {
 	options := configOf(config)
 	var call callWithResult[C.uform_model_t]
 	executor, err := options.Executor.lower(&call.kept)
@@ -232,7 +232,7 @@ func ModelLoadVramBuffer(buffer []byte, config *ModelLoadVramConfig) (*Model, er
 		executor:          executor,
 		outcome:           call.outcome(),
 		buffer:            call.bytes(buffer),
-		vram:              call.vram(options.Devices),
+		vram:              call.vram(devices),
 		gpu_class_ceiling: C.uform_gpu_class_t(options.GPUClassCeiling),
 		quantization:      blocks(options.Quantization),
 		progress:          call.progress(options.Progress, options.ProgressSteps),
@@ -245,11 +245,15 @@ func ModelLoadVramBuffer(buffer []byte, config *ModelLoadVramConfig) (*Model, er
 // later verb refuses with StatusUninitialized, and the collector frees what remains. It is
 // idempotent and never fails.
 func (model *Model) Close() error {
-	if model != nil {
-		defer runtime.KeepAlive(model)
-		C.uform_model_close(model.held.handle)
+	if model == nil || model.held == nil {
+		return nil
 	}
-	return nil
+	defer runtime.KeepAlive(model)
+	var call callWithResult[struct{}]
+	arguments := open[C.uform_model_close_t](&call)
+	*arguments = C.uform_model_close_t{model: model.held.handle, outcome: call.outcome()}
+	C.uform_model_close(arguments)
+	return call.settle()
 }
 
 // endregion: Model

@@ -1048,7 +1048,7 @@ impl ClipWorker {
         }
         let mut film_bytes = file.take(bytes.end - bytes.start);
         self.buffer.resize(BUFFER_BYTES, 0);
-        let mut state = sz::Sha256::new();
+        let mut state = sz::SHA256::new();
         let mut total = 0;
         loop {
             let read = film_bytes.read(&mut self.buffer)?;
@@ -1820,7 +1820,7 @@ mod tests {
             let entry = entry.unwrap();
             assert_eq!(entry.raw_file_position(), offsets[row] as u64);
             let jpeg = &tar[offsets[row] as usize..][..lengths[row] as usize];
-            assert_eq!(keys.value(row), sz::Sha256::hash(jpeg));
+            assert_eq!(keys.value(row), sz::SHA256::hash(jpeg));
             let mut digits = [0; 64];
             parquet_and_tar_shards::write_hex(keys.value(row), &mut digits);
             assert_eq!(entry.path_bytes().as_ref(), [&digits[..], b".jpg"].concat());
@@ -1833,7 +1833,7 @@ mod tests {
         assert_eq!(sides, [16, 40, 1024]);
 
         // Named by the files as they came, not as they were encoded again
-        let items: BTreeSet<_> = files.iter().map(|(file, _)| uuid("file", &[&sz::Sha256::hash(file)])).collect();
+        let items: BTreeSet<_> = files.iter().map(|(file, _)| uuid("file", &[&sz::SHA256::hash(file)])).collect();
         let named = batch["item"].as_fixed_size_binary().iter().map(|item| Uuid::try_from(item.unwrap()).unwrap());
         assert_eq!(named.collect::<BTreeSet<_>>(), items);
         assert_eq!(&batch["item"], &batch["source"]);
@@ -1872,7 +1872,7 @@ mod tests {
         let mut builder = tar::Builder::new(Vec::new());
         let items = batch["item"].as_fixed_size_binary();
         for row in 0..batch.num_rows() {
-            let is_row = |(file, _): &&(Vec<u8>, _)| uuid("file", &[&sz::Sha256::hash(file)]) == items.value(row);
+            let is_row = |(file, _): &&(Vec<u8>, _)| uuid("file", &[&sz::SHA256::hash(file)]) == items.value(row);
             let (file, _) = files.iter().find(is_row).unwrap();
             let (jpeg, original, stored) = shape_reference(file);
             let sides = ["original_width", "original_height", "stored_width", "stored_height"];
@@ -2067,10 +2067,10 @@ mod tests {
         assert_eq!(texts(&uncaptioned, "grounding"), [vec!["a camera", "a car"]]);
         assert!((seconds(&uncaptioned, "end_time")[0] - 25.0).abs() < 1e-6);
 
-        let film_digest = sz::Sha256::hash(&fs::read(&path).unwrap());
+        let film_digest = sz::SHA256::hash(&fs::read(&path).unwrap());
         for (batch, row, start) in [(&captioned, 1, &b"12000"[..]), (&uncaptioned, 0, &b"21000"[..])] {
             let clip = batch["mp4"].as_binary::<i32>().value(row);
-            assert_eq!(bytes(batch, "key", row), sz::Sha256::hash(clip));
+            assert_eq!(bytes(batch, "key", row), sz::SHA256::hash(clip));
             assert_eq!(bytes(batch, "item", row), uuid("clip", &[&film_digest, &[0], start]));
             assert_eq!(bytes(batch, "source", row), uuid("file", &[&film_digest]));
         }

@@ -242,8 +242,8 @@ struct choices_t {
             .executor = encoder.executor,
             .outcome = &outcome,
             .count = count,
-            .texts = {held_out.states.bytes.data(), held_out.states.offsets.data() + first, uform_scalar_u8_k},
-            .choices = {held_out.choices.bytes.data(), held_out.choices.offsets.data() + first, uform_scalar_u8_k},
+            .texts = {held_out.states.bytes.data(), held_out.states.offsets.data() + first, uform_dtype_u8_k},
+            .choices = {held_out.choices.bytes.data(), held_out.choices.offsets.data() + first, uform_dtype_u8_k},
             .probabilities = &chosen,
             .arena = encoder.arena,
             .progress = verb_progress_of(phase)};
@@ -331,7 +331,7 @@ static bool copy_from_device_(void* host, void const* outputs, std::size_t bytes
                                            .executor = encoder.executor,
                                            .outcome = &outcome,
                                            .path = bytes_view(checkpoint),
-                                           .quantization = uform_scalar_bf16_k,
+                                           .quantization = uform_dtype_bf16_k,
                                            .progress = verb_progress_of(phase)};
     if (outcome.status == uform_status_success_k) uform_model_load_ram(&load_arguments);
     if (outcome.status != uform_status_success_k && !stop_requested)
@@ -364,7 +364,7 @@ static bool copy_from_device_(void* host, void const* outputs, std::size_t bytes
                                             .outcome = &outcome,
                                             .path = bytes_view(checkpoint),
                                             .vram = {&device, 1},
-                                            .quantization = uform_scalar_bf16_k,
+                                            .quantization = uform_dtype_bf16_k,
                                             .progress = verb_progress_of(phase)};
     if (outcome.status == uform_status_success_k) uform_model_load_vram(&load_arguments);
     if (outcome.status != uform_status_success_k && !stop_requested)
@@ -400,7 +400,7 @@ int main(int argc, char** argv) {
     bool const on_gpu = gpu.value != host_k;
     CUdevice handle = 0;
     std::string_view const checkpoint = checkpoints[0];
-    verb_phase_t phase {.name = "load", .unit = "tensors"};
+    verb_phase_t phase {.name = "load", .unit = "replicas"};
     // A GPU checkup also loads the checkpoint onto the host, the reference its rows must match.
     bool passed = on_gpu ? open_vram_(encoder, static_cast<std::int32_t>(gpu.value), handle, checkpoint, phase)
                          : open_ram_(encoder, checkpoint, phase);

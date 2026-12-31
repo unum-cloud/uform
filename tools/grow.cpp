@@ -296,7 +296,7 @@ struct strings_t {
     [[nodiscard]] std::string_view operator[](std::size_t index) const noexcept {
         return {bytes.data() + offsets[index], offsets[index + 1] - offsets[index]};
     }
-    [[nodiscard]] uform_tape_view_t tape() const noexcept { return {bytes.data(), offsets.data(), uform_scalar_u8_k}; }
+    [[nodiscard]] uform_tape_view_t tape() const noexcept { return {bytes.data(), offsets.data(), uform_dtype_u8_k}; }
 };
 
 /** The captions every check encodes, short enough for any context, in a dozen scripts. */
@@ -370,13 +370,13 @@ struct session_t {
     uform_outcome_t outcome {};
     uform_model_t model = nullptr;
     std::int32_t const device = 0;
-    phase.unit = "tensors";
+    phase.unit = "replicas";
     uform_model_load_vram_t load_arguments {.model = &model,
                                             .executor = session.executor,
                                             .outcome = &outcome,
                                             .path = bytes_view(checkpoint),
                                             .vram = {&device, 1},
-                                            .quantization = uform_scalar_bf16_k,
+                                            .quantization = uform_dtype_bf16_k,
                                             .progress = verb_progress_of(phase)};
     uform_model_load_vram(&load_arguments);
     uform_model_description_t description {};
@@ -398,7 +398,7 @@ struct session_t {
                                        .texts = captions.tape(),
                                        .embeddings = &embeddings,
                                        .arena = session.arena,
-                                       .outputs_scalar = uform_scalar_f32_k,
+                                       .outputs_dtype = uform_dtype_f32_k,
                                        .progress = verb_progress_of(phase)};
         uform_text_encode(&arguments);
     }
@@ -413,7 +413,7 @@ struct session_t {
                                         .images = images.tape(),
                                         .embeddings = &embeddings,
                                         .arena = session.arena,
-                                        .outputs_scalar = uform_scalar_f32_k,
+                                        .outputs_dtype = uform_dtype_f32_k,
                                         .progress = verb_progress_of(phase)};
         uform_image_encode(&arguments);
         kept = outcome.status == uform_status_success_k && keep_rows_(embeddings, images.count(), rows);

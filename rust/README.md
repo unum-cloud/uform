@@ -19,7 +19,8 @@ The crate needs Rust 1.100 or newer and a C++23 compiler: GCC 15, Clang 22 with 
 Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
 The build script takes `clang++` unless `CXX` names another.
 
-CMake builds the library from the crate's sources into Cargo's output directory and links it as a static archive, along with the system image, video and audio codecs.
+CMake builds the library from the crate's sources into Cargo's output directory and links it as a static archive.
+The engine opens the system's libjpeg-turbo, libpng, libwebp and FFmpeg 8 when a call first decodes a file that needs them, so nothing links them, and a missing one fails that call alone with `Status::Unsupported`.
 Four features swap what is linked, and `build.rs` refuses the stub beside any GPU feature, and `metal` beside `cuda` or `rocm`:
 
 - `cuda` adds the NVIDIA residency, and needs a CUDA toolkit at build time.
@@ -32,7 +33,7 @@ Four features swap what is linked, and `build.rs` refuses the stub beside any GP
 CMake builds the NumKong, StringZilla, ForkUnion and SmashTable trees of the crates Cargo resolved, rather than fetching their pinned revisions again.
 `UFORM_LIBRARY_DIR`, naming the directory of a `libuform_static.a` CMake already built, links that archive instead of running CMake.
 `UFORM_ENCODER_DTYPES` in the environment, like `bf16` alone, narrows the block-product dtypes the library compiles from the default `bf16;e4m3`, and a model load in a left-out one answers `Status::Unsupported`.
-`encoder_dtypes_compiled()` answers the kept ones as a mask, bit `n` standing for the `Scalar` valued `n`.
+`encoder_dtypes_compiled()` answers the kept ones as a mask, bit `n` standing for the `DType` valued `n`.
 A WASI build reads the SDK from `WASI_SDK_PATH` and needs `-C target-feature=+simd128`.
 The suites run against the stub:
 
@@ -55,8 +56,8 @@ fn main() -> core::result::Result<(), Box<dyn std::error::Error>> {
 
     let captions = ["a cat on a mat", "a sunrise over the bay"];
     let photo = std::fs::read("cat.png")?;
-    let texts = model.on(&executor).text_encode(&captions, Outputs::EMBEDDINGS, Scalar::F32, &mut texts_arena)?;
-    let images = model.on(&executor).image_encode(&[photo], Outputs::EMBEDDINGS, Scalar::F32, &mut images_arena)?;
+    let texts = model.on(&executor).text_encode(&captions, Outputs::EMBEDDINGS, DType::F32, &mut texts_arena)?;
+    let images = model.on(&executor).image_encode(&[photo], Outputs::EMBEDDINGS, DType::F32, &mut images_arena)?;
     let (texts, images) = (texts.embeddings.expect("asked for"), images.embeddings.expect("asked for"));
 
     let image: &[f32] = images.values()?; // zero-copy from the arena; embeddings come unnormalized
@@ -87,7 +88,7 @@ The library reads a `(data, offsets)` pair, the data and `count + 1` offsets, as
 
 ```rust
 let tape = (b"first documentthe second".as_slice(), [0usize, 14, 24]);
-let encoded = model.text_encode(tape, Outputs::STATES, Scalar::BF16, &mut arena)?;
+let encoded = model.text_encode(tape, Outputs::STATES, DType::BF16, &mut arena)?;
 let states = encoded.states.expect("STATES were asked for");
 let offsets = states.offsets()?;                              // item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
 let second = states.item(1)?;                                 // the rows of one item, as `Rows`
@@ -95,16 +96,16 @@ let second = states.item(1)?;                                 // the rows of one
 
 `Outputs::EMBEDDINGS` is the default, `|` joins it with `Outputs::STATES` and `Outputs::TOKEN_VECTORS`, and a surface left out answers `None` and costs nothing past the final norm.
 Token vectors are the token head's unit rows, one per state, which late-interaction rerankers score; a model without the head answers `Status::Unsupported`.
-Every bare `Scalar` converts into the verb's config, the scalar every output lands as; the config's other fields reach the knobs:
+Every bare `DType` converts into the verb's config, the scalar every output lands as; the config's other fields reach the knobs:
 
 ```rust
 let mut stats = EncodeStats::default();
 let mut handler = |completed: usize, total: usize| if completed * 2 < total { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
-let config = EncodeConfig { stats: Some(&mut stats), progress: Some(Progress::new(&mut handler)), ..EncodeConfig::from(Scalar::F32) };
+let config = EncodeConfig { stats: Some(&mut stats), progress: Some(Progress::new(&mut handler)), ..EncodeConfig::from(DType::F32) };
 let encoded = model.text_encode(&texts, Outputs::EMBEDDINGS, config, &mut arena);
 ```
 
-`Rows` reports its `count`, `columns`, `stride` and `scalar`, and reads as bytes through `as_bytes` or as values through `values::<f32>()`, refused when the rows hold another scalar type.
+`Rows` reports its `count`, `columns`, `stride` and `dtype`, and reads as bytes through `as_bytes` or as values through `values::<f32>()`, refused when the rows hold another scalar type.
 `RowsTape` adds the `offsets` and an `item` per input.
 A handler answering `ControlFlow::Break` stops the call, which fails with `Status::Cancelled` and publishes nothing.
 
@@ -122,21 +123,25 @@ Each group is a question type below the model's `choice_temperature_groups`, and
 
 ## Models
 
-`Model::load_ram(path)` and `Model::load_vram(path)` copy a safetensors checkpoint into host memory or onto GPUs, and `load_ram_buffer` and `load_vram_buffer` take the checkpoint's bytes instead.
-A bare path or buffer loads on the calling thread with `Scalar::BF16` blocks, and its config reaches the executor, the placement and its class ceiling, `Scalar::E4M3` quantization and a progress handler:
+`Model::load_ram(path)` and `Model::load_vram(path, devices)` copy a safetensors checkpoint into host memory or onto the GPUs you name, and `load_ram_buffer` and `load_vram_buffer` take the checkpoint's bytes instead.
+A bare path or buffer loads on the calling thread with `DType::BF16` blocks, and its config reaches the executor, the memory domains, the class ceiling, `DType::E4M3` quantization and a progress handler:
 
 ```rust
-let model = Model::load_vram(ModelLoadVRAMConfig {
+let config = ModelLoadVRAMConfig {
     executor: Some(&executor),
-    devices: &[0],
-    quantization: Scalar::E4M3,
+    quantization: DType::E4M3,
     ..ModelLoadVRAMConfig::from("model.safetensors")
-})?;
+};
+let model = Model::load_vram(config, &[0])?;                  // a replica on every GPU named, and naming none is refused
 let description = model.describe()?;                          // geometry, placement, classes and heads
+
+let config = ModelLoadRAMConfig { cpu_class_ceiling: Some(CPUClass::Serial), ..ModelLoadRAMConfig::from("model.safetensors") };
+let serial = Model::load_ram(config)?;                        // dispatches as the portable floor
 ```
 
+A load's `cpu_class_ceiling` or `gpu_class_ceiling` caps the model: its calls run as the best class under it the hardware runs, and `None` sets no ceiling.
 A description reports the `cpu_class` or `gpu_class` the model dispatched as, and the heads the checkpoint holds: a nonzero `token_width` for token vectors, and a nonzero `choice_temperature_groups` for choices.
-`Model` has no type parameter: quantization is the runtime `Scalar` passed at load, as in C.
+`Model` has no type parameter: quantization is the runtime `DType` passed at load, as in C.
 
 ## Training
 
@@ -170,7 +175,7 @@ let mut stats = TrainerStepStats::default();
 let relations = Relations { attract: Edges { offsets: &[0, 1, 2, 3, 4], ids: &[1, 0, 3, 2], weights: &[] },
                             ..Relations::default() };
 let config = TrainerStepConfig { cliques: &[0, 0, 1, 1], relations, stats: Some(&mut stats), ..TrainerStepConfig::default() };
-trainer.on(&executor).step(&modalities, &contents, config)?;
+trainer.on(&executor).step(&modalities, &contents, config, ())?;
 trainer.on(&executor).save("checkpoint.safetensors")?;
 ```
 
@@ -179,7 +184,7 @@ trainer.on(&executor).save("checkpoint.safetensors")?;
 `Relations` holds three `Edges` sets as compressed sparse rows, which the binding checks against the step's items before the call.
 A step's `sides` give each item a `LateInteractionSide`, and its `choices` and `choice_targets` give each choice item its legal bytes and their target probabilities as `(data, offsets)` tapes, the shapes `text_choose` takes and answers, checked the same way.
 Paths cross as the OS's bytes on Unix, not necessarily UTF-8, while the mesh's `job` is a name and a `&str`.
-`step` answers the pooled embeddings the loss scored when its config names an arena, and `None` otherwise.
+`step` takes the arena its pooled embeddings land in as its last argument and answers them as `Rows`, or takes `()` and copies none out.
 A trainer refers to its mesh and its executor, and a mesh to its executor, so the borrow checker keeps the executor alive past every mesh and trainer made with it and the mesh past every trainer made over it, and `mesh.describe()` answers a `MeshDescription` whose `multimem_tier` is a `MultimemTier` and whose `gpu_class` is the `GPUClass` every GPU of the run dispatches as.
 
 ## Receivers & Deferred Calls
@@ -200,8 +205,8 @@ use uform::*;
 async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec<String>) -> Result<(usize, usize)> {
     let mut east_arena = Arena::new_in(east, Residency::RAM)?;
     let mut west_arena = Arena::new_in(west, Residency::RAM)?;
-    let east_call = model.deferred(east).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut east_arena)?;
-    let west_call = model.deferred(west).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut west_arena)?;
+    let east_call = model.deferred(east).text_encode(texts.clone(), Outputs::EMBEDDINGS, DType::F32, &mut east_arena)?;
+    let west_call = model.deferred(west).text_encode(texts, Outputs::EMBEDDINGS, DType::F32, &mut west_arena)?;
     let (east_encoded, west_encoded) = futures::join!(east_call, west_call); // both pin in place
     let rows = |encoded: Encoded<'_>| encoded.embeddings.map_or(0, |rows| rows.count());
     Ok((rows(east_encoded?), rows(west_encoded?)))
@@ -212,9 +217,9 @@ fn main() -> Result<()> {
     let executor = Executor::for_ram(ExecutorForRAMConfig::default())?;
     let mut arena = Arena::new_in(&executor, Residency::RAM)?;                       // Arena<'_> refers to the executor
     let texts = vec![String::from("a cat on a mat"), String::from("a dog in the fog")];
-    let local = model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut Arena::new()?)?;        // the calling thread
-    let pooled = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?; // blocks on the executor
-    let call = model.deferred(&executor).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+    let local = model.text_encode(&texts, Outputs::EMBEDDINGS, DType::F32, &mut Arena::new()?)?;        // the calling thread
+    let pooled = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, DType::F32, &mut arena)?; // blocks on the executor
+    let call = model.deferred(&executor).text_encode(texts.clone(), Outputs::EMBEDDINGS, DType::F32, &mut arena)?;
     let encoded = call.wait()?;                                                       // or, inside async: call.await?
     let (east, west) = (Executor::for_ram(ExecutorForRAMConfig::default())?, Executor::for_ram(ExecutorForRAMConfig::default())?);
     let both = futures::executor::block_on(encode_both(&model, &east, &west, texts))?;
@@ -249,11 +254,10 @@ The rules every binding shares, such as contention and when the library reads in
 
 ```rust
 let host = ExecutorForRAMConfig::default();
-let threads = Executor::for_ram(ExecutorForRAMConfig { threads: 8, ..host })?;                               // zero takes 7/8 of the cores
-let domains = Executor::for_ram(ExecutorForRAMConfig { memory_domains: &[0, 1], ..host })?;                  // threads interleaved across two NUMA nodes
-let serial = Executor::for_ram(ExecutorForRAMConfig { cpu_class_ceiling: Some(CPUClass::Serial), ..host })?; // dispatches as the portable floor
-let capped = Executor::for_ram(ExecutorForRAMConfig { scratch_limit: 64 << 20, ..host })?;                   // 64 MB of scratch per thread, past which calls fail
-let local = Executor::default();                                                                             // owns nothing, runs on the calling thread
+let threads = Executor::for_ram(ExecutorForRAMConfig { threads: 8, ..host })?;              // zero takes 7/8 of the cores
+let domains = Executor::for_ram(ExecutorForRAMConfig { memory_domains: &[0, 1], ..host })?; // threads interleaved across two NUMA nodes
+let capped = Executor::for_ram(ExecutorForRAMConfig { scratch_limit: 64 << 20, ..host })?;  // 64 MB of scratch per thread, past which calls fail
+let local = Executor::default();                                                            // owns nothing, runs on the calling thread
 
 let streams = Executor::for_vram(ExecutorForVRAMConfig {
     devices: &[0, 1],       // a stream per device
@@ -265,10 +269,11 @@ let streams = Executor::for_vram(ExecutorForVRAMConfig {
 threads.drain(Mood::Spinning)?; // waits until no call holds it, then keeps spinning
 ```
 
-`cpu_class_ceiling` and `gpu_class_ceiling` cap the dispatch: calls run as the best class under them the hardware runs, and `None` sets no ceiling.
+An executor's `cpu_class_ceiling` caps how its threads wait, and its `gpu_class_ceiling` which GPUs it accepts and the class training runs as, while a model takes its own ceiling from its load.
 `gpu_devices(&mut devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and `for_vram` and `load_vram` name a device by its position there.
 Filling in that list opens every GPU in it, while `device_from_name("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
-`unsafe` appears only where you hand over streams of your own, as `Executor::for_vram_adopting(config, &streams)`, with one per device in `devices` order: a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it, while a Metal queue is retained and stays the caller's to release too.
+`unsafe` appears only where you hand over streams of your own, as `Executor::for_vram_adopting(config, &streams)`, with one CUDA or HIP stream or Metal queue per device in `devices` order.
+A stream you lend stays yours: the executor waits for it when it closes, and you destroy it after.
 `Executor::residency` answers `Residency::VRAM` when the executor drives GPUs, else `Residency::RAM`.
 An executor is `Send` but not `Sync`, so two threads that overlap take one apiece, while models stay freely shared.
 An arena borrows the executor that made it, so every arena drops before it, and dropping an executor drains it.
@@ -285,7 +290,7 @@ Every call, blocking or deferred, takes the arena as `&mut Arena` and its result
 ```rust
 let mut arena = Arena::new_in(&executor, Residency::RAM)?;
 for batch in &batches {
-    let encoded = model.on(&executor).text_encode(batch, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+    let encoded = model.on(&executor).text_encode(batch, Outputs::EMBEDDINGS, DType::F32, &mut arena)?;
     consume(encoded.embeddings.map(|rows| rows.values::<f32>()).transpose()?); // rewinds next iteration
 }
 ```
@@ -300,15 +305,16 @@ Every fallible call returns `uform::Result`, whose `Error` holds a `Status` and 
 The [C guide](../c/README.md#errors) lists what each status means.
 
 ```rust
-match model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena) {
+match model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, DType::F32, &mut arena) {
     Ok(encoded) => println!("{} items", encoded.embeddings.map_or(0, |rows| rows.count())),
     Err(Error { status: Status::Contended, .. }) => println!("the arena serves another call"),
-    Err(error) => println!("{}: {}", error.status, error.message),
+    Err(error) => println!("{error}"), // the status, then the message
 }
 ```
 
 `Status` mirrors the C enumerators' values and leaves success to `Result`, so an `Error` never holds `Status::Deferred`, which names a call not yet final.
-`Status`, `Scalar`, `Mood`, `CPUClass`, `GPUClass`, `GPUVendor`, `Modality`, `Objective`, `Negatives`, `MultimemTier`, `PairLossForm` and `LateInteractionSide` print through `Display` and parse through `FromStr` the names the C tables own, such as `"shape-mismatch"` or `"intel-haswell"`.
+`Status`, `DType`, `Mood`, `CPUClass`, `GPUClass`, `Modality`, `Objective`, `Negatives`, `MultimemTier`, `PairLossForm` and `LateInteractionSide` print through `Display` and parse through `FromStr` the names the C tables own, such as `"shape-mismatch"` or `"intel-haswell"`.
+`GPUVendor` only prints.
 A panic inside a progress handler aborts the process, since it cannot unwind through the library.
 
 ## Design

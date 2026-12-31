@@ -20,10 +20,10 @@ using namespace unum::uform;
 
 /** Refuses a quantization the enum never names, one the engine does not run its blocks in, or one
  *  this build left out. */
-static bool reject_quantization(uform_scalar_t const& quantization, uform_outcome_t* outcome) {
-    return reject_if(!names_scalar(quantization), uform_status_invalid_argument_k, "The quantization names no value",
+static bool reject_quantization(uform_dtype_t const& quantization, uform_outcome_t* outcome) {
+    return reject_if(!names_dtype(quantization), uform_status_invalid_argument_k, "The quantization names no value",
                      outcome) ||
-           reject_if(quantization != uform_scalar_bf16_k && quantization != uform_scalar_e4m3_k,
+           reject_if(quantization != uform_dtype_bf16_k && quantization != uform_dtype_e4m3_k,
                      uform_status_unsupported_k, "Blocks run in bf16 or e4m3 only", outcome) ||
            reject_if(!encoder_dtype_compiled(quantization), uform_status_unsupported_k,
                      "This build's UFORM_ENCODER_DTYPES leaves the dtype out", outcome);
@@ -47,8 +47,8 @@ static std::size_t read_whole_file(uform_bytes_view_t path, uform_outcome_t* out
 }
 
 /** Publishes a model of @p memory_usage bytes into @p output, once the handler, told of its one
- *  tensor, lets the load finish. */
-static void publish_model(uform_model_t* output, uform_scalar_t quantization, std::size_t memory_usage,
+ *  replica, lets the load finish. */
+static void publish_model(uform_model_t* output, uform_dtype_t quantization, std::size_t memory_usage,
                           uform_progress_t progress, uform_outcome_t* outcome) {
     if (reject_if(!progress_ticks_t {progress, 1}.carry_on(1), uform_status_cancelled_k,
                   "The caller's handler stopped the load", outcome))
@@ -62,6 +62,14 @@ static void publish_model(uform_model_t* output, uform_scalar_t quantization, st
 static bool reject_ceiling(uform_cpu_class_t const& ceiling, uform_outcome_t* outcome) {
     return reject_if(std::string_view(cpu_class_name(ceiling)) == "unrecognized", uform_status_invalid_argument_k,
                      "No CPU class has that value", outcome);
+}
+
+/** Refuses a VRAM load, which must name its GPUs, as this build drives none. */
+static void refuse_vram(uform_vram_options_t const& vram, uform_outcome_t* outcome) {
+    if (reject_if(!vram.devices || !vram.devices_count, uform_status_invalid_argument_k,
+                  "Name the GPUs to load the model on", outcome))
+        return;
+    propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
 }
 
 extern "C" {
@@ -100,13 +108,13 @@ void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
 void uform_model_load_vram(uform_model_load_vram_t* arguments) {
     if (through_executor<uform_model_load_vram>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
-    propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
+    refuse_vram(arguments->vram, outcome);
 }
 
 void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* arguments) {
     if (through_executor<uform_model_load_vram_buffer>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
-    propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
+    refuse_vram(arguments->vram, outcome);
 }
 
 void uform_model_describe(uform_model_describe_t* arguments) {
@@ -126,9 +134,11 @@ void uform_model_describe(uform_model_describe_t* arguments) {
                                uform_gpu_class_unknown_k};
 }
 
-/** Refuses later calls naming @p model and waits out those running; the stand-in holds nothing more
- *  to release. */
-void uform_model_close(uform_model_t model) {
+/** Refuses later calls naming the model and waits out those running; the stand-in holds nothing
+ *  more to release. */
+void uform_model_close(uform_model_close_t* arguments) {
+    deferred_outcome_t const outcome(arguments->outcome);
+    uform_model_t const model = arguments->model;
     if (!model) return;
     if (model->lifetime.close<serial_waiter_t, serial_atomic_ref>())
         model->lifetime.settle<serial_waiter_t, serial_atomic_ref>();

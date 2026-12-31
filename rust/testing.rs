@@ -7,7 +7,7 @@
 
 #![allow(dead_code, reason = "the Shared Testing region is the same in every sibling library, used or not")]
 
-use crate::types::{Executor, ExecutorForRAMConfig, Scalar, encoder_dtypes_compiled};
+use crate::types::{DType, Executor, ExecutorForRAMConfig, encoder_dtypes_compiled};
 
 /// The environment variable the run's seed is read from, as in the C and C++ suites.
 const SEED_VARIABLE: &str = "UFORM_SEED";
@@ -113,9 +113,9 @@ pub(crate) fn block_on<F: core::future::Future>(future: F) -> F::Output {
 }
 // endregion Shared Testing
 
-/// Whether this build's `UFORM_ENCODER_DTYPES` keeps `scalar`, so a model loads in it.
-pub(crate) fn keeps(scalar: Scalar) -> bool {
-    encoder_dtypes_compiled() >> scalar as u32 & 1 == 1
+/// Whether this build's `UFORM_ENCODER_DTYPES` keeps `dtype`, so a model loads in it.
+pub(crate) fn keeps(dtype: DType) -> bool {
+    encoder_dtypes_compiled() >> dtype as u32 & 1 == 1
 }
 
 /// The linked archive keeps exactly the dtypes Cargo asked `build.rs` for, so a stale one fails.
@@ -127,9 +127,9 @@ fn compiled_dtypes_match_cargo_selection() {
     }
     let requested = option_env!("UFORM_ENCODER_DTYPES").unwrap_or("bf16;e4m3");
     let mut expected: u64 = 0;
-    for (name, scalar) in [("bf16", Scalar::BF16), ("e4m3", Scalar::E4M3)] {
+    for (name, dtype) in [("bf16", DType::BF16), ("e4m3", DType::E4M3)] {
         if requested.split(';').any(|member| member == name) {
-            expected |= 1_u64 << scalar as u32;
+            expected |= 1_u64 << dtype as u32;
         }
     }
     assert_eq!(encoder_dtypes_compiled(), expected);

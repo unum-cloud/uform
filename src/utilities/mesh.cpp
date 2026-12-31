@@ -11,7 +11,7 @@
 #include <algorithm> // `std::sort` — the world-GPU-uniqueness check
 #include <utility>   // `std::move`
 
-#include <stringzilla/find.hpp> // `sz::split_characters`, `sz::partition`, `sz::strip`, `sz::contains`
+#include <stringzilla/find.hpp> // `sz::split_byteset`, `sz::partition`, `sz::strip`, `sz::contains`
 
 #include "uform/utilities/mesh.hpp"
 
@@ -110,7 +110,7 @@ bool mesh_topology_t::parse_facts_(sz::string_view_t payload, facts_t& facts) no
     sz::byteset_t const whitespaces = sz::whitespaces_set();
     bool index_parsed = false, count_parsed = false, multimem_parsed = false, devices_parsed = false,
          class_parsed = false;
-    for (sz::string_view_t line : sz::split_characters(payload, sz::newlines_set())) {
+    for (sz::string_view_t line : sz::split_byteset(payload, sz::newlines_set())) {
         auto [key, match, value] = sz::partition(line, ' ');
         value = sz::strip(value, whitespaces);
         if (key == "schema") facts.schema = value;
@@ -150,7 +150,7 @@ bool mesh_topology_t::parse_manifest_(sz::string_view_t payload, sz::string_view
     std::size_t parsed_rows = 0;
     u32_t multimem = 0;
     bool schema_matched = false, job_matched = false, multimem_matched = false;
-    for (sz::string_view_t line : sz::split_characters(payload, sz::newlines_set())) {
+    for (sz::string_view_t line : sz::split_byteset(payload, sz::newlines_set())) {
         auto [key, match, value] = sz::partition(line, ' ');
         if (key == "schema") schema_matched = sz::strip(value, whitespaces) == mesh_schema_k;
         else if (key == "job") job_matched = sz::strip(value, whitespaces) == job;
@@ -223,7 +223,7 @@ expected_t mesh_topology_t::collect_world_as_lead_(sz::string_view_t job, local_
                 peer.hostname, peer.device_count, peer.device_name, self.hostname, self.device_count, self.device_name);
         std::size_t peer_uuids = 0;
         // The peer's physical GPU identities join the world table; one uuid per claimed device.
-        for (sz::string_view_t token : sz::split_characters(facts.uuids, sz::whitespaces_set())) {
+        for (sz::string_view_t token : sz::split_byteset(facts.uuids, sz::whitespaces_set())) {
             if (token.empty()) continue;
             CUuuid uuid {};
             if (!parse_uuid_(token, uuid))

@@ -16,8 +16,14 @@ import Foundation
 import Testing
 import UForm
 
+/// Whether the library compiles each dtype, which the mask counts by its number in C.
+private let (compilesBF16, compilesE4M3) = (encoderDTypesCompiled >> 3 & 1 == 1, encoderDTypesCompiled >> 6 & 1 == 1)
+
+/// The dtypes this build's `UFORM_ENCODER_DTYPES` leaves out, whose loads answer unsupported.
+private let leftOut = (compilesBF16 ? [] : [DType.bf16]) + (compilesE4M3 ? [] : [.e4m3])
+
 /// The error a call failed with, and nil when it succeeded.
-private func failure<Value>(of body: @autoclosure () throws(UFormError) -> Value) -> UFormError? {
+private func failure<Value>(of body: @autoclosure () throws(UForm.Error) -> Value) -> UForm.Error? {
     do {
         _ = try body()
         return nil
@@ -28,7 +34,7 @@ private func failure<Value>(of body: @autoclosure () throws(UFormError) -> Value
 }
 
 /// The status a call failed with, and nil when it succeeded.
-private func failureStatus<Value>(of body: @autoclosure () throws(UFormError) -> Value) -> UForm.Status? {
+private func failureStatus<Value>(of body: @autoclosure () throws(UForm.Error) -> Value) -> UForm.Status? {
     failure(of: try body())?.status
 }
 
@@ -41,10 +47,213 @@ private func checkpoint() throws -> String {
 }
 
 /// A model over the checkpoint.
-private func model() throws -> Model { try Model.loadRam(path: try checkpoint()) }
+private func model() throws -> Model { try Model.loadRAM(path: try checkpoint()) }
 
-/// The dtypes this build's `UFORM_ENCODER_DTYPES` leaves out, whose loads answer unsupported.
-private let leftOut = [Scalar.bf16, .e4m3].filter { !encoderDTypeCompiled($0) }
+@Suite("Vocabulary")
+struct VocabularyTests {
+
+    /// Every closed set spells itself through the library's own tables, and reads only
+    /// those spellings back.
+    @Test func namesAreTheLibrarys() {
+        #expect(UForm.Status.invalidArgument.description == "invalid-argument")
+        #expect(UForm.Status(name: "contended") == .contended)
+        #expect(UForm.Status(name: "uninitialized") == .uninitialized)
+        #expect(UForm.Status(name: "not-a-status") == nil)
+        #expect(DType.bf16.description == "bf16")
+        #expect(DType(name: "u1x8") == .u1x8)
+        #expect(DType(name: "f128") == nil)
+        #expect(Mood.spinning.description == "spinning")
+        #expect(Mood(name: "asleep") == nil)
+        #expect(Modality.audio.description == "audio")
+        #expect(Modality(name: "video") == .video)
+        #expect(Modality(name: "smell") == nil)
+        #expect(Objective.joint.description == "joint")
+        #expect(Objective(name: "masked") == .masked)
+        #expect(Objective(name: "greedy") == nil)
+        #expect(Negatives.named.description == "named")
+        #expect(Negatives(name: "ambient") == .ambient)
+        #expect(MultimemTier.peerRead.description == "peer-read")
+        #expect(MultimemTier(name: "switch-reduced") == .switchReduced)
+        #expect(MultimemTier(name: "ring") == nil)
+        for form in [PairLossForm.derived, .balanced, .ranked, .sigmoid] {
+            #expect(PairLossForm(name: form.description) == form)
+        }
+        #expect(PairLossForm(name: "steep") == nil)
+        for side in [LateInteractionSide.none, .query, .document, .queryAndDocument] {
+            #expect(LateInteractionSide(name: side.description) == side)
+        }
+        #expect(LateInteractionSide.queryAndDocument.description == "query-and-document")
+        #expect(CPUClass.intelHaswell.description == "intel-haswell")
+        #expect(CPUClass(name: "wasm64-extended") == .wasm64Extended)
+        #expect(CPUClass(name: "pentium") == nil && CPUClass(name: "unknown") == nil)
+        #expect(GPUClass.nvidiaBlackwellRTX.description == "nvidia-blackwellrtx")
+        #expect(GPUClass(name: "amd-cdna4") == .amdCDNA4 && GPUClass(name: "unknown") == nil)
+        #expect(Residency.vram.description == "vram")
+    }
+
+    /// Every listed device has a vendor, and a machine without GPUs lists none
+    /// rather than failing.
+    @Test func gpuDevicesListWhatTheProcessDrives() throws {
+        #expect(try gpuDevices.allSatisfy { $0.vendor != .unknown && $0.gpuClass != nil })
+        #expect(failureStatus(of: try device(named: "cuda")) == .invalidArgument)
+        #expect(failureStatus(of: try device(named: "cuda:4096")) == .device)
+    }
+
+    @Test(.enabled(if: compilesBF16, "needs bf16 in UFORM_ENCODER_DTYPES"))
+    func aMissingCheckpointFailsWithTheIOStatus() {
+        #expect(failure(of: try Model.loadRAM(path: "/nonexistent/uform.safetensors"))?.status == .io)
+    }
+
+    @Test(.enabled(if: !leftOut.isEmpty, "needs a dtype UFORM_ENCODER_DTYPES leaves out"))
+    func leftOutDTypesLoadAsUnsupported() throws {
+        let path = try checkpoint()
+        for quantization in leftOut {
+            #expect(failureStatus(of: try Model.loadRAM(path: path, quantization: quantization)) == .unsupported)
+        }
+    }
+
+    @Test func theLibraryNamesItsCapabilities() {
+        #expect(version.hasPrefix("4."))
+        #expect(!capabilitiesCompiled.isEmpty)
+        #expect(!capabilitiesAvailable.isEmpty)
+    }
+}
+
+@Suite("Executors")
+struct ExecutorTests {
+
+    @Test func factoriesMirrorTheirConstructors() throws {
+        let executor = try Executor.forRAM(memoryDomains: [], threads: 2)
+        try executor.drain(mood: .spinning)
+        let arena = try Arena(on: executor, residency: .ram)
+        #expect(try arena.residency == .ram && Arena().residency == .ram)
+        #expect(executor.residency == .ram)
+        #expect(failureStatus(of: try Arena(on: executor, residency: .vram)) == .device)
+        if try gpuDevices.isEmpty { #expect(failureStatus(of: try Executor.forVRAM(devices: [0])) == .device) }
+        // The streams cross behind a pointer that has no count, so the binding counts them.
+        #expect(failureStatus(of: try Executor.forVRAM(devices: [0, 1], streams: [nil])) == .shapeMismatch)
+    }
+
+    /// A closed executor refuses later drains and arenas, and an arena it made closes after it.
+    @Test func closedExecutorsAndArenasRefuseLaterCalls() throws {
+        let executor = try Executor.forRAM(threads: 1)
+        let arena = try Arena(on: executor, residency: .ram)
+        try executor.close()
+        try executor.close()
+        #expect(failureStatus(of: try executor.drain()) == .uninitialized)
+        #expect(failureStatus(of: try Arena(on: executor, residency: .ram)) == .uninitialized)
+        try arena.close()
+        try arena.close()
+    }
+
+    /// A GPU's rows match the host's in an arena in RAM, and stay on the GPU in one in VRAM, which
+    /// this test never reads.
+    @Test(.enabled(if: try !gpuDevices.isEmpty, "needs a GPU"))
+    func aGPUWritesWhereItsArenaIs() throws {
+        let gpu = try Executor.forVRAM(devices: [0])
+        #expect(gpu.residency == .vram)
+        let path = try checkpoint()
+        let texts = ["a caption", "another, longer caption"]
+        let expected = try #require(try Model.loadRAM(path: path).textEncode(texts, arena: Arena()).embeddings)
+        let onGPU = try Model.loadVRAM(path: path, executor: gpu, devices: [0]).on(gpu)
+        #expect(failureStatus(of: try onGPU.textEncode(texts, arena: Arena())) == .device)
+        for residency in [Residency.ram, .vram] {
+            let arena = try Arena(on: gpu, residency: residency)
+            let rows = try #require(try onGPU.textEncode(texts, arena: arena).embeddings)
+            #expect(arena.residency == residency && rows.count == texts.count)
+            guard residency == .ram else { continue }
+            for (landed, row) in zip(rows, expected) {
+                let difference = zip(landed, row).reduce(Float(0)) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) }
+                #expect((difference / row.reduce(0) { $0 + $1 * $1 }).squareRoot() <= 0.05)
+            }
+            try arena.close()
+            #expect(failureStatus(of: try Model.loadRAM(path: path).textEncode(texts, arena: arena)) == .uninitialized)
+        }
+    }
+}
+
+/// Counts reports, which never arrive on two threads at once.
+private final class Reports: @unchecked Sendable {
+    var count = 0
+    var completed = 0
+}
+
+@Suite("Models", .enabled(if: compilesBF16, "needs bf16 in UFORM_ENCODER_DTYPES"))
+struct ModelTests {
+
+    @Test func loadsDescribeTheirCheckpoint() throws {
+        let executor = try Executor.forRAM()
+        let path = try checkpoint()
+        let quantization: DType = compilesE4M3 ? .e4m3 : .bf16
+        let loaded = try Model.loadRAM(path: path, executor: executor, quantization: quantization)
+        let description = try loaded.describe()
+        #expect(description.dimensions > 0 && description.context > 0)
+        #expect(description.quantization == quantization)
+        #expect(description.memoryUsage > 0)
+        #expect(try loaded.on(executor).describe().memoryUsage == description.memoryUsage)
+        #expect(try loaded.deferred(executor).describe().wait().dimensions == description.dimensions)
+
+        let bytes = [UInt8](try Data(contentsOf: URL(fileURLWithPath: path)))
+        #expect(try Model.loadRAMBuffer(bytes.span.bytes).describe().dimensions == description.dimensions)
+    }
+
+    /// A closed model refuses every later verb, and closing it again does nothing.
+    @Test func aClosedModelRefusesEveryLaterVerb() throws {
+        let closed = try model()
+        try closed.close()
+        #expect(failureStatus(of: try closed.describe()) == .uninitialized)
+        try closed.close()
+    }
+
+    /// Serial and a family this CPU does not run cap a load at serial, and an executor's ceiling
+    /// caps none; a build of one class loads it or refuses both. A RAM model names no GPU class.
+    @Test func aCeilingLoadsTheBestClassUnderIt() throws {
+        let path = try checkpoint()
+        let ceilings = [CPUClass.serial, .wasm64Extended]
+        let isMonoversioned = try Model.loadRAM(path: path).describe().cpuClass == .monoversioned
+        if failureStatus(of: try Executor.forRAM(cpuClassCeiling: .serial, threads: 1)) == .unsupported {
+            #expect(isMonoversioned)
+            for ceiling in ceilings {
+                #expect(failureStatus(of: try Model.loadRAM(path: path, cpuClassCeiling: ceiling)) == .unsupported)
+            }
+            return
+        }
+        let capped = try Executor.forRAM(cpuClassCeiling: .serial, threads: 1)
+        let uncapped = try Model.loadRAM(path: path).describe().cpuClass
+        #expect(try Model.loadRAM(path: path, executor: capped).describe().cpuClass == uncapped)
+        for ceiling in ceilings {
+            let description = try Model.loadRAM(path: path, cpuClassCeiling: ceiling).describe()
+            #expect(description.cpuClass == (isMonoversioned ? .monoversioned : .serial) && description.gpuClass == nil)
+        }
+    }
+
+    @Test func refusalsArriveAsStatuses() throws {
+        let path = try checkpoint()
+        #expect(failureStatus(of: try Model.loadRAM(path: path, quantization: .f32)) == .unsupported)
+        // The engine refuses an empty path as an argument, and the stub fails to open it.
+        #expect([.invalidArgument, .io].contains(failureStatus(of: try Model.loadRAM(path: ""))))
+        #expect(failureStatus(of: try Model.loadRAMBuffer([UInt8]().span.bytes)) == .invalidArgument)
+        // A VRAM load names its GPUs, and refuses one past those listed.
+        let missing = Int32(try gpuDevices.count)
+        for (devices, refusal) in [([Int32](), UForm.Status.invalidArgument), ([missing], .device)] {
+            let bytes = [UInt8](repeating: 1, count: 8)
+            #expect(failureStatus(of: try Model.loadVRAM(path: path, devices: devices)) == refusal)
+            #expect(failureStatus(of: try Model.loadVRAMBuffer(bytes.span.bytes, devices: devices)) == refusal)
+        }
+    }
+
+    @Test func aLoadHearsItsModelAndStops() throws {
+        let path = try checkpoint()
+        let reports = Reports()
+        _ = try Model.loadRAM(path: path) { completed, _ in
+            reports.count += 1
+            reports.completed = completed
+            return .continue
+        }
+        #expect(reports.count == 1 && reports.completed == 1)
+        #expect(failureStatus(of: try Model.loadRAM(path: path) { _, _ in .cancel }) == .cancelled)
+    }
+}
 
 /// CRC-32 of `bytes`, as PNG chunks store it.
 private func crc32(_ bytes: [UInt8]) -> UInt32 {
@@ -100,213 +309,7 @@ private func wav(samples: Int = 1600) -> [UInt8] {
 /// Every row of a run, widened to `Float`.
 private func values(_ rows: Rows?) -> [[Float]] { rows.map { $0.map { Array($0) } } ?? [] }
 
-/// Counts reports, which never arrive on two threads at once.
-private final class Reports: @unchecked Sendable {
-    var count = 0
-    var completed = 0
-}
-
-/// The statuses a handler's own calls failed with; a handler never runs on two threads at once.
-private final class Refusals: @unchecked Sendable {
-    var statuses: [UForm.Status?] = []
-}
-
-@Suite("Vocabulary")
-struct VocabularyTests {
-
-    /// Every closed set spells itself through the library's own tables, and reads only
-    /// those spellings back.
-    @Test func namesAreTheLibrarys() {
-        #expect(UForm.Status.invalidArgument.description == "invalid-argument")
-        #expect(UForm.Status(name: "contended") == .contended)
-        #expect(UForm.Status(name: "uninitialized") == .uninitialized)
-        #expect(UForm.Status(name: "not-a-status") == nil)
-        #expect(Scalar.bf16.description == "bf16")
-        #expect(Scalar(name: "u1x8") == .u1x8)
-        #expect(Scalar(name: "f128") == nil)
-        #expect(Mood.spinning.description == "spinning")
-        #expect(Mood(name: "asleep") == nil)
-        #expect(Modality.audio.description == "audio")
-        #expect(Modality(name: "video") == .video)
-        #expect(Modality(name: "smell") == nil)
-        #expect(Objective.joint.description == "joint")
-        #expect(Objective(name: "masked") == .masked)
-        #expect(Objective(name: "greedy") == nil)
-        #expect(Negatives.named.description == "named")
-        #expect(Negatives(name: "ambient") == .ambient)
-        #expect(MultimemTier.peerRead.description == "peer-read")
-        #expect(MultimemTier(name: "switch-reduced") == .switchReduced)
-        #expect(MultimemTier(name: "ring") == nil)
-        for form in [PairLossForm.derived, .balanced, .ranked, .sigmoid] {
-            #expect(PairLossForm(name: form.description) == form)
-        }
-        #expect(PairLossForm(name: "steep") == nil)
-        for side in [LateInteractionSide.none, .query, .document, .queryAndDocument] {
-            #expect(LateInteractionSide(name: side.description) == side)
-        }
-        #expect(LateInteractionSide.queryAndDocument.description == "query-and-document")
-        #expect(CPUClass.intelHaswell.description == "intel-haswell")
-        #expect(CPUClass(name: "wasm64-extended") == .wasm64Extended)
-        #expect(CPUClass(name: "pentium") == nil)
-        #expect(GPUClass.nvidiaBlackwellRTX.description == "nvidia-blackwellrtx")
-        #expect(GPUClass(name: "amd-cdna4") == .amdCDNA4)
-    }
-
-    /// Every listed device has a vendor, and a machine without GPUs lists none
-    /// rather than failing.
-    @Test func gpuDevicesListWhatTheProcessDrives() throws {
-        #expect(try gpuDevices.allSatisfy { $0.vendor != .unknown && $0.gpuClass != nil })
-        #expect(failureStatus(of: try device(named: "cuda")) == .invalidArgument)
-        #expect(failureStatus(of: try device(named: "cuda:4096")) == .device)
-    }
-
-    @Test(.enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
-    func aMissingCheckpointFailsWithTheIOStatus() {
-        #expect(failure(of: try Model.loadRam(path: "/nonexistent/uform.safetensors"))?.status == .io)
-    }
-
-    @Test(.enabled(if: !leftOut.isEmpty, "needs a dtype UFORM_ENCODER_DTYPES leaves out"))
-    func leftOutDTypesLoadAsUnsupported() throws {
-        let path = try checkpoint()
-        for quantization in leftOut {
-            #expect(failureStatus(of: try Model.loadRam(path: path, quantization: quantization)) == .unsupported)
-        }
-    }
-
-    @Test func theLibraryNamesItsCapabilities() {
-        #expect(version.hasPrefix("4."))
-        #expect(!capabilitiesCompiled.isEmpty)
-        #expect(!capabilitiesAvailable.isEmpty)
-    }
-}
-
-@Suite("Executors")
-struct ExecutorTests {
-
-    @Test func factoriesMirrorTheirConstructors() throws {
-        let executor = try Executor.forRam(memoryDomains: [], threads: 2)
-        try executor.drain(mood: .spinning)
-        let arena = try Arena(on: executor, residency: .ram)
-        #expect(try arena.residency == .ram && Arena().residency == .ram)
-        #expect(executor.residency == .ram)
-        #expect(failureStatus(of: try Arena(on: executor, residency: .vram)) == .device)
-        if try gpuDevices.isEmpty { #expect(failureStatus(of: try Executor.forVram(devices: [0])) == .device) }
-        // The streams cross behind a pointer that has no count, so the binding counts them.
-        #expect(failureStatus(of: try Executor.forVram(devices: [0, 1], streams: [nil])) == .shapeMismatch)
-    }
-
-    /// A closed executor refuses later drains and arenas, and an arena it made closes after it.
-    @Test func closedExecutorsAndArenasRefuseLaterCalls() throws {
-        let executor = try Executor.forRam(threads: 1)
-        let arena = try Arena(on: executor, residency: .ram)
-        executor.close()
-        executor.close()
-        #expect(failureStatus(of: try executor.drain()) == .uninitialized)
-        #expect(failureStatus(of: try Arena(on: executor, residency: .ram)) == .uninitialized)
-        try arena.close()
-        try arena.close()
-    }
-
-    /// A GPU's rows match the host's in an arena in RAM, and stay on the GPU in one in VRAM, which
-    /// this test never reads.
-    @Test(.enabled(if: try !gpuDevices.isEmpty, "needs a GPU"))
-    func aGPUWritesWhereItsArenaIs() throws {
-        let gpu = try Executor.forVram(devices: [0])
-        #expect(gpu.residency == .vram)
-        let path = try checkpoint()
-        let texts = ["a caption", "another, longer caption"]
-        let expected = try #require(try Model.loadRam(path: path).textEncode(texts, arena: Arena()).embeddings)
-        let onGPU = try Model.loadVram(path: path, executor: gpu).on(gpu)
-        #expect(failureStatus(of: try onGPU.textEncode(texts, arena: Arena())) == .device)
-        for residency in [Residency.ram, .vram] {
-            let arena = try Arena(on: gpu, residency: residency)
-            let rows = try #require(try onGPU.textEncode(texts, arena: arena).embeddings)
-            #expect(arena.residency == residency && rows.count == texts.count)
-            guard residency == .ram else { continue }
-            for (landed, row) in zip(rows, expected) {
-                let difference = zip(landed, row).reduce(Float(0)) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) }
-                #expect((difference / row.reduce(0) { $0 + $1 * $1 }).squareRoot() <= 0.05)
-            }
-            try arena.close()
-            #expect(failureStatus(of: try Model.loadRam(path: path).textEncode(texts, arena: arena)) == .uninitialized)
-        }
-    }
-}
-
-@Suite("Models", .enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
-struct ModelTests {
-
-    @Test func loadsDescribeTheirCheckpoint() throws {
-        let executor = try Executor.forRam()
-        let path = try checkpoint()
-        let quantization: Scalar = encoderDTypeCompiled(.e4m3) ? .e4m3 : .bf16
-        let loaded = try Model.loadRam(path: path, executor: executor, quantization: quantization)
-        let description = try loaded.describe()
-        #expect(description.dimensions > 0 && description.context > 0)
-        #expect(description.quantization == quantization)
-        #expect(description.memoryUsage > 0)
-        #expect(try loaded.on(executor).describe().memoryUsage == description.memoryUsage)
-        #expect(try loaded.deferred(executor).describe().wait().dimensions == description.dimensions)
-
-        let bytes = [UInt8](try Data(contentsOf: URL(fileURLWithPath: path)))
-        #expect(try Model.loadRamBuffer(bytes.span.bytes).describe().dimensions == description.dimensions)
-    }
-
-    /// A closed model refuses every later verb, and closing it again does nothing.
-    @Test func aClosedModelRefusesEveryLaterVerb() throws {
-        let closed = try model()
-        closed.close()
-        #expect(failureStatus(of: try closed.describe()) == .uninitialized)
-        closed.close()
-    }
-
-    /// Serial and a family this CPU does not run cap a load at serial; a build of one class loads
-    /// it or refuses both. A RAM model names no GPU class.
-    @Test func aCeilingLoadsTheBestClassUnderIt() throws {
-        let path = try checkpoint()
-        let ceilings = [CPUClass.serial, .wasm64Extended]
-        let isMonoversioned = try Model.loadRam(path: path).describe().cpuClass == .monoversioned
-        if failureStatus(of: try Executor.forRam(cpuClassCeiling: .serial, threads: 1)) == .unsupported {
-            #expect(isMonoversioned)
-            for ceiling in ceilings {
-                #expect(failureStatus(of: try Model.loadRam(path: path, cpuClassCeiling: ceiling)) == .unsupported)
-            }
-            return
-        }
-        let capped = try Executor.forRam(cpuClassCeiling: .serial, threads: 1)
-        let floor = try Model.loadRam(path: path, executor: capped).describe().cpuClass
-        #expect(floor == (isMonoversioned ? .monoversioned : .serial))
-        for ceiling in ceilings {
-            let description = try Model.loadRam(path: path, cpuClassCeiling: ceiling).describe()
-            #expect(description.cpuClass == floor && description.gpuClass == nil)
-        }
-    }
-
-    @Test func refusalsArriveAsStatuses() throws {
-        let path = try checkpoint()
-        #expect(failureStatus(of: try Model.loadRam(path: path, quantization: .f32)) == .unsupported)
-        // The engine refuses an empty path as an argument, and the stub fails to open it.
-        #expect([.invalidArgument, .io].contains(failureStatus(of: try Model.loadRam(path: ""))))
-        #expect(failureStatus(of: try Model.loadRamBuffer([UInt8]().span.bytes)) == .invalidArgument)
-        guard try gpuDevices.isEmpty else { return }
-        #expect(failureStatus(of: try Model.loadVram(path: path)) == .device)
-        #expect(failureStatus(of: try Model.loadVramBuffer([UInt8](repeating: 1, count: 8).span.bytes)) == .device)
-    }
-
-    @Test func aLoadHearsItsTensorsAndStops() throws {
-        let path = try checkpoint()
-        let reports = Reports()
-        _ = try Model.loadRam(path: path) { completed, _ in
-            reports.count += 1
-            reports.completed = completed
-            return .continue
-        }
-        #expect(reports.count == 1 && reports.completed == 1)
-        #expect(failureStatus(of: try Model.loadRam(path: path) { _, _ in .cancel }) == .cancelled)
-    }
-}
-
-@Suite("Encoding", .enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
+@Suite("Encoding", .enabled(if: compilesBF16, "needs bf16 in UFORM_ENCODER_DTYPES"))
 struct EncodeTests {
 
     /// Both surfaces come from one call, the states one row per byte of text, and nothing past
@@ -324,7 +327,7 @@ struct EncodeTests {
         )
         let embeddings = try #require(encoded.embeddings)
         let states = try #require(encoded.states)
-        #expect(embeddings.count == 2 && embeddings.columns == dimensions && embeddings.scalar == .f32)
+        #expect(embeddings.count == 2 && embeddings.columns == dimensions && embeddings.dtype == .f32)
         #expect(embeddings.stride == dimensions * 4)
         #expect(embeddings.allSatisfy { row in row.count == dimensions && row.allSatisfy(\.isFinite) })
         #expect(states.map(\.count) == [2, 3])
@@ -462,19 +465,19 @@ struct EncodeTests {
                 == .shapeMismatch
         )
         #expect(failureStatus(of: try model.audioEncodeSamples([[1]], sampleRate: 0, arena: arena)) == .invalidArgument)
-        let f64 = EncodeConfig(outputsScalar: .f64)
+        let f64 = EncodeConfig(outputsDType: .f64)
         #expect(failureStatus(of: try model.textEncode(["a"], arena: arena, config: f64)) == .unsupported)
     }
 
     /// Narrower outputs widen back to `Float` within their precision, from the same seeded draws.
-    @Test func narrowScalarsWidenOnRead() throws {
+    @Test func narrowDTypesWidenOnRead() throws {
         let model = try model()
         let dimensions = try model.describe().dimensions
         let wide = values(try model.textEncode(["scalars"], arena: try Arena()).embeddings)
-        for (scalar, tolerance) in [(Scalar.bf16, Float(1) / 128), (Scalar.f16, Float(1) / 1024)] {
-            let config = EncodeConfig(outputsScalar: scalar)
+        for (dtype, tolerance) in [(DType.bf16, Float(1) / 128), (DType.f16, Float(1) / 1024)] {
+            let config = EncodeConfig(outputsDType: dtype)
             let encoded = try model.textEncode(["scalars"], arena: try Arena(), config: config)
-            #expect(encoded.embeddings?.scalar == scalar && encoded.embeddings?.stride == dimensions * 2)
+            #expect(encoded.embeddings?.dtype == dtype && encoded.embeddings?.stride == dimensions * 2)
             let narrow = values(encoded.embeddings)
             #expect(zip(wide[0], narrow[0]).allSatisfy { abs($0 - $1) <= tolerance })
         }
@@ -529,7 +532,7 @@ struct EncodeTests {
     #if os(macOS) || os(Linux)
         @Test func aLaterCallEndsTheEarlierViews() async {
             await #expect(processExitsWith: .failure) {
-                let model = try Model.loadRam(path: try checkpoint())
+                let model = try Model.loadRAM(path: try checkpoint())
                 let arena = try Arena()
                 let first = try model.textEncode(["first"], arena: arena)
                 _ = try model.textEncode(["second"], arena: arena)
@@ -539,14 +542,19 @@ struct EncodeTests {
     #endif
 }
 
-@Suite("Deferred", .enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
+/// The statuses a handler's own calls failed with; a handler never runs on two threads at once.
+private final class Refusals: @unchecked Sendable {
+    var statuses: [UForm.Status?] = []
+}
+
+@Suite("Deferred", .enabled(if: compilesBF16, "needs bf16 in UFORM_ENCODER_DTYPES"))
 struct DeferredTests {
 
     /// The calling thread, a blocking executor call and a deferred one land the same rows, and a
     /// deferred call answers the same every time it is waited on.
     @Test func everyReceiverLandsTheSameRows() throws {
         let model = try model()
-        let executor = try Executor.forRam()
+        let executor = try Executor.forRAM()
         let texts = ["one", "two words"]
         let here = values(try model.textEncode(texts, arena: try Arena()).embeddings)
         let arena = try Arena(on: executor, residency: .ram)
@@ -559,14 +567,21 @@ struct DeferredTests {
     }
 
     /// A call made from the handler of a call holding the executor finishes `contended` without
-    /// running, and the holding call continues.
+    /// running, as closing that executor there does, and the holding call continues.
     @Test func aHeldExecutorRefusesOtherCalls() throws {
         let model = try model()
-        let executor = try Executor.forRam()
+        let executor = try Executor.forRAM()
         let refusals = Refusals()
         let config = EncodeConfig(progress: { _, _ in
-            do throws(UFormError) {
+            do throws(UForm.Error) {
                 _ = try model.on(executor).describe()
+                refusals.statuses.append(nil)
+            }
+            catch {
+                refusals.statuses.append(error.status)
+            }
+            do throws(UForm.Error) {
+                try executor.close()
                 refusals.statuses.append(nil)
             }
             catch {
@@ -585,7 +600,7 @@ struct DeferredTests {
     /// submission.
     @Test func drainingFinishesTheCopiedCalls() throws {
         let model = try model()
-        let executor = try Executor.forRam()
+        let executor = try Executor.forRAM()
         let arena = try Arena(on: executor, residency: .ram)
         var texts = ["copied"]
         let call = try model.deferred(executor).textEncode(texts, outputs: .states, arena: arena)
@@ -599,7 +614,7 @@ struct DeferredTests {
     /// awaiting actor's isolation.
     @MainActor @Test func awaitingSuspendsOnTheConcurrencyRuntime() async throws {
         let model = try model()
-        let executor = try Executor.forRam()
+        let executor = try Executor.forRAM()
         let call = try model.deferred(executor).audioEncodeSamples(
             [Array(repeating: 0.25, count: 512)],
             sampleRate: 8000,
@@ -614,7 +629,7 @@ struct DeferredTests {
     /// A failure the library catches arrives through the call's status and wait.
     @Test func failuresArriveOnceFinal() throws {
         let model = try model()
-        let executor = try Executor.forRam()
+        let executor = try Executor.forRAM()
         let arena = try Arena(on: executor, residency: .ram)
         let call = try model.deferred(executor).textEncode(["a"], outputs: [], arena: arena)
         #expect(failureStatus(of: try call.wait()) == .invalidArgument)
@@ -627,7 +642,7 @@ struct DeferredTests {
     /// A final deferred call gives back its executor and its arena, so both serve the next call.
     @Test func aFinalDeferredCallGivesBackItsArena() throws {
         let model = try model()
-        let executor = try Executor.forRam()
+        let executor = try Executor.forRAM()
         let arena = try Arena(on: executor, residency: .ram)
         let call = try model.deferred(executor).textEncode(["held"], arena: arena)
         let held = try call.wait()
@@ -639,7 +654,7 @@ struct DeferredTests {
     /// dangle.
     @Test func releasingADeferredCallWaitsForIt() throws {
         let model = try model()
-        let executor = try Executor.forRam()
+        let executor = try Executor.forRAM()
         let reports = Reports()
         let config = EncodeConfig(progress: { completed, _ in
             reports.completed = completed
@@ -664,12 +679,12 @@ struct TrainTests {
     }
 
     /// Training constructors refuse a RAM executor, with the status depending on the build.
-    @Test func constructorsRefuseRamExecutor() throws {
-        let executor = try Executor.forRam()
+    @Test func constructorsRefuseRAMExecutor() throws {
+        let executor = try Executor.forRAM()
         let trainingRefusal: UForm.Status = trainingCompiled ? .device : .unsupported
         #expect(failureStatus(of: try Mesh.bootstrap(executor: executor)) == trainingRefusal)
         let refused = failureStatus(
-            of: try Trainer.initVram(
+            of: try Trainer.initVRAM(
                 executor: executor,
                 depth: 2,
                 hidden: 128,
@@ -680,18 +695,32 @@ struct TrainTests {
         #expect(refused == trainingRefusal)
     }
 
+    /// A closed mesh refuses every later call, and closing it again does nothing.
+    @Test(.enabled(if: try trainingCompiled && !gpuDevices.isEmpty, "needs training and a GPU"))
+    func aClosedMeshRefusesLaterCalls() throws {
+        let mesh = try Mesh.bootstrap(executor: try Executor.forVRAM(devices: [0]))
+        #expect(try mesh.describe().gpusPerHostDomain == 1)
+        try mesh.close()
+        try mesh.close()
+        #expect(failureStatus(of: try mesh.describe()) == .uninitialized)
+    }
+
     /// The receivers expose the trainer's own verbs, blocking or deferred; without a GPU no trainer
     /// exists, so only their shapes are checked here.
     @Test func receiversCarryTheTrainersVerbs() {
-        let blocking: (Trainer, Executor) throws(UFormError) -> TrainerStep = { trainer, executor throws(UFormError) in
+        let blocking: (Trainer, Executor) throws(UForm.Error) -> TrainerStep = {
+            trainer,
+            executor throws(UForm.Error) in
             try trainer.on(executor).step(modalities: [.text], contents: [[1]])
         }
-        let deferred: (Trainer, Executor) throws(UFormError) -> Deferred<TrainerStep> = {
+        let deferred: (Trainer, Executor) throws(UForm.Error) -> Deferred<TrainerStep> = {
             trainer,
-            executor throws(UFormError) in
+            executor throws(UForm.Error) in
             try trainer.deferred(executor).step(modalities: [.text], contents: (data: [1], offsets: [0, 1]))
         }
-        let saved: (Trainer, Executor) throws(UFormError) -> Deferred<Void> = { trainer, executor throws(UFormError) in
+        let saved: (Trainer, Executor) throws(UForm.Error) -> Deferred<Void> = {
+            trainer,
+            executor throws(UForm.Error) in
             try trainer.deferred(executor).save(path: "checkpoint.safetensors")
         }
         _ = (blocking, deferred, saved)
@@ -701,8 +730,8 @@ struct TrainTests {
     /// those before it.
     @Test(.enabled(if: try trainingCompiled && !gpuDevices.isEmpty, "needs training and a GPU"))
     func aDeferredStepReturnsBeforeItsGPUEnds() throws {
-        let gpu = try Executor.forVram(devices: [0])
-        let trainer = try Trainer.initVram(
+        let gpu = try Executor.forVRAM(devices: [0])
+        let trainer = try Trainer.initVRAM(
             executor: gpu,
             depth: 4,
             hidden: 512,
@@ -724,16 +753,16 @@ struct TrainTests {
 /// The Quickstart of `swift/README.md`, line for line. It reads the checkpoint and the photo from
 /// the paths the suite owns rather than `model.safetensors` and `cat.png` in the working directory,
 /// since suites run in parallel and share one, and it returns the caption it would print.
-@Suite("Quickstart", .enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
+@Suite("Quickstart", .enabled(if: compilesBF16, "needs bf16 in UFORM_ENCODER_DTYPES"))
 struct QuickstartTests {
     @Test func theCaptionClosestToThePhotoIsNamed() throws {
         let photoPath = FileManager.default.temporaryDirectory.appendingPathComponent("cat-\(UUID().uuidString).png")
         try Data(png()).write(to: photoPath)
 
-        let executor = try Executor.forRam()
+        let executor = try Executor.forRAM()
         let textsArena = try Arena(on: executor, residency: .ram)
         let imagesArena = try Arena(on: executor, residency: .ram)
-        let model = try Model.loadRam(path: try checkpoint())
+        let model = try Model.loadRAM(path: try checkpoint())
 
         let captions = ["a cat on a mat", "a sunrise over the bay"]
         let photo = [UInt8](try Data(contentsOf: photoPath))

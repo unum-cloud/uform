@@ -96,7 +96,7 @@ def unraisable(monkeypatch: pytest.MonkeyPatch) -> list[object]:
 @pytest.fixture
 def checkpoint(any_checkpoint: Path) -> Path:
     """`any_checkpoint` for a test loading its model in BFloat16, skipped when this build leaves bf16 out."""
-    if not encoder_dtype_compiled(uform.Scalar.BF16):
+    if not encoder_dtype_compiled(uform.DType.BF16):
         pytest.skip("needs bf16 in UFORM_ENCODER_DTYPES")
     return any_checkpoint
 

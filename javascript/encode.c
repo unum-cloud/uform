@@ -8,8 +8,7 @@
  *
  *  Every verb takes the executor and the completion first, so one native function serves the
  *  calling thread, a blocking receiver and a deferred one alike, then its tape, then the arena, the
- *  surfaces it keeps, the scalar they land as, and the progress handler a call on the calling
- *  thread may take.
+ *  surfaces it keeps, the dtype they land as, and the progress handler of the calling thread.
  */
 #include "lib.h"
 
@@ -51,7 +50,7 @@ typedef struct uform_js_encode_arguments_t {
     uform_completion_t completion;
     uform_tape_view_t tape;
     uform_arena_t arena;
-    uform_scalar_t outputs_scalar;
+    uform_dtype_t outputs_dtype;
     uform_progress_t progress;
     uform_rows_view_t* embeddings;
     uform_rows_tape_view_t* states;
@@ -65,7 +64,7 @@ static napi_value uform_js_stats_object(napi_env env, uform_encode_stats_t const
     return uform_js_object(env, 2, names, values);
 }
 
-/** Views the ragged rows of @p count items as @c {data, rows, columns, stride, scalar, offsets},
+/** Views the ragged rows of @p count items as @c {data, rows, columns, stride, dtype, offsets},
  *  set as @p name of @p object; @c false with an exception pending. */
 static bool uform_js_rows_tape_set(napi_env env, napi_value object, char const* name, napi_value arena,
                                    uform_rows_tape_view_t const* tape, size_t count) {
@@ -107,8 +106,7 @@ static napi_value uform_js_finish_encode(napi_env env, uform_js_call_t* call, na
 
 /**
  *  @brief Opens an encode call, reading the executor, the completion, the tape in arguments two and
- *      three, and the arena, the surfaces, the scalar and the progress handler from argument
- *      @p tail on.
+ *      three, and the arena, the surfaces, the dtype and the progress handler from @p tail on.
  *  @return The call, or @c NULL with an exception pending.
  */
 static uform_js_encode_call_t* uform_js_encode_open(napi_env env, napi_callback_info info, size_t wanted,
@@ -127,7 +125,7 @@ static uform_js_encode_call_t* uform_js_encode_open(napi_env env, napi_callback_
     if (!uform_js_tape_from_value(env, arguments[2], arguments[3], "inputs", element_type, &call->header, &call->count,
                                   &parsed->tape) ||
         !uform_js_size_from_value(env, arguments[tail + 1], "outputs", &outputs) ||
-        !uform_js_scalar_from_value(env, arguments[tail + 2], "outputsScalar", &parsed->outputs_scalar) ||
+        !uform_js_dtype_from_value(env, arguments[tail + 2], "outputsDType", &parsed->outputs_dtype) ||
         !uform_js_progress_from_value(env, arguments[tail + 3], parsed->executor, &call->header, &parsed->progress) ||
         !uform_js_arena_from_value(env, arguments[tail], &call->header, &parsed->arena)) {
         uform_js_call_abandon(&call->header, &local->header);
@@ -155,7 +153,7 @@ typedef enum uform_js_files_t {
 } uform_js_files_t;
 
 /** @c textEncode, @c imageEncode, @c videoEncode and @c audioEncode(executor, completion, bytes,
- *  offsets, arena, outputs, outputsScalar, progress) → @c {embeddings, states, stats}, viewed
+ *  offsets, arena, outputs, outputsDType, progress) → @c {embeddings, states, stats}, viewed
  *  inside @p arena. */
 static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, uform_js_files_t verb) {
     napi_value arguments[8], self = NULL, deferred = NULL;
@@ -183,7 +181,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
                                       .states = parsed.states,
                                       .token_vectors = parsed.token_vectors,
                                       .arena = parsed.arena,
-                                      .outputs_scalar = parsed.outputs_scalar,
+                                      .outputs_dtype = parsed.outputs_dtype,
                                       .progress = parsed.progress,
                                       .stats = &call->stats};
         uform_text_encode(&encode);
@@ -199,7 +197,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
                                        .states = parsed.states,
                                        .token_vectors = parsed.token_vectors,
                                        .arena = parsed.arena,
-                                       .outputs_scalar = parsed.outputs_scalar,
+                                       .outputs_dtype = parsed.outputs_dtype,
                                        .progress = parsed.progress,
                                        .stats = &call->stats};
         uform_image_encode(&encode);
@@ -215,7 +213,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
                                        .states = parsed.states,
                                        .token_vectors = parsed.token_vectors,
                                        .arena = parsed.arena,
-                                       .outputs_scalar = parsed.outputs_scalar,
+                                       .outputs_dtype = parsed.outputs_dtype,
                                        .progress = parsed.progress,
                                        .stats = &call->stats};
         uform_video_encode(&encode);
@@ -231,7 +229,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
                                        .states = parsed.states,
                                        .token_vectors = parsed.token_vectors,
                                        .arena = parsed.arena,
-                                       .outputs_scalar = parsed.outputs_scalar,
+                                       .outputs_dtype = parsed.outputs_dtype,
                                        .progress = parsed.progress,
                                        .stats = &call->stats};
         uform_audio_encode(&encode);
@@ -257,7 +255,7 @@ static napi_value uform_js_audio_encode(napi_env env, napi_callback_info info) {
 }
 
 /** @c imageEncodePixels(executor, completion, rgb, offsets, heights, widths, arena, outputs,
- *  outputsScalar, progress) → @c {embeddings, states, stats}, viewed inside @p arena. */
+ *  outputsDType, progress) → @c {embeddings, states, stats}, viewed inside @p arena. */
 static napi_value uform_js_image_encode_pixels(napi_env env, napi_callback_info info) {
     napi_value arguments[10], self = NULL, deferred = NULL;
     uform_js_encode_call_t local;
@@ -297,7 +295,7 @@ static napi_value uform_js_image_encode_pixels(napi_env env, napi_callback_info 
                                           .states = parsed.states,
                                           .token_vectors = parsed.token_vectors,
                                           .arena = parsed.arena,
-                                          .outputs_scalar = parsed.outputs_scalar,
+                                          .outputs_dtype = parsed.outputs_dtype,
                                           .progress = parsed.progress,
                                           .stats = &call->stats};
     uform_image_encode_pixels(&encode);
@@ -305,7 +303,7 @@ static napi_value uform_js_image_encode_pixels(napi_env env, napi_callback_info 
 }
 
 /** @c audioEncodeSamples(executor, completion, samples, offsets, sampleRate, arena, outputs,
- *  outputsScalar, progress) → @c {embeddings, states, stats}, viewed inside @p arena. */
+ *  outputsDType, progress) → @c {embeddings, states, stats}, viewed inside @p arena. */
 static napi_value uform_js_audio_encode_samples(napi_env env, napi_callback_info info) {
     napi_value arguments[9], self = NULL, deferred = NULL;
     uform_js_encode_call_t local;
@@ -337,7 +335,7 @@ static napi_value uform_js_audio_encode_samples(napi_env env, napi_callback_info
                                            .states = parsed.states,
                                            .token_vectors = parsed.token_vectors,
                                            .arena = parsed.arena,
-                                           .outputs_scalar = parsed.outputs_scalar,
+                                           .outputs_dtype = parsed.outputs_dtype,
                                            .progress = parsed.progress,
                                            .stats = &call->stats};
     uform_audio_encode_samples(&encode);

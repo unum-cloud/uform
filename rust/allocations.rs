@@ -50,7 +50,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 #[test]
 fn deferred_calls_allocate_nothing_once_warm() {
-    if uform::encoder_dtypes_compiled() >> uform::Scalar::BF16 as u32 & 1 == 0 {
+    if uform::encoder_dtypes_compiled() >> uform::DType::BF16 as u32 & 1 == 0 {
         return eprintln!("skipped: needs bf16 in UFORM_ENCODER_DTYPES");
     }
     let checkpoint = match std::env::var_os("UFORM_TEST_CHECKPOINT") {

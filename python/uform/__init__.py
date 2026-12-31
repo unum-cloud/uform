@@ -34,7 +34,7 @@ training_compiled: bool
 """Whether the linked library was built with training."""
 
 encoder_dtypes_compiled: int
-"""The block-product dtypes this build's encoder compiles, bit `n` standing for the `Scalar` valued `n`."""
+"""The block-product dtypes this build's encoder compiles, bit `n` standing for the `DType` valued `n`."""
 
 gpu_devices: tuple[GPUDevice, ...]
 """Every GPU this process can drive, listed anew on each read, so importing the package opens none."""

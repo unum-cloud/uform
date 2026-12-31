@@ -124,12 +124,12 @@ template <std::size_t alignment_>
 /** The launch of @c a · Bᵀ over all of its depth in @p tier_type_ 's tiles, B the @p columns rows
  *  NumKong packed into @p packed , whose header gives their padded stride. */
 template <a_product_tier tier_type_, a_product_scalar scalar_type_>
-[[nodiscard]] static __device__ nk_cross_tile_arguments_t product_arguments(nk::tensor_view<scalar_type_, 2> a,
-                                                                            b8r1_view_t packed,
-                                                                            std::size_t columns) noexcept {
-    nk_cross_packed_buffer_header_t const* const header = reinterpret_cast<nk_cross_packed_buffer_header_t const*>(
+[[nodiscard]] static __device__ nk_dots_tile_arguments_t product_arguments(nk::tensor_view<scalar_type_, 2> a,
+                                                                           b8r1_view_t packed,
+                                                                           std::size_t columns) noexcept {
+    nk_dots_packed_buffer_header_t const* const header = reinterpret_cast<nk_dots_packed_buffer_header_t const*>(
         packed.data());
-    nk_cross_tile_arguments_t arguments {};
+    nk_dots_tile_arguments_t arguments {};
     arguments.a = reinterpret_cast<unsigned char const*>(a.data());
     arguments.b = reinterpret_cast<unsigned char const*>(header + 1);
     arguments.rows_end = a.extent(0), arguments.column_count = columns;
@@ -164,9 +164,9 @@ using packed_operand_t = typename packed_operand<tier_type_>::type;
 /** The tile arguments of a product over @p columns rows of @p packed : a tensor-memory tier's
  *  record carries them as the host built it. */
 template <a_product_tier tier_type_, a_product_scalar scalar_type_>
-[[nodiscard]] static __device__ nk_cross_tile_arguments_t tile_arguments(nk::tensor_view<scalar_type_, 2> a,
-                                                                         packed_operand_t<tier_type_> packed,
-                                                                         std::size_t columns) noexcept {
+[[nodiscard]] static __device__ nk_dots_tile_arguments_t tile_arguments(nk::tensor_view<scalar_type_, 2> a,
+                                                                        packed_operand_t<tier_type_> packed,
+                                                                        std::size_t columns) noexcept {
     if constexpr (a_tensor_memory_tier<tier_type_>) return packed->tile;
     else return product_arguments<tier_type_>(a, packed, columns);
 }
@@ -192,12 +192,12 @@ template <a_product_tier tier_type_>
  *  @p accumulators , calling @p tile with the position of each. */
 template <a_product_tier tier_type_, typename tile_type_>
 static __device__ __forceinline__ void for_each_tile(typename tier_type_::shared_t* shared,
-                                                     nk_cross_tile_arguments_t const& arguments,
+                                                     nk_dots_tile_arguments_t const& arguments,
                                                      typename tier_type_::accumulators_t& accumulators,
                                                      tile_type_ const& tile) noexcept {
-    nk_cross_tile_position_t position {};
-    nk_cross_piece_t piece {};
-    for (nk_size_t step = 0; nk_cross_piece_simt_(whole_band_k, &arguments, blockIdx.x, gridDim.x, step, &piece);
+    nk_dots_tile_position_t position {};
+    nk_dots_piece_t piece {};
+    for (nk_size_t step = 0; nk_dots_piece_simt_(whole_band_k, &arguments, blockIdx.x, gridDim.x, step, &piece);
          ++step) {
         __syncthreads(); // the previous tile's last ring reads retire before this tile's prologue refills it
         if (!tier_type_::mainloop(shared, &arguments, piece, accumulators, &position) || !piece.closes) continue;
@@ -220,7 +220,7 @@ static __device__ __forceinline__ void for_each_tile(typename tier_type_::shared
 template <a_product_tier tier_type_, typename drain_type_>
 static __device__ __forceinline__ void drain_sums(typename tier_type_::shared_t* shared,
                                                   typename tier_type_::accumulators_t const& accumulators,
-                                                  nk_cross_tile_position_t const& position, std::size_t rows,
+                                                  nk_dots_tile_position_t const& position, std::size_t rows,
                                                   drain_type_ const& drain) noexcept {
 
     constexpr unsigned units_per_row_k = strip_columns_k / unit_sums_k, units_k = tier_type_::tile_k * units_per_row_k;
@@ -291,7 +291,7 @@ static __device__ __forceinline__ void rebase_row(head_rows_t const& head, unsig
 template <a_product_tier tier_type_, a_row_prepare prepare_type_>
 [[nodiscard]] static __device__ __forceinline__ head_rows_t head_inverse_rms(
     typename tier_type_::shared_t* shared, typename tier_type_::accumulators_t const& accumulators,
-    nk_cross_tile_position_t const& position, std::size_t rows, f32_t epsilon, prepare_type_ const& prepare) noexcept {
+    nk_dots_tile_position_t const& position, std::size_t rows, f32_t epsilon, prepare_type_ const& prepare) noexcept {
     f32_t* const statistics = reinterpret_cast<f32_t*>(staging_ring<tier_type_>(shared, accumulators) + strip_bytes_k);
     f32_t* const scales = statistics + row_partials_k * head_width_k;
     head_rows_t const head {{statistics, head_width_k, row_partials_k}, scales, scales + head_width_k};
@@ -351,8 +351,8 @@ static __device__ __forceinline__ void swiglu_product(nk::tensor_view<scalar_typ
     __shared__ __attribute__((aligned(128))) typename tier_type_::shared_t shared;
     typename tier_type_::accumulators_t accumulators = opened_accumulators<tier_type_>(packed);
     std::size_t const features = silu_up.extent(1);
-    nk_cross_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, 2 * features);
-    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_cross_tile_position_t const& position) {
+    nk_dots_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, 2 * features);
+    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_dots_tile_position_t const& position) {
         drain_sums<tier_type_>(&shared, accumulators, position, arguments.rows_end,
                                [&](std::size_t token, unsigned, unsigned column, f32_t const* sums) {
                                    std::size_t const feature = (position.first_column + column) / 2;
@@ -382,8 +382,8 @@ static __device__ __forceinline__ void residual_product(bf16r2_view_t a, packed_
                                                         f32r2_view_t residual, f32r2_span_t output) noexcept {
     __shared__ __attribute__((aligned(128))) typename tier_type_::shared_t shared;
     typename tier_type_::accumulators_t accumulators = opened_accumulators<tier_type_>(packed);
-    nk_cross_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, output.extent(1));
-    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_cross_tile_position_t const& position) {
+    nk_dots_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, output.extent(1));
+    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_dots_tile_position_t const& position) {
         drain_sums<tier_type_>(&shared, accumulators, position, arguments.rows_end,
                                [&](std::size_t token, unsigned, unsigned column, f32_t const* sums) {
                                    std::size_t const first = position.first_column + column;
@@ -405,8 +405,8 @@ static __device__ __forceinline__ void residual_product_e4m3(e4m3r2_view_t a, pa
     using scalars_t = typename tier_type_::scalars_t;
     __shared__ __attribute__((aligned(128))) typename tier_type_::shared_t shared;
     typename tier_type_::accumulators_t accumulators = opened_accumulators<tier_type_>(packed);
-    nk_cross_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, output.extent(1));
-    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_cross_tile_position_t const& position) {
+    nk_dots_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, output.extent(1));
+    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_dots_tile_position_t const& position) {
         drain_sums<tier_type_>(
             &shared, accumulators, position, arguments.rows_end,
             [&](std::size_t token, unsigned, unsigned column, f32_t const* sums) {
@@ -446,9 +446,9 @@ static __device__ __forceinline__ void qk_norm_rope_product(nk::tensor_view<scal
         "The ring holds a strip and the QK-norm's row statistics and flag");
     __shared__ __attribute__((aligned(128))) typename tier_type_::shared_t shared;
     typename tier_type_::accumulators_t accumulators = opened_accumulators<tier_type_>(packed);
-    nk_cross_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, columns);
+    nk_dots_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, columns);
     std::size_t const rows = arguments.rows_end, normalized_heads = 2 * columns / (3 * head_width_k);
-    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_cross_tile_position_t const& position) {
+    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_dots_tile_position_t const& position) {
         std::size_t const head = position.first_column / head_width_k;
         head_role_t const role = head < normalized_heads ? head_role_t::query_key_k : head_role_t::value_k;
         head_rows_t statistics {};
@@ -497,8 +497,8 @@ static __device__ __forceinline__ void swiglu_backward_product(bf16r2_view_t a, 
     __shared__ __attribute__((aligned(128))) typename tier_type_::shared_t shared;
     typename tier_type_::accumulators_t accumulators = opened_accumulators<tier_type_>(packed);
     std::size_t const features = gate_up.extent(1) / 2;
-    nk_cross_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, features);
-    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_cross_tile_position_t const& position) {
+    nk_dots_tile_arguments_t const arguments = tile_arguments<tier_type_>(a, packed, features);
+    for_each_tile<tier_type_>(&shared, arguments, accumulators, [&](nk_dots_tile_position_t const& position) {
         drain_sums<tier_type_>(
             &shared, accumulators, position, arguments.rows_end,
             [&](std::size_t token, unsigned, unsigned column, f32_t const* sums) {

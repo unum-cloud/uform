@@ -15,13 +15,13 @@ dependencies: [
 ```
 
 The package compiles the Swift surface only.
-SwiftPM downloads the engine prebuilt, as the release's `UFormC` XCFramework on Apple platforms and as its artifact bundle on Linux, and the engine links the system codecs, libjpeg-turbo, libpng, libwebp and FFmpeg, which the application provides.
+SwiftPM downloads the engine prebuilt, as the release's `UFormC` artifact bundle, and the engine opens the system codecs, libjpeg-turbo, libpng, libwebp and FFmpeg, once a call decodes a file.
 A checkout builds its own with CMake and points `UFORM_SWIFT_ARTIFACT` at it, relative to the package root:
 
 ```sh
 cmake --preset swift
 cmake --build --preset swift
-UFORM_SWIFT_ARTIFACT=build_swift/UFormC.xcframework swift build # UFormC.artifactbundle off Apple platforms
+UFORM_SWIFT_ARTIFACT=build_swift/UFormC.artifactbundle swift build
 ```
 
 The test suite runs in seconds against the stub library, which answers every verb with deterministic rows of the right shape:
@@ -29,7 +29,7 @@ The test suite runs in seconds against the stub library, which answers every ver
 ```sh
 cmake --preset swift -D UFORM_BUILD_STUB=ON
 cmake --build --preset swift
-UFORM_SWIFT_ARTIFACT=build_swift/UFormC.xcframework swift test # UFormC.artifactbundle off Apple platforms
+UFORM_SWIFT_ARTIFACT=build_swift/UFormC.artifactbundle swift test
 ```
 
 `version` names the release a build came from, `capabilitiesCompiled` the hardware it was compiled for, and `capabilitiesAvailable` what the machine offers.
@@ -42,10 +42,10 @@ Encode two captions and a photo into one space, then pick the caption closest to
 import Foundation
 import UForm
 
-let executor = try Executor.forRam()                             // the threads every receiver names
+let executor = try Executor.forRAM()                             // the threads every receiver names
 let textsArena = try Arena(on: executor, residency: .ram)        // a call rewinds its arena, so two outputs need two
 let imagesArena = try Arena(on: executor, residency: .ram)
-let model = try Model.loadRam(path: "model.safetensors")
+let model = try Model.loadRAM(path: "model.safetensors")
 
 let captions = ["a cat on a mat", "a sunrise over the bay"]
 let photo = [UInt8](try Data(contentsOf: URL(fileURLWithPath: "cat.png")))
@@ -76,7 +76,7 @@ let encoded = try model.textEncode(
     texts, outputs: [.embeddings, .states], arena: arena, config: EncodeConfig(stats: stats))
 let pooled = encoded.embeddings!                  // pooled[i] is item i's row
 let states = encoded.states!                      // states[i] is item i's rows, one per byte of its text
-print(pooled.columns, pooled.stride, pooled.scalar, states[0].count, stats.truncated)
+print(pooled.columns, pooled.stride, pooled.dtype, states[0].count, stats.truncated)
 ```
 
 The six verbs take one input form each:
@@ -90,11 +90,11 @@ try model.audioEncode([wav], arena: arena)                                      
 try model.audioEncodeSamples([samples], sampleRate: 16_000, arena: arena)             // mono Float samples
 ```
 
-`EncodeConfig` holds the rest: `outputsScalar`, `f32` by default, and a `progress` handler with its `progressSteps`.
+`EncodeConfig` holds the rest: `outputsDType`, `f32` by default, and a `progress` handler with its `progressSteps`.
 Rows of `f32`, `bf16` and `f16` read as `Float`, and `withUnsafeBytes` hands any scalar on as stored, such as to a USearch index.
 
 ```swift
-let config = EncodeConfig(outputsScalar: .bf16, progress: { done, total in done < limit ? .continue : .cancel })
+let config = EncodeConfig(outputsDType: .bf16, progress: { done, total in done < limit ? .continue : .cancel })
 let narrow = try model.textEncode(texts, arena: arena, config: config)
 narrow.embeddings!.withUnsafeBytes { bytes in index.add(bytes) }
 ```
@@ -121,22 +121,22 @@ let keep = chosen.probabilities[0][0]           // one Float per choice, in the 
 Residency is the constructor's name, as in the C lifecycle verbs, so a residency a build lacks has no constructor to call.
 
 ```swift
-let inRam = try Model.loadRam(path: "model.safetensors", memoryDomains: [0], quantization: .bf16)
-let inVram = try Model.loadVram(path: "model.safetensors", executor: deviceStreams, devices: [0, 1])
-let fromBytes = try Model.loadRamBuffer(checkpoint.span.bytes, quantization: .e4m3)
-let description = try inRam.describe()
+let inRAM = try Model.loadRAM(path: "model.safetensors", memoryDomains: [0], quantization: .bf16)
+let inVRAM = try Model.loadVRAM(path: "model.safetensors", executor: deviceStreams, devices: [0, 1])
+let fromBytes = try Model.loadRAMBuffer(checkpoint.span.bytes, quantization: .e4m3)
+let description = try inRAM.describe()
 print(description.dimensions, description.context, description.quantization, description.memoryUsage)
 print(description.cpuClass, description.tokenWidth, description.choiceTemperatureGroups)
 ```
 
 `quantization` is the scalar the transformer blocks run in: `bf16` as the checkpoint stores it, or `e4m3` quantized at load.
-Every RAM load and executor takes a `cpuClassCeiling`, and every VRAM one a `gpuClassCeiling`, dispatching as the best class under it the hardware runs; nil sets no ceiling.
+Every RAM load takes a `cpuClassCeiling`, and every VRAM one a `gpuClassCeiling`, dispatching as the best class under it the hardware runs; nil sets no ceiling, and an executor's own ceilings never limit a model.
 `describe()` reports the class the model runs as, nil on the other residency, the `tokenWidth` of its token head, and its `choiceTemperatureGroups`, each zero when the checkpoint has no such head.
-`gpuDevices` lists every GPU the process can drive, and `devices` names each by its position in that listing.
+`gpuDevices` lists every GPU the process can drive, and `devices`, which a VRAM load requires, names each by its position in that listing.
 Each read lists them anew and opens every GPU in the listing, while `device(named: "cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
 
 ```swift
-let capped = try Model.loadRam(path: "model.safetensors", cpuClassCeiling: CPUClass(name: "intel-haswell"))
+let capped = try Model.loadRAM(path: "model.safetensors", cpuClassCeiling: CPUClass(name: "intel-haswell"))
 for (position, device) in try gpuDevices.enumerated() { print(position, device.name, device.gpuClass!) }
 ```
 
@@ -148,7 +148,7 @@ Training is GPU-only, so every constructor takes a VRAM executor, and the traine
 ```swift
 let mesh = try Mesh.bootstrap(executor: deviceStreams, options: MeshOptions(
     hostDomainIndex: node, hostDomainCount: nodes, directory: "/shared/rendezvous", job: "run-42"))
-let trainer = try Trainer.initVram(
+let trainer = try Trainer.initVRAM(
     executor: deviceStreams, depth: 12, hidden: 512,
     batch: BatchShape(maxRowsPerDevice: 64, maxSegmentsPerDevice: 256, maxColumnsPerRow: 1024,
                       maxCliquesPerDevice: 128, image: ImageShape(patchSide: 16)),
@@ -202,14 +202,14 @@ The rules every binding shares, such as contention and when the library reads in
 A model says where its weights live; an `Executor` says who runs the calls on them.
 
 ```swift
-let hostThreads = try Executor.forRam(memoryDomains: [0, 1], threads: 0)
-let cappedThreads = try Executor.forRam(scratchLimit: 64 << 20)  // 64 MB of scratch per thread, past which calls fail
-let deviceStreams = try Executor.forVram(devices: [0, 1], streams: nil, scratchLimit: 1 << 30, threads: 0)
+let hostThreads = try Executor.forRAM(memoryDomains: [0, 1], threads: 0)
+let cappedThreads = try Executor.forRAM(scratchLimit: 64 << 20)  // 64 MB of scratch per thread, past which calls fail
+let deviceStreams = try Executor.forVRAM(devices: [0, 1], streams: nil, threads: 0, scratchLimit: 1 << 30)
 try hostThreads.drain(mood: .parked)
 ```
 
 Each factory takes every argument its C constructor has, and only those.
-A thread count of zero takes the default for the cores near the one memory domain named, or the whole machine, and the submitting thread drives `forVram`'s streams beside its decoder threads, counting itself among them.
+A thread count of zero takes the default for the cores near the one memory domain named, or the whole machine, and the submitting thread drives `forVRAM`'s streams beside its decoder threads, counting itself among them.
 `drain(mood:)` waits until no call holds the executor and its devices are idle, then picks whether its threads park or spin.
 `executor.residency` reads `.vram` for an executor driving GPUs and `.ram` for any other.
 What an executor owns, and how it serves models of its residency, is in the [C guide](../c/README.md#executors).
@@ -242,19 +242,20 @@ The rewind and one-call-at-a-time rules every binding shares are in the [C guide
 
 ## Errors
 
-`UFormError` is the only error the SDK throws, and every method says so with `throws(UFormError)`, so a `catch` reads `error.status` with no cast.
+`Error` is the only error the SDK throws, and every method says so with `throws(Error)`, so a `catch` reads `error.status` with no cast.
+The package declares its own `Error`, so a file that imports it writes `Swift.Error` for the standard protocol.
 `Status` has one constant per `uform_status_*_k` of the C interface, and its `description` spells it as the library does, like `invalid-argument`.
 The [C guide](../c/README.md#errors) lists what each status means.
 
 ```swift
 do {
-    _ = try Model.loadRam(path: "missing.safetensors")
+    _ = try Model.loadRAM(path: "missing.safetensors")
 } catch {
     print(error.status, error.message) // io The checkpoint could not be opened or mapped
 }
 ```
 
-`Scalar`, `Mood` and every other closed set read a spelling back with `init?(name:)`, and nil for one the library does not spell.
+`DType`, `Mood` and every other closed set read a spelling back with `init?(name:)`, and nil for one the library does not spell.
 
 ## Design
 
@@ -271,7 +272,7 @@ The Swift package keeps the rules every UForm binding shares, spelled in its own
 - __Arenas belong to the caller and are reused, never shared.__
   Every output verb takes an arena and answers views into it; a view remembers which call wrote it and traps once a later one did.
 - __Statuses and modes are enums.__
-  `Status`, `Scalar`, `Mood`, `CPUClass`, `GPUClass`, `GPUVendor`, `Modality`, `Objective`, `Negatives`, `MultimemTier`, `PairLossForm` and `LateInteractionSide` mirror their C enumerators and spell themselves through the C name functions, never strings.
+  `Status`, `DType`, `Mood`, `CPUClass`, `GPUClass`, `GPUVendor`, `Modality`, `Objective`, `Negatives`, `MultimemTier`, `PairLossForm` and `LateInteractionSide` mirror their C enumerators and spell themselves through the C name functions, never strings.
 - __Nothing costs anything until it is used.__
   Blocking calls take no deferred-table entry, a surface `outputs` leaves out is never computed, and an arena allocates only when a call writes into it.
 - __What this binding does not expose.__

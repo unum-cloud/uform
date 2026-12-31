@@ -28,10 +28,10 @@ Encode two captions and a photo into one space, then pick the caption closest to
 import { readFileSync } from "node:fs";
 import { Arena, Executor, Model, Residency } from "@unum-cloud/uform";
 
-const executor = Executor.forRam();                    // the threads every receiver names
-const textsArena = new Arena(executor, Residency.Ram); // a call rewinds its arena, so two outputs need two
-const imagesArena = new Arena(executor, Residency.Ram);
-const model = Model.loadRam("model.safetensors", { executor });
+const executor = Executor.forRAM();                    // the threads every receiver names
+const textsArena = new Arena(executor, Residency.RAM); // a call rewinds its arena, so two outputs need two
+const imagesArena = new Arena(executor, Residency.RAM);
+const model = Model.loadRAM("model.safetensors", { executor });
 
 const captions = ["a cat on a mat", "a sunrise over the bay"];
 const texts = model.on(executor).textEncode(captions, textsArena).embeddings;
@@ -56,7 +56,7 @@ Decode media with the platform, through a canvas or the Web Audio API, then hand
 import { initialize, Arena, Model } from "@unum-cloud/uform/wasm";
 
 await initialize(); // loads the uform.mjs and uform.wasm the package ships
-const model = Model.loadRamBuffer(await (await fetch(url)).arrayBuffer());
+const model = Model.loadRAMBuffer(await (await fetch(url)).arrayBuffer());
 const arena = new Arena();
 
 const context = canvas.getContext("2d");
@@ -77,7 +77,7 @@ Ask for the final-norm states too, a `RowsTape` with one row per token kept, wit
 const stats = {}; // overwritten with the call's counts
 const { embeddings, states } = model.textEncode(texts, arena, {
   outputs: Outputs.Embeddings | Outputs.States,
-  outputsScalar: Scalar.BF16,
+  outputsDType: DType.BF16,
   stats,
 });
 const tokensOfFirst = states.item(0); // rows from states.offsets[0] up to states.offsets[1]
@@ -119,11 +119,11 @@ const [keep, drop] = probabilities.item(0);
 
 ## Models
 
-Dispatch picks a CPU or GPU class on its own, and `cpuClassCeiling` or `gpuClassCeiling` caps it by name at the best class under it the hardware runs:
+Dispatch picks a CPU or GPU class on its own, and a load's `cpuClassCeiling` or `gpuClassCeiling` caps it by name at the best class under it the hardware runs, which an executor's own ceilings never do:
 
 ```js
 for (const { name, gpuClass, memoryBytes } of Library.gpuDevices) console.log(name, gpuClass, memoryBytes);
-const portable = Model.loadRam("model.safetensors", { cpuClassCeiling: "intel-haswell" });
+const portable = Model.loadRAM("model.safetensors", { cpuClassCeiling: "intel-haswell" });
 console.log(portable.describe().cpuClass); // "intel-haswell" on an AVX2 machine, "serial" on an Arm one
 ```
 
@@ -135,9 +135,9 @@ A run's processes join a mesh once, and each trainer holds it until freed.
 ```js
 import { Executor, Mesh, Trainer, Objective, Modality, PairLossForm, LateInteractionSide } from "@unum-cloud/uform";
 
-const gpus = Executor.forVram();
+const gpus = Executor.forVRAM();
 const mesh = Mesh.bootstrap(gpus, { hostDomainIndex: 0, hostDomainCount: 2, directory: "/shared", job: "run-1" });
-const trainer = Trainer.initVram(
+const trainer = Trainer.initVRAM(
   gpus,
   { depth: 12, hidden: 512, batch: { maxRowsPerDevice: 64 }, objective: Objective.Joint, schedule: { steps: 100000 } },
   mesh,
@@ -158,7 +158,7 @@ Every loss and the schedule take the C defaults for the fields left out, so `cho
 A `lateInteraction` term trains the token head over items whose `sides` name them queries or documents, and a `choices` term trains the byte decoder on each item's legal bytes and their target probabilities:
 
 ```js
-const reranker = Trainer.initVram(gpus, {
+const reranker = Trainer.initVRAM(gpus, {
   depth: 12,
   hidden: 512,
   objective: Objective.Contrastive,
@@ -194,17 +194,17 @@ The rules every binding shares, such as contention and when the library reads in
 
 ## Executors
 
-A model on GPUs takes a VRAM executor, whose arenas land the outputs in host memory with `Residency.Ram` or keep them in device memory with `Residency.Vram`, which no host view reads:
+A model on GPUs takes a VRAM executor, whose arenas land the outputs in host memory with `Residency.RAM` or keep them in device memory with `Residency.VRAM`, which no host view reads:
 
 ```js
-const gpus = Executor.forVram({ devices: [0, 1] });
-const resident = Model.loadVram("model.safetensors", { executor: gpus, devices: [0, 1] });
-const landing = new Arena(gpus, Residency.Ram); // page-locked host memory the GPUs copy their outputs into
+const gpus = Executor.forVRAM({ devices: [0, 1] });
+const resident = Model.loadVRAM("model.safetensors", { executor: gpus, devices: [0, 1] });
+const landing = new Arena(gpus, Residency.RAM); // page-locked host memory the GPUs copy their outputs into
 ```
 
-`devices` holds positions in `Library.gpuDevices`, NVIDIA devices first, then AMD, then Apple.
+`devices` holds positions in `Library.gpuDevices`, NVIDIA devices first, then AMD, then Apple, and a VRAM load has to name its own.
 Each read lists them anew and opens every GPU in the listing, while `deviceFromName("cuda:1")` answers one's position by the vendor's own numbering, `cuda:N`, `rocm:N` or `metal:N`, and an executor for it opens that GPU alone.
-`executor.residency` reads `Residency.Vram` for an executor driving GPUs and `Residency.Ram` for any other, once closed too.
+`executor.residency` reads `Residency.VRAM` for an executor driving GPUs and `Residency.RAM` for any other, once closed too.
 What an executor owns, and why it runs one call at a time, is in the [C guide](../c/README.md#executors).
 
 ## Arenas
@@ -213,7 +213,7 @@ Every output whose length scales with the call lands in an arena, and the verb a
 An arena on an executor must name its `Residency`, or the constructor throws `invalid-argument`, and `new Arena()` makes host pages for the calling thread.
 On an Apple GPU the RAM of an arena is storage it shares with the host, with no copy.
 Each call rewinds the arena it is given, detaching the buffers under the previous call's views, so a stale view refuses its reads with `invalid-argument` instead of reading another call's memory.
-An executor closed before its arenas refuses every later call, and the last of them to close releases its threads or streams.
+An executor closed before its arenas releases its threads or streams at once and refuses every later call, while the outputs stay readable.
 An arena from `new Arena()` lives until it is freed.
 
 ```js
@@ -232,9 +232,9 @@ Every error has a `code` from the `Status` enum, spelled as the C library names 
 import { Model, Status } from "@unum-cloud/uform";
 
 try {
-  Model.loadRam("missing.safetensors");
+  Model.loadRAM("missing.safetensors");
 } catch (error) {
-  if (error.code === Status.Io) console.log("no such checkpoint");
+  if (error.code === Status.IO) console.log("no such checkpoint");
 }
 ```
 

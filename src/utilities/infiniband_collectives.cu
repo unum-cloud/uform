@@ -14,7 +14,7 @@
 
 #include <cuda.h> // `cuMemGetHandleForAddressRange`, `cuMemsetD8`
 
-#include <stringzilla/find.hpp> // `sz::split_characters`, `sz::partition`, `sz::strip`
+#include <stringzilla/find.hpp> // `sz::split_byteset`, `sz::partition`, `sz::strip`
 
 #include "uform/utilities/infiniband_collectives.cuh" // the declarations these bodies define
 
@@ -36,7 +36,7 @@ bool infiniband_coordinates_t::from_text(sz::string_view_t payload, infiniband_c
     sz::byteset_t const whitespaces = sz::whitespaces_set();
     bool lid_parsed = false, qpn_parsed = false, psn_parsed = false, rkey_parsed = false, addr_parsed = false,
          gid_parsed = false;
-    for (sz::string_view_t line : sz::split_characters(payload, sz::newlines_set())) {
+    for (sz::string_view_t line : sz::split_byteset(payload, sz::newlines_set())) {
         auto [key, match, value] = sz::partition(line, ' ');
         value = sz::strip(value, whitespaces);
         if (key == "lid") lid_parsed = parse_number(value, coordinates.local_identifier);

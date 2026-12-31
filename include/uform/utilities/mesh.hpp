@@ -234,6 +234,9 @@ struct mesh_location_t {
     return mesh_shape_t {gpus_per_host_domain, gpus_per_multimem_domain, gpus_per_colocated_domain};
 }
 
+/** The wait between two reads of the exchange directory, picked by whoever bootstraps the mesh. */
+using mesh_pause_t = void (*)() noexcept;
+
 /**
  *  @brief Discover the single-host_domain shape: all three domains span the visible devices.
  *
@@ -385,9 +388,6 @@ __device__ inline void trap_with(gpu_fault_t* fault, gpu_fault_code_t code, u32_
 }
 
 #endif // defined(__CUDACC__)
-
-/** The wait between two reads of the exchange directory, picked by whoever bootstraps the mesh. */
-using mesh_pause_t = void (*)() noexcept;
 
 /**
  *  @brief The bootstrapped world: the validated @ref mesh_shape_t , this host_domain's identity,

@@ -281,7 +281,7 @@ impl Labels {
     pub fn read(path: &Path, footprint: &mut Footprint) -> Result<Self> {
         let bytes = fs::read(path)?;
         footprint.read += bytes.len() as u64;
-        let is_checked = sz::Sha256::hash(&bytes) == read_hex(LABELS_SHA256)?;
+        let is_checked = sz::SHA256::hash(&bytes) == read_hex(LABELS_SHA256)?;
         ensure!(is_checked, "{} has not the SHA-256 {LABELS_SHA256}", path.display());
         Self::from_value(read_pickle(&bytes)?)
     }

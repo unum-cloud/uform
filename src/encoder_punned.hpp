@@ -56,7 +56,7 @@ struct encoder_verbs {
  *  parent answers null. A class missing a kit refuses the precision with its own note. */
 template <vendored_residency_t residency_, auto class_>
 struct encoder_class_tables {
-    static expected<encoder_verbs<residency_> const*> find(uform_scalar_t quantization) noexcept;
+    static expected<encoder_verbs<residency_> const*> find(uform_dtype_t quantization) noexcept;
 };
 
 /** The vendor's capability group a device residency runs on. */
@@ -97,7 +97,7 @@ using executor_of = typename entries_kit_of<residency_>::executor_t;
  *  to the parent. Missing kits end it with a refusal. */
 template <cpu_class_t... classes_>
 expected<encoder_verbs<vendored_residency_t::ram_k> const*> pick_cpu_variant(cpu_ladder<classes_...>,
-                                                                             uform_scalar_t quantization,
+                                                                             uform_dtype_t quantization,
                                                                              cpu_ceiling_t ceiling) noexcept {
     encoder_verbs<vendored_residency_t::ram_k> const* picked = nullptr;
     status_t status {};
@@ -116,7 +116,7 @@ expected<encoder_verbs<vendored_residency_t::ram_k> const*> pick_cpu_variant(cpu
 
 /** No variant in a build without the residency's vendor. */
 template <vendored_residency_t residency_, gpu_class_t... classes_>
-expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_scalar_t, uform_gpu_class_t,
+expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_dtype_t, uform_gpu_class_t,
                                                             nk_capability_t) noexcept {
     return nullptr;
 }
@@ -124,7 +124,7 @@ expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_.
 /** The newest class under @p ceiling that runs @p quantization on @p device_capabilities . */
 template <vendored_residency_t residency_, gpu_class_t... classes_>
     requires(gpu_vendor_compiled(vendor_of(residency_)))
-expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_scalar_t quantization,
+expected<encoder_verbs<residency_> const*> pick_gpu_variant(gpu_ladder<classes_...>, uform_dtype_t quantization,
                                                             uform_gpu_class_t ceiling,
                                                             nk_capability_t device_capabilities) noexcept {
     if (!(device_capabilities & vendor_of(residency_))) return nullptr;

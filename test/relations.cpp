@@ -30,7 +30,7 @@ static constexpr u32_t segments_k = 12u, max_world_gpus_k = 16u;
 static constexpr u32_t max_edges_k = 2u * segments_k;
 
 /** The host-only edge owner the cases build into. */
-using host_edges_t = contrastive_edges<nk::aligned_allocator<b8_t>>;
+using host_edges_t = contrastive_edges<nk::heap_allocator<b8_t>>;
 
 /** One GPU's attract rows by global vertex ID. */
 struct gpu_relations_t {

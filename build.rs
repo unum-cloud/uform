@@ -39,8 +39,6 @@ struct Implementation {
     directory: &'static str,
     /// The archive's name, without the platform's prefix or extension.
     library: &'static str,
-    /// The system libraries the archive leaves unresolved, outside WebAssembly.
-    dependencies: &'static [&'static str],
     /// The Apple frameworks the archive leaves unresolved, linked only on Apple platforms.
     frameworks: &'static [&'static str],
     /// The directories whose contents rebuild it, beside the interface every one of them reads.
@@ -54,7 +52,6 @@ const ENGINE: Implementation = Implementation {
     target: "uform_static",
     directory: "src",
     library: "uform_static",
-    dependencies: &["turbojpeg", "png", "webp", "avformat", "avcodec", "avutil", "swresample", "swscale"],
     frameworks: &[],
     sources: &["src", "cmake"],
 };
@@ -81,7 +78,6 @@ const STUB: Implementation = Implementation {
     target: "uform_static_stub",
     directory: "stub",
     library: "uform_static",
-    dependencies: &[],
     frameworks: &[],
     sources: &["src_stub", "src/train_defaults.hpp"],
 };
@@ -166,11 +162,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     println!("cargo:rustc-link-lib=static={}", chosen.library);
-    if target_os != "wasi" {
-        for dependency in chosen.dependencies {
-            println!("cargo:rustc-link-lib=dylib={dependency}");
-        }
-    }
 
     // The archive is C++, so the standard library it was compiled against has to come along.
     match target_os.as_str() {

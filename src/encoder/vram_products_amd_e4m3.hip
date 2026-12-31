@@ -15,9 +15,9 @@
 #if defined(__gfx1250__) || defined(__gfx1251__) || defined(__gfx950__)
 
 #if defined(__gfx950__)
-using e4m3_cdna_tier_t = cdna3_tier<nk_cross_tile_mainloop_e4m3_cdna4_>;
+using e4m3_cdna_tier_t = cdna3_tier<nk_dots_tile_mainloop_e4m3_cdna4_>;
 #else
-using e4m3_cdna_tier_t = cdna5_tier<nk_cross_tile_mainloop_e4m3_cdna5_>;
+using e4m3_cdna_tier_t = cdna5_tier<nk_dots_tile_mainloop_e4m3_cdna5_>;
 #endif // the gfx target this code object compiles for
 
 /** The rescale of one launch's E4M3 sums, by @p token_scales and the weight's one @p descale ;
@@ -29,19 +29,19 @@ using e4m3_cdna_tier_t = cdna5_tier<nk_cross_tile_mainloop_e4m3_cdna5_>;
 
 /** SwiGLU over the E4M3 @c a · Bᵀ , both products rescaled by @p token_scales and @p descale in
  *  Float32, into @p silu_up , rounded once to BFloat16. */
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_cdna3_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_cdna3_k, 1)
     uform_swiglu_product_e4m3_cdna_kernel(e4m3r2_view_t a, b8r1_view_t packed, f32r1_view_t token_scales,
                                           f32r1_view_t descale, bf16r2_span_t silu_up) {
     swiglu_product<e4m3_cdna_tier_t>(a, packed, rescaled(token_scales, descale), silu_up, no_stash_t {});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_cdna3_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_cdna3_k, 1)
     uform_residual_product_e4m3_cdna_kernel(e4m3r2_view_t a, b8r1_view_t packed, f32r1_view_t token_scales,
                                             f32r1_view_t descale, bf16r2_view_t residual, bf16r2_span_t output) {
     residual_product_e4m3<e4m3_cdna_tier_t>(a, packed, rescaled(token_scales, descale), residual, output);
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_cdna3_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_cdna3_k, 1)
     uform_qk_norm_rope_product_e4m3_cdna_kernel(e4m3r2_view_t a, b8r1_view_t packed, f32r1_view_t token_scales,
                                                 f32r1_view_t descale, rope_grids_t angles, i16r2_view_t coords,
                                                 f32_t epsilon, e4m3r2_span_t qkv) {

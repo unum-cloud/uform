@@ -57,7 +57,7 @@ export interface CompiledRows {
   rows: number;
   columns: number;
   stride: number;
-  scalar: string;
+  dtype: string;
 }
 
 /** The final-norm states or the token vectors a call landed inside its arena, with
@@ -116,7 +116,7 @@ export interface CompiledMeshDescription {
   gpusPerMultimemDomain: number;
   gpusPerColocatedDomain: number;
   hostDomainIndex: number;
-  firstGpuIndex: number;
+  firstGPUIndex: number;
   multimemTier: MultimemTier;
   gpuClass: string | null;
 }
@@ -144,7 +144,7 @@ export interface CompiledStepped {
 type On = [executor: CompiledExecutor | undefined, completion: Completion];
 
 /** The trailing arguments of every encode verb. */
-type Landing = [arena: CompiledArena, outputs: number, outputsScalar: number, progress: ProgressCallback | undefined];
+type Landing = [arena: CompiledArena, outputs: number, outputsDType: number, progress: ProgressCallback | undefined];
 
 /** An encode verb's answer, or a `CompiledDeferred` of it. */
 type Encoding = CompiledEncoded | CompiledDeferred;
@@ -180,31 +180,31 @@ export interface CompiledModel {
 
 /** The model class, whose loads are the only way to a live handle. */
 export interface CompiledModelConstructor {
-  loadRam(
+  loadRAM(
     path: string,
     executor: CompiledExecutor | undefined,
     memoryDomains: number[] | undefined,
     quantization: number,
     cpuClassCeiling: string | undefined,
   ): CompiledModel;
-  loadRamBuffer(
+  loadRAMBuffer(
     buffer: ArrayBufferView,
     executor: CompiledExecutor | undefined,
     memoryDomains: number[] | undefined,
     quantization: number,
     cpuClassCeiling: string | undefined,
   ): CompiledModel;
-  loadVram(
+  loadVRAM(
     path: string,
     executor: CompiledExecutor | undefined,
-    devices: number[] | undefined,
+    devices: number[],
     quantization: number,
     gpuClassCeiling: string | undefined,
   ): CompiledModel;
-  loadVramBuffer(
+  loadVRAMBuffer(
     buffer: ArrayBufferView,
     executor: CompiledExecutor | undefined,
-    devices: number[] | undefined,
+    devices: number[],
     quantization: number,
     gpuClassCeiling: string | undefined,
   ): CompiledModel;
@@ -212,6 +212,7 @@ export interface CompiledModelConstructor {
 
 /** One process's mesh. */
 export interface CompiledMesh {
+  close(): void;
   describe(): CompiledMeshDescription;
   free(): void;
 }
@@ -247,7 +248,7 @@ export interface CompiledTrainer {
       ignoreOffsets: Uint32Array | undefined,
       ignoreIds: Uint32Array | undefined,
       arena: CompiledArena | undefined,
-      outputsScalar: number | undefined,
+      outputsDType: number | undefined,
       stats: object | undefined,
     ]
   ): CompiledStepped | CompiledDeferred;
@@ -256,13 +257,13 @@ export interface CompiledTrainer {
 
 /** The trainer class, whose creation is the only way to a live handle. */
 export interface CompiledTrainerConstructor {
-  initVram(executor: CompiledExecutor, mesh: CompiledMesh | undefined, config: object): CompiledTrainer;
+  initVRAM(executor: CompiledExecutor, mesh: CompiledMesh | undefined, config: object): CompiledTrainer;
 }
 
 /** The executor class and its factories. */
 export interface CompiledExecutorConstructor {
-  forRam(config?: object): CompiledExecutor;
-  forVram(config?: object): CompiledExecutor;
+  forRAM(config?: object): CompiledExecutor;
+  forVRAM(config?: object): CompiledExecutor;
 }
 
 /** Everything a backend publishes. */
@@ -272,14 +273,14 @@ export interface Compiled {
   CompiledModel: CompiledModelConstructor;
   CompiledMesh: CompiledMeshConstructor;
   CompiledTrainer: CompiledTrainerConstructor;
-  scalars: Readonly<Record<string, number>>;
+  dtypes: Readonly<Record<string, number>>;
   modalities: Readonly<Record<string, number>>;
   objectives: Readonly<Record<string, number>>;
   negatives: Readonly<Record<string, number>>;
   version(): string;
   capabilitiesCompiled(): string;
   trainingCompiled(): boolean;
-  encoderDTypesCompiled(): number;
+  encoderDTypesCompiled(): bigint;
   capabilitiesAvailable(): string;
   gpuDevices(): CompiledGPUDevice[];
   deviceFromName(name: string): number;

@@ -381,7 +381,7 @@ enum class segment_relation_t : u32_t {
  *  columns counts it.
  *
  *  @tparam allocator_type_ A byte-typed host allocator handle, @c cuda_pinned_allocator_t for
- *      staging and @c nk::aligned_allocator for host-only use, rebound per element type inside.
+ *      staging and @c nk::heap_allocator for host-only use, rebound per element type inside.
  */
 template <st::an_allocator<b8_t> allocator_type_>
 struct contrastive_edges {

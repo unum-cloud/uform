@@ -24,7 +24,7 @@
 
 #include <bit> // `std::bit_cast` - the fused products' operand addresses
 
-#include <forkunion/locks.hpp>   // `fu::fair_mutex_t` - a context's lock
+#include <forkunion/locks.hpp>   // `fu::fair_mutex<>` - a context's lock
 #include <numkong/cast/serial.h> // `nk_cast_hub_t`, the hubs the Metal cast kernel converts through
 
 #include "uform/encoder/vram_kits.hpp" // `vram_apple_entries_kit_t`, the Metal kits, `entries_block_threads_k`
@@ -226,16 +226,15 @@ static_assert(sizeof(fill_layout_arguments_t) == 168 && sizeof(fill_coords_argum
 /** The records of NumKong's kernels, named and laid out field for field as its MSL declares them:
  *  the GPU addresses first, an absent operand's 0, then the extents and strides, though the tile
  *  record names its workspace and its depth steps in UForm's words. */
-struct nk_cross_pack_arguments_metal_t {
+struct nk_dots_pack_arguments_metal_t {
     u64_t b = 0, b_packed = 0, scales = 0, tensor_scale = 0;
     u64_t b_stride = 0, depth_bytes = 0, row_bytes = 0;
-    nk_capability_t capability = 0;
     u32_t column_count = 0, depth = 0, depth_padded_values = 0, columns_begin = 0, columns_end = 0;
     u64_t scales_stride = 0;
     u32_t tensor_present = 0;
 };
 
-struct nk_cross_tile_arguments_metal_t {
+struct nk_dots_tile_arguments_metal_t {
     u64_t a = 0, b = 0, c = 0, a_scales = 0, b_scales = 0, a_tensor_scale = 0, b_tensor_scale = 0;
     u64_t a_stride = 0, b_stride = 0, c_stride = 0;
     u32_t rows_begin = 0, rows_end = 0, column_count = 0, depth = 0;
@@ -252,7 +251,7 @@ struct nk_attention_pack_arguments_metal_t {
           key_tensor_scale = 0, value_tensor_scale = 0;
     u64_t key_value_head_count = 0, depth = 0, head_bytes = 0, segments = 0, key_stride = 0, value_stride = 0,
           tasks_begin = 0, tasks_end = 0;
-    u64_t key_bytes = 0, value_bytes = 0, packed_bytes = 0, lengths_bytes = 0, capability = 0;
+    u64_t key_bytes = 0, value_bytes = 0, packed_bytes = 0, lengths_bytes = 0;
     u64_t code_bytes = 0, key_scales_stride = 0, value_scales_stride = 0, key_scales_bytes = 0, value_scales_bytes = 0;
     u32_t key_tensor_present = 0, value_tensor_present = 0;
 };
@@ -262,7 +261,7 @@ struct nk_attention_arguments_metal_t {
           query_tensor_scale = 0;
     u64_t heads = 0, kv_heads = 0, depth = 0, query_tokens = 0, query_stride = 0, output_stride = 0, keys_before = 0,
           keys_after = 0;
-    u64_t tasks_begin = 0, tasks_end = 0, packed_bytes = 0, offsets_bytes = 0, log_sum_exp_bytes = 0, capability = 0;
+    u64_t tasks_begin = 0, tasks_end = 0, packed_bytes = 0, offsets_bytes = 0, log_sum_exp_bytes = 0;
     f32_t scale2 = 0;
     u32_t query_tensor_present = 0;
     u64_t query_scales_stride = 0, head_bytes = 0;
@@ -280,8 +279,8 @@ struct nk_attention_rope_arguments_metal_t {
     u64_t rows = 0, heads = 0, depth = 0, x_stride = 0, y_stride = 0;
 };
 
-struct nk_each_sum_arguments_metal_t {
-    u64_t a = 0, b = 0, result = 0;
+struct nk_each_elementwise_arguments_metal_t {
+    u64_t a = 0, b = 0, c = 0, alpha = 0, beta = 0, result = 0;
     u64_t count = 0;
 };
 
@@ -306,45 +305,47 @@ struct nk_cast_plan_metal_t {
     u32_t from_dtype = 0, to_dtype = 0, hub = 0, unit_values = 0;
 };
 
-static_assert(sizeof(nk_cross_pack_arguments_metal_t) == 104 && sizeof(nk_cross_tile_arguments_metal_t) == 176 &&
-                  sizeof(nk_attention_pack_arguments_metal_t) == 224 && sizeof(nk_attention_arguments_metal_t) == 200 &&
-                  sizeof(nk_attention_backward_arguments_metal_t) == 264 &&
-                  sizeof(nk_attention_rope_arguments_metal_t) == 72 && sizeof(nk_each_sum_arguments_metal_t) == 32 &&
+static_assert(sizeof(nk_dots_pack_arguments_metal_t) == 96 && sizeof(nk_dots_tile_arguments_metal_t) == 176 &&
+                  sizeof(nk_attention_pack_arguments_metal_t) == 216 && sizeof(nk_attention_arguments_metal_t) == 192 &&
+                  sizeof(nk_attention_backward_arguments_metal_t) == 256 &&
+                  sizeof(nk_attention_rope_arguments_metal_t) == 72 &&
+                  sizeof(nk_each_elementwise_arguments_metal_t) == 56 &&
                   sizeof(nk_each_rmsnorm_arguments_metal_t) == 72 && sizeof(nk_each_swiglu_arguments_metal_t) == 64 &&
                   sizeof(nk_cast_plan_metal_t) == 48,
               "NumKong's records travel as its kernels read them");
-static_assert(offsetof(nk_cross_pack_arguments_metal_t, column_count) == 64 &&
-                  offsetof(nk_cross_pack_arguments_metal_t, scales_stride) == 88 &&
-                  offsetof(nk_cross_tile_arguments_metal_t, a_scales_stride) == 104 &&
-                  offsetof(nk_cross_tile_arguments_metal_t, workspace) == 128 &&
-                  offsetof(nk_attention_pack_arguments_metal_t, key_value_head_count) == 72 &&
-                  offsetof(nk_attention_arguments_metal_t, scale2) == 176 &&
-                  offsetof(nk_attention_arguments_metal_t, query_scales_stride) == 184 &&
-                  offsetof(nk_attention_arguments_metal_t, head_bytes) == 192 &&
-                  offsetof(nk_attention_backward_arguments_metal_t, query_gradient_stride) == 232 &&
+static_assert(offsetof(nk_dots_pack_arguments_metal_t, column_count) == 56 &&
+                  offsetof(nk_dots_pack_arguments_metal_t, scales_stride) == 80 &&
+                  offsetof(nk_dots_tile_arguments_metal_t, a_scales_stride) == 104 &&
+                  offsetof(nk_dots_tile_arguments_metal_t, workspace) == 128 &&
+                  offsetof(nk_attention_pack_arguments_metal_t, key_value_head_count) == 72,
+              "NumKong's packing and product records place each field where its kernels read it");
+static_assert(offsetof(nk_attention_arguments_metal_t, scale2) == 168 &&
+                  offsetof(nk_attention_arguments_metal_t, query_scales_stride) == 176 &&
+                  offsetof(nk_attention_arguments_metal_t, head_bytes) == 184 &&
+                  offsetof(nk_attention_backward_arguments_metal_t, query_gradient_stride) == 224 &&
                   offsetof(nk_each_rmsnorm_arguments_metal_t, columns) == 40 &&
                   offsetof(nk_each_rmsnorm_arguments_metal_t, y_scales) == 48 &&
                   offsetof(nk_each_swiglu_arguments_metal_t, columns) == 48 &&
                   offsetof(nk_cast_plan_metal_t, count) == 16 && offsetof(nk_cast_plan_metal_t, hub) == 40,
-              "NumKong's records place each field where its kernels read it");
+              "NumKong's attention, element-wise and cast records place each field where its kernels read it");
 
 /** The records of UForm's fused products, laid out as their MSL records of the same names:
  *  NumKong's tile record, then the GPU addresses of the views in the order they are named, and
  *  then the views themselves. */
 struct swiglu_product_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     u64_t addresses[1] = {};
     metal_view_t silu_up;
 };
 
 struct residual_product_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     u64_t addresses[2] = {};
     metal_view_t residual, output;
 };
 
 struct qk_norm_rope_product_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     u64_t addresses[5] = {};
     metal_view_t qkv, temporal, height, width, coords;
     f32_t epsilon = 0;
@@ -353,19 +354,19 @@ struct qk_norm_rope_product_arguments_t {
 /** The E4M3 products' records: their BFloat16 twins' addresses and views, then the token scales'
  *  and the descale's addresses and the token scales' view, as the descale is one Float32. */
 struct swiglu_product_e4m3_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     u64_t addresses[3] = {};
     metal_view_t silu_up, token_scales;
 };
 
 struct residual_product_e4m3_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     u64_t addresses[4] = {};
     metal_view_t residual, output, token_scales;
 };
 
 struct qk_norm_rope_product_e4m3_arguments_t {
-    nk_cross_tile_arguments_metal_t tile;
+    nk_dots_tile_arguments_metal_t tile;
     u64_t addresses[7] = {};
     metal_view_t qkv, temporal, height, width, coords, token_scales;
     f32_t epsilon = 0;
@@ -391,7 +392,7 @@ template <nk::a_tensor_layout view_type_>
 }
 
 /** The first byte of @p view , null for an empty one, which its kernel reads nothing of. */
-template <nk::a_readable_tensor view_type_>
+template <nk::a_tensor_layout view_type_>
 [[nodiscard]] static void const* first_of_(view_type_ const& view) noexcept {
     return view.empty() ? nullptr : static_cast<void const*>(view.byte_data());
 }
@@ -435,7 +436,7 @@ using stream_t = vram_apple_entries_kit_t::stream_t;
 [[nodiscard]] static bool resolve_(metal_context_t& context, metal_launch_t const* launch, void const* pointer,
                                    u64_t& address, std::size_t& bytes) noexcept {
     u64_t const wanted = reinterpret_cast<u64_t>(pointer);
-    st::unique_lock<fu::fair_mutex_t> guard {context.lock};
+    st::unique_lock<fu::fair_mutex<>> guard {context.lock};
     for (metal_buffer_t const& buffer : context.buffers.records()) {
         if (!buffer) continue;
         u64_t const host_first = reinterpret_cast<u64_t>(buffer.host);
@@ -606,7 +607,7 @@ template <a_kernel_record arguments_type_, std::size_t count_>
     if (rows_end > 0xFFFFFFFFu || column_count > 0xFFFFFFFFu || depth > 0xFFFFFFFFu) return nk_unexpected_dimensions_k;
     metal_call_t call;
     if (nk_status_t const opened = call.open(stream, source, kernel); opened != nk_success_k) return opened;
-    nk_cross_tile_arguments_metal_t arguments;
+    nk_dots_tile_arguments_metal_t arguments;
     if (!call.address(c, arguments.c)) return nk_device_memory_mismatch_k;
     arguments.a = arguments.b = arguments.c;
     if (row_bytes && !call.address(a, arguments.a)) return nk_device_memory_mismatch_k;
@@ -635,16 +636,16 @@ template <a_kernel_record arguments_type_, std::size_t count_>
     return call.submit({tiles}, {threads});
 }
 
-/** Encodes the pack of B's columns @c [columns_begin,columns_end) into @p packed , recording
- *  @p capability , its rows padded to @p width values of @p value_bytes , one simdgroup per
- *  column; a window at column zero writes the header even when empty. */
+/** Encodes the pack of B's columns @c [columns_begin,columns_end) into @p packed , its rows padded
+ *  to @p width values of @p value_bytes , one simdgroup per column; a window at column zero writes
+ *  the header even when empty. */
 [[nodiscard]] static nk_status_t cross_pack_(char const* kernel, void const* b,
                                              std::size_t columns, // vendor-boundary: NumKong's C signature
                                              std::size_t depth,   // vendor-boundary: NumKong's C signature
                                              std::size_t b_stride, void* packed,
                                              std::size_t columns_begin, // vendor-boundary: NumKong's C signature
                                              std::size_t columns_end, std::size_t width, std::size_t value_bytes,
-                                             nk_capability_t capability, nk_stream_t stream) noexcept {
+                                             nk_stream_t stream) noexcept {
     constexpr std::size_t simdgroups_k = 8;
     if (reinterpret_cast<std::size_t>(packed) & 15) return nk_misaligned_k;
     if (columns > 0xFFFFFFFFu || depth > 0xFFFFFFFFu) return nk_unexpected_dimensions_k;
@@ -654,14 +655,13 @@ template <a_kernel_record arguments_type_, std::size_t count_>
     std::size_t const window = columns_end > columns_begin ? columns_end - columns_begin : 0;
     metal_call_t call;
     if (nk_status_t const opened = call.open(stream, metal_source_k, kernel); opened != nk_success_k) return opened;
-    nk_cross_pack_arguments_metal_t arguments;
+    nk_dots_pack_arguments_metal_t arguments;
     if (!call.address(packed, arguments.b_packed)) return nk_device_memory_mismatch_k;
     // An empty window reads no B, so B takes the pack's address
     arguments.b = arguments.b_packed;
     if (depth && window && !call.address(b, arguments.b)) return nk_device_memory_mismatch_k;
     arguments.b_stride = b_stride, arguments.depth_bytes = depth * value_bytes,
     arguments.row_bytes = values * value_bytes;
-    arguments.capability = capability;
     arguments.column_count = static_cast<u32_t>(columns), arguments.depth = static_cast<u32_t>(depth);
     arguments.depth_padded_values = static_cast<u32_t>(values);
     arguments.columns_begin = static_cast<u32_t>(columns_begin),
@@ -711,8 +711,8 @@ template <a_products_kit kit_type_, a_product_scalar value_type_>
                                            std::size_t c_stride, nk_stream_t stream) noexcept {
     using launches_t = metal_products_launches<kit_type_::capability_k>;
     constexpr bool bf16_k = sizeof(value_type_) == sizeof(nk_bf16_t);
-    nk_size_t bytes = 0;
-    if (nk_status_t const sized = kit_type_::pack_size(columns, depth, &bytes); sized != nk_success_k) return sized;
+    nk_workspace_t pack {};
+    if (nk_status_t const sized = kit_type_::pack_size(columns, depth, &pack); sized != nk_success_k) return sized;
     if (reinterpret_cast<std::size_t>(packed) & 15) return nk_misaligned_k;
     std::size_t const row_bytes = padded_values_(depth, bf16_k ? launches_t::bf16_width_k : launches_t::e4m3_width_k,
                                                  sizeof(value_type_)) *
@@ -734,8 +734,7 @@ template <a_products_kit kit_type_, a_product_scalar value_type_>
     constexpr bool bf16_k = sizeof(value_type_) == sizeof(nk_bf16_t);
     return cross_pack_(bf16_k ? "nk_dots_pack_bf16_metal_kernel_" : "nk_dots_pack_e4m3_metal_kernel_", b, columns,
                        depth, b_stride, packed, columns_begin, columns_end,
-                       bf16_k ? launches_t::bf16_width_k : launches_t::e4m3_width_k, sizeof(value_type_),
-                       kit_type_::capability_k, stream);
+                       bf16_k ? launches_t::bf16_width_k : launches_t::e4m3_width_k, sizeof(value_type_), stream);
 }
 
 /** The upper triangle of the Gram matrix of @p vectors , rows @c [rows_begin,rows_end) . */
@@ -903,12 +902,11 @@ template <a_products_kit kit_type_, a_product_scalar scalar_type_, a_kernel_reco
     using launches_t = metal_products_launches<kit_type_::capability_k>;
     std::size_t const rows = a.values.extent(0), depth = a.values.extent(1);
     if (rows == 0 || columns == 0) return nk_success_k;
-    nk_size_t packed_bytes = 0;
-    if (nk_status_t const sized = kit_type_::pack_size(columns, depth, &packed_bytes); sized != nk_success_k)
-        return sized;
+    nk_workspace_t pack {};
+    if (nk_status_t const sized = kit_type_::pack_size(columns, depth, &pack); sized != nk_success_k) return sized;
     std::size_t const tiles = divide_round_up(rows, product_tile_k) * (columns / tile_columns);
-    if (packed.extent(0) < packed_bytes || rows > 0xFFFFFFFFu || columns > 0xFFFFFFFFu || depth > 0xFFFFFFFFu ||
-        tiles > 0xFFFFFFFFu)
+    if (packed.extent(0) < pack.device.fastest_bytes || rows > 0xFFFFFFFFu || columns > 0xFFFFFFFFu ||
+        depth > 0xFFFFFFFFu || tiles > 0xFFFFFFFFu)
         return nk_unexpected_dimensions_k;
     // The tiles load A and the pack 16 bytes at a time
     if ((std::bit_cast<std::uintptr_t>(a.values.data()) | a.values.stride_bytes(0) |
@@ -919,7 +917,7 @@ template <a_products_kit kit_type_, a_product_scalar scalar_type_, a_kernel_reco
     if (nk_status_t const opened = call.open(vram_apple_entries_kit_t::raw(record), launches_t::source_k, kernel);
         opened != nk_success_k)
         return opened;
-    nk_cross_tile_arguments_metal_t& tile = arguments.tile;
+    nk_dots_tile_arguments_metal_t& tile = arguments.tile;
     if (!call.address(a.values.data(), tile.a) || !call.address(packed.data(), tile.b))
         return nk_device_memory_mismatch_k;
     tile.b += packed_header_bytes_k, tile.c = tile.a;
@@ -1256,13 +1254,13 @@ struct metal_attention_launches<nk_cap_apple10_k> {
 };
 #endif
 
-/** Encodes the pack's directory, recording @p capability , for a window from task 0, then the
- *  pack of tasks @c [tasks_begin,tasks_end) of @p kv_heads heads of @p depth values of
- *  @p element_bytes , a threadgroup per task. */
-[[nodiscard]] static nk_status_t attention_pack_(nk_capability_t capability, std::size_t element_bytes,
-                                                 std::size_t kv_heads, std::size_t depth, u32_t const* key_offsets,
-                                                 u32_t const* key_lengths, std::size_t segments, void const* keys,
-                                                 std::size_t key_stride, void const* values,
+/** Encodes the pack's directory for a window from task 0, then the pack of tasks
+ *  @c [tasks_begin,tasks_end) of @p kv_heads heads of @p depth values of @p element_bytes , a
+ *  threadgroup per task. */
+[[nodiscard]] static nk_status_t attention_pack_(std::size_t element_bytes, std::size_t kv_heads, std::size_t depth,
+                                                 u32_t const* key_offsets, u32_t const* key_lengths,
+                                                 std::size_t segments, void const* keys, std::size_t key_stride,
+                                                 void const* values,
                                                  std::size_t value_stride, // vendor-boundary: NumKong's C signature
                                                  void* packed, std::size_t tasks_begin, std::size_t tasks_end,
                                                  nk_stream_t stream) noexcept {
@@ -1297,7 +1295,7 @@ struct metal_attention_launches<nk_cap_apple10_k> {
     arguments.tasks_begin = tasks_begin, arguments.tasks_end = end;
     arguments.key_bytes = key_bytes, arguments.value_bytes = value_bytes;
     arguments.packed_bytes = packed_bytes, arguments.lengths_bytes = lengths_bytes;
-    arguments.capability = capability, arguments.code_bytes = head_bytes;
+    arguments.code_bytes = head_bytes;
     call.bind(arguments);
     if (tasks_begin == 0) {
         if (!payload) return call.submit({1}, {32});
@@ -1359,7 +1357,6 @@ template <an_attention_kit kit_type_>
     arguments.tasks_begin = tasks_begin, arguments.tasks_end = tasks_end;
     arguments.packed_bytes = packed_bytes, arguments.offsets_bytes = offsets_bytes;
     arguments.log_sum_exp_bytes = log_sum_exp ? tasks * sizeof(f32_t) : 0;
-    arguments.capability = kit_type_::capability_k;
     arguments.scale2 = scale * log2_e_k;
     arguments.head_bytes = depth * element_bytes;
 
@@ -1437,7 +1434,7 @@ template <an_attention_kit kit_type_>
     attention.output_stride = output_stride, attention.keys_before = keys_before, attention.keys_after = keys_after;
     attention.tasks_begin = tasks_begin, attention.tasks_end = tasks_end;
     attention.packed_bytes = packed_bytes, attention.offsets_bytes = offsets_bytes;
-    attention.log_sum_exp_bytes = rows * sizeof(f32_t), attention.capability = kit_type_::capability_k;
+    attention.log_sum_exp_bytes = rows * sizeof(f32_t);
     attention.scale2 = scale * log2_e_k;
     attention.head_bytes = depth * element_bytes_k;
     arguments.query_gradient_stride = query_gradient_stride;
@@ -1469,9 +1466,8 @@ nk_status_t ue::bf16_metal_attention_kit_t::pack(nk_size_t key_value_head_count,
                                                  nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
                                                  void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
                                                  nk_stream_t stream) noexcept {
-    return attention_pack_(capability_k, sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths,
-                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
-                           tasks_end, stream);
+    return attention_pack_(sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths, segment_count,
+                           keys, key_stride, values, value_stride, key_value_packed, tasks_begin, tasks_end, stream);
 }
 
 nk_status_t ue::bf16_metal_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
@@ -1513,9 +1509,8 @@ nk_status_t ue::e4m3_metal_attention_kit_t::pack(nk_size_t key_value_head_count,
                                                  nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
                                                  void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
                                                  nk_stream_t stream) noexcept {
-    return attention_pack_(capability_k, sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths,
-                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
-                           tasks_end, stream);
+    return attention_pack_(sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths, segment_count,
+                           keys, key_stride, values, value_stride, key_value_packed, tasks_begin, tasks_end, stream);
 }
 
 nk_status_t ue::e4m3_metal_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
@@ -1546,9 +1541,8 @@ nk_status_t ue::bf16_apple9_attention_kit_t::pack(nk_size_t key_value_head_count
                                                   nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
                                                   void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
                                                   nk_stream_t stream) noexcept {
-    return attention_pack_(capability_k, sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths,
-                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
-                           tasks_end, stream);
+    return attention_pack_(sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths, segment_count,
+                           keys, key_stride, values, value_stride, key_value_packed, tasks_begin, tasks_end, stream);
 }
 
 nk_status_t ue::bf16_apple9_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
@@ -1590,9 +1584,8 @@ nk_status_t ue::e4m3_apple9_attention_kit_t::pack(nk_size_t key_value_head_count
                                                   nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
                                                   void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
                                                   nk_stream_t stream) noexcept {
-    return attention_pack_(capability_k, sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths,
-                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
-                           tasks_end, stream);
+    return attention_pack_(sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths, segment_count,
+                           keys, key_stride, values, value_stride, key_value_packed, tasks_begin, tasks_end, stream);
 }
 
 nk_status_t ue::e4m3_apple9_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
@@ -1623,9 +1616,8 @@ nk_status_t ue::bf16_apple10_attention_kit_t::pack(nk_size_t key_value_head_coun
                                                    nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
                                                    void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
                                                    nk_stream_t stream) noexcept {
-    return attention_pack_(capability_k, sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths,
-                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
-                           tasks_end, stream);
+    return attention_pack_(sizeof(nk_bf16_t), key_value_head_count, depth, key_offsets, key_lengths, segment_count,
+                           keys, key_stride, values, value_stride, key_value_packed, tasks_begin, tasks_end, stream);
 }
 
 nk_status_t ue::bf16_apple10_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
@@ -1667,9 +1659,8 @@ nk_status_t ue::e4m3_apple10_attention_kit_t::pack(nk_size_t key_value_head_coun
                                                    nk_size_t value_stride,  /* vendor-boundary: NumKong's C signature */
                                                    void* key_value_packed, nk_size_t tasks_begin, nk_size_t tasks_end,
                                                    nk_stream_t stream) noexcept {
-    return attention_pack_(capability_k, sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths,
-                           segment_count, keys, key_stride, values, value_stride, key_value_packed, tasks_begin,
-                           tasks_end, stream);
+    return attention_pack_(sizeof(nk_e4m3_t), key_value_head_count, depth, key_offsets, key_lengths, segment_count,
+                           keys, key_stride, values, value_stride, key_value_packed, tasks_begin, tasks_end, stream);
 }
 
 nk_status_t ue::e4m3_apple10_attention_kit_t::attend(nk_size_t head_count, nk_size_t key_value_head_count,
@@ -1846,10 +1837,10 @@ nk_status_t ue::metal_elementwise_kit_t::sum_f32(nk_f32_t const* a, nk_f32_t con
     std::size_t const chunks = divide_round_up(n, 16 / sizeof(f32_t));
     if (chunks > 0xFFFFFFFFu) return nk_unexpected_dimensions_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, metal_source_k, "nk_each_sum_f32_metal_kernel_");
+    if (nk_status_t const opened = call.open(stream, metal_source_k, "nk_each_add_f32_metal_kernel_");
         opened != nk_success_k)
         return opened;
-    nk_each_sum_arguments_metal_t arguments;
+    nk_each_elementwise_arguments_metal_t arguments;
     if (!call.address(a, arguments.a) || !call.address(b, arguments.b) || !call.address(result, arguments.result))
         return nk_device_memory_mismatch_k;
     arguments.count = n;
@@ -1863,7 +1854,7 @@ nk_status_t ue::metal_elementwise_kit_t::rmscast_bf16(nk_f32_t const* x, nk_f32_
                                                       nk_size_t columns, // vendor-boundary: NumKong's C signature
                                                       nk_size_t x_stride, nk_size_t y_stride, nk_f32_t epsilon,
                                                       nk_stream_t stream) noexcept {
-    return rmsnorm_("nk_each_rmscast_bf16_scaled_metal_kernel_", "nk_each_rmscast_bf16_unscaled_metal_kernel_",
+    return rmsnorm_("nk_each_rmscast_scaled_bf16_metal_kernel_", "nk_each_rmscast_unscaled_bf16_metal_kernel_",
                     sizeof(f32_t), sizeof(nk_bf16_t), x, gamma, y, rows, groups, columns, x_stride, y_stride, epsilon,
                     stream);
 }
@@ -1874,7 +1865,7 @@ nk_status_t ue::metal_elementwise_kit_t::rmsnorm_bf16(nk_bf16_t const* x, nk_f32
                                                       nk_size_t columns, // vendor-boundary: NumKong's C signature
                                                       nk_size_t x_stride, nk_size_t y_stride, nk_f32_t epsilon,
                                                       nk_stream_t stream) noexcept {
-    return rmsnorm_("nk_each_rmsnorm_bf16_scaled_metal_kernel_", "nk_each_rmsnorm_bf16_unscaled_metal_kernel_",
+    return rmsnorm_("nk_each_rmsnorm_scaled_bf16_metal_kernel_", "nk_each_rmsnorm_unscaled_bf16_metal_kernel_",
                     sizeof(nk_bf16_t), sizeof(nk_bf16_t), x, gamma, y, rows, groups, columns, x_stride, y_stride,
                     epsilon, stream);
 }
@@ -1885,7 +1876,7 @@ nk_status_t ue::metal_elementwise_kit_t::swiglu_f32(nk_f32_t const* gate, nk_f32
                                                     nk_size_t gate_stride, // vendor-boundary: NumKong's C signature
                                                     nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale,
                                                     nk_f32_t output_scale, nk_stream_t stream) noexcept {
-    return swiglu_("nk_each_swiglu_f32_gated_metal_kernel_", "nk_each_swiglu_f32_ungated_metal_kernel_", sizeof(f32_t),
+    return swiglu_("nk_each_swiglu_gated_f32_metal_kernel_", "nk_each_swiglu_ungated_f32_metal_kernel_", sizeof(f32_t),
                    gate, up, y, rows, columns, gate_stride, up_stride, y_stride, gate_scale, output_scale, stream);
 }
 
@@ -1895,7 +1886,7 @@ nk_status_t ue::metal_elementwise_kit_t::swiglu_bf16(nk_bf16_t const* gate, nk_b
                                                      nk_size_t gate_stride, // vendor-boundary: NumKong's C signature
                                                      nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale,
                                                      nk_f32_t output_scale, nk_stream_t stream) noexcept {
-    return swiglu_("nk_each_swiglu_bf16_gated_metal_kernel_", "nk_each_swiglu_bf16_ungated_metal_kernel_",
+    return swiglu_("nk_each_swiglu_gated_bf16_metal_kernel_", "nk_each_swiglu_ungated_bf16_metal_kernel_",
                    sizeof(nk_bf16_t), gate, up, y, rows, columns, gate_stride, up_stride, y_stride, gate_scale,
                    output_scale, stream);
 }

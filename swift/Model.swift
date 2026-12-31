@@ -14,8 +14,8 @@ public struct ModelDescription: Sendable {
     public var dimensions: Int
     /// Tokens one item may span before it is truncated.
     public var context: Int
-    /// The scalar the transformer blocks run in.
-    public var quantization: Scalar
+    /// The dtype the transformer blocks run in.
+    public var quantization: DType
     /// Bytes the model holds; activations are the executor's.
     public var memoryUsage: Int
     /// The class a RAM model's tower was packed for, or nil for a VRAM model.
@@ -31,7 +31,7 @@ public struct ModelDescription: Sendable {
     init(_ raw: uform_model_description_t) {
         dimensions = raw.dimensions
         context = raw.context
-        quantization = Scalar(raw: raw.quantization)
+        quantization = DType(raw: raw.quantization)
         memoryUsage = raw.memory_usage
         cpuClass = CPUClass(reported: raw.cpu_class)
         gpuClass = GPUClass(reported: raw.gpu_class)
@@ -58,23 +58,28 @@ public final class Model: @unchecked Sendable {
     /// Closes the model: waits for the calls already naming it, then releases its weights at once,
     /// while every later verb fails with `.uninitialized`; closing again does nothing, and `deinit`
     /// frees what remains. Calls `uform_model_close`.
-    public func close() { uform_model_close(raw) }
+    public func close() throws(Error) {
+        let landing = Landing()
+        var arguments = uform_model_close_t(model: raw, outcome: landing.outcome)
+        uform_model_close(&arguments)
+        try landing.read {}
+    }
 
     /// Copies a safetensors checkpoint file into host memory, a replica of its block weights on
-    /// each of `memoryDomains`, and packs it for the CPU. An empty list takes the executor's
-    /// domains, or without one a single replica where the load allocates. `quantization` is the
-    /// scalar the blocks run in: `bf16` as stored, or `e4m3` quantized at load. A `cpuClassCeiling`
-    /// packs for the newest compiled class the CPU runs at or under it; nil sets no ceiling.
-    /// `progress` hears tensors placed. Calls `uform_model_load_ram`.
-    public static func loadRam(
+    /// each of `memoryDomains`, and packs it for the CPU. An empty list places a single replica
+    /// where the calling thread allocates, whatever `executor` spans. `quantization` is the dtype
+    /// the blocks run in: `bf16` as stored, or `e4m3` quantized at load. A `cpuClassCeiling` packs
+    /// for the newest compiled class the CPU runs at or under it; nil sets no ceiling, not the
+    /// executor's. `progress` hears once, of the model placed. Calls `uform_model_load_ram`.
+    public static func loadRAM(
         path: String,
         executor: Executor? = nil,
         memoryDomains: [Int32] = [],
         cpuClassCeiling: CPUClass? = nil,
-        quantization: Scalar = .bf16,
+        quantization: DType = .bf16,
         progress: Progress? = nil,
         progressSteps: Int = 0
-    ) throws(UFormError) -> Model {
+    ) throws(Error) -> Model {
         let landing = Landing()
         let model = landing.slots(uform_model_t?.none)
         var arguments = uform_model_load_ram_t(
@@ -92,17 +97,17 @@ public final class Model: @unchecked Sendable {
         return try adopted(model, landing)
     }
 
-    /// Copies a checkpoint held in memory into host memory, as `loadRam` does a path; nothing of
+    /// Copies a checkpoint held in memory into host memory, as `loadRAM` does a path; nothing of
     /// `buffer` is kept. Calls `uform_model_load_ram_buffer`.
-    public static func loadRamBuffer(
+    public static func loadRAMBuffer(
         _ buffer: RawSpan,
         executor: Executor? = nil,
         memoryDomains: [Int32] = [],
         cpuClassCeiling: CPUClass? = nil,
-        quantization: Scalar = .bf16,
+        quantization: DType = .bf16,
         progress: Progress? = nil,
         progressSteps: Int = 0
-    ) throws(UFormError) -> Model {
+    ) throws(Error) -> Model {
         let landing = Landing()
         let model = landing.slots(uform_model_t?.none)
         buffer.withUnsafeBytes { bytes in
@@ -122,20 +127,21 @@ public final class Model: @unchecked Sendable {
         return try adopted(model, landing)
     }
 
-    /// Copies a checkpoint file onto the named GPUs, replicated on each, an empty list taking every
-    /// device of the executor, and packs it there. Without an executor the load runs on the null
-    /// legacy stream of each named device, or of every GPU of the first vendor. A `gpuClassCeiling`
-    /// dispatches every device as the best class all of them load at or under it; nil sets no
-    /// ceiling. Calls `uform_model_load_vram`.
-    public static func loadVram(
+    /// Copies a checkpoint file onto the GPUs `devices` names, replicated on each, and packs it
+    /// there. An empty list fails `.invalidArgument`, and a GPU `executor` doesn't drive fails
+    /// `.device`. Without an executor the load runs on the null legacy stream of each device. A
+    /// `gpuClassCeiling` dispatches every device as the best class all of them load at or under it;
+    /// nil sets no ceiling, not the executor's. `progress` hears GPUs loaded. Calls
+    /// `uform_model_load_vram`.
+    public static func loadVRAM(
         path: String,
         executor: Executor? = nil,
-        devices: [Int32] = [],
+        devices: [Int32],
         gpuClassCeiling: GPUClass? = nil,
-        quantization: Scalar = .bf16,
+        quantization: DType = .bf16,
         progress: Progress? = nil,
         progressSteps: Int = 0
-    ) throws(UFormError) -> Model {
+    ) throws(Error) -> Model {
         let landing = Landing()
         let model = landing.slots(uform_model_t?.none)
         var arguments = uform_model_load_vram_t(
@@ -153,17 +159,17 @@ public final class Model: @unchecked Sendable {
         return try adopted(model, landing)
     }
 
-    /// Copies a checkpoint held in memory onto the named GPUs, as `loadVram` does a path. Calls
+    /// Copies a checkpoint held in memory onto the named GPUs, as `loadVRAM` does a path. Calls
     /// `uform_model_load_vram_buffer`.
-    public static func loadVramBuffer(
+    public static func loadVRAMBuffer(
         _ buffer: RawSpan,
         executor: Executor? = nil,
-        devices: [Int32] = [],
+        devices: [Int32],
         gpuClassCeiling: GPUClass? = nil,
-        quantization: Scalar = .bf16,
+        quantization: DType = .bf16,
         progress: Progress? = nil,
         progressSteps: Int = 0
-    ) throws(UFormError) -> Model {
+    ) throws(Error) -> Model {
         let landing = Landing()
         let model = landing.slots(uform_model_t?.none)
         buffer.withUnsafeBytes { bytes in
@@ -187,8 +193,8 @@ public final class Model: @unchecked Sendable {
     private static func adopted(
         _ model: UnsafeMutablePointer<uform_model_t?>,
         _ landing: Landing
-    ) throws(UFormError) -> Model {
-        try landing.read { () throws(UFormError) in Model(raw: try created(model)) }
+    ) throws(Error) -> Model {
+        try landing.read { () throws(Error) in Model(raw: try created(model)) }
     }
 
     /// The same verbs, blocking on `executor`, throwing `contended` while another call holds it.
@@ -203,7 +209,7 @@ public final class Model: @unchecked Sendable {
     var here: ModelOn { ModelOn(model: self, executor: nil) }
 
     /// Reports the model's geometry and placement. Calls `uform_model_describe`.
-    public func describe() throws(UFormError) -> ModelDescription { try here.describe() }
+    public func describe() throws(Error) -> ModelDescription { try here.describe() }
 }
 
 // MARK: - Receivers
@@ -217,13 +223,13 @@ public struct ModelOn: Sendable {
     let executor: Executor?
 
     /// Runs one verb, blocking until it is final.
-    func run<Value>(_ verb: (ModelCall) throws(UFormError) -> Submission<Value>) throws(UFormError) -> Value {
+    func run<Value>(_ verb: (ModelCall) throws(Error) -> Submission<Value>) throws(Error) -> Value {
         try verb(ModelCall(model: model, executor: executor, landing: Landing())).wait()
     }
 
     /// Calls `uform_model_describe`.
-    public func describe() throws(UFormError) -> ModelDescription {
-        try run { (call) throws(UFormError) in try call.describe() }
+    public func describe() throws(Error) -> ModelDescription {
+        try run { (call) throws(Error) in try call.describe() }
     }
 }
 
@@ -241,14 +247,14 @@ public struct ModelDeferredOn: Sendable {
 
     /// Submits one verb, whose landing its `Deferred` keeps until final.
     func submit<Value>(
-        _ verb: (ModelCall) throws(UFormError) -> Submission<Value>
-    ) throws(UFormError) -> Deferred<Value> {
+        _ verb: (ModelCall) throws(Error) -> Submission<Value>
+    ) throws(Error) -> Deferred<Value> {
         Deferred(try verb(ModelCall(model: model, executor: executor, landing: Landing(uform_completion_deferred_k))))
     }
 
     /// Calls `uform_model_describe`.
-    public func describe() throws(UFormError) -> Deferred<ModelDescription> {
-        try submit { (call) throws(UFormError) in try call.describe() }
+    public func describe() throws(Error) -> Deferred<ModelDescription> {
+        try submit { (call) throws(Error) in try call.describe() }
     }
 }
 
@@ -264,7 +270,7 @@ struct ModelCall {
     /// Where the call's outcome, inputs and slots live until it is final.
     let landing: Landing
 
-    func describe() throws(UFormError) -> Submission<ModelDescription> {
+    func describe() throws(Error) -> Submission<ModelDescription> {
         let description = landing.slots(uform_model_description_t())
         var arguments = uform_model_describe_t(
             model: model.raw,

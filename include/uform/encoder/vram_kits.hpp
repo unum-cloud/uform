@@ -1311,7 +1311,7 @@ struct vram_attention_ladder<nk_e4m3_t, caps_> {
 struct cuda_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cuda_k;
     static constexpr auto cast = nk_cast_cuda;
-    static constexpr auto sum_f32 = nk_each_sum_f32_cuda;
+    static constexpr auto sum_f32 = nk_each_add_f32_cuda;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_cuda;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_cuda;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_cuda;
@@ -1329,7 +1329,7 @@ using cuda_elementwise_kit_t = uncompiled_kit_t;
 struct ampere_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cuda_k | nk_cap_ampere_k;
     static constexpr auto cast = nk_cast_ampere;
-    static constexpr auto sum_f32 = nk_each_sum_f32_cuda;
+    static constexpr auto sum_f32 = nk_each_add_f32_cuda;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_ampere;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_ampere;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_cuda;
@@ -1346,7 +1346,7 @@ using ampere_elementwise_kit_t = uncompiled_kit_t;
 struct ada_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_cuda_k | nk_cap_ampere_k | nk_cap_ada_k;
     static constexpr auto cast = nk_cast_ada;
-    static constexpr auto sum_f32 = nk_each_sum_f32_cuda;
+    static constexpr auto sum_f32 = nk_each_add_f32_cuda;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_ampere;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_ampere;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_cuda;
@@ -1363,7 +1363,7 @@ using ada_elementwise_kit_t = uncompiled_kit_t;
 struct hip_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rocm_k;
     static constexpr auto cast = nk_cast_rocm;
-    static constexpr auto sum_f32 = nk_each_sum_f32_rocm;
+    static constexpr auto sum_f32 = nk_each_add_f32_rocm;
     static constexpr auto rmscast_bf16 = nk_each_rmscast_bf16_rocm;
     static constexpr auto rmsnorm_bf16 = nk_each_rmsnorm_bf16_rocm;
     static constexpr auto swiglu_f32 = nk_each_swiglu_f32_rocm;

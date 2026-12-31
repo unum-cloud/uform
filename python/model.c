@@ -61,10 +61,12 @@ static char const doc_Model_close[] =                                           
     "  64";
 
 static PyObject* Model_close(Model* self, PyObject* unused) {
+    uform_outcome_t outcome = {0};
     // Closing waits for the calls naming the model, whose progress handlers take the GIL.
     Py_BEGIN_ALLOW_THREADS;
-    uform_model_close(self->handle);
+    uform_model_close(&(uform_model_close_t) {.model = self->handle, .outcome = &outcome});
     Py_END_ALLOW_THREADS;
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
     Py_RETURN_NONE;
 }
 
@@ -90,7 +92,7 @@ static PyObject* model_loaded(PyTypeObject* type, uform_model_t handle, uform_ou
 /** What every load takes beside its source and its residency's placement. */
 typedef struct load_options_t {
     uform_executor_t executor;
-    uform_scalar_t quantization;
+    uform_dtype_t quantization;
     uform_outcome_t outcome;
     PyObject* progress;
     size_t progress_steps;
@@ -118,12 +120,12 @@ static int load_parse(char const* verb, PyObject* const* args, Py_ssize_t positi
         {"progress_steps", &progress_steps_object},
     };
     memset(options, 0, sizeof(*options));
-    options->quantization = uform_scalar_bf16_k;
+    options->quantization = uform_dtype_bf16_k;
     if (uform_py_arguments_parse(verb, args, positional_args_count, args_names_tuple, 1, 1, arguments,
                                  sizeof(arguments) / sizeof(*arguments)) != 0 ||
         uform_py_class_from_object(pin_object, pin_name, classes, pin) != 0 ||
         uform_py_executor_optional(executor_object, &options->executor) != 0 ||
-        uform_py_scalar_from_object(quantization_object, "quantization", &options->quantization) != 0 ||
+        uform_py_dtype_from_object(quantization_object, "quantization", &options->quantization) != 0 ||
         uform_py_size_from_object(progress_steps_object, "progress_steps", &options->progress_steps) != 0)
         return -1;
     return uform_py_callable_from_object(progress_object, "progress", &options->progress);
@@ -131,7 +133,7 @@ static int load_parse(char const* verb, PyObject* const* args, Py_ssize_t positi
 
 static char const doc_Model_load_ram[] =                                                           //
     "load_ram(path, /, *, memory_domains=None, cpu_class_ceiling=None, executor=None, "            //
-    "quantization=Scalar.BF16, progress=None, progress_steps=0) -> Model\n"                        //
+    "quantization=DType.BF16, progress=None, progress_steps=0) -> Model\n"                         //
     "\n"                                                                                           //
     "Copies a safetensors checkpoint into host memory and packs its products for the CPU; the\n"   //
     "checkpoint holds the model's geometry.\n"                                                     //
@@ -140,15 +142,14 @@ static char const doc_Model_load_ram[] =                                        
     "Args:\n"                                                                                      //
     "  path (str | bytes | os.PathLike): The checkpoint, read in full and closed.\n"               //
     "  memory_domains (Sequence[int], optional): NUMA node IDs to place a replica of the\n"        //
-    "    block weights on apiece; None takes the executor's, or without one a single replica\n"    //
-    "    where the load allocates.\n"                                                              //
+    "    block weights on apiece; None places one where the load allocates.\n"                     //
     "  cpu_class_ceiling (CPUClass, optional): The newest class to pack for; the load runs the\n"  //
     "    newest compiled class this CPU runs under it, and None sets no ceiling.\n"                //
     "  executor (Executor, optional): The executor the load runs on; None loads on the\n"          //
     "    calling thread.\n"                                                                        //
-    "  quantization (Scalar, optional): The scalar the transformer blocks run in, `Scalar.BF16`\n" //
-    "    as stored or `Scalar.E4M3` quantized at load.\n"                                          //
-    "  progress (callable, optional): Called with (completed, total) tensors placed; returning\n"  //
+    "  quantization (DType, optional): The dtype the transformer blocks run in, `DType.BF16`\n"    //
+    "    as stored or `DType.E4M3` quantized at load.\n"                                           //
+    "  progress (callable, optional): Called once with (1, 1) as the model is placed; returning\n" //
     "    False stops the load and raises `CancelledError`.\n"                                      //
     "  progress_steps (int, optional): Reports the load makes at most; 0 derives to ten.";
 
@@ -193,7 +194,7 @@ release:
 
 static char const doc_Model_load_ram_buffer[] =                                                  //
     "load_ram_buffer(buffer, /, *, memory_domains=None, cpu_class_ceiling=None, executor=None, " //
-    "quantization=Scalar.BF16, progress=None, progress_steps=0) -> Model\n"                      //
+    "quantization=DType.BF16, progress=None, progress_steps=0) -> Model\n"                       //
     "\n"                                                                                         //
     "Copies a safetensors checkpoint held in memory into host memory, as `load_ram` does from\n" //
     "a path; nothing of the buffer is kept.\n"                                                   //
@@ -204,8 +205,8 @@ static char const doc_Model_load_ram_buffer[] =                                 
     "  memory_domains (Sequence[int], optional): NUMA node IDs, as for `load_ram`.\n"            //
     "  cpu_class_ceiling (CPUClass, optional): The newest class to pack for.\n"                  //
     "  executor (Executor, optional): The executor the load runs on.\n"                          //
-    "  quantization (Scalar, optional): The scalar the transformer blocks run in.\n"             //
-    "  progress (callable, optional): Called with (completed, total) tensors placed.\n"          //
+    "  quantization (DType, optional): The dtype the transformer blocks run in.\n"               //
+    "  progress (callable, optional): Called once with (1, 1), as for `load_ram`.\n"             //
     "  progress_steps (int, optional): Reports the load makes at most; 0 derives to ten.";
 
 static PyObject* Model_load_ram_buffer(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
@@ -229,7 +230,7 @@ static PyObject* Model_load_ram_buffer(PyTypeObject* type, PyObject* const* args
         .model = &handle,
         .executor = options.executor,
         .outcome = &options.outcome,
-        .buffer = {(uint8_t const*)buffer.buf, (size_t)buffer.len},
+        .buffer = {(uform_byte_t const*)buffer.buf, (size_t)buffer.len},
         .ram = {memory_domains, memory_domains_count},
         .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
         .quantization = options.quantization,
@@ -247,9 +248,16 @@ release:
     return result;
 }
 
+/** Reads the GPUs a VRAM load places its model on, which it must name, as no default stands in. */
+static int load_devices(char const* verb, PyObject* object, int32_t** devices, size_t* count) {
+    if (object) return uform_py_devices_from_object(object, devices, count);
+    PyErr_Format(PyExc_TypeError, "%s() missing required argument 'devices'", verb);
+    return -1;
+}
+
 static char const doc_Model_load_vram[] =                                                           //
-    "load_vram(path, /, *, devices=None, gpu_class_ceiling=None, executor=None, "                   //
-    "quantization=Scalar.BF16, progress=None, progress_steps=0) -> Model\n"                         //
+    "load_vram(path, /, *, devices, gpu_class_ceiling=None, executor=None, "                        //
+    "quantization=DType.BF16, progress=None, progress_steps=0) -> Model\n"                          //
     "\n"                                                                                            //
     "Copies a safetensors checkpoint onto the named GPUs, replicated on each, and packs its\n"      //
     "products there.\n"                                                                             //
@@ -257,14 +265,15 @@ static char const doc_Model_load_vram[] =                                       
     "\n"                                                                                            //
     "Args:\n"                                                                                       //
     "  path (str | bytes | os.PathLike): The checkpoint, read in full and closed.\n"                //
-    "  devices (Sequence[int | str], optional): Positions in `gpu_devices` to place the\n"          //
-    "    weights on, or names such as 'cuda:0'; None takes every device of the executor.\n"         //
+    "  devices (Sequence[int | str | GPUDevice]): GPUs to place the weights on, as positions\n"     //
+    "    in `gpu_devices`, names such as 'cuda:0' or its entries; an empty list raises\n"           //
+    "    `InvalidArgumentError`.\n"                                                                 //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as; None\n" //
     "    sets no ceiling.\n"                                                                        //
     "  executor (Executor, optional): The executor the upload runs on, one stream per\n"            //
     "    device; None uploads on each device's null legacy stream.\n"                               //
-    "  quantization (Scalar, optional): The scalar the transformer blocks run in.\n"                //
-    "  progress (callable, optional): Called with (completed, total) tensors placed.\n"             //
+    "  quantization (DType, optional): The dtype the transformer blocks run in.\n"                  //
+    "  progress (callable, optional): Called with (completed, total) GPUs loaded.\n"                //
     "  progress_steps (int, optional): Reports the load makes at most; 0 derives to ten.\n"         //
     "\n"                                                                                            //
     "Example:\n"                                                                                    //
@@ -281,7 +290,7 @@ static PyObject* Model_load_vram(PyTypeObject* type, PyObject* const* args, Py_s
     if (load_parse("load_vram", args, positional_args_count, args_names_tuple, "path", &path_object, "devices",
                    &devices_object, "gpu_class_ceiling", &uform_py_gpu_class, &gpu_class_ceiling, &options) != 0 ||
         uform_py_path_from_object(path_object, "path", &path, &decoded) != 0 ||
-        uform_py_devices_from_object(devices_object, &devices, &devices_count) != 0)
+        load_devices("load_vram", devices_object, &devices, &devices_count) != 0)
         goto release;
 
     uform_model_t handle = NULL;
@@ -308,8 +317,8 @@ release:
 }
 
 static char const doc_Model_load_vram_buffer[] =                                               //
-    "load_vram_buffer(buffer, /, *, devices=None, gpu_class_ceiling=None, executor=None, "     //
-    "quantization=Scalar.BF16, progress=None, progress_steps=0) -> Model\n"                    //
+    "load_vram_buffer(buffer, /, *, devices, gpu_class_ceiling=None, executor=None, "          //
+    "quantization=DType.BF16, progress=None, progress_steps=0) -> Model\n"                     //
     "\n"                                                                                       //
     "Copies a safetensors checkpoint held in host memory onto the named GPUs, as\n"            //
     "`load_vram` does from a path.\n"                                                          //
@@ -317,12 +326,12 @@ static char const doc_Model_load_vram_buffer[] =                                
     "\n"                                                                                       //
     "Args:\n"                                                                                  //
     "  buffer (buffer): The checkpoint itself, any contiguous bytes-like object.\n"            //
-    "  devices (Sequence[int | str], optional): Positions in `gpu_devices` to place it\n"      //
-    "    on, or names such as 'cuda:0'.\n"                                                     //
+    "  devices (Sequence[int | str | GPUDevice]): GPUs to place it on, as positions in\n"      //
+    "    `gpu_devices`, names such as 'cuda:0' or its entries.\n"                              //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as.\n" //
     "  executor (Executor, optional): The executor the upload runs on.\n"                      //
-    "  quantization (Scalar, optional): The scalar the transformer blocks run in.\n"           //
-    "  progress (callable, optional): Called with (completed, total) tensors placed.\n"        //
+    "  quantization (DType, optional): The dtype the transformer blocks run in.\n"             //
+    "  progress (callable, optional): Called with (completed, total) GPUs loaded.\n"           //
     "  progress_steps (int, optional): Reports the load makes at most; 0 derives to ten.";
 
 static PyObject* Model_load_vram_buffer(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
@@ -337,7 +346,7 @@ static PyObject* Model_load_vram_buffer(PyTypeObject* type, PyObject* const* arg
                    "devices", &devices_object, "gpu_class_ceiling", &uform_py_gpu_class, &gpu_class_ceiling,
                    &options) != 0 ||
         PyObject_GetBuffer(buffer_object, &buffer, PyBUF_C_CONTIGUOUS) != 0 ||
-        uform_py_devices_from_object(devices_object, &devices, &devices_count) != 0)
+        load_devices("load_vram_buffer", devices_object, &devices, &devices_count) != 0)
         goto release;
 
     uform_model_t handle = NULL;
@@ -345,7 +354,7 @@ static PyObject* Model_load_vram_buffer(PyTypeObject* type, PyObject* const* arg
         .model = &handle,
         .executor = options.executor,
         .outcome = &options.outcome,
-        .buffer = {(uint8_t const*)buffer.buf, (size_t)buffer.len},
+        .buffer = {(uform_byte_t const*)buffer.buf, (size_t)buffer.len},
         .vram = {devices, devices_count},
         .gpu_class_ceiling = (uform_gpu_class_t)gpu_class_ceiling,
         .quantization = options.quantization,
@@ -402,7 +411,7 @@ typedef struct ModelDescription {
 } ModelDescription;
 
 static PyObject* ModelDescription_get_quantization(ModelDescription* self, void* closure) {
-    return uform_py_enum_to_object(&uform_py_scalar, (int)self->description.quantization);
+    return uform_py_enum_to_object(&uform_py_dtype, (int)self->description.quantization);
 }
 
 static PyObject* ModelDescription_get_cpu_class(ModelDescription* self, void* closure) {
@@ -419,7 +428,7 @@ static PyGetSetDef ModelDescription_getset[] = {
      (void*)offsetof(ModelDescription, description.dimensions)},
     {"context", uform_py_size_getter, NULL, "Tokens one item may span before it is truncated.",
      (void*)offsetof(ModelDescription, description.context)},
-    {"quantization", (getter)ModelDescription_get_quantization, NULL, "The `Scalar` the transformer blocks run in.",
+    {"quantization", (getter)ModelDescription_get_quantization, NULL, "The `DType` the transformer blocks run in.",
      NULL},
     {"memory_usage", uform_py_size_getter, NULL, "Bytes the model holds; activations are the executor's.",
      (void*)offsetof(ModelDescription, description.memory_usage)},
@@ -438,7 +447,7 @@ static PyGetSetDef ModelDescription_getset[] = {
 static PyObject* ModelDescription_repr(ModelDescription* self) {
     return PyUnicode_FromFormat("ModelDescription(dimensions=%zu, context=%zu, quantization=%s)",
                                 self->description.dimensions, self->description.context,
-                                uform_scalar_name(self->description.quantization));
+                                uform_dtype_name(self->description.quantization));
 }
 
 static PyType_Slot ModelDescription_slots[] = {

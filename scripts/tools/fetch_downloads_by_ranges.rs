@@ -405,7 +405,7 @@ fn missing_ranges(mut done: Vec<(u64, u64)>, size: u64, range: u64, mut missing:
 impl FetchWorker {
     /// The SHA-256 of the first `size` bytes of a file, read in the worker's buffer.
     fn sha256_of(&mut self, file: &File, size: u64) -> Result<[u8; 32]> {
-        let mut state = sz::Sha256::new();
+        let mut state = sz::SHA256::new();
         let mut at = 0;
         while at < size {
             let chunk = &mut self.buffer[..BUFFER.min(usize::try_from(size - at)?)];
@@ -1124,7 +1124,7 @@ mod tests {
         let (refusing, _) = serve(served, Behaviour { refused_from: 5, ..Behaviour::default() });
         let (folder, mut footprint, mut pool) = (tempfile::tempdir().unwrap(), Footprint::start(), pool(3));
         let fetcher = fetcher(&refusing);
-        let sha256 = Some(sz::Sha256::hash(&content));
+        let sha256 = Some(sz::SHA256::hash(&content));
         let wanted = fetcher.url_file(&format!("{refusing}/file.bin"), folder.path(), Some(40_000), sha256).unwrap();
         assert!(fetcher.fetch_all(std::slice::from_ref(&wanted), &mut pool, &mut footprint).is_err());
         assert!(!wanted.path.exists());
@@ -1154,7 +1154,7 @@ mod tests {
         let (cut, again) = (asked[1], asked[2]);
         assert_eq!((asked.len(), again), (4, (cut.0 + 2048, cut.1)));
         let record = fs::read_to_string(sibling(&wanted.path, "sha256")).unwrap();
-        assert_eq!(parse_sha256(&record[..64]).unwrap(), sz::Sha256::hash(&content));
+        assert_eq!(parse_sha256(&record[..64]).unwrap(), sz::SHA256::hash(&content));
     }
 
     #[test]
@@ -1163,7 +1163,7 @@ mod tests {
         let (address, _) = serve(|_| vec![("/file.bin".into(), content.clone(), String::new())], Behaviour::default());
         let (folder, mut footprint, mut pool) = (tempfile::tempdir().unwrap(), Footprint::start(), pool(2));
         let fetcher = fetcher(&address);
-        let other = Some(sz::Sha256::hash(b"another file"));
+        let other = Some(sz::SHA256::hash(b"another file"));
         let wanted = fetcher.url_file(&format!("{address}/file.bin"), folder.path(), None, other).unwrap();
         assert!(fetcher.fetch_all(std::slice::from_ref(&wanted), &mut pool, &mut footprint).is_err());
         assert!(!wanted.path.exists() && !sibling(&wanted.path, "sha256").exists());
@@ -1177,7 +1177,7 @@ mod tests {
             serve(|_| vec![("/file.bin".into(), content.clone(), String::new())], Behaviour::default());
         let (folder, mut footprint, mut pool) = (tempfile::tempdir().unwrap(), Footprint::start(), pool(2));
         let fetcher = fetcher(&address);
-        let sha256 = Some(sz::Sha256::hash(&content));
+        let sha256 = Some(sz::SHA256::hash(&content));
         let address = format!("{address}/file.bin");
         let kept = fetcher.url_file(&address, &folder.path().join("kept"), None, sha256).unwrap();
         let refused = fetcher.url_file(&address, &folder.path().join("refused"), None, sha256).unwrap();
@@ -1199,7 +1199,7 @@ mod tests {
     fn a_hub_listing_is_followed_across_pages_and_only_matching_files_are_fetched() {
         let (first, second, notes) = (bytes(5000), bytes(7000), b"notes".to_vec());
         let listed = |path: &str, content: &[u8]| {
-            let digest = sz::Sha256::hash(content);
+            let digest = sz::SHA256::hash(content);
             format!(
                 r#"{{"type":"file","path":"{path}","size":{},"oid":"x","lfs":{{"oid":"{}"}}}}"#,
                 content.len(),

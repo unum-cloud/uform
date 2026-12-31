@@ -677,8 +677,8 @@ struct TrainerStepConfig[
     """The target probability of each choice, `F32`, as `text_choose` answers them; read with `choices`."""
     var relations: Relations[Self.relations_origin]
     """The contrastive targets, read unless the objective is masked alone."""
-    var outputs_scalar: ScalarKind
-    """The scalar type the pooled embeddings land as, read only with an arena."""
+    var outputs_dtype: ScalarKind
+    """The dtype the pooled embeddings land as, read only with an arena."""
     var stats: Optional[Pointer[TrainerStepStats, Self.stats_origin]]
     """Receives the losses, overwritten by the call; absent skips their readback too."""
 
@@ -691,7 +691,7 @@ struct TrainerStepConfig[
         choices: Optional[TapeView[Self.choices_origin]] = Optional[TapeView[Self.choices_origin]](),
         choice_targets: Optional[TapeView[Self.targets_origin]] = Optional[TapeView[Self.targets_origin]](),
         relations: Relations[Self.relations_origin] = Relations[Self.relations_origin](),
-        outputs_scalar: ScalarKind = ScalarKind.F32,
+        outputs_dtype: ScalarKind = ScalarKind.F32,
         stats: Optional[Pointer[TrainerStepStats, Self.stats_origin]] = Optional[
             Pointer[TrainerStepStats, Self.stats_origin]
         ](),
@@ -703,7 +703,7 @@ struct TrainerStepConfig[
         self.choices = choices
         self.choice_targets = choice_targets
         self.relations = relations
-        self.outputs_scalar = outputs_scalar
+        self.outputs_dtype = outputs_dtype
         self.stats = stats
 
 
@@ -730,6 +730,14 @@ struct MeshDescribeArguments(ImplicitlyCopyable):
     var mesh: Address
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
     var description: Optional[Pointer[MeshDescription, MutUntrackedOrigin]]
+
+
+@fieldwise_init
+struct MeshCloseArguments(ImplicitlyCopyable):
+    """`uform_mesh_close_t`."""
+
+    var mesh: Address
+    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
 
 
 @fieldwise_init
@@ -774,7 +782,7 @@ struct TrainerStepArguments(ImplicitlyCopyable):
     var relations: RelationsViewArguments
     var embeddings: Optional[Pointer[RowsViewArguments, MutUntrackedOrigin]]
     var arena: Address
-    var outputs_scalar: ScalarKind
+    var outputs_dtype: ScalarKind
     var stats: Optional[Pointer[TrainerStepStats, MutUntrackedOrigin]]
 
 
@@ -794,6 +802,8 @@ comptime MeshBootstrap = Verb[MeshBootstrapArguments]
 """`uform_mesh_bootstrap`."""
 comptime MeshDescribe = Verb[MeshDescribeArguments]
 """`uform_mesh_describe`."""
+comptime MeshClose = Verb[MeshCloseArguments]
+"""`uform_mesh_close`."""
 comptime TrainerInitVRAM = Verb[TrainerInitVRAMArguments]
 """`uform_trainer_init_vram`."""
 comptime TrainerStep = Verb[TrainerStepArguments]
@@ -828,7 +838,7 @@ struct _TrainerStepCall[origin: ImmOrigin](Call):
     var choice_targets: TapeViewArguments
     var relations: RelationsViewArguments
     var arena: Optional[Pointer[Arena, Self.origin]]
-    var outputs_scalar: ScalarKind
+    var outputs_dtype: ScalarKind
     var stats: Optional[Pointer[TrainerStepStats, MutUntrackedOrigin]]
 
     def submit(
@@ -864,7 +874,7 @@ struct _TrainerStepCall[origin: ImmOrigin](Call):
                 self.relations,
                 embeddings,
                 arena,
-                self.outputs_scalar,
+                self.outputs_dtype,
                 self.stats,
             ),
             library.symbols().trainer_step,
@@ -914,10 +924,29 @@ def _step_call[
     def optional_length(length: Int) {var count} -> Bool:
         return length == 0 or length == count
 
+    def optional_entries[o: ImmOrigin, //](view: Optional[TapeView[o]]) {var count} -> Bool:
+        if case .some(tape) = view:
+            return tape.count == count
+        return True
+
+    def optional_edges[o: ImmOrigin, //](edges: Edges[o]) {var count} -> Bool:
+        if len(edges.offsets) == 0:
+            return True
+        return (
+            len(edges.offsets) == count + 1
+            and Int(edges.offsets[count]) <= len(edges.ids)
+            and (len(edges.weights) == 0 or len(edges.weights) == len(edges.ids))
+        )
+
     var refused = len(modalities) != count or not (
         optional_length(len(config.cliques))
         and optional_length(len(config.temperature_groups))
         and optional_length(len(config.sides))
+        and optional_entries(config.choices)
+        and optional_entries(config.choice_targets)
+        and optional_edges(config.relations.attract)
+        and optional_edges(config.relations.repel)
+        and optional_edges(config.relations.ignore)
     )
 
     def optional_tape[o: ImmOrigin, //](view: Optional[TapeView[o]]) -> TapeViewArguments:
@@ -938,7 +967,7 @@ def _step_call[
         optional_tape(config.choice_targets),
         config.relations._arguments(),
         arena,
-        config.outputs_scalar,
+        config.outputs_dtype,
         _slot(config.stats),
     )
 
@@ -1070,6 +1099,19 @@ struct Mesh(ImplicitlyCopyable):
         library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_mesh_describe")
         return description.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
 
+    def close(self) raises Error:
+        """Refuses later calls on the mesh, through any copy of it, with `UNINITIALIZED` and waits out those
+        running, while a trainer already made over it keeps stepping; a second close does nothing.
+        Calls `uform_mesh_close`."""
+        ref library = self.shared[].executor[].library
+        var outcome = stack_allocation[1, Outcome]()
+        outcome[unsafe_offset=0] = Outcome()
+        _cross(
+            MeshCloseArguments(self.shared[].address, outcome.unsafe_origin_cast[MutUntrackedOrigin]()),
+            library.symbols().mesh_close,
+        )
+        library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_mesh_close")
+
 
 # endregion Mesh
 
@@ -1111,7 +1153,7 @@ struct Trainer(Movable):
 
         Raises:
             `Error` with `CONFIG_MISMATCH` for a checkpoint of another geometry, `UNINITIALIZED` for a mesh
-            holding no handle, or `UNSUPPORTED` in a build without the trainer.
+            closed or holding no handle, or `UNSUPPORTED` in a build without the trainer.
         """
         var created = stack_allocation[1, Address]()
         created[unsafe_offset=0] = NULL_ADDRESS

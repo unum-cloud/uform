@@ -35,7 +35,7 @@ The variable seeds from the environment at the first configure, so `pip`, `cargo
 | `features_default` | `bf16;e4m3`            | A plain configure, every package and release |
 | `features_full`    | `bf16;e4m3`            | Development, sanitizer and benchmark trees   |
 
-`UFORM_WITH_CODECS`, on by default outside WebAssembly, links the system's libjpeg-turbo, libpng, libwebp and FFmpeg for the verbs over encoded files.
+`UFORM_WITH_CODECS`, on by default outside WebAssembly, opens the system's libjpeg-turbo, libpng, libwebp and FFmpeg at run time, once a call decodes a file.
 Off, as the WebAssembly, Android and Windows presets set it, the library needs no system package and takes decoded pixels and samples alone.
 
 ## GPU Kernels
@@ -74,7 +74,7 @@ The `UFORM_BUILD_*` switches add parts beside the C library, all off by default:
 | `UFORM_BUILD_STUB`      | The stand-in libraries, answering every verb over the standard library                       |
 | `UFORM_BUILD_PYTHON`    | The CPython extension, set by scikit-build-core                                              |
 | `UFORM_BUILD_NODE`      | The Node-API addon, set by cmake-js                                                          |
-| `UFORM_BUILD_SWIFT`     | The XCFramework or artifact bundle SwiftPM links                                             |
+| `UFORM_BUILD_SWIFT`     | The artifact bundle SwiftPM links                                                            |
 
 Training is by far the heaviest part.
 It needs `UFORM_CUDA_ARCH` and the codecs, links the CUDA driver, NVML, cuDF, nvJPEG, NPP and NVDEC, and refuses to configure without either.

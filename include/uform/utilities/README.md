@@ -60,7 +60,7 @@ if (!cuda) return 0;                        // no driver: the empty table, so no
 ```
 
 NVIDIA devices list first, then AMD, then Apple, and every executor names a device by its position in that listing.
-The regions marked Shared VRAM are text every sibling engine carries word for word, which `selftest --siblings` compares.
+Every sibling engine also has the regions marked Shared VRAM, and `selftest --siblings` lists where they differ.
 
 ## NVLink Collectives
 

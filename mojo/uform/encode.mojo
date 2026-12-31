@@ -147,8 +147,8 @@ struct EncodeConfig[stats_origin: MutOrigin = MutUntrackedOrigin, progress_origi
         progress_origin: The origin of the progress handler's state, inferred where one is given.
     """
 
-    var outputs_scalar: ScalarKind
-    """The scalar type every output lands as."""
+    var outputs_dtype: ScalarKind
+    """The dtype every output lands as."""
     var progress: Progress[Self.progress_origin]
     """Reports the items encoded, and stops the call where it says to."""
     var stats: Optional[Pointer[EncodeStats, Self.stats_origin]]
@@ -157,12 +157,12 @@ struct EncodeConfig[stats_origin: MutOrigin = MutUntrackedOrigin, progress_origi
     def __init__(
         out self,
         *,
-        outputs_scalar: ScalarKind = ScalarKind.F32,
+        outputs_dtype: ScalarKind = ScalarKind.F32,
         progress: Progress[Self.progress_origin] = Progress[Self.progress_origin](),
         stats: Optional[Pointer[EncodeStats, Self.stats_origin]] = Optional[Pointer[EncodeStats, Self.stats_origin]](),
     ):
         """Names only the knobs that differ from the defaults."""
-        self.outputs_scalar = outputs_scalar
+        self.outputs_dtype = outputs_dtype
         self.progress = progress
         self.stats = stats
 
@@ -221,7 +221,7 @@ struct EncodeArguments(ImplicitlyCopyable):
     var states: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var token_vectors: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var arena: Address
-    var outputs_scalar: ScalarKind
+    var outputs_dtype: ScalarKind
     var progress: Progress[MutUntrackedOrigin]
     var stats: Optional[Pointer[EncodeStats, MutUntrackedOrigin]]
 
@@ -242,7 +242,7 @@ struct ImageEncodePixelsArguments(ImplicitlyCopyable):
     var states: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var token_vectors: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var arena: Address
-    var outputs_scalar: ScalarKind
+    var outputs_dtype: ScalarKind
     var progress: Progress[MutUntrackedOrigin]
     var stats: Optional[Pointer[EncodeStats, MutUntrackedOrigin]]
 
@@ -262,7 +262,7 @@ struct AudioEncodeSamplesArguments(ImplicitlyCopyable):
     var states: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var token_vectors: Optional[Pointer[RowsTapeViewArguments, MutUntrackedOrigin]]
     var arena: Address
-    var outputs_scalar: ScalarKind
+    var outputs_dtype: ScalarKind
     var progress: Progress[MutUntrackedOrigin]
     var stats: Optional[Pointer[EncodeStats, MutUntrackedOrigin]]
 
@@ -368,7 +368,7 @@ struct _EncodeCall[
                 _kept_tape(self.kept.contains(Outputs.STATES), Pointer(to=outputs[].states)),
                 _kept_tape(self.kept.contains(Outputs.TOKEN_VECTORS), Pointer(to=outputs[].token_vectors)),
                 self.arena[]._address,
-                self.config.outputs_scalar,
+                self.config.outputs_dtype,
                 self.config.progress.arguments(),
                 _slot(self.config.stats),
             ),
@@ -431,7 +431,7 @@ struct _ImageEncodePixelsCall[
                 _kept_tape(self.kept.contains(Outputs.STATES), Pointer(to=outputs[].states)),
                 _kept_tape(self.kept.contains(Outputs.TOKEN_VECTORS), Pointer(to=outputs[].token_vectors)),
                 self.arena[]._address,
-                self.config.outputs_scalar,
+                self.config.outputs_dtype,
                 self.config.progress.arguments(),
                 _slot(self.config.stats),
             ),
@@ -472,6 +472,8 @@ struct _AudioEncodeSamplesCall[
         outcome: Pointer[Outcome, MutUntrackedOrigin],
         outputs: Pointer[EncodedArguments, MutUntrackedOrigin],
     ):
+        if self.sample_rate < 0 or self.sample_rate > Int(UInt32.MAX):
+            return _refuse(outcome, Status.INVALID_ARGUMENT)
         _cross(
             AudioEncodeSamplesArguments(
                 handle,
@@ -485,7 +487,7 @@ struct _AudioEncodeSamplesCall[
                 _kept_tape(self.kept.contains(Outputs.STATES), Pointer(to=outputs[].states)),
                 _kept_tape(self.kept.contains(Outputs.TOKEN_VECTORS), Pointer(to=outputs[].token_vectors)),
                 self.arena[]._address,
-                self.config.outputs_scalar,
+                self.config.outputs_dtype,
                 self.config.progress.arguments(),
                 _slot(self.config.stats),
             ),

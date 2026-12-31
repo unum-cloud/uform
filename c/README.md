@@ -47,7 +47,7 @@ int main(void) {
     char const path[] = "model.safetensors";
     uform_executor_for_ram(&(uform_executor_for_ram_t){.executor = &executor, .outcome = &outcome});
     if (!outcome.status) uform_model_load_ram(&(uform_model_load_ram_t){.model = &model, .executor = executor,
-        .outcome = &outcome, .path = {(uint8_t const*)path, strlen(path)}, .quantization = uform_scalar_bf16_k});
+        .outcome = &outcome, .path = {(uint8_t const*)path, strlen(path)}, .quantization = uform_dtype_bf16_k});
     if (!outcome.status) uform_arena_init(&(uform_arena_init_t){.arena = &texts_arena, .executor = executor,
         .residency = uform_residency_ram_k, .outcome = &outcome});
     if (!outcome.status) uform_arena_init(&(uform_arena_init_t){.arena = &images_arena, .executor = executor,
@@ -63,11 +63,11 @@ int main(void) {
 
     uform_rows_view_t texts = {0}, images = {0};
     if (!outcome.status) uform_text_encode(&(uform_text_encode_t){.model = model, .executor = executor,
-        .outcome = &outcome, .count = 2, .texts = {caption_bytes, caption_offsets, uform_scalar_u8_k},
-        .embeddings = &texts, .arena = texts_arena, .outputs_scalar = uform_scalar_f32_k});
+        .outcome = &outcome, .count = 2, .texts = {caption_bytes, caption_offsets, uform_dtype_u8_k},
+        .embeddings = &texts, .arena = texts_arena, .outputs_dtype = uform_dtype_f32_k});
     if (!outcome.status) uform_image_encode(&(uform_image_encode_t){.model = model, .executor = executor,
-        .outcome = &outcome, .count = 1, .images = {photo, photo_offsets, uform_scalar_u8_k},
-        .embeddings = &images, .arena = images_arena, .outputs_scalar = uform_scalar_f32_k});
+        .outcome = &outcome, .count = 1, .images = {photo, photo_offsets, uform_dtype_u8_k},
+        .embeddings = &images, .arena = images_arena, .outputs_dtype = uform_dtype_f32_k});
 
     if (outcome.status) return printf("%s\n", outcome.message), 1;
     size_t const best = cosine(texts, 1, images) > cosine(texts, 0, images);
@@ -90,7 +90,7 @@ Every encode verb runs the same tower, the modality's entry, the transformer blo
 - `token_vectors` land the token head's unit vectors, `token_width` wide, on the same offsets as the states, for late-interaction reranking.
 
 A `NULL` output skips its surface, naming none is refused with `uform_status_invalid_argument_k`, and a model without a token head refuses `token_vectors` with `uform_status_unsupported_k`.
-Every surface lands in the arena as `outputs_scalar`, and an item longer than the model's `context` is truncated and counted in the `uform_encode_stats_t` every modality fills.
+Every surface lands in the arena as `outputs_dtype`, and an item longer than the model's `context` is truncated and counted in the `uform_encode_stats_t` every modality fills.
 One verb per input form takes only the fields that form needs:
 
 - `uform_text_encode` takes UTF-8 texts, a byte per token, since models are tokenizer-free.
@@ -103,8 +103,8 @@ uform_rows_view_t embeddings = {0};
 uform_rows_tape_view_t states = {0};
 uform_text_encode(&(uform_text_encode_t){
     .model = model, .executor = executor, .outcome = &outcome, .count = n,
-    .texts = {bytes, offsets, uform_scalar_u8_k}, .embeddings = &embeddings, .states = &states,
-    .arena = arena, .outputs_scalar = uform_scalar_bf16_k});
+    .texts = {bytes, offsets, uform_dtype_u8_k}, .embeddings = &embeddings, .states = &states,
+    .arena = arena, .outputs_dtype = uform_dtype_bf16_k});
 ```
 
 ## Choices
@@ -118,7 +118,7 @@ A model whose `choice_temperature_groups` is zero has no byte decoder and report
 uform_tape_view_t probabilities = {0};
 uform_text_choose(&(uform_text_choose_t){
     .model = model, .executor = executor, .outcome = &outcome, .count = n,
-    .texts = {bytes, offsets, uform_scalar_u8_k}, .choices = {letters, letter_offsets, uform_scalar_u8_k},
+    .texts = {bytes, offsets, uform_dtype_u8_k}, .choices = {letters, letter_offsets, uform_dtype_u8_k},
     .probabilities = &probabilities, .arena = arena});
 ```
 
@@ -130,13 +130,15 @@ A checkpoint stores one inverse temperature per question type as `choices.invers
 Residency is in the verb name, as in USearch and UStore, so a residency a build lacks has no verb to call:
 
 - __RAM__: `uform_model_load_ram` and `uform_model_load_ram_buffer` place the weights in host memory, and every build includes them.
-  Each NUMA node `uform_ram_options_t` names holds a replica of the block weights, which the threads near it read; naming none takes the executor's nodes.
+  Each NUMA node `uform_ram_options_t` names holds a replica of the block weights, which the threads near it read; naming none places one wherever the calling thread allocates.
 - __NVIDIA__: `uform_model_load_vram` and `uform_model_load_vram_buffer` place them on the CUDA devices `uform_vram_options_t` names, in builds with `UFORM_CUDA_ARCH`.
+  A load naming no device answers `uform_status_invalid_argument_k`.
   Without an executor, the load runs on each device's null legacy stream and synchronizes before returning.
 - __AMD__: the same VRAM verbs place them on ROCm devices, in builds with `UFORM_ROCM_ARCH`.
 
-On NVIDIA, text and JPEG images never leave the device; container demux, PNG and WebP, audio, and every modality on AMD decode on host threads the executor spawns beside its streams.
-`uform_capabilities_compiled` and `uform_capabilities_available` report what the binary was built with and what the machine offers.
+Encoding decodes every image, clip and recording on host threads the executor spawns beside its streams.
+`uform_capabilities_compiled` and `uform_capabilities_available` write the names of the hardware capabilities the binary was built with and the machine offers into your buffer.
+When they fill it, the list may be cut, so grow it and call again.
 `uform_encoder_dtypes_compiled` masks the block-product dtypes `UFORM_ENCODER_DTYPES` kept, and a load in any other answers `uform_status_unsupported_k`.
 
 `uform_model_describe` reports the model's `dimensions`, `context`, `quantization`, memory usage and the CPU or GPU class it dispatched to.
@@ -147,7 +149,7 @@ uform_model_t model = NULL;
 int32_t const devices[] = {0};
 uform_model_load_vram(&(uform_model_load_vram_t){.model = &model, .executor = gpus, .outcome = &outcome,
     .path = {(uint8_t const*)path, strlen(path)}, .vram = {.devices = devices, .devices_count = 1},
-    .quantization = uform_scalar_e4m3_k}); // Float8 blocks, quantized at load
+    .quantization = uform_dtype_e4m3_k}); // Float8 blocks, quantized at load
 uform_model_description_t description = {0};
 uform_model_describe(&(uform_model_describe_t){.model = model, .executor = gpus, .outcome = &outcome,
     .description = &description});
@@ -246,7 +248,9 @@ while (uform_outcome_status(text_encode.outcome) == uform_status_deferred_k ||
 
 `uform_model_close` and `uform_trainer_close` wait out the calls already naming the handle, then release everything it holds at once: a model's weights and device memory, a trainer's optimizer state, device buffers, threads and a mesh of its own.
 What remains is a small shell that answers `uform_status_uninitialized_k` to every later call naming it, and `NULL` or a second close does nothing.
-`uform_arena_close` does the same for an arena's memory, but answers `uform_status_contended_k` and leaves the arena serving while an export of its outputs is open; `uform_arena_free` never refuses, so close every export first.
+`uform_mesh_close` waits alike, though a mesh holds nothing to release.
+`uform_arena_close` does the same for an arena's memory, but answers `uform_status_contended_k` and leaves the arena serving while its outputs are held; `uform_arena_free` never refuses, so release every hold first.
+Every close takes its own argument structure and reports through an outcome that is final on return, `uform_status_device_k` when a device failed what was queued on it: the handle is closed all the same, and the memory that device may still write stays allocated until the process ends.
 Close exists for bindings whose references are shared, where the last reference may die long after the caller is done with the handle; C, C++ and Rust may call the `_free` alone.
 Every `_free` returns nothing, accepts `NULL`, closes the handle first if no close did, and expects its children freed before it: arenas, meshes and trainers before their executor, trainers before their mesh.
 
@@ -256,7 +260,8 @@ An executor owns what a call runs on but a model does not: host threads or devic
 
 - `uform_executor_for_ram` creates an executor of host threads, near the one memory domain its `uform_ram_options_t` names or across the machine for none or several, 7/8 of those domains' cores, less the coordinating caller's own, when `threads` is zero.
   Its `scratch_limit` caps each thread's scratch, past which a call answers `uform_status_out_of_memory_k`, and zero lets scratch grow to the largest batch.
-- `uform_executor_for_vram` opens one stream on every device of its `uform_vram_options_t`, named by their position in `uform_gpu_devices`, beside host threads for the decoding the devices cannot do, and adopts the caller's `streams` instead when given, one per named device, destroying them in `uform_executor_free`; `NULL` devices drive every listed device of the first vendor with a known class.
+- `uform_executor_for_vram` opens one stream on every device of its `uform_vram_options_t`, named by their position in `uform_gpu_devices`, beside host threads that decode media, and adopts the caller's `streams` instead when given, one per named device; `NULL` devices drive every listed device of the first vendor with a known class.
+  A stream you lend stays yours: the executor waits for it when it closes, and you destroy it after.
 - `uform_executor_drain` waits until no call holds the executor, then holds it as a call would, so a call submitted meanwhile finishes `uform_status_contended_k`, while its devices go idle and it applies the `uform_mood_t` its threads keep until the next call: parked sleeps in the kernel, spinning keeps polling.
 - `uform_executor_free` waits the same way, releases what the executor owns and leaves what the caller owns untouched; free every arena, trainer and mesh made with it first.
 
@@ -274,7 +279,8 @@ uform_executor_free(gpus), uform_executor_free(host);
 `uform_executor_residency` answers which one an executor serves: `uform_residency_vram_k` when it drives GPUs, else `uform_residency_ram_k`, as for `NULL`.
 One executor serves any number of models of its residency, and a call pairing a model with an executor of another residency reports `uform_status_device_k`.
 A `NULL` executor runs the call on the calling thread, final when it returns.
-`cpu_class_ceiling` and `gpu_class_ceiling` on the executor and load arguments cap the class a call dispatches as, and the call runs the best class under the cap the hardware runs.
+`cpu_class_ceiling` and `gpu_class_ceiling` on the load arguments cap the class a model runs as, the best class under the cap the hardware runs.
+On the executor arguments they cap how its threads wait, which GPUs it accepts and the class training runs as, never a model.
 The `uform_ram_options_t` and `uform_vram_options_t` options name placement alone: memory domains or devices.
 
 ### Classes and Devices
@@ -330,7 +336,7 @@ uform_arena_free(arena);
 
 A verb's `count` is its batch axis and nothing else.
 Outputs are views the call writes packed into its arena, so none has a capacity for the caller to pick.
-`uform_rows_view_t` holds one row per item as `data`, `stride`, `columns` and `scalar`, field for field USearch's rows, so pooled embeddings feed an index as they are.
+`uform_rows_view_t` holds one row per item as `data`, `stride`, `columns` and `dtype`, field for field USearch's rows, so pooled embeddings feed an index as they are.
 Ragged inputs are `uform_tape_view_t` tapes laid out as Apache Arrow lays them: elements end to end in `data`, and `count + 1` offsets in host memory around them.
 Ragged outputs, such as per-token states, are `uform_rows_tape_view_t`: packed rows and one more offset than items.
 On a VRAM executor every output is device memory, which the caller copies out itself or hands to a USearch VRAM index as it is, unless the arena keeps them in RAM.

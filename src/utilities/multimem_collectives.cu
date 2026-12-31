@@ -8,7 +8,7 @@
  */
 #include <charconv> // `std::from_chars` — fabric-handle hex parsing
 
-#include <stringzilla/find.hpp> // `sz::split_characters`
+#include <stringzilla/find.hpp> // `sz::split_byteset`
 
 #include "uform/utilities/multimem_collectives.cuh"
 
@@ -109,7 +109,7 @@ static expected_t grant_local_access_(CUdeviceptr slice, std::size_t bytes, std:
 [[nodiscard]] static expected_t adopt_peer_slices_(cuda_symmetric_arena_t& replicas, sz::string_view_t peer_text,
                                                    u32_t peer_host, u32_t member_base, u32_t gpus_per_host) noexcept {
     u32_t adopted_count = 0;
-    for (sz::string_view_t token : sz::split_characters(peer_text, sz::whitespaces_set())) {
+    for (sz::string_view_t token : sz::split_byteset(peer_text, sz::whitespaces_set())) {
         if (token.empty()) continue;
         if (adopted_count >= gpus_per_host)
             return expected_t::fail(status_code_t::io_k, "host_domain {} published too many slice handles", peer_host);
@@ -450,7 +450,7 @@ expected<multimem_domain_t> multimem_domain_t::make(mesh_topology_t& topology, s
                 return result_t::fail(std::move(awaited));
             CUmemFabricHandle fabric {};
             bool parsed = false;
-            for (sz::string_view_t token : sz::split_characters(mc_text.view(), sz::whitespaces_set())) {
+            for (sz::string_view_t token : sz::split_byteset(mc_text.view(), sz::whitespaces_set())) {
                 if (token.empty()) continue;
                 parsed = parse_fabric_handle_(token, fabric);
                 break;

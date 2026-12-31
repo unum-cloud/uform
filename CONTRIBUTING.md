@@ -201,7 +201,7 @@ The binary's root spawns one pool and passes it to every loader and data source,
 KvikIO is set up at one site, sized from the cores the root's pools left idle.
 An executor spawns its threads near the memory domain the caller names, and the library never names cores of its own.
 A RAM tower holds a copy of its block products on every memory domain its load names, and `ram_steps::tiles` alone picks the copy on the domain of the thread running it.
-A VRAM executor owns one stream per device, opened with it or adopted from the caller's `streams` as its last step, so a refused creation leaves them the caller's, and destroyed by it; every per-device step makes its device current first.
+A VRAM executor owns one stream per device, opened with it or adopted from the caller's `streams`, and destroys only those it opened, waiting for the rest; every per-device step makes its device current first.
 A C verb holds its executor through `take_call_claim` alone; code in `include/` driving an executor of its own takes `claim()` once, at its top, and answers `contended_k` while another call holds it; code handed only a stream takes none.
 Freeing an arena is the one exception: it takes no claim, since it first waits out every call naming the arena, so its chunks belong to no running call, and a stream accepts their frees from any thread.
 Those streams are the shared `cuda_stream_t`, `hip_stream_t` and `metal_stream_t` inside the vendor executors, which wait on their events; `gpu_runtime_t` lists the devices once, and the entries kits launch and copy through UForm's own driver tables, never through NumKong.
@@ -216,6 +216,15 @@ Shared words follow the Atomics rule above, and `src/lib.hpp` alone picks the pr
 Each specialization sits under the `FORKUNION_TARGET_<BIT>` verdict of the probe.
 A class whose bit is off falls back to the standard yield and reference, and `forkunion_capabilities_of` reads the bits a class needs off the two types, so a ladder admits it only where the runtime confirms them.
 Engines receive these as template parameters and never spell a class, an instruction or a sleep of their own, while the C layer, compiled once at the baseline, waits on every outcome, claim and named call through `host_verbs()`, the `host_verbs_t` of the newest class the machine admits, picked once per process.
+
+### Symbol Order
+
+- A file opens with its includes, then its macros, then its type aliases, before the first function.
+- A helper stands directly above its first user, and one that several sections use stands above the first of them.
+- A header declares a type, then the functions that name it, then its verbs, with `close` before `free`.
+- A source defines its functions in the order of its header.
+- Files of shared types go from errors to keys and scalars, views, progress, classes and devices, executors, arenas, deferred calls, version and capabilities, and tests.
+- Where a language or a dependency needs another order, it wins: an alias stays below the type it names, and a table below the functions it lists.
 
 ### Documentation and Comments
 
@@ -264,7 +273,7 @@ A query type that owns packed storage exposes a view of it, and the kernel reads
 ### Refusals
 
 A call the library cannot run answers one status, picked by what is wrong, in this order: `invalid_argument`, `read_only`, `config_mismatch`, `unsupported`, `contended`, `overflow`.
-A `NULL` handle the call operates on answers `uninitialized` before any of them.
+A `NULL` handle the call operates on answers `uninitialized` before any of them, except in a close, which has nothing to do.
 A malformed argument or list, one that is empty, `NULL` or names a handle twice, answers `invalid_argument`.
 A write to a handle opened read-only answers `read_only`.
 Handles of another kind, or of a geometry the call cannot join, answer `config_mismatch`.
@@ -406,7 +415,7 @@ A comment that explains the line pins it just as well, and a bare `//` on a memb
 
 - A `NULL` executor runs the call on the calling thread. It creates no pool, thread, ring, SPDK queue pair or stream and probes no topology; its scratch and blocking queues live for that call only. Name an executor for calls that allocate nothing once warm.
 - No static, global, shared or thread-local pool, executor, queue set, stream or handle exists, stateless ones included: whoever needs one creates it and frees it.
-- An executor owns its streams, opened or adopted at creation, one per device; a call without one uses the null legacy stream or is refused, and no second origin sits beside the owner.
+- An executor owns the streams it opened and waits for the ones it adopted, one per device; a call without one uses the null legacy stream or is refused, and no second origin sits beside the owner.
 - An engine creates, synchronizes and frees its own CUDA, HIP and Metal streams and allocates its own device and pinned memory; NumKong and StringZilla only provide kernels, which may still take an `nk_stream_t` or `sz_stream_t` handle.
 - Every arena is freed before its executor; a binding enforces the order by lifetime where its language can and documents it otherwise, never by reference counts.
 - A C struct change lands with every binding that lays the struct out by hand, checked field by field in review.
@@ -729,7 +738,7 @@ AMD compiles one code object per listed target either way.
 
 - `UFORM_SITE_PACKAGES` and `UFORM_CUDF_ROOT`: the directory the libcudf wheel discovery searches, or the prefix holding the libraries themselves.
 
-Binaries take long kebab-case flags with no short forms, as `uform_bench_encoder --checkpoint model.safetensors --cpu-class-ceiling intel-haswell` does, and spell classes, scalars and statuses as the C name tables do.
+Binaries take long kebab-case flags with no short forms, as `uform_bench_encoder --checkpoint model.safetensors --cpu-class-ceiling intel-haswell` does, and spell classes, dtypes and statuses as the C name tables do.
 A namespace-scope `_k` constant names an invariant or the default a zero field derives, as `default_progress_steps_k` in `src/lib.hpp` does, while a size a caller may want otherwise is a field of an argument structure.
 The training configurations are the exception: a zero rate, span, ratio, temperature or weight there is a value or a refusal, never a request for the default, and `src/train_defaults.hpp` holds the numbers their `uform_*_defaults` hand out.
 
@@ -740,6 +749,29 @@ The tools that shape, name and check training shards are in Rust, as the binarie
 Run one from that folder, as in `cargo run --release --bin rewrite_bucket_shards -- --help`; the first build needs CMake and a C++ compiler.
 Datasets land under `UFORM_DATA_ROOT`, or under the untracked `data/` at the repository root when it is unset.
 The Python tests run as [Test Suites](#test-suites) describes, in a pytest session of their own, and the Rust ones with `cargo test --release` in `scripts/`.
+
+## Shared Vocabulary
+
+USearch, UStore, UForm and UCall spell one concept with one name in every SDK, so whoever knows one library can guess the others.
+
+- One concept, one name.
+  It takes each language's casing and has no aliases, and acronyms stay whole, like `ExecutorForRAM` in Go and `initVRAM` in Swift.
+- The module tells names apart.
+  No type repeats the library's name, as `uform.Error` in Python and `UForm.Error` in Swift show.
+  Checked by `sdk_types_drop_the_library_name`.
+- Views go in and results come out.
+  `TapeView` refers to the values and offsets the caller passes, and `Tape` reads the arena a call wrote.
+- Failures answer a status.
+  What cannot fail returns a plain value, and a value that is not there answers a status, never an option inside a result.
+  Checked by `results_hold_no_options`.
+- Owners outlive their views.
+  Closing an arena under a live view of its outputs answers `contended`.
+- A handle's own options say where it lives.
+  A model names its GPUs, and nothing is guessed or taken from the executor that loads it.
+- An executor says where calls run.
+  A constructor takes one only to run work on it, to place state beside it or to allocate what it alone can supply, and its documentation says which.
+- Closing releases at once.
+  Later calls answer `uninitialized`, a second close returns once the first is done, and a GPU stream the caller lent is theirs again.
 
 ## Bindings
 
@@ -811,9 +843,9 @@ On a pull request, `.github/scripts/check-commits.sh` replays `commit-msg` over 
 ## Releases
 
 `.github/scripts/mint-release.sh X.Y.Z` cuts a release from a clean checkout of the branch it ships.
-It builds the Swift binaries for that version, stamps every version site and the binaries' checksums, and commits `Release: vX.Y.Z`.
+It builds the Swift artifact bundle for that version, stamps every version site and the bundle's checksum, and commits `Release: vX.Y.Z`.
 `.github/scripts/check-release.sh` then checks that commit, even in a clone where `core.hooksPath` is unset, before the script tags it and pushes both.
-Then it publishes the GitHub release with the binaries attached, marking `X.Y.Z-rc.N` candidates as prereleases.
+Then it publishes the GitHub release with the bundle attached, marking `X.Y.Z-rc.N` candidates as prereleases.
 Publishing starts every `release-<binding>.yml` at once, and each runs `check-release.sh` before it builds anything, so each registry trusts only its own binding's file.
 
 ## Continuous Integration
@@ -880,7 +912,7 @@ The newest compiled class whose masks fit the intersection then runs, and only a
 A GPU class is picked per device by `pick_gpu_class` in `src/lib.hpp`, newest first down its vendor's ladder.
 A class serves a device when it is built, sits at or under the ceiling, and NumKong's loader runs all its kits there, as `nk_capabilities_compiled_cuda`, `nk_capabilities_compiled_rocm` and `nk_capabilities_compiled_metal` answer.
 A device no class serves is still listed, as `unknown`, and refuses work as unsupported.
-A VRAM executor runs every named device as the best class all of them load at or under its ceiling, as USearch places an index, and devices sharing no such class are unsupported.
+A VRAM model runs on every device its load names as the best class all of them load at or under the load's ceiling, as USearch places an index, and a trainer runs likewise under its executor's; devices sharing no such class are unsupported.
 
 ## Implementing a New Engine
 
@@ -914,7 +946,7 @@ Each binding reaches the C ABI through a CMake build and compiles nothing of `sr
 - `python/`: `pyproject.toml` builds the CPython extension through scikit-build-core, which sets `UFORM_BUILD_PYTHON`.
 - `rust/`: `build.rs` configures CMake with the switches its enabled features name, and links what that build produced.
 - `javascript/`: cmake-js builds the Node-API addon under `UFORM_BUILD_NODE`, and `npm run build-wasm` the WebAssembly module.
-- `swift/`: SwiftPM compiles no C, and links the `uform_static` archive the `swift` preset packs as an XCFramework or an artifact bundle.
+- `swift/`: SwiftPM compiles no C, and links the `uform_static` archive the `swift` preset packs as an artifact bundle.
 - `golang/`: cgo compiles only its shim, and links the `uform_static` archive a CMake build produced, which `CGO_LDFLAGS` names.
 - `mojo/`: pixi builds the engine through the tree's CMake, and the package opens its shared library with `dlopen`.
 

@@ -34,6 +34,7 @@
 #include <chrono>       // `std::chrono::steady_clock`, `std::chrono::milliseconds`
 #include <random>       // `std::random_device`
 #include <regex>        // `std::regex`, `std::regex_search`
+#include <string>       // `std::string`
 #include <string_view>  // `std::string_view`
 #include <system_error> // `std::errc`
 #include <type_traits>  // `std::type_identity_t`
@@ -238,13 +239,22 @@ struct bench_settings_t : common_settings_t {
 /** The library's version and the capabilities it was compiled for and finds on this machine. */
 struct machine_t {
     char const* version = "";
-    char const* compiled = "";
-    char const* available = "";
+    std::string compiled;
+    std::string available;
 };
+
+/** The list @p read writes, in text grown until it fits. */
+[[nodiscard]] inline std::string read_names(std::size_t (*read)(char*, std::size_t)) noexcept {
+    std::string names(64, '\0');
+    std::size_t length = 0;
+    while ((length = read(names.data(), names.size())) + 1 >= names.size()) names.resize(2 * names.size());
+    names.resize(length);
+    return names;
+}
 
 /** Reads @ref machine_t through the C interface. */
 [[nodiscard]] inline machine_t probe_machine() noexcept {
-    return {uform_version_name(), uform_capabilities_compiled(), uform_capabilities_available()};
+    return {uform_version_name(), read_names(uform_capabilities_compiled), read_names(uform_capabilities_available)};
 }
 
 /** Prints the version line, then the capabilities as "- Compiled for:" and "- This machine:". */

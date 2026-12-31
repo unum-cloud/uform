@@ -65,7 +65,7 @@ Every encode verb takes its inputs as tapes, elements end to end with one more o
 
 ```mojo
 var stats = EncodeStats()
-var config = EncodeConfig(outputs_scalar=ScalarKind.BF16, stats=Pointer(to=stats))
+var config = EncodeConfig(outputs_dtype=ScalarKind.BF16, stats=Pointer(to=stats))
 var images = model.image_encode(files, Outputs.EMBEDDINGS | Outputs.TOKEN_VECTORS, arena, config)
 var pixels = model.image_encode_pixels(rgb, heights, widths, Outputs.EMBEDDINGS, arena)
 var clips = model.video_encode(videos, Outputs.EMBEDDINGS, arena)
@@ -93,6 +93,7 @@ A model without the byte decoder, its `choice_temperature_groups` zero, raises `
 `Model.load_ram` and `Model.load_vram` copy a safetensors checkpoint into host memory or onto the GPUs of a VRAM executor, and `load_ram_buffer` and `load_vram_buffer` take the checkpoint's bytes instead.
 `quantization` keeps the blocks in `ScalarKind.BF16` as stored or quantizes them to `ScalarKind.E4M3` at load.
 `RAMOptions` and `VRAMOptions` name the memory domains or devices alone, and an optional `cpu_class_ceiling` or `gpu_class_ceiling` beside them caps dispatch at the best class under it the hardware runs.
+A VRAM load must name its devices, whichever executor it runs on, or raises `Status.INVALID_ARGUMENT`.
 
 ```mojo
 var model = Model.load_vram(streams, "model.safetensors", VRAMOptions.on(devices), quantization=ScalarKind.E4M3)
@@ -138,6 +139,7 @@ trainer.on(executor).save("checkpoint.safetensors")
 `TrainerStepConfig` also holds the `sides` that make items queries or documents for the late-interaction term and the `choices` and `choice_targets` tapes the byte decoder trains on, each read when the trainer's weight for it is positive.
 A `brier_weight` of zero in `config.choices` leaves the soft cross-entropy alone, and changing `pair_loss` after `contrastive_defaults` keeps the earlier form's temperature and bias.
 `save` writes the safetensors checkpoint the model loads read, and every process of the run bootstraps with the same count, directory and job, or `Mesh.bootstrap` raises `Status.CONFIG_MISMATCH`.
+`mesh.close()` waits out the calls naming the mesh and refuses later ones, while a trainer already made over it keeps stepping.
 
 ## Receivers & Deferred Calls
 

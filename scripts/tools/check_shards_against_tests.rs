@@ -2634,7 +2634,7 @@ mod tests {
     fn a_written_list_holds_only_with_its_source_count_and_its_shards_keys() {
         let folder = tempfile::tempdir().unwrap();
         let (root, state) = (folder.path().join("bucket"), folder.path().join("state"));
-        let digests: Vec<[u8; 32]> = (0..5u8).map(|at| sz::Sha256::hash(&[at])).collect();
+        let digests: Vec<[u8; 32]> = (0..5u8).map(|at| sz::SHA256::hash(&[at])).collect();
         let keys = |keys: Vec<Option<[u8; 32]>>| -> ArrayRef {
             Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(keys.into_iter(), 32).unwrap())
         };

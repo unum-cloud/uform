@@ -2992,7 +2992,7 @@ mod tests {
             assert_eq!(&old[name], &new[name], "{name}");
         }
         for (row, bytes) in PICTURES.iter().enumerate() {
-            assert_eq!(new[KEY].as_fixed_size_binary().value(row), sz::Sha256::hash(bytes));
+            assert_eq!(new[KEY].as_fixed_size_binary().value(row), sz::SHA256::hash(bytes));
         }
         assert!(has_page_index(&input.join(SHARD)) && !has_page_index(&output.join(SHARD)));
 
@@ -3021,7 +3021,7 @@ mod tests {
         assert_eq!(written_list(folder.path(), &deleted).unwrap(), format!("shard\trow\tkey\r\n{SHARD}\t1\t{key}\r\n"));
         let captions_path = folder.path().join("state").join(LISTS).join(captions.strip_prefix("/").unwrap());
         let written_captions = read(&captions_path);
-        assert_eq!(written_captions[KEY].as_fixed_size_binary().value(0), sz::Sha256::hash(PICTURES[1]));
+        assert_eq!(written_captions[KEY].as_fixed_size_binary().value(0), sz::SHA256::hash(PICTURES[1]));
         assert_eq!(written_captions["row_sha256"].as_string::<i32>().value(0), fingerprint);
         assert_eq!(written_captions["row"].as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
         assert!(written_captions["test_key"].is_null(0));
@@ -3030,7 +3030,7 @@ mod tests {
 
         // The list in the store holds the new key as the shards do, and keeps its other columns
         let stored = read(&output.join(stored));
-        assert_eq!(stored[KEY].as_fixed_size_binary().value(0), sz::Sha256::hash(PICTURES[1]));
+        assert_eq!(stored[KEY].as_fixed_size_binary().value(0), sz::SHA256::hash(PICTURES[1]));
         assert_eq!(&stored["item"], &uuid_column(1));
         assert_eq!(stored["name"].as_string::<i32>().value(0), SHARD);
         assert_eq!(["row", "rows"].map(|name| stored[name].as_primitive::<Int64Type>().value(0)), [1, 3]);
@@ -3070,7 +3070,7 @@ mod tests {
         fs::write(&lines, "name\tkey\tlanguage\nclips/v1/train/all-00000.parquet\t00000000000c11b0@5.000\tde\n")
             .unwrap();
         rekey(shards(folder.path(), &["clips/v4"], vec![table.clone(), lines.clone()])).unwrap();
-        let key: String = sz::Sha256::hash(films[1]).iter().map(|byte| format!("{byte:02x}")).collect();
+        let key: String = sz::SHA256::hash(films[1]).iter().map(|byte| format!("{byte:02x}")).collect();
         let expected = format!("name\tkey\tlanguage\trow\nclips/v4/train/all-00000.parquet\t{key}\tde\t1\n");
         assert_eq!(written_list(folder.path(), &lines).unwrap(), expected);
 
@@ -3082,7 +3082,7 @@ mod tests {
         assert_eq!(batch["name"].as_string::<i32>().value(0), "clips/v4/train/all-00000.parquet");
         let numbers = |name: &str| batch[name].as_primitive::<Int64Type>().value(0);
         assert_eq!([numbers("row"), numbers("rows")], [1, 3]);
-        assert_eq!(batch[KEY].as_fixed_size_binary().value(0), sz::Sha256::hash(films[1]));
+        assert_eq!(batch[KEY].as_fixed_size_binary().value(0), sz::SHA256::hash(films[1]));
         let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&rewritten).unwrap()).unwrap();
         let pairs = reader.metadata().file_metadata().key_value_metadata().unwrap();
         assert!(pairs.iter().any(|pair| pair.key == "counts" && pair.value.as_deref() == Some("2")));
@@ -3466,7 +3466,7 @@ mod tests {
                 let offset = usize::try_from(entry.raw_file_position()).unwrap();
                 assert_eq!(&old[offset..offset + bytes.len()], bytes);
                 let mut digits = [0; 64];
-                parquet_and_tar_shards::write_hex(&sz::Sha256::hash(bytes), &mut digits);
+                parquet_and_tar_shards::write_hex(&sz::SHA256::hash(bytes), &mut digits);
                 let name = format!("{}.{extension}", std::str::from_utf8(&digits).unwrap());
                 assert_eq!(entry.path().unwrap().to_str(), Some(name.as_str()));
                 assert_eq!(entry.header().as_bytes()[257..265], old[offset - TAR_BLOCK + 257..][..8]);

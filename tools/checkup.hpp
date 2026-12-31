@@ -133,10 +133,10 @@ inline uform_continuation_t checkup_tick_(std::size_t, std::size_t, void* state)
                                        .executor = on.executor,
                                        .outcome = &outcome,
                                        .count = count,
-                                       .texts = {items.bytes.data(), items.offsets.data() + first, uform_scalar_u8_k},
+                                       .texts = {items.bytes.data(), items.offsets.data() + first, uform_dtype_u8_k},
                                        .embeddings = &embeddings,
                                        .arena = on.arena,
-                                       .outputs_scalar = uform_scalar_f32_k,
+                                       .outputs_dtype = uform_dtype_f32_k,
                                        .progress = ticks,
                                        .stats = &stats};
         uform_text_encode(&arguments);
@@ -149,12 +149,12 @@ inline uform_continuation_t checkup_tick_(std::size_t, std::size_t, void* state)
             .executor = on.executor,
             .outcome = &outcome,
             .count = count,
-            .pixels = {items.bytes.data(), items.offsets.data() + first, uform_scalar_u8_k},
+            .pixels = {items.bytes.data(), items.offsets.data() + first, uform_dtype_u8_k},
             .heights = items.heights.data() + first,
             .widths = items.widths.data() + first,
             .embeddings = &embeddings,
             .arena = on.arena,
-            .outputs_scalar = uform_scalar_f32_k,
+            .outputs_dtype = uform_dtype_f32_k,
             .progress = ticks,
             .stats = &stats};
         uform_image_encode_pixels(&arguments);
@@ -167,11 +167,11 @@ inline uform_continuation_t checkup_tick_(std::size_t, std::size_t, void* state)
             .executor = on.executor,
             .outcome = &outcome,
             .count = count,
-            .samples = {items.samples.data(), items.offsets.data() + first, uform_scalar_f32_k},
+            .samples = {items.samples.data(), items.offsets.data() + first, uform_dtype_f32_k},
             .sample_rate = checkup_sample_rate_k,
             .embeddings = &embeddings,
             .arena = on.arena,
-            .outputs_scalar = uform_scalar_f32_k,
+            .outputs_dtype = uform_dtype_f32_k,
             .progress = ticks,
             .stats = &stats};
         uform_audio_encode_samples(&arguments);

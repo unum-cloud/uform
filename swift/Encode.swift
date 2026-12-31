@@ -45,8 +45,8 @@ public final class EncodeStats {
 
 /// The knobs every encode verb takes beside its inputs, outputs and arena.
 public struct EncodeConfig {
-    /// The scalar every output lands as.
-    public var outputsScalar: Scalar
+    /// The dtype every output lands as.
+    public var outputsDType: DType
     /// Called with items encoded.
     public var progress: Progress?
     /// Reports the call makes at most, the last at completion; zero derives to ten.
@@ -56,12 +56,12 @@ public struct EncodeConfig {
 
     /// Takes every knob by name; a zero `progressSteps` derives ten.
     public init(
-        outputsScalar: Scalar = .f32,
+        outputsDType: DType = .f32,
         progress: Progress? = nil,
         progressSteps: Int = 0,
         stats: EncodeStats? = nil
     ) {
-        self.outputsScalar = outputsScalar
+        self.outputsDType = outputsDType
         self.progress = progress
         self.progressSteps = progressSteps
         self.stats = stats
@@ -94,7 +94,7 @@ extension Model {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
+    ) throws(Error) -> Encoded {
         try here.textEncode(texts, outputs: outputs, arena: arena, config: config)
     }
 
@@ -104,7 +104,7 @@ extension Model {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
+    ) throws(Error) -> Encoded {
         try here.imageEncode(images, outputs: outputs, arena: arena, config: config)
     }
 
@@ -117,7 +117,7 @@ extension Model {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
+    ) throws(Error) -> Encoded {
         try here.imageEncodePixels(
             pixels,
             heights: heights,
@@ -134,7 +134,7 @@ extension Model {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
+    ) throws(Error) -> Encoded {
         try here.videoEncode(videos, outputs: outputs, arena: arena, config: config)
     }
 
@@ -144,7 +144,7 @@ extension Model {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
+    ) throws(Error) -> Encoded {
         try here.audioEncode(recordings, outputs: outputs, arena: arena, config: config)
     }
 
@@ -156,7 +156,7 @@ extension Model {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
+    ) throws(Error) -> Encoded {
         try here.audioEncodeSamples(samples, sampleRate: sampleRate, outputs: outputs, arena: arena, config: config)
     }
 
@@ -173,7 +173,7 @@ extension Model {
         progress: Progress? = nil,
         progressSteps: Int = 0,
         stats: EncodeStats? = nil
-    ) throws(UFormError) -> Chosen {
+    ) throws(Error) -> Chosen {
         try here.textChoose(
             texts,
             choices: choices,
@@ -195,8 +195,8 @@ extension ModelOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
-        try run { (call) throws(UFormError) in try call.textEncode(texts, outputs, arena, config) }
+    ) throws(Error) -> Encoded {
+        try run { (call) throws(Error) in try call.textEncode(texts, outputs, arena, config) }
     }
 
     /// Calls `uform_image_encode`.
@@ -205,8 +205,8 @@ extension ModelOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
-        try run { (call) throws(UFormError) in try call.imageEncode(images, outputs, arena, config) }
+    ) throws(Error) -> Encoded {
+        try run { (call) throws(Error) in try call.imageEncode(images, outputs, arena, config) }
     }
 
     /// Calls `uform_image_encode_pixels`.
@@ -217,8 +217,8 @@ extension ModelOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
-        try run { (call) throws(UFormError) in
+    ) throws(Error) -> Encoded {
+        try run { (call) throws(Error) in
             try call.imageEncodePixels(pixels, heights, widths, outputs, arena, config)
         }
     }
@@ -229,8 +229,8 @@ extension ModelOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
-        try run { (call) throws(UFormError) in try call.videoEncode(videos, outputs, arena, config) }
+    ) throws(Error) -> Encoded {
+        try run { (call) throws(Error) in try call.videoEncode(videos, outputs, arena, config) }
     }
 
     /// Calls `uform_audio_encode`.
@@ -239,8 +239,8 @@ extension ModelOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
-        try run { (call) throws(UFormError) in try call.audioEncode(recordings, outputs, arena, config) }
+    ) throws(Error) -> Encoded {
+        try run { (call) throws(Error) in try call.audioEncode(recordings, outputs, arena, config) }
     }
 
     /// Calls `uform_audio_encode_samples`.
@@ -250,8 +250,8 @@ extension ModelOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Encoded {
-        try run { (call) throws(UFormError) in
+    ) throws(Error) -> Encoded {
+        try run { (call) throws(Error) in
             try call.audioEncodeSamples(samples, sampleRate, outputs, arena, config)
         }
     }
@@ -265,8 +265,8 @@ extension ModelOn {
         progress: Progress? = nil,
         progressSteps: Int = 0,
         stats: EncodeStats? = nil
-    ) throws(UFormError) -> Chosen {
-        try run { (call) throws(UFormError) in
+    ) throws(Error) -> Chosen {
+        try run { (call) throws(Error) in
             try call.textChoose(texts, choices, temperatureGroups, arena, progress, progressSteps, stats)
         }
     }
@@ -279,8 +279,8 @@ extension ModelDeferredOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Deferred<Encoded> {
-        try submit { (call) throws(UFormError) in try call.textEncode(texts, outputs, arena, config) }
+    ) throws(Error) -> Deferred<Encoded> {
+        try submit { (call) throws(Error) in try call.textEncode(texts, outputs, arena, config) }
     }
 
     /// Calls `uform_image_encode`.
@@ -289,8 +289,8 @@ extension ModelDeferredOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Deferred<Encoded> {
-        try submit { (call) throws(UFormError) in try call.imageEncode(images, outputs, arena, config) }
+    ) throws(Error) -> Deferred<Encoded> {
+        try submit { (call) throws(Error) in try call.imageEncode(images, outputs, arena, config) }
     }
 
     /// Calls `uform_image_encode_pixels`.
@@ -301,8 +301,8 @@ extension ModelDeferredOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Deferred<Encoded> {
-        try submit { (call) throws(UFormError) in
+    ) throws(Error) -> Deferred<Encoded> {
+        try submit { (call) throws(Error) in
             try call.imageEncodePixels(pixels, heights, widths, outputs, arena, config)
         }
     }
@@ -313,8 +313,8 @@ extension ModelDeferredOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Deferred<Encoded> {
-        try submit { (call) throws(UFormError) in try call.videoEncode(videos, outputs, arena, config) }
+    ) throws(Error) -> Deferred<Encoded> {
+        try submit { (call) throws(Error) in try call.videoEncode(videos, outputs, arena, config) }
     }
 
     /// Calls `uform_audio_encode`.
@@ -323,8 +323,8 @@ extension ModelDeferredOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Deferred<Encoded> {
-        try submit { (call) throws(UFormError) in try call.audioEncode(recordings, outputs, arena, config) }
+    ) throws(Error) -> Deferred<Encoded> {
+        try submit { (call) throws(Error) in try call.audioEncode(recordings, outputs, arena, config) }
     }
 
     /// Calls `uform_audio_encode_samples`.
@@ -334,8 +334,8 @@ extension ModelDeferredOn {
         outputs: Outputs = .embeddings,
         arena: Arena,
         config: EncodeConfig = EncodeConfig()
-    ) throws(UFormError) -> Deferred<Encoded> {
-        try submit { (call) throws(UFormError) in
+    ) throws(Error) -> Deferred<Encoded> {
+        try submit { (call) throws(Error) in
             try call.audioEncodeSamples(samples, sampleRate, outputs, arena, config)
         }
     }
@@ -349,8 +349,8 @@ extension ModelDeferredOn {
         progress: Progress? = nil,
         progressSteps: Int = 0,
         stats: EncodeStats? = nil
-    ) throws(UFormError) -> Deferred<Chosen> {
-        try submit { (call) throws(UFormError) in
+    ) throws(Error) -> Deferred<Chosen> {
+        try submit { (call) throws(Error) in
             try call.textChoose(texts, choices, temperatureGroups, arena, progress, progressSteps, stats)
         }
     }
@@ -373,7 +373,7 @@ protocol EncodeArguments {
     var token_vectors: UnsafeMutablePointer<uform_rows_tape_view_t>! { get set }
     var arena: uform_arena_t! { get set }
     // swift-format-ignore: AlwaysUseLowerCamelCase
-    var outputs_scalar: uform_scalar_t { get set }
+    var outputs_dtype: uform_dtype_t { get set }
     var progress: uform_progress_t { get set }
     var stats: UnsafeMutablePointer<uform_encode_stats_t>! { get set }
 }
@@ -395,7 +395,7 @@ extension ModelCall {
         arena: Arena,
         config: EncodeConfig,
         _ verb: (UnsafeMutablePointer<Arguments>) -> Void
-    ) throws(UFormError) -> Submission<Encoded> {
+    ) throws(Error) -> Submission<Encoded> {
         var arguments = arguments
         let embeddings = outputs.contains(.embeddings) ? landing.slots(uform_rows_view_t()) : nil
         let states = outputs.contains(.states) ? landing.slots(uform_rows_tape_view_t()) : nil
@@ -413,7 +413,7 @@ extension ModelCall {
         arguments.states = states
         arguments.token_vectors = tokenVectors
         arguments.arena = arena.raw
-        arguments.outputs_scalar = config.outputsScalar.raw
+        arguments.outputs_dtype = config.outputsDType.raw
         arguments.progress = landing.progress(config.progress, steps: config.progressSteps)
         arguments.stats = report
         verb(&arguments)
@@ -435,10 +435,10 @@ extension ModelCall {
         _ progress: Progress?,
         _ progressSteps: Int,
         _ stats: EncodeStats?
-    ) throws(UFormError) -> Submission<Chosen> {
+    ) throws(Error) -> Submission<Chosen> {
         // The C side reads one entry per item behind tapes and pointers whose count is the texts'.
         guard choices.count == texts.count, temperatureGroups.map({ $0.count == texts.count }) ?? true else {
-            throw UFormError(status: .shapeMismatch, message: "the choices and groups must name one per text")
+            throw Error(status: .shapeMismatch, message: "the choices and groups must name one per text")
         }
         let probabilities = landing.slots(uform_tape_view_t())
         let report = stats.map { _ in landing.slots(uform_encode_stats_t()) }
@@ -469,7 +469,7 @@ extension ModelCall {
         _ outputs: Outputs,
         _ arena: Arena,
         _ config: EncodeConfig
-    ) throws(UFormError) -> Submission<Encoded> {
+    ) throws(Error) -> Submission<Encoded> {
         var arguments = uform_text_encode_t()
         arguments.texts = landing.tape(texts.map(\.utf8), .u8)
         return try encode(arguments, count: texts.count, outputs: outputs, arena: arena, config: config) {
@@ -482,7 +482,7 @@ extension ModelCall {
         _ outputs: Outputs,
         _ arena: Arena,
         _ config: EncodeConfig
-    ) throws(UFormError) -> Submission<Encoded> {
+    ) throws(Error) -> Submission<Encoded> {
         var arguments = uform_image_encode_t()
         arguments.images = landing.tape(images, .u8)
         return try encode(arguments, count: images.count, outputs: outputs, arena: arena, config: config) {
@@ -497,10 +497,10 @@ extension ModelCall {
         _ outputs: Outputs,
         _ arena: Arena,
         _ config: EncodeConfig
-    ) throws(UFormError) -> Submission<Encoded> {
+    ) throws(Error) -> Submission<Encoded> {
         // The C side reads one height and one width per item behind pointers that have no count.
         guard heights.count == pixels.count, widths.count == pixels.count else {
-            throw UFormError(status: .shapeMismatch, message: "the heights and widths must name one per item")
+            throw Error(status: .shapeMismatch, message: "the heights and widths must name one per item")
         }
         var arguments = uform_image_encode_pixels_t()
         arguments.pixels = landing.tape(pixels, .u8)
@@ -516,7 +516,7 @@ extension ModelCall {
         _ outputs: Outputs,
         _ arena: Arena,
         _ config: EncodeConfig
-    ) throws(UFormError) -> Submission<Encoded> {
+    ) throws(Error) -> Submission<Encoded> {
         var arguments = uform_video_encode_t()
         arguments.videos = landing.tape(videos, .u8)
         return try encode(arguments, count: videos.count, outputs: outputs, arena: arena, config: config) {
@@ -529,7 +529,7 @@ extension ModelCall {
         _ outputs: Outputs,
         _ arena: Arena,
         _ config: EncodeConfig
-    ) throws(UFormError) -> Submission<Encoded> {
+    ) throws(Error) -> Submission<Encoded> {
         var arguments = uform_audio_encode_t()
         arguments.recordings = landing.tape(recordings, .u8)
         return try encode(arguments, count: recordings.count, outputs: outputs, arena: arena, config: config) {
@@ -543,7 +543,7 @@ extension ModelCall {
         _ outputs: Outputs,
         _ arena: Arena,
         _ config: EncodeConfig
-    ) throws(UFormError) -> Submission<Encoded> {
+    ) throws(Error) -> Submission<Encoded> {
         var arguments = uform_audio_encode_samples_t()
         arguments.samples = landing.tape(samples, .f32)
         arguments.sample_rate = sampleRate

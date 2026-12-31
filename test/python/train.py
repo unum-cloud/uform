@@ -135,7 +135,7 @@ def test_trainers_take_only_their_executor_and_its_arenas(seed: int, residency: 
     )
     contrastive = uform.Contrastive(matryoshka_dimensions=[64, 128], pair_loss=uform.PairLossForm.BALANCED)
     texts = [uform.Modality.TEXT, uform.Modality.TEXT], ["a caption", "another one"]
-    with uform.Executor.for_vram([0]) as gpu, uform.Executor.for_vram([0]) as second:
+    with uform.Executor.for_vram(devices=[0]) as gpu, uform.Executor.for_vram(devices=[0]) as second:
         with uform.Trainer.init_vram(
             gpu,
             depth=2,
@@ -156,12 +156,28 @@ def test_trainers_take_only_their_executor_and_its_arenas(seed: int, residency: 
                 with pytest.raises(uform.DeviceError):
                     receiver.step(*texts, arena=arena)
             attract = uform.Relations(attract=(array("Q", [0, 1, 2]), array("I", [1, 0])))
-            trainer.step(*texts, arena=uform.Arena(gpu, residency=residency), relations=attract)
+            descending = uform.Relations(ignore=(array("Q", [0, 2, 1]), array("I", [1, 0])))
+            with pytest.raises(uform.InvalidArgumentError):
+                trainer.step(*texts, relations=descending)
+            trainer.step(*texts, uform.Arena(gpu, residency=residency), relations=attract)
             # A deferred step its stream finishes counts in the next one's report
             assert trainer.deferred(gpu).step(*texts, relations=attract).wait() is None
             stats = uform.TrainerStepStats()
             trainer.step(*texts, relations=attract, stats=stats)
             assert stats.step == 3
+
+
+@pytest.mark.skipif(not uform.training_compiled or not uform.gpu_devices, reason="needs training and a GPU")
+def test_a_closed_mesh_refuses_calls_and_new_trainers():
+    """A mesh closes on leaving its `with` block and again without harm, refusing later calls that name it."""
+    with uform.Executor.for_vram(devices=[0]) as gpu:
+        with uform.Mesh.bootstrap(gpu, uform.MeshOptions()) as mesh:
+            assert mesh.describe().gpus_per_colocated_domain == 1
+        mesh.close()
+        with pytest.raises(uform.UninitializedError):
+            mesh.describe()
+        with pytest.raises(uform.UninitializedError):
+            uform.Trainer.init_vram(gpu, mesh=mesh)
 
 
 def test_trainer_arguments_are_checked(executor: uform.Executor):

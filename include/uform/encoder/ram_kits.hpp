@@ -42,7 +42,7 @@
 #include <numkong/cast.h>         // `nk_cast_*`
 #include <numkong/dot.h>          // `nk_dot_f32_*` — the composed norms' sums of squares
 #include <numkong/dots.h>         // `nk_dots_pack_*`, `nk_dots_packed_*`
-#include <numkong/each.h>         // `nk_each_sum_f32_*`, `nk_each_scale_f32_*`, `nk_each_rmsnorm_bf16_*`, ...
+#include <numkong/each.h>         // `nk_each_add_f32_*`, `nk_each_scale_f32_*`, `nk_each_rmsnorm_bf16_*`, ...
 #include <numkong/reduce.h>       // `nk_reduce_minmax_f32_*`
 #include <numkong/trigonometry.h> // `nk_trig_sin_f32_*`, `nk_trig_cos_f32_*`
 
@@ -698,8 +698,10 @@ struct composed_bf16_attention {
     }
 
     static nk_status_t pack_size(nk_size_t key_value_head_count, nk_size_t depth, nk_size_t token_count,
-                                 nk_size_t segment_count, nk_size_t* bytes) noexcept {
-        *bytes = directory_bytes(segment_count) + 2 * key_value_head_count * token_count * depth * sizeof(nk_bf16_t);
+                                 nk_size_t segment_count, nk_workspace_t* workspace) noexcept {
+        nk_size_t const bytes = directory_bytes(segment_count) +
+                                2 * key_value_head_count * token_count * depth * sizeof(nk_bf16_t);
+        *workspace = {.host = {}, .device = {bytes, bytes, 0}};
         return nk_success_k;
     }
 
@@ -846,7 +848,7 @@ struct attention_ladder<nk_e4m3_t, caps_> {
 struct serial_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_serial_k;
     static constexpr auto cast = nk_cast_serial;
-    static constexpr auto sum_f32 = nk_each_sum_f32_serial;
+    static constexpr auto sum_f32 = nk_each_add_f32_serial;
     static constexpr auto scale_f32 = nk_each_scale_f32_serial;
     static constexpr auto blend_f32 = nk_each_blend_f32_serial;
     static constexpr auto fma_f32 = nk_each_fma_f32_serial;
@@ -866,7 +868,7 @@ struct serial_elementwise_kit_t {
 struct haswell_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
     static constexpr auto cast = nk_cast_haswell;
-    static constexpr auto sum_f32 = nk_each_sum_f32_haswell;
+    static constexpr auto sum_f32 = nk_each_add_f32_haswell;
     static constexpr auto scale_f32 = nk_each_scale_f32_haswell;
     static constexpr auto blend_f32 = nk_each_blend_f32_haswell;
     static constexpr auto fma_f32 = nk_each_fma_f32_haswell;
@@ -889,7 +891,7 @@ using haswell_elementwise_kit_t = uncompiled_kit_t;
 struct skylake_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
     static constexpr auto cast = nk_cast_skylake;
-    static constexpr auto sum_f32 = nk_each_sum_f32_skylake;
+    static constexpr auto sum_f32 = nk_each_add_f32_skylake;
     static constexpr auto scale_f32 = nk_each_scale_f32_skylake;
     static constexpr auto blend_f32 = nk_each_blend_f32_skylake;
     static constexpr auto fma_f32 = nk_each_fma_f32_skylake;
@@ -914,7 +916,7 @@ using skylake_elementwise_kit_t = uncompiled_kit_t;
 struct icelake_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k | nk_cap_icelake_k;
     static constexpr auto cast = nk_cast_icelake;
-    static constexpr auto sum_f32 = nk_each_sum_f32_skylake;
+    static constexpr auto sum_f32 = nk_each_add_f32_skylake;
     static constexpr auto scale_f32 = nk_each_scale_f32_skylake;
     static constexpr auto blend_f32 = nk_each_blend_f32_skylake;
     static constexpr auto fma_f32 = nk_each_fma_f32_skylake;
@@ -939,7 +941,7 @@ using icelake_elementwise_kit_t = uncompiled_kit_t;
 struct genoa_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k | nk_cap_icelake_k | nk_cap_genoa_k;
     static constexpr auto cast = nk_cast_icelake;
-    static constexpr auto sum_f32 = nk_each_sum_f32_skylake;
+    static constexpr auto sum_f32 = nk_each_add_f32_skylake;
     static constexpr auto scale_f32 = nk_each_scale_f32_skylake;
     static constexpr auto blend_f32 = nk_each_blend_f32_skylake;
     static constexpr auto fma_f32 = nk_each_fma_f32_skylake;
@@ -964,7 +966,7 @@ using genoa_elementwise_kit_t = uncompiled_kit_t;
 struct sapphire_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k | nk_cap_genoa_k | nk_cap_sapphire_k;
     static constexpr auto cast = nk_cast_sapphire;
-    static constexpr auto sum_f32 = nk_each_sum_f32_skylake;
+    static constexpr auto sum_f32 = nk_each_add_f32_skylake;
     static constexpr auto scale_f32 = nk_each_scale_f32_skylake;
     static constexpr auto blend_f32 = nk_each_blend_f32_skylake;
     static constexpr auto fma_f32 = nk_each_fma_f32_skylake;
@@ -987,7 +989,7 @@ using sapphire_elementwise_kit_t = uncompiled_kit_t;
 struct neon_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_neon_k;
     static constexpr auto cast = nk_cast_neon;
-    static constexpr auto sum_f32 = nk_each_sum_f32_neon;
+    static constexpr auto sum_f32 = nk_each_add_f32_neon;
     static constexpr auto scale_f32 = nk_each_scale_f32_neon;
     static constexpr auto blend_f32 = nk_each_blend_f32_neon;
     static constexpr auto fma_f32 = nk_each_fma_f32_neon;
@@ -1180,7 +1182,7 @@ struct composed_swiglu {
 struct rvv_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
     static constexpr auto cast = nk_cast_rvv;
-    static constexpr auto sum_f32 = nk_each_sum_f32_rvv;
+    static constexpr auto sum_f32 = nk_each_add_f32_rvv;
     static constexpr auto scale_f32 = nk_each_scale_f32_rvv;
     static constexpr auto blend_f32 = nk_each_blend_f32_rvv;
     static constexpr auto fma_f32 = nk_each_fma_f32_rvv;
@@ -1207,7 +1209,7 @@ using rvv_elementwise_kit_t = uncompiled_kit_t;
 struct v128_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128_k;
     static constexpr auto cast = serial_elementwise_kit_t::cast;
-    static constexpr auto sum_f32 = nk_each_sum_f32_v128;
+    static constexpr auto sum_f32 = nk_each_add_f32_v128;
     static constexpr auto scale_f32 = serial_elementwise_kit_t::scale_f32;
     static constexpr auto blend_f32 = serial_elementwise_kit_t::blend_f32;
     static constexpr auto fma_f32 = serial_elementwise_kit_t::fma_f32;
@@ -1234,7 +1236,7 @@ using v128_elementwise_kit_t = uncompiled_kit_t;
 struct v128relaxed_elementwise_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128_k | nk_cap_v128relaxed_k;
     static constexpr auto cast = nk_cast_v128relaxed;
-    static constexpr auto sum_f32 = nk_each_sum_f32_v128;
+    static constexpr auto sum_f32 = nk_each_add_f32_v128;
     static constexpr auto scale_f32 = nk_each_scale_f32_v128relaxed;
     static constexpr auto blend_f32 = nk_each_blend_f32_v128relaxed;
     static constexpr auto fma_f32 = nk_each_fma_f32_v128relaxed;

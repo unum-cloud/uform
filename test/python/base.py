@@ -129,9 +129,9 @@ pyarrow_available = importlib.util.find_spec("pyarrow") is not None
 """Whether PyArrow is installed, whose arrays and streams cross in and out without a copy."""
 
 
-def encoder_dtype_compiled(scalar: uform.Scalar) -> bool:
-    """Whether this build's `UFORM_ENCODER_DTYPES` keeps `scalar`, so a model loads in it."""
-    return bool(uform.encoder_dtypes_compiled >> scalar & 1)
+def encoder_dtype_compiled(dtype: uform.DType) -> bool:
+    """Whether this build's `UFORM_ENCODER_DTYPES` keeps `dtype`, so a model loads in it."""
+    return bool(uform.encoder_dtypes_compiled >> dtype & 1)
 
 
 gpu_vendors_compiled = {

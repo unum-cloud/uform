@@ -4,7 +4,7 @@
 //! Every verb runs the same tower and keeps whichever surfaces its [`Outputs`] name: one pooled
 //! embedding per item, one final-norm state or one token-head vector per token left after
 //! truncation, or any mix from one forward. All land in the arena the verb takes, written as the
-//! config's `outputs_scalar`.
+//! config's `outputs_dtype`.
 //!
 //! Models are tokenizer-free: text arrives as UTF-8 bytes and every byte is a token. Separate items
 //! are gathered into one tape before the call, while a `(data, offsets)` pair reaches the library
@@ -24,9 +24,9 @@ use core::ptr;
 
 use crate::model::{Deferrable, ModelVerbs, uform_model_t};
 use crate::types::{
-    Accepts, Arena, Calling, Completion, Deferring, Exported, Gathered, Handles, Progress, Result, Rows, RowsTape,
-    Scalar, Status, Tape, TapeView, fail, lower_progress, output_slot, uform_arena_t, uform_completion_t,
-    uform_executor_t, uform_outcome_t, uform_progress_t, uform_rows_tape_view_t, uform_rows_view_t, uform_scalar_t,
+    Accepts, Arena, Calling, Completion, DType, Deferring, Exported, Gathered, Handles, Progress, Result, Rows,
+    RowsTape, Status, Tape, TapeView, fail, lower_progress, output_slot, uform_arena_t, uform_completion_t,
+    uform_dtype_t, uform_executor_t, uform_outcome_t, uform_progress_t, uform_rows_tape_view_t, uform_rows_view_t,
     uform_tape_view_t,
 };
 
@@ -46,7 +46,7 @@ pub struct uform_text_encode_t {
     pub states: *mut uform_rows_tape_view_t,
     pub token_vectors: *mut uform_rows_tape_view_t,
     pub arena: uform_arena_t,
-    pub outputs_scalar: uform_scalar_t,
+    pub outputs_dtype: uform_dtype_t,
     pub progress: uform_progress_t,
     pub stats: *mut uform_encode_stats_t,
 }
@@ -63,7 +63,7 @@ pub struct uform_image_encode_t {
     pub states: *mut uform_rows_tape_view_t,
     pub token_vectors: *mut uform_rows_tape_view_t,
     pub arena: uform_arena_t,
-    pub outputs_scalar: uform_scalar_t,
+    pub outputs_dtype: uform_dtype_t,
     pub progress: uform_progress_t,
     pub stats: *mut uform_encode_stats_t,
 }
@@ -82,7 +82,7 @@ pub struct uform_image_encode_pixels_t {
     pub states: *mut uform_rows_tape_view_t,
     pub token_vectors: *mut uform_rows_tape_view_t,
     pub arena: uform_arena_t,
-    pub outputs_scalar: uform_scalar_t,
+    pub outputs_dtype: uform_dtype_t,
     pub progress: uform_progress_t,
     pub stats: *mut uform_encode_stats_t,
 }
@@ -99,7 +99,7 @@ pub struct uform_video_encode_t {
     pub states: *mut uform_rows_tape_view_t,
     pub token_vectors: *mut uform_rows_tape_view_t,
     pub arena: uform_arena_t,
-    pub outputs_scalar: uform_scalar_t,
+    pub outputs_dtype: uform_dtype_t,
     pub progress: uform_progress_t,
     pub stats: *mut uform_encode_stats_t,
 }
@@ -116,7 +116,7 @@ pub struct uform_audio_encode_t {
     pub states: *mut uform_rows_tape_view_t,
     pub token_vectors: *mut uform_rows_tape_view_t,
     pub arena: uform_arena_t,
-    pub outputs_scalar: uform_scalar_t,
+    pub outputs_dtype: uform_dtype_t,
     pub progress: uform_progress_t,
     pub stats: *mut uform_encode_stats_t,
 }
@@ -134,7 +134,7 @@ pub struct uform_audio_encode_samples_t {
     pub states: *mut uform_rows_tape_view_t,
     pub token_vectors: *mut uform_rows_tape_view_t,
     pub arena: uform_arena_t,
-    pub outputs_scalar: uform_scalar_t,
+    pub outputs_dtype: uform_dtype_t,
     pub progress: uform_progress_t,
     pub stats: *mut uform_encode_stats_t,
 }
@@ -320,8 +320,8 @@ pub struct EncodeStats {
     pub tokens: usize,
 }
 
-/// The scalar and the knobs of every verb of [`EncodeVerbs`] that answers an [`Encoded`]; a bare
-/// [`Scalar`] is the whole config.
+/// The dtype and the knobs of every verb of [`EncodeVerbs`] that answers an [`Encoded`]; a bare
+/// [`DType`] is the whole config.
 ///
 /// A blocking call uses the caller's handler and stats only during the call; a deferred one holds
 /// its handler for `'static` and owns its stats, which
@@ -329,8 +329,8 @@ pub struct EncodeStats {
 ///
 /// Rust-only; its fields end every encode argument struct, such as `uform_text_encode_t`.
 pub struct EncodeConfig<'config, Stats = &'config mut EncodeStats> {
-    /// The scalar type every output lands as.
-    pub outputs_scalar: Scalar,
+    /// The dtype every output lands as.
+    pub outputs_dtype: DType,
     /// Reports the items encoded and stops wherever it says to; a stopped call reports
     /// [`Status::Cancelled`] and leaves no outputs.
     pub progress: Option<Progress<'config>>,
@@ -340,9 +340,9 @@ pub struct EncodeConfig<'config, Stats = &'config mut EncodeStats> {
     pub stats: Option<Stats>,
 }
 
-impl From<Scalar> for EncodeConfig<'_> {
-    fn from(outputs_scalar: Scalar) -> Self {
-        EncodeConfig { outputs_scalar, progress: None, progress_steps: 0, stats: None }
+impl From<DType> for EncodeConfig<'_> {
+    fn from(outputs_dtype: DType) -> Self {
+        EncodeConfig { outputs_dtype, progress: None, progress_steps: 0, stats: None }
     }
 }
 
@@ -384,7 +384,7 @@ impl<Stats: 'static> Accepts<TextChooseConfig<'static, Stats>> for Deferring {}
 /// the [`On`](crate::On) that [`Model::on`](crate::Model::on) or
 /// [`Model::deferred`](crate::Model::deferred) makes runs on an executor.
 ///
-/// Every verb takes its inputs, the [`Outputs`] to keep, a config every bare [`Scalar`]
+/// Every verb takes its inputs, the [`Outputs`] to keep, a config every bare [`DType`]
 /// converts into, and last the [`Arena`] its [`Encoded`] result refers to. A blocking receiver
 /// answers what the call produced; a deferring one answers a [`Deferred`](crate::Deferred) and
 /// takes owned inputs.
@@ -618,7 +618,7 @@ impl<'config, 'arena, Texts: TapeView<u8>, Stats: BorrowMut<EncodeStats>> Callin
             states: pointers.states,
             token_vectors: pointers.token_vectors,
             arena: self.arena.serving(&self.handles)?,
-            outputs_scalar: self.config.outputs_scalar as uform_scalar_t,
+            outputs_dtype: self.config.outputs_dtype as uform_dtype_t,
             progress,
             stats: output_slot(&mut self.config.stats),
         })
@@ -729,7 +729,7 @@ impl<'config, 'arena, Images: TapeView<u8>, Stats: BorrowMut<EncodeStats>> Calli
             states: pointers.states,
             token_vectors: pointers.token_vectors,
             arena: self.arena.serving(&self.handles)?,
-            outputs_scalar: self.config.outputs_scalar as uform_scalar_t,
+            outputs_dtype: self.config.outputs_dtype as uform_dtype_t,
             progress,
             stats: output_slot(&mut self.config.stats),
         })
@@ -787,7 +787,7 @@ impl<'config, 'arena, Pixels: TapeView<u8>, Heights: AsRef<[u32]>, Widths: AsRef
             states: pointers.states,
             token_vectors: pointers.token_vectors,
             arena: self.arena.serving(&self.handles)?,
-            outputs_scalar: self.config.outputs_scalar as uform_scalar_t,
+            outputs_dtype: self.config.outputs_dtype as uform_dtype_t,
             progress,
             stats: output_slot(&mut self.config.stats),
         })
@@ -837,7 +837,7 @@ impl<'config, 'arena, Videos: TapeView<u8>, Stats: BorrowMut<EncodeStats>> Calli
             states: pointers.states,
             token_vectors: pointers.token_vectors,
             arena: self.arena.serving(&self.handles)?,
-            outputs_scalar: self.config.outputs_scalar as uform_scalar_t,
+            outputs_dtype: self.config.outputs_dtype as uform_dtype_t,
             progress,
             stats: output_slot(&mut self.config.stats),
         })
@@ -887,7 +887,7 @@ impl<'config, 'arena, Recordings: TapeView<u8>, Stats: BorrowMut<EncodeStats>> C
             states: pointers.states,
             token_vectors: pointers.token_vectors,
             arena: self.arena.serving(&self.handles)?,
-            outputs_scalar: self.config.outputs_scalar as uform_scalar_t,
+            outputs_dtype: self.config.outputs_dtype as uform_dtype_t,
             progress,
             stats: output_slot(&mut self.config.stats),
         })
@@ -939,7 +939,7 @@ impl<'config, 'arena, Samples: TapeView<f32>, Stats: BorrowMut<EncodeStats>> Cal
             states: pointers.states,
             token_vectors: pointers.token_vectors,
             arena: self.arena.serving(&self.handles)?,
-            outputs_scalar: self.config.outputs_scalar as uform_scalar_t,
+            outputs_dtype: self.config.outputs_dtype as uform_dtype_t,
             progress,
             stats: output_slot(&mut self.config.stats),
         })
@@ -977,7 +977,7 @@ mod tests {
 
     /// The shared model in BFloat16, or none in a build leaving bf16 out.
     fn model() -> Option<Model> {
-        testing::keeps(crate::types::Scalar::BF16).then(|| Model::load_ram_buffer(&testing::checkpoint()).unwrap())
+        testing::keeps(crate::types::DType::BF16).then(|| Model::load_ram_buffer(&testing::checkpoint()).unwrap())
     }
 
     /// CRC-32 of `bytes`, as PNG chunks store it.
@@ -1063,12 +1063,12 @@ mod tests {
         let texts = ["a caption", "", "another, longer caption"];
         let mut arena = Arena::new().unwrap();
         let mut stats = EncodeStats::default();
-        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(Scalar::F32) };
+        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(DType::F32) };
         let encoded = model.text_encode(&texts, Outputs::EMBEDDINGS | Outputs::STATES, config, &mut arena).unwrap();
 
         let embeddings = encoded.embeddings.as_ref().expect("no embeddings");
         assert_eq!((embeddings.count(), embeddings.columns()), (texts.len(), dimensions));
-        assert_eq!(embeddings.scalar(), Some(Scalar::F32));
+        assert_eq!(embeddings.dtype(), Some(DType::F32));
         assert_eq!(embeddings.values::<f32>().unwrap().len(), texts.len() * dimensions);
         assert_eq!(embeddings.as_bytes().unwrap().len(), texts.len() * embeddings.stride());
         assert_eq!(embeddings.values::<f64>().unwrap_err().status, Status::InvalidArgument);
@@ -1084,11 +1084,11 @@ mod tests {
         assert_eq!((stats.truncated, stats.tokens), (0, 32));
 
         let executor = testing::executor();
-        let blocking = model.on(&executor).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
+        let blocking = model.on(&executor).text_encode(texts, Outputs::EMBEDDINGS, DType::F32, &mut arena).unwrap();
         assert_eq!(embeddings_of(&blocking), local);
         let texts: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
         let deferred =
-            model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
+            model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, DType::F32, &mut arena).unwrap();
         assert_eq!(embeddings_of(&deferred.wait().unwrap()), local);
     }
 
@@ -1102,13 +1102,13 @@ mod tests {
         };
         let checkpoint = testing::checkpoint();
         let config = ModelLoadVRAMBufferConfig { executor: Some(&gpu), ..ModelLoadVRAMBufferConfig::from(&checkpoint) };
-        let on_gpu = Model::load_vram_buffer(config).unwrap();
+        let on_gpu = Model::load_vram_buffer(config, &[0]).unwrap();
         let texts = ["a caption", "another, longer caption"];
         let mut arena = Arena::new().unwrap();
-        let expected = embeddings_of(&model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap());
+        let expected = embeddings_of(&model.text_encode(&texts, Outputs::EMBEDDINGS, DType::F32, &mut arena).unwrap());
 
         let mut in_ram = Arena::new_in(&gpu, Residency::RAM).unwrap();
-        let encoded = on_gpu.on(&gpu).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut in_ram).unwrap();
+        let encoded = on_gpu.on(&gpu).text_encode(&texts, Outputs::EMBEDDINGS, DType::F32, &mut in_ram).unwrap();
         let landed = embeddings_of(&encoded);
         for (landed, expected) in landed.chunks(landed.len() / 2).zip(expected.chunks(expected.len() / 2)) {
             let difference: f32 = landed.iter().zip(expected).map(|(one, other)| (one - other).powi(2)).sum();
@@ -1120,7 +1120,7 @@ mod tests {
         let mut devices = [GPUDevice::default()];
         gpu_devices(&mut devices).unwrap();
         let readable = devices[0].vendor() == Some(GPUVendor::Apple);
-        let encoded = on_gpu.on(&gpu).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut in_vram).unwrap();
+        let encoded = on_gpu.on(&gpu).text_encode(&texts, Outputs::EMBEDDINGS, DType::F32, &mut in_vram).unwrap();
         let rows = encoded.embeddings.expect("no embeddings");
         assert!(rows.count() == texts.len() && !rows.as_ptr().is_null());
         assert_eq!(rows.values::<f32>().is_ok(), readable);
@@ -1139,7 +1139,7 @@ mod tests {
         }
         let checkpoint = testing::checkpoint();
         let config = ModelLoadVRAMBufferConfig { executor: Some(&gpu), ..ModelLoadVRAMBufferConfig::from(&checkpoint) };
-        let on_gpu = Model::load_vram_buffer(config).unwrap();
+        let on_gpu = Model::load_vram_buffer(config, &[0]).unwrap();
         let texts = vec!["keep this candidate?", "expand which neighbour?"];
         let choices = vec!["yn", "ABCD"];
         let mut arena = Arena::new().unwrap();
@@ -1165,12 +1165,8 @@ mod tests {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let token_width = model.describe().unwrap().token_width;
         let mut arena = Arena::new().unwrap();
-        let encoded = model.text_encode(
-            &["query: uform", "a"],
-            Outputs::STATES | Outputs::TOKEN_VECTORS,
-            Scalar::F32,
-            &mut arena,
-        );
+        let encoded =
+            model.text_encode(&["query: uform", "a"], Outputs::STATES | Outputs::TOKEN_VECTORS, DType::F32, &mut arena);
         if token_width == 0 {
             assert_eq!(encoded.err().map(|error| error.status), Some(Status::Unsupported));
             return testing::skipped("needs a checkpoint with a token head");
@@ -1216,10 +1212,10 @@ mod tests {
     fn states_alone_skip_the_embeddings() {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let mut arena = Arena::new().unwrap();
-        let encoded = model.text_encode(&["uform"], Outputs::STATES, Scalar::BF16, &mut arena).unwrap();
+        let encoded = model.text_encode(&["uform"], Outputs::STATES, DType::BF16, &mut arena).unwrap();
         assert!(encoded.embeddings.is_none());
         let states = encoded.states.expect("no states");
-        assert_eq!(states.rows().unwrap().scalar(), Some(Scalar::BF16));
+        assert_eq!(states.rows().unwrap().dtype(), Some(DType::BF16));
         assert_eq!(states.offsets().unwrap(), [0, 5]);
     }
 
@@ -1233,12 +1229,12 @@ mod tests {
         let items = vec![image.clone(), image.clone()];
         let joined = items.concat();
         let tape = (joined.as_slice(), [0usize, image.len(), 2 * image.len()]);
-        let from_items = model.image_encode(&items, Outputs::EMBEDDINGS, Scalar::F32, &mut gathered).unwrap();
-        let from_tape = model.image_encode(tape, Outputs::EMBEDDINGS, Scalar::F32, &mut uncopied).unwrap();
+        let from_items = model.image_encode(&items, Outputs::EMBEDDINGS, DType::F32, &mut gathered).unwrap();
+        let from_tape = model.image_encode(tape, Outputs::EMBEDDINGS, DType::F32, &mut uncopied).unwrap();
         assert_eq!(embeddings_of(&from_items), embeddings_of(&from_tape));
 
         let past_the_end = (b"first".as_slice(), [0usize, 6]);
-        let refusal = model.video_encode(past_the_end, Outputs::EMBEDDINGS, Scalar::F32, &mut uncopied);
+        let refusal = model.video_encode(past_the_end, Outputs::EMBEDDINGS, DType::F32, &mut uncopied);
         assert_eq!(refusal.err().map(|error| error.status), Some(Status::ShapeMismatch));
     }
 
@@ -1247,7 +1243,7 @@ mod tests {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let context = model.describe().unwrap().context;
         let mut stats = EncodeStats::default();
-        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(Scalar::F32) };
+        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(DType::F32) };
         let long = "u".repeat(context + 7);
         let mut arena = Arena::new().unwrap();
         let encoded = model.text_encode(&[long.as_str(), "short"], Outputs::STATES, config, &mut arena).unwrap();
@@ -1262,15 +1258,15 @@ mod tests {
         let mut arena = Arena::new().unwrap();
         let image = vec![0u8; 16 * 8 * 3];
         let encoded = model
-            .image_encode_pixels([image.as_slice()], [16u32], [8u32], Outputs::EMBEDDINGS, Scalar::F16, &mut arena)
+            .image_encode_pixels([image.as_slice()], [16u32], [8u32], Outputs::EMBEDDINGS, DType::F16, &mut arena)
             .unwrap();
         assert_eq!(encoded.embeddings.map(|rows| rows.count()), Some(1));
 
         let unpaired =
-            model.image_encode_pixels([&image], [16u32, 16], [8u32], Outputs::EMBEDDINGS, Scalar::F16, &mut arena);
+            model.image_encode_pixels([&image], [16u32, 16], [8u32], Outputs::EMBEDDINGS, DType::F16, &mut arena);
         assert_eq!(unpaired.err().map(|error| error.status), Some(Status::ShapeMismatch));
         let misshapen =
-            model.image_encode_pixels([&image], [16u32], [9u32], Outputs::EMBEDDINGS, Scalar::F16, &mut arena);
+            model.image_encode_pixels([&image], [16u32], [9u32], Outputs::EMBEDDINGS, DType::F16, &mut arena);
         assert_eq!(misshapen.err().map(|error| error.status), Some(Status::ShapeMismatch));
     }
 
@@ -1280,14 +1276,14 @@ mod tests {
         let mut arena = Arena::new().unwrap();
         let samples = vec![vec![0.25f32; 1000], vec![-0.5f32; 10]];
         let mut stats = EncodeStats::default();
-        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(Scalar::F32) };
+        let config = EncodeConfig { stats: Some(&mut stats), ..EncodeConfig::from(DType::F32) };
         let encoded = model.audio_encode_samples(&samples, 16_000, Outputs::EMBEDDINGS, config, &mut arena).unwrap();
         assert_eq!(encoded.embeddings.map(|rows| rows.count()), Some(2));
         assert!(stats.tokens >= 2, "every recording spans a frame");
 
         let recording = wav();
         let recordings = [recording.as_slice()];
-        let encoded = model.audio_encode(recordings, Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
+        let encoded = model.audio_encode(recordings, Outputs::EMBEDDINGS, DType::F32, &mut arena).unwrap();
         assert_eq!(encoded.embeddings.map(|rows| rows.count()), Some(1));
     }
 
@@ -1296,7 +1292,7 @@ mod tests {
         let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let mut arena = Arena::new().unwrap();
         let mut stop = |_, _| ControlFlow::Break(());
-        let config = EncodeConfig { progress: Some(Progress::new(&mut stop)), ..EncodeConfig::from(Scalar::F32) };
+        let config = EncodeConfig { progress: Some(Progress::new(&mut stop)), ..EncodeConfig::from(DType::F32) };
         let stopped = model.text_encode(&["a", "b"], Outputs::EMBEDDINGS, config, &mut arena);
         assert_eq!(stopped.err().map(|error| error.status), Some(Status::Cancelled));
     }
@@ -1309,11 +1305,11 @@ mod tests {
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let call =
-            model.deferred(&executor).text_encode(vec!["uform"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
+            model.deferred(&executor).text_encode(vec!["uform"], Outputs::EMBEDDINGS, DType::F32, &mut arena).unwrap();
         let mut awaited = pin!(call);
         let encoded = testing::block_on(awaited.as_mut());
         let blocking = embeddings_of(
-            &model.text_encode(&["uform"], Outputs::EMBEDDINGS, Scalar::F32, &mut Arena::new().unwrap()).unwrap(),
+            &model.text_encode(&["uform"], Outputs::EMBEDDINGS, DType::F32, &mut Arena::new().unwrap()).unwrap(),
         );
         assert_eq!(embeddings_of(&encoded.unwrap()), blocking);
         let mut context = Context::from_waker(Waker::noop());
@@ -1342,7 +1338,7 @@ mod tests {
             }
         }));
         let config = EncodeConfig {
-            outputs_scalar: Scalar::F32,
+            outputs_dtype: DType::F32,
             progress: Some(Progress::new(gate)),
             progress_steps: 0,
             stats: None::<EncodeStats>,
@@ -1371,7 +1367,7 @@ mod tests {
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let config = EncodeConfig {
-            outputs_scalar: Scalar::F32,
+            outputs_dtype: DType::F32,
             progress: Some(Progress::new(Box::leak(Box::new(|_: usize, _: usize| ControlFlow::Continue(()))))),
             progress_steps: 0,
             stats: Some(EncodeStats::default()),
@@ -1395,7 +1391,7 @@ mod tests {
         let texts_at = texts.as_ptr();
         let stop = Box::leak(Box::new(|_: usize, _: usize| ControlFlow::Break(())));
         let config = EncodeConfig {
-            outputs_scalar: Scalar::F32,
+            outputs_dtype: DType::F32,
             progress: Some(Progress::new(stop)),
             progress_steps: 0,
             stats: None::<EncodeStats>,
@@ -1418,7 +1414,7 @@ mod tests {
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let tape = (b"ab".to_vec(), vec![0usize, 3]);
-        let refused = model.deferred(&executor).text_encode(tape, Outputs::EMBEDDINGS, Scalar::F32, &mut arena);
+        let refused = model.deferred(&executor).text_encode(tape, Outputs::EMBEDDINGS, DType::F32, &mut arena);
         assert_eq!(refused.err().map(|error| error.status), Some(Status::ShapeMismatch));
     }
 
@@ -1431,19 +1427,19 @@ mod tests {
         let mut arena = Arena::new_in(&executor, Residency::RAM).unwrap();
         let mut context = Context::from_waker(Waker::noop());
         let call =
-            model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
+            model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, DType::F32, &mut arena).unwrap();
         let mut call = Box::pin(call);
         let _ = call.as_mut().poll(&mut context);
         drop(call);
-        assert!(model.text_encode(&["b"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).is_ok());
+        assert!(model.text_encode(&["b"], Outputs::EMBEDDINGS, DType::F32, &mut arena).is_ok());
 
         let leaked =
-            model.deferred(&executor).text_encode(vec!["c"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).unwrap();
+            model.deferred(&executor).text_encode(vec!["c"], Outputs::EMBEDDINGS, DType::F32, &mut arena).unwrap();
         let mut leaked = Box::pin(leaked);
         let _ = leaked.as_mut().poll(&mut context);
         core::mem::forget(leaked);
         executor.drain(Mood::Parked).unwrap();
-        assert!(model.text_encode(&["d"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena).is_ok());
+        assert!(model.text_encode(&["d"], Outputs::EMBEDDINGS, DType::F32, &mut arena).is_ok());
     }
 
     /// The Quickstart of `rust/README.md`, line for line, but loading the suite's checkpoint
@@ -1461,8 +1457,8 @@ mod tests {
 
         let captions = ["a cat on a mat", "a sunrise over the bay"];
         let photo = png();
-        let texts = model.on(&executor).text_encode(&captions, Outputs::EMBEDDINGS, Scalar::F32, &mut texts_arena)?;
-        let images = model.on(&executor).image_encode(&[photo], Outputs::EMBEDDINGS, Scalar::F32, &mut images_arena)?;
+        let texts = model.on(&executor).text_encode(&captions, Outputs::EMBEDDINGS, DType::F32, &mut texts_arena)?;
+        let images = model.on(&executor).image_encode(&[photo], Outputs::EMBEDDINGS, DType::F32, &mut images_arena)?;
         let (texts, images) = (texts.embeddings.expect("asked for"), images.embeddings.expect("asked for"));
 
         let image: &[f32] = images.values()?;

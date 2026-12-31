@@ -3,7 +3,7 @@
  *  @author Ash Vardanian
  *  @date October 17, 2026
  *  @brief Machinery every stand-in verb shares: outcomes, the calls holding executors, arenas,
- *      scalars, progress, and the deterministic numbers the encoders write.
+ *      dtypes, progress, and the deterministic numbers the encoders write.
  *
  *  Nothing here is part of the C ABI. The stand-in answers every verb of the @c c/uform headers
  *  with the C++ standard library alone, so a binding suite links and runs in seconds against the
@@ -56,9 +56,9 @@ struct uform_arena_handle_t {
      *  the running calls' lock. */
     uform_outcome_t const* holder = nullptr;
 
-    /** Open exports of the outputs, which refuse every call naming the arena and its close; read
-     *  and written under the running calls' lock. */
-    std::uint32_t exports = 0;
+    /** Holds on the outputs, which refuse every call naming the arena and its close; read and
+     *  written under the running calls' lock. */
+    std::uint32_t holds = 0;
 
     /** Calls that rewound the arena, each advancing it once before writing, through
      *  @c serial_atomic_ref . */
@@ -71,14 +71,14 @@ struct uform_arena_handle_t {
 /** What @c uform_model_t owns: the geometry a checkpoint would hold, and the bytes it
  *  was read from. */
 struct uform_model_handle_t {
-    uform_scalar_t quantization = uform_scalar_bf16_k;
+    uform_dtype_t quantization = uform_dtype_bf16_k;
     std::size_t memory_usage = 0;
 
     /** Closed by @c uform_model_close , after which calls naming the model refuse. */
     ashvardanian::forkunion::lifetime_t lifetime;
 };
 
-/** A mesh no stand-in can bootstrap, declared so its free stays callable. */
+/** A mesh no stand-in can bootstrap, declared so its close and free stay callable. */
 struct uform_mesh_handle_t {};
 
 /** A trainer no stand-in can create, declared so its close and free stay callable. */
@@ -111,6 +111,14 @@ inline constexpr std::size_t patch_side_k = 8;
 
 /** Samples of a decoded recording one token covers. */
 inline constexpr std::size_t chunk_samples_k = 256;
+
+/** The copied arguments of every verb that names an executor and a completion. */
+using call_arguments_t = std::variant<                                                            //
+    uform_model_load_ram_t, uform_model_load_ram_buffer_t, uform_model_load_vram_t,               //
+    uform_model_load_vram_buffer_t, uform_model_describe_t,                                       //
+    uform_text_encode_t, uform_image_encode_t, uform_image_encode_pixels_t, uform_video_encode_t, //
+    uform_audio_encode_t, uform_audio_encode_samples_t, uform_text_choose_t,                      //
+    uform_mesh_bootstrap_t, uform_trainer_init_vram_t, uform_trainer_step_t, uform_trainer_save_t>;
 
 /** The run read as text: a path or a spelling. */
 inline std::string_view as_text(uform_bytes_view_t bytes) {
@@ -198,26 +206,14 @@ constexpr std::underlying_type_t<enum_type_> stored_enum_value(enum_type_ const&
 /** The spelling @c uform_cpu_class_name answers for @p cpu_class . */
 char const* cpu_class_name(uform_cpu_class_t const& cpu_class);
 
-/** Refuses a @p completion the enum never names. */
-inline bool reject_completion(uform_completion_t const& completion, uform_outcome_t* outcome) {
-    auto const stored = stored_enum_value(completion);
-    return reject_if(stored != uform_completion_blocking_k && stored != uform_completion_deferred_k,
-                     uform_status_invalid_argument_k, "The completion names no value", outcome);
-}
-
-/** The copied arguments of every verb that names an executor and a completion. */
-using call_arguments_t = std::variant<                                                            //
-    uform_model_load_ram_t, uform_model_load_ram_buffer_t, uform_model_load_vram_t,               //
-    uform_model_load_vram_buffer_t, uform_model_describe_t,                                       //
-    uform_text_encode_t, uform_image_encode_t, uform_image_encode_pixels_t, uform_video_encode_t, //
-    uform_audio_encode_t, uform_audio_encode_samples_t, uform_text_choose_t,                      //
-    uform_mesh_bootstrap_t, uform_trainer_init_vram_t, uform_trainer_step_t, uform_trainer_save_t>;
-
 /** A call running on its caller's thread, holding its executor if it named one. */
 struct call_t {
 
     /** The executor the call holds while it runs, null for a call without one. */
     uform_executor_handle_t const* held_executor;
+
+    /** The thread running the call, whose progress handlers may not wait for it. */
+    std::uint64_t thread;
 
     /** A copy of the arguments with a null executor, so running them goes straight to
      *  the verb's body. */
@@ -243,7 +239,7 @@ bool is_running(uform_outcome_t const* call);
 void wait_for_calls_using(void const* handle);
 
 /** Holds @p arena for the call whose outcome is @p call, answering whether that call holds it now;
- *  no call holds it while an export is open, and a null arena holds nothing, left for the verb. */
+ *  no call holds it while its outputs are held, and a null arena is left for the verb. */
 bool hold_arena(uform_arena_t arena, uform_outcome_t const* call);
 
 /** Arguments naming a model, an arena, a mesh or a trainer, each a handle the call may hold. */
@@ -255,21 +251,6 @@ template <typename arguments_type_>
 concept a_mesh_naming_call = requires(arguments_type_ const& arguments) { arguments.mesh; };
 template <typename arguments_type_>
 concept a_trainer_naming_call = requires(arguments_type_ const& arguments) { arguments.trainer; };
-
-/** Collects @c call_t::handles from a verb's @p arguments, skipping the outputs, which name
- *  no handle yet. */
-template <typename arguments_>
-std::vector<void const*> handles_used_by(arguments_ const& arguments) {
-    std::vector<void const*> handles {arguments.outcome, arguments.executor};
-    auto const add = [&](auto handle) {
-        if constexpr (!std::is_pointer_v<std::remove_pointer_t<decltype(handle)>>) handles.push_back(handle);
-    };
-    if constexpr (a_model_naming_call<arguments_>) add(arguments.model);
-    if constexpr (an_arena_naming_call<arguments_>) add(arguments.arena);
-    if constexpr (a_mesh_naming_call<arguments_>) add(arguments.mesh);
-    if constexpr (a_trainer_naming_call<arguments_>) add(arguments.trainer);
-    return handles;
-}
 
 /** Whether @p handle , a model or a trainer, is null or closed, so a call naming it is refused; the
  *  stand-in lists its running calls rather than entering their handles' lifetimes. */
@@ -360,6 +341,28 @@ concept a_routed_call = requires(call_type_& call) {
     { call.completion } -> std::same_as<uform_completion_t&>;
 };
 
+/** Refuses a @p completion the enum never names. */
+inline bool reject_completion(uform_completion_t const& completion, uform_outcome_t* outcome) {
+    auto const stored = stored_enum_value(completion);
+    return reject_if(stored != uform_completion_blocking_k && stored != uform_completion_deferred_k,
+                     uform_status_invalid_argument_k, "The completion names no value", outcome);
+}
+
+/** Collects @c call_t::handles from a verb's @p arguments, skipping the outputs, which name
+ *  no handle yet. */
+template <typename arguments_>
+std::vector<void const*> handles_used_by(arguments_ const& arguments) {
+    std::vector<void const*> handles {arguments.outcome, arguments.executor};
+    auto const add = [&](auto handle) {
+        if constexpr (!std::is_pointer_v<std::remove_pointer_t<decltype(handle)>>) handles.push_back(handle);
+    };
+    if constexpr (a_model_naming_call<arguments_>) add(arguments.model);
+    if constexpr (an_arena_naming_call<arguments_>) add(arguments.arena);
+    if constexpr (a_mesh_naming_call<arguments_>) add(arguments.mesh);
+    if constexpr (a_trainer_naming_call<arguments_>) add(arguments.trainer);
+    return handles;
+}
+
 /**
  *  @brief Every verb's first act, clearing its outputs and refusing an unknown completion.
  *
@@ -380,7 +383,7 @@ bool through_executor(arguments_* arguments) {
     }
     arguments_ copy = *arguments;
     copy.executor = nullptr;
-    call_t call {executor, copy, [](void* erased) { verb_(static_cast<arguments_*>(erased)); },
+    call_t call {executor, fu::current_thread_id(), copy, [](void* erased) { verb_(static_cast<arguments_*>(erased)); },
                  handles_used_by(*arguments)};
     run_holding(std::move(call), arguments->outcome);
     return true;
@@ -394,8 +397,8 @@ inline uform_arena_handle_t* claim_arena(uform_arena_t arena, uform_outcome_t co
     if (reject_if(arena->lifetime.closed<serial_atomic_ref>(), uform_status_uninitialized_k, "The arena was closed",
                   outcome))
         return nullptr;
-    if (reject_if(!hold_arena(arena, call), uform_status_contended_k, "The arena serves another call or an open export",
-                  outcome))
+    if (reject_if(!hold_arena(arena, call), uform_status_contended_k,
+                  "The arena serves another call, or its outputs are held", outcome))
         return nullptr;
     std::byte const* const begin = arena->memory.get();
     for (void const* input : inputs) {
@@ -424,24 +427,24 @@ inline std::size_t divide_round_up(std::size_t value, std::size_t divisor) noexc
     return value / divisor + (value % divisor != 0);
 }
 
-/** Whether @p scalar is one the C enum names; a value outside it is an invalid argument, while a
+/** Whether @p dtype is one the C enum names; a value outside it is an invalid argument, while a
  *  named one a verb cannot take is unsupported. */
-inline bool names_scalar(uform_scalar_t const& scalar) {
-    constexpr uform_scalar_t scalars_k[] {
-        uform_scalar_unknown_k, uform_scalar_f64_k,  uform_scalar_f32_k,  uform_scalar_bf16_k, uform_scalar_f16_k,
-        uform_scalar_e5m2_k,    uform_scalar_e4m3_k, uform_scalar_e3m2_k, uform_scalar_e2m3_k, uform_scalar_i8_k,
-        uform_scalar_i4x2_k,    uform_scalar_i32_k,  uform_scalar_u8_k,   uform_scalar_u4x2_k, uform_scalar_u1x8_k};
-    for (uform_scalar_t const named : scalars_k)
-        if (stored_enum_value(named) == stored_enum_value(scalar)) return true;
+inline bool names_dtype(uform_dtype_t const& dtype) {
+    constexpr uform_dtype_t dtypes_k[] {
+        uform_dtype_unknown_k, uform_dtype_f64_k,  uform_dtype_f32_k,  uform_dtype_bf16_k, uform_dtype_f16_k,
+        uform_dtype_e5m2_k,    uform_dtype_e4m3_k, uform_dtype_e3m2_k, uform_dtype_e2m3_k, uform_dtype_i8_k,
+        uform_dtype_i4x2_k,    uform_dtype_i32_k,  uform_dtype_u8_k,   uform_dtype_u4x2_k, uform_dtype_u1x8_k};
+    for (uform_dtype_t const named : dtypes_k)
+        if (stored_enum_value(named) == stored_enum_value(dtype)) return true;
     return false;
 }
 
-/** The stored width of one output value, zero for a scalar the stand-in does not write. */
-inline std::size_t output_scalar_bytes(uform_scalar_t scalar) {
-    switch (scalar) {
-    case uform_scalar_f32_k: return 4;
-    case uform_scalar_bf16_k: return 2;
-    case uform_scalar_f16_k: return 2;
+/** The stored width of one output value, zero for a dtype the stand-in does not write. */
+inline std::size_t output_dtype_bytes(uform_dtype_t dtype) {
+    switch (dtype) {
+    case uform_dtype_f32_k: return 4;
+    case uform_dtype_bf16_k: return 2;
+    case uform_dtype_f16_k: return 2;
     default: return 0;
     }
 }
@@ -465,11 +468,11 @@ inline std::uint16_t to_f16(float value) {
     return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exponent) << 10) | mantissa);
 }
 
-/** Writes @p value as the @p position -th element of a row of @p scalar, which
- *  @c output_scalar_bytes admits. */
-inline void write_value(std::byte* row, uform_scalar_t scalar, std::size_t position, float value) {
-    std::uint16_t const half = scalar == uform_scalar_bf16_k ? to_bf16(value) : to_f16(value);
-    if (scalar == uform_scalar_f32_k) std::memcpy(row + position * sizeof(value), &value, sizeof(value));
+/** Writes @p value as the @p position -th element of a row of @p dtype, which
+ *  @c output_dtype_bytes admits. */
+inline void write_value(std::byte* row, uform_dtype_t dtype, std::size_t position, float value) {
+    std::uint16_t const half = dtype == uform_dtype_bf16_k ? to_bf16(value) : to_f16(value);
+    if (dtype == uform_dtype_f32_k) std::memcpy(row + position * sizeof(value), &value, sizeof(value));
     else std::memcpy(row + position * sizeof(half), &half, sizeof(half));
 }
 
@@ -482,23 +485,23 @@ inline std::uint64_t fnv1a(std::byte const* bytes, std::size_t length,
 }
 
 /** Fills one row of @c dimensions_k with xorshift draws in [-1, 1) seeded by @p seed. */
-inline void write_row(std::byte* row, uform_scalar_t scalar, std::uint64_t seed) {
+inline void write_row(std::byte* row, uform_dtype_t dtype, std::uint64_t seed) {
     std::uint64_t state = seed ? seed : 0x9E3779B97F4A7C15ull;
     for (std::size_t position = 0; position != dimensions_k; ++position) {
         state ^= state << 13, state ^= state >> 7, state ^= state << 17;
         float const unit = static_cast<float>(state >> 40) * (1.0f / 16777216.0f);
-        write_value(row, scalar, position, unit * 2.0f - 1.0f);
+        write_value(row, dtype, position, unit * 2.0f - 1.0f);
     }
 }
 
 /** Fills @p tokens consecutive rows of @p row_bytes from @p rows, one per token position, each
  *  seeded by the position hashed on from the item's @p seed. */
-inline void write_token_rows(std::byte* rows, std::size_t row_bytes, std::size_t tokens, uform_scalar_t scalar,
+inline void write_token_rows(std::byte* rows, std::size_t row_bytes, std::size_t tokens, uform_dtype_t dtype,
                              std::uint64_t seed) {
     for (std::size_t token = 0; token != tokens; ++token) {
         std::array<std::byte, sizeof(std::uint64_t)> const position =
             std::bit_cast<std::array<std::byte, sizeof(std::uint64_t)>>(std::uint64_t {token});
-        write_row(rows + token * row_bytes, scalar, fnv1a(position.data(), position.size(), seed));
+        write_row(rows + token * row_bytes, dtype, fnv1a(position.data(), position.size(), seed));
     }
 }
 

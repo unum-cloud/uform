@@ -10,6 +10,116 @@
  */
 #include "lib.h"
 
+/** One GPU this process can drive, as @c uform_gpu_devices listed it. */
+typedef struct GPUDevice {
+    PyObject ob_base;
+    uform_gpu_device_t device;
+} GPUDevice;
+
+/** A model or trainer bound to the executor its verbs run on; its type alone chooses
+ *  how they complete. */
+typedef struct On {
+    PyObject ob_base;
+
+    /** The model or trainer the verbs address, held. */
+    PyObject* target;
+
+    /** The @c Executor the calls run on, held. */
+    PyObject* executor;
+} On;
+
+/** The rank of every output in an arena: rows by columns. */
+enum { rows_max_rank_k = 2 };
+
+/** One output a call left in an arena, exported zero-copy, and the base of every result
+ *  that is one. */
+typedef struct Rows {
+    PyObject ob_base;
+
+    /** The arena the output lives in, kept alive so the memory outlives every other name for it. */
+    PyObject* arena;
+
+    /** The arena's generation the output was made under; a later one has rewound it. */
+    uint64_t generation;
+
+    /** Holds this object took on the arena, one per read of @c __cuda_array_interface__, which has
+     *  no release of its own, so they end as the object dies. */
+    atomic_size_t cuda_array_interface_reads;
+
+    void const* data;
+    char const* format;
+    Py_ssize_t item_bytes;
+    int rank;
+    Py_ssize_t shape[rows_max_rank_k];
+    Py_ssize_t strides[rows_max_rank_k];
+} Rows;
+
+/** A ragged run of rows in an arena, and the offsets around its items. */
+typedef struct RowsTape {
+    Rows rows;
+
+    /** The @c Rows of @c count plus one offsets into the rows. */
+    PyObject* offsets;
+} RowsTape;
+
+/** What a DLPack capsule over a @c Rows owns: the managed tensor, its extents and strides,
+ *  and the buffer, whose arena is held until the consumer lets go. */
+typedef struct dlpack_export_t {
+    union {
+        DLManagedTensor legacy;
+        DLManagedTensorVersioned versioned;
+    } managed;
+    Rows* buffer;
+
+    /** The stream the consumer's kernels read the tensor on, which the arena's stream follows
+     *  before the arena is released, or NULL when the consumer named none. */
+    void* consumer_stream;
+
+    /** The next export on the arena's @c unfollowed stack, once this one waits there. */
+    struct dlpack_export_t* next;
+
+    int64_t shape[rows_max_rank_k];
+    int64_t strides[rows_max_rank_k];
+} dlpack_export_t;
+
+/** The levels an Arrow export of an output nests: offsets around rows, rows of columns, values. */
+enum { arrow_export_max_levels_k = 3 };
+
+/**
+ *  @brief What one Arrow export over a @c Rows owns: its arrays and schemas level by level,
+ *      outermost first, and the hold it keeps on the buffer's arena while any array is alive.
+ *
+ *  Every array and schema counts in @c alive, as a consumer may move a child out and release it
+ *  after its parent, and the last release frees the block.
+ */
+typedef struct arrow_export_t {
+    Rows* buffer;
+    int levels;
+    atomic_int alive;
+    struct ArrowArray arrays[arrow_export_max_levels_k];
+    struct ArrowArray* array_children[arrow_export_max_levels_k];
+    void const* array_buffers[arrow_export_max_levels_k][2];
+    struct ArrowSchema schemas[arrow_export_max_levels_k];
+    struct ArrowSchema* schema_children[arrow_export_max_levels_k];
+    char formats[arrow_export_max_levels_k][24];
+} arrow_export_t;
+
+/** What an Arrow stream over a @c RowsTape owns: the tape, whose arena is held until the stream is
+ *  released, and whether its one batch was handed out. */
+typedef struct arrow_stream_t {
+    Rows* buffer;
+    int exhausted;
+} arrow_stream_t;
+
+/** One chunk of an Arrow import, as a tape reads it: the elements, and the offsets around them,
+ *  either 32 or 64 bits wide. */
+typedef struct arrow_chunk_t {
+    void const* data;
+    void const* offsets;
+    size_t offset_bytes;
+    size_t count;
+} arrow_chunk_t;
+
 #pragma region Failures
 
 PyObject* ErrorType = NULL;
@@ -34,7 +144,7 @@ static struct {
     {uform_status_unsupported_layout_k, "uform.UnsupportedLayoutError", &PyExc_ValueError,
      "A stride or packing the model cannot read."},
     {uform_status_unknown_kind_k, "uform.UnknownKindError", &PyExc_ValueError,
-     "A scalar, modality, or name this build does not know."},
+     "A dtype, modality, or name this build does not know."},
     {uform_status_io_k, "uform.InputOutputError", &PyExc_OSError,
      "A checkpoint file could not be opened, read, or written."},
     {uform_status_device_k, "uform.DeviceError", NULL,
@@ -50,7 +160,7 @@ static struct {
     {uform_status_config_mismatch_k, "uform.ConfigMismatchError", &PyExc_ValueError,
      "The request contradicts a frozen configuration, like resuming a checkpoint of another geometry."},
     {uform_status_contended_k, "uform.ContendedError", &PyExc_BufferError,
-     "Another call holds the executor or the arena, an export of the arena is alive, or an arena of the executor is."},
+     "Another call holds the executor or the arena, or a view of the arena is alive."},
     {uform_status_cancelled_k, "uform.CancelledError", NULL,
      "A progress handler stopped the call, which published nothing."},
     {uform_status_unsupported_k, "uform.UnsupportedError", &PyExc_NotImplementedError,
@@ -78,7 +188,8 @@ int uform_py_raise(uform_status_t status, char const* format, ...) {
     Py_XDECREF(member);
     Py_DECREF(message);
     if (!instance) return -1;
-    PyErr_SetRaisedException(instance);
+    PyErr_SetObject(type, instance); // chains what a `with` block raised before its exit failed too
+    Py_DECREF(instance);
     return -1;
 }
 
@@ -194,7 +305,7 @@ int uform_py_register_error_types(PyObject* module) {
 #pragma region Enums
 
 static char const* spell_status(int value) { return uform_status_name((uform_status_t)value); }
-static char const* spell_scalar(int value) { return uform_scalar_name((uform_scalar_t)value); }
+static char const* spell_dtype(int value) { return uform_dtype_name((uform_dtype_t)value); }
 static char const* spell_mood(int value) { return uform_mood_name((uform_mood_t)value); }
 static char const* spell_cpu_class(int value) { return uform_cpu_class_name((uform_cpu_class_t)value); }
 static char const* spell_gpu_class(int value) { return uform_gpu_class_name((uform_gpu_class_t)value); }
@@ -207,11 +318,8 @@ uform_py_enum_t uform_py_status = {.name = "Status",
                                    .first = uform_status_success_k,
                                    .last = uform_status_invalid_argument_k,
                                    .spell = spell_status};
-uform_py_enum_t uform_py_scalar = {.name = "Scalar",
-                                   .base = "IntEnum",
-                                   .first = uform_scalar_f64_k,
-                                   .last = uform_scalar_u1x8_k,
-                                   .spell = spell_scalar};
+uform_py_enum_t uform_py_dtype = {
+    .name = "DType", .base = "IntEnum", .first = uform_dtype_f64_k, .last = uform_dtype_u1x8_k, .spell = spell_dtype};
 uform_py_enum_t uform_py_mood = {.name = "Mood",
                                  .base = "IntEnum",
                                  .first = uform_mood_parked_k,
@@ -279,7 +387,7 @@ static int enum_register(PyObject* module, PyObject* enum_module, PyObject* keyw
 
 int uform_py_register_enums(PyObject* module) {
     uform_py_enum_t* const mirrored[] = {&uform_py_status,
-                                         &uform_py_scalar,
+                                         &uform_py_dtype,
                                          &uform_py_mood,
                                          &uform_py_cpu_class,
                                          &uform_py_gpu_class,
@@ -390,11 +498,11 @@ int uform_py_size_from_object(PyObject* object, char const* field, size_t* value
     return 0;
 }
 
-int uform_py_scalar_from_object(PyObject* object, char const* field, uform_scalar_t* kind) {
+int uform_py_dtype_from_object(PyObject* object, char const* field, uform_dtype_t* kind) {
     if (!object) return 0;
-    int value = uform_scalar_unknown_k;
-    if (uform_py_enum_from_object(object, field, &uform_py_scalar, &value) != 0) return -1;
-    *kind = (uform_scalar_t)value;
+    int value = uform_dtype_unknown_k;
+    if (uform_py_enum_from_object(object, field, &uform_py_dtype, &value) != 0) return -1;
+    *kind = (uform_dtype_t)value;
     return 0;
 }
 
@@ -409,14 +517,27 @@ static int ordinal_from_item(PyObject* item, char const* field, int32_t* ordinal
     return 0;
 }
 
-/** Reads one GPU of the option @p field , its position or its name; -1 with an exception set. */
+/** Spells @p device into @p name as its vendor's runtime does, like "cuda:0"; its length. */
+static Py_ssize_t name_from_device(uform_gpu_device_t const* device, char (*name)[32]) {
+    char const* const runtime = device->vendor == uform_gpu_vendor_nvidia_k  ? "cuda"
+                                : device->vendor == uform_gpu_vendor_amd_k   ? "rocm"
+                                : device->vendor == uform_gpu_vendor_apple_k ? "metal"
+                                                                             : "unknown";
+    return PyOS_snprintf(*name, sizeof(*name), "%s:%u", runtime, device->vendor_ordinal);
+}
+
+/** Reads one GPU of the option @p field , its position, its name or its entry in @c gpu_devices ;
+ *  -1 with an exception set. */
 static int device_from_item(PyObject* item, char const* field, int32_t* position) {
-    if (!PyUnicode_Check(item)) return ordinal_from_item(item, field, position);
+    char listed[32];
     Py_ssize_t length = 0;
-    char const* const name = PyUnicode_AsUTF8AndSize(item, &length);
+    char const* name = listed;
+    if (Py_IS_TYPE(item, GPUDeviceType)) length = name_from_device(&((GPUDevice*)item)->device, &listed);
+    else if (PyUnicode_Check(item)) name = PyUnicode_AsUTF8AndSize(item, &length);
+    else return ordinal_from_item(item, field, position);
     if (!name) return -1;
-    uform_status_t const status = uform_device_from_name((uform_bytes_view_t) {(uint8_t const*)name, (size_t)length},
-                                                         position);
+    uform_status_t const status = uform_device_from_name(
+        (uform_bytes_view_t) {(uform_byte_t const*)name, (size_t)length}, position);
     if (status == uform_status_success_k) return 0;
     return uform_py_raise(status,
                           status == uform_status_device_k
@@ -462,8 +583,8 @@ int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t**
 }
 
 int uform_py_devices_from_object(PyObject* object, int32_t** positions, size_t* count) {
-    if (object && PyUnicode_Check(object)) {
-        PyErr_SetString(PyExc_TypeError, "the 'devices' option takes a sequence of positions and names, got one str");
+    if (object && (PyUnicode_Check(object) || Py_IS_TYPE(object, GPUDeviceType))) {
+        PyErr_Format(PyExc_TypeError, "the 'devices' option takes a sequence of GPUs, got one %S", Py_TYPE(object));
         return -1;
     }
     return ordinals_from_sequence(object, "devices", device_from_item, positions, count);
@@ -472,7 +593,7 @@ int uform_py_devices_from_object(PyObject* object, int32_t** positions, size_t* 
 int uform_py_path_from_object(PyObject* object, char const* field, uform_bytes_view_t* path, PyObject** decoded) {
     PyObject* bytes_object = NULL;
     if (!PyUnicode_FSConverter(object, &bytes_object)) return -1;
-    path->data = (uint8_t const*)PyBytes_AsString(bytes_object);
+    path->data = (uform_byte_t const*)PyBytes_AsString(bytes_object);
     path->length = (size_t)PyBytes_Size(bytes_object);
     *decoded = bytes_object;
     return 0;
@@ -699,776 +820,6 @@ int uform_py_fields_write(PyObject* object, char const* field, uform_py_fields_t
 
 #pragma endregion Keyword Structures
 
-#pragma region Calls
-
-/** The @c Deferred whose trailing storage holds @p call. */
-static Deferred* deferred_of(void* call) { return (Deferred*)(void*)((char*)call - offsetof(Deferred, call)); }
-
-void* uform_py_call_open(uform_py_receiver_t const* receiver, uform_py_verb_t const* verb, void* stack) {
-    void* call = stack;
-    if (receiver->completion == uform_completion_deferred_k) {
-        Deferred* const deferred = PyObject_GC_NewVar(Deferred, DeferredType, (Py_ssize_t)verb->call_bytes);
-        if (!deferred) return NULL;
-        deferred->verb = verb;
-        deferred->origin = Py_NewRef(receiver->origin);
-        atomic_init(&deferred->answering, 0);
-        atomic_init(&deferred->answer, NULL);
-        atomic_init(&deferred->raised, NULL);
-        call = deferred->call;
-        memset(call, 0, verb->call_bytes);
-        PyObject_GC_Track(deferred);
-        return call;
-    }
-    memset(call, 0, verb->call_bytes);
-    return call;
-}
-
-/** Raises the ValueError of a result a later call made stale; always -1. */
-static int result_stale(void) {
-    PyErr_SetString(PyExc_ValueError, "the arena was reused by a later call");
-    return -1;
-}
-
-/** Answers a final @p call: the outcome's failure, else a @c ValueError when a later call
- *  rewound its arena, else the verb's answer. */
-static PyObject* call_answer(uform_py_verb_t const* verb, void* call) {
-    uform_py_call_t* const header = (uform_py_call_t*)call;
-    if (uform_py_raise_on_outcome(&header->outcome) != 0) return NULL; // the call's own failure comes first
-    if (!header->arena) return verb->answer(call);
-    // An answer may copy out of the arena, so it reads under an export, never after a later rewind
-    uform_arena_t const arena = ((Arena*)header->arena)->handle;
-    uform_status_t const opened = uform_arena_export_open(arena);
-    if (opened == uform_status_contended_k) return result_stale(), NULL;
-    if (opened != uform_status_success_k)
-        return uform_py_raise(opened, "the arena could not count another export"), NULL;
-    PyObject* const answer = header->generation == uform_arena_generation(arena) ? verb->answer(call)
-                                                                                 : (result_stale(), NULL);
-    uform_arena_export_close(arena);
-    return answer;
-}
-
-/** Lets go of what @p call gathered, keeping whatever exception is set. */
-static void call_release(uform_py_verb_t const* verb, void* call) {
-    PyObject* const raised = PyErr_GetRaisedException();
-    verb->release(call);
-    PyErr_SetRaisedException(raised);
-}
-
-PyObject* uform_py_call_run(uform_py_receiver_t const* receiver, uform_py_verb_t const* verb, void* call) {
-    // The call's rewind makes the next generation; a racing one can only make the result read stale
-    uform_py_call_t* const header = (uform_py_call_t*)call;
-    if (header->arena) header->generation = uform_arena_generation(((Arena*)header->arena)->handle) + 1;
-    Py_BEGIN_ALLOW_THREADS;
-    verb->submit(call);
-    Py_END_ALLOW_THREADS;
-    if (receiver->completion == uform_completion_deferred_k) return (PyObject*)deferred_of(call);
-    PyObject* const answer = call_answer(verb, call);
-    call_release(verb, call);
-    return answer;
-}
-
-PyObject* uform_py_call_discard(uform_py_receiver_t const* receiver, uform_py_verb_t const* verb, void* call) {
-    call_release(verb, call);
-    if (receiver->completion == uform_completion_blocking_k) return NULL;
-    Deferred* const deferred = deferred_of(call);
-    atomic_store(&deferred->answering, 1); // never submitted, so nothing is left to answer or let go
-    PyObject* const raised = PyErr_GetRaisedException();
-    Py_DECREF(deferred);
-    PyErr_SetRaisedException(raised);
-    return NULL;
-}
-
-void uform_py_call_release(void* call) {
-    uform_py_call_t* const header = (uform_py_call_t*)call;
-    Py_CLEAR(header->arena);
-    Py_CLEAR(header->result);
-}
-
-void* uform_py_call_result(uform_py_call_t* call, PyTypeObject* type) {
-    call->result = ((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
-    return call->result;
-}
-
-PyObject* uform_py_call_answer_result(void* call) {
-    PyObject* const result = ((uform_py_call_t*)call)->result;
-    return Py_NewRef(result ? result : Py_None);
-}
-
-int uform_py_callable_from_object(PyObject* object, char const* field, PyObject** callable) {
-    *callable = NULL;
-    if (!object || object == Py_None) return 0;
-    if (!PyCallable_Check(object)) {
-        PyErr_Format(PyExc_TypeError, "the '%s' handler must be callable, got %S", field, Py_TYPE(object));
-        return -1;
-    }
-    *callable = Py_NewRef(object);
-    return 0;
-}
-
-/**
- *  @brief Re-enters Python for one progress report, from the thread running the call.
- *
- *  Reports are serialized, but a deferred call runs on the executor's thread 0, not on its caller,
- *  so the GIL is taken here rather than assumed. A handler answering None continues and a falsy
- *  one cancels; one that raises reports through the unraisable hook and cancels.
- */
-static uform_continuation_t progress_trampoline(size_t completed, size_t total, void* state) {
-    PyObject* const callable = (PyObject*)state;
-    PyGILState_STATE const gil_state = PyGILState_Ensure();
-    PyObject* const completed_object = PyLong_FromSize_t(completed);
-    PyObject* const total_object = completed_object ? PyLong_FromSize_t(total) : NULL;
-    PyObject* const arguments[2] = {completed_object, total_object};
-    PyObject* const verdict = total_object ? PyObject_Vectorcall(callable, arguments, 2, NULL) : NULL;
-    int const truth = !verdict ? -1 : verdict == Py_None ? 1 : PyObject_IsTrue(verdict);
-    Py_XDECREF(verdict);
-    Py_XDECREF(total_object);
-    Py_XDECREF(completed_object);
-    if (truth < 0) PyErr_WriteUnraisable(callable);
-    PyGILState_Release(gil_state);
-    return truth > 0 ? uform_continue_k : uform_cancel_k;
-}
-
-uform_progress_t uform_py_progress_registered(PyObject* callable, size_t steps) {
-    return (uform_progress_t) {.callback = callable ? progress_trampoline : NULL, .state = callable, .steps = steps};
-}
-
-#pragma endregion Calls
-
-#pragma region Receivers and Deferred Calls
-
-/** A model or trainer bound to the executor its verbs run on; its type alone chooses
- *  how they complete. */
-typedef struct On {
-    PyObject ob_base;
-
-    /** The model or trainer the verbs address, held. */
-    PyObject* target;
-
-    /** The @c Executor the calls run on, held. */
-    PyObject* executor;
-} On;
-
-static char const doc_On[] =                                                                  //
-    "On[Model | Trainer]\n"                                                                   //
-    "\n"                                                                                      //
-    "A model or trainer bound to the executor its verbs block on, as `model.on(executor)`\n"  //
-    "answers it.\n"                                                                           //
-    "\n"                                                                                      //
-    "Offers the verbs of its target with the same arguments and answers; each call runs on\n" //
-    "the executor, and one that finds another call holding it raises `ContendedError`.\n"     //
-    "It holds the target and the executor, so it may outlive the names they were bound to.\n" //
-    "\n"                                                                                      //
-    "Example:\n"                                                                              //
-    "  >>> executor = uform.Executor.for_ram()\n"                                             //
-    "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"              //
-    "  >>> model.on(executor).describe().quantization\n"                                      //
-    "  <Scalar.BF16: 3>";
-
-static char const doc_DeferredOn[] =                                                                //
-    "DeferredOn[Model | Trainer]\n"                                                                 //
-    "\n"                                                                                            //
-    "A model or trainer bound to the executor its verbs submit to, as `model.deferred(executor)`\n" //
-    "answers it.\n"                                                                                 //
-    "\n"                                                                                            //
-    "Offers the verbs of its target with the same arguments, each answering a `Deferred` at\n"      //
-    "once. Arguments the binding refuses raise at the call, while the library's refusals,\n"        //
-    "`ContendedError` from an executor another call holds included, raise at `await` or `wait()`.";
-
-int uform_py_receiver_from_object(PyObject* self, PyTypeObject* type, uform_py_receiver_t* receiver) {
-    int const deferred = Py_IS_TYPE(self, DeferredOnType);
-    receiver->origin = self;
-    receiver->target = self;
-    receiver->executor = NULL;
-    receiver->completion = deferred ? uform_completion_deferred_k : uform_completion_blocking_k;
-    if (deferred || Py_IS_TYPE(self, OnType)) receiver->target = ((On*)self)->target;
-    if (!Py_IS_TYPE(receiver->target, type)) {
-        PyObject* const name = PyType_GetName(type);
-        if (name)
-            PyErr_Format(PyExc_TypeError, "the verb addresses a uform.%U, got a receiver over %S", name,
-                         Py_TYPE(receiver->target));
-        Py_XDECREF(name);
-        return -1;
-    }
-    if (receiver->target == self) return 0;
-    return uform_py_executor_from_object(((On*)self)->executor, &receiver->executor);
-}
-
-PyObject* uform_py_on_new(PyTypeObject* type, PyObject* target, PyObject* executor) {
-    uform_executor_t handle = NULL;
-    if (uform_py_executor_from_object(executor, &handle) != 0) return NULL;
-    On* const on = PyObject_New(On, type);
-    if (!on) return NULL;
-    on->target = Py_NewRef(target);
-    on->executor = Py_NewRef(executor);
-    return (PyObject*)on;
-}
-
-static PyObject* On_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    PyErr_SetString(PyExc_TypeError, "receivers are built through model.on(executor) or model.deferred(executor)");
-    return NULL;
-}
-
-static void On_dealloc(On* self) {
-    Py_XDECREF(self->executor);
-    Py_XDECREF(self->target);
-    PyTypeObject* const type = Py_TYPE((PyObject*)self);
-    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
-    Py_DECREF(type);
-}
-
-static PyObject* On_repr(On* self) {
-    PyObject* const name = PyType_GetName(Py_TYPE((PyObject*)self));
-    PyObject* const repr = name ? PyUnicode_FromFormat("%U(%R, %R)", name, self->target, self->executor) : NULL;
-    Py_XDECREF(name);
-    return repr;
-}
-
-/** Binds the verb @p name of the target the receiver holds, from the tables its type shares with
- *  its receivers; anything else resolves as on any object. */
-static PyObject* On_getattro(PyObject* self, PyObject* name) {
-    PyMethodDef* const model_tables[] = {uform_py_model_verbs, uform_py_encode_verbs, NULL};
-    PyMethodDef* const trainer_tables[] = {uform_py_trainer_verbs, NULL};
-    PyMethodDef* const* tables = Py_IS_TYPE(((On*)self)->target, ModelType) ? model_tables : trainer_tables;
-    for (; PyUnicode_Check(name) && *tables; ++tables)
-        for (PyMethodDef* verb = *tables; verb->ml_name; ++verb)
-            if (PyUnicode_CompareWithASCIIString(name, verb->ml_name) == 0) return PyCFunction_New(verb, self);
-    return PyObject_GenericGetAttr(self, name);
-}
-
-static PyMethodDef On_methods[] = {
-    {"__class_getitem__", Py_GenericAlias, METH_O | METH_CLASS,
-     "Names the target the receiver addresses, as `On[Model]` or `DeferredOn[Trainer]`."},
-    {NULL, NULL, 0, NULL},
-};
-
-static PyType_Slot On_slots[] = {
-    {Py_tp_doc, (void*)doc_On},
-    {Py_tp_new, (void*)On_tp_new},
-    {Py_tp_dealloc, (void*)On_dealloc},
-    {Py_tp_repr, (void*)On_repr},
-    {Py_tp_getattro, (void*)On_getattro},
-    {Py_tp_methods, On_methods},
-    {0, NULL},
-};
-
-PyType_Spec OnSpec = {
-    .name = "uform.On",
-    .basicsize = sizeof(On),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = On_slots,
-};
-
-PyTypeObject* OnType;
-
-static PyType_Slot DeferredOn_slots[] = {
-    {Py_tp_doc, (void*)doc_DeferredOn},
-    {Py_tp_new, (void*)On_tp_new},
-    {Py_tp_dealloc, (void*)On_dealloc},
-    {Py_tp_repr, (void*)On_repr},
-    {Py_tp_getattro, (void*)On_getattro},
-    {Py_tp_methods, On_methods},
-    {0, NULL},
-};
-
-PyType_Spec DeferredOnSpec = {
-    .name = "uform.DeferredOn",
-    .basicsize = sizeof(On),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = DeferredOn_slots,
-};
-
-PyTypeObject* DeferredOnType;
-
-static char const doc_Deferred[] =                                                              //
-    "Deferred[Answer]\n"                                                                        //
-    "\n"                                                                                        //
-    "A call a `DeferredOn` submitted, which answers once it is final.\n"                        //
-    "\n"                                                                                        //
-    "`await` suspends the coroutine until the call is final, and `wait()` blocks the thread\n"  //
-    "instead. Either answers what the blocking verb would have answered, or raises what it\n"   //
-    "would have raised, as many times as it is asked; `status` polls without waiting. It\n"     //
-    "holds the call and the buffers it reads until the call is final, so dropping it waits,\n"  //
-    "and holds its arena as the blocking verb would. `await` polls `status` between turns\n"    //
-    "of the running event loop, so no thread waits for it.\n"                                   //
-    "\n"                                                                                        //
-    "Example:\n"                                                                                //
-    "  >>> import asyncio\n"                                                                    //
-    "  >>> executor = uform.Executor.for_ram()\n"                                               //
-    "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"                //
-    "  >>> async def encode():\n"                                                               //
-    "  ...     call = model.deferred(executor).text_encode(['a photo of two cats on a mat'])\n" //
-    "  ...     return await call  # or: call.wait()\n"                                          //
-    "  >>> len(asyncio.run(encode()).embeddings)\n"                                             //
-    "  1";
-
-/** The outcome of the call @p deferred holds. */
-static uform_outcome_t* deferred_outcome(Deferred* deferred) {
-    return &((uform_py_call_t*)(void*)deferred->call)->outcome;
-}
-
-/** The status of the call @p deferred holds, as the library finishes it elsewhere. */
-static uform_status_t deferred_status(Deferred* deferred) { return uform_outcome_status(deferred_outcome(deferred)); }
-
-/** Blocks with the thread state detached until the call @p deferred holds is final. */
-static void deferred_block(Deferred* deferred) {
-    if (deferred_status(deferred) != uform_status_deferred_k) return;
-    uform_outcome_t* const outcome = deferred_outcome(deferred);
-    Py_BEGIN_ALLOW_THREADS;
-    uform_outcome_wait(outcome);
-    Py_END_ALLOW_THREADS;
-}
-
-/**
- *  @brief Answers what a final @p self finished with.
- *
- *  The one thread taking the call answers it, lets go of its inputs and publishes; a thread asking
- *  while that one still answers is refused as contended rather than made to wait.
- */
-static PyObject* deferred_answer(Deferred* self) {
-    if (!atomic_exchange(&self->answering, 1)) {
-        PyObject* const answer = call_answer(self->verb, self->call);
-        PyObject* const raised = answer ? NULL : PyErr_GetRaisedException();
-        call_release(self->verb, self->call);
-        if (answer) atomic_store_explicit(&self->answer, answer, memory_order_release);
-        else atomic_store_explicit(&self->raised, raised, memory_order_release);
-    }
-    PyObject* const raised = atomic_load_explicit(&self->raised, memory_order_acquire);
-    if (raised) {
-        PyErr_SetRaisedException(Py_NewRef(raised));
-        return NULL;
-    }
-    PyObject* const answer = atomic_load_explicit(&self->answer, memory_order_acquire);
-    if (answer) return Py_NewRef(answer);
-    return uform_py_raise(uform_status_contended_k, "another thread is answering this call"), NULL;
-}
-
-static char const doc_Deferred_status[] =                                                        //
-    "The status of the call: `Status.DEFERRED` until it is final, then the final one, such as\n" //
-    "`Status.SUCCESS`. Calls `uform_outcome_status`.";
-
-static PyObject* Deferred_get_status(Deferred* self, void* closure) {
-    return uform_py_enum_to_object(&uform_py_status, (int)deferred_status(self));
-}
-
-static char const doc_Deferred_wait[] =                                                      //
-    "wait() -> object\n"                                                                     //
-    "\n"                                                                                     //
-    "Blocks the calling thread, letting other threads run, until the call is final,\n"       //
-    "then answers what the blocking verb would have answered; `await` is the native form.\n" //
-    "Calls `uform_outcome_wait`.\n"                                                          //
-    "\n"                                                                                     //
-    "Raises:\n"                                                                              //
-    "  Error: What the blocking verb would have raised, `ContendedError` included when\n"    //
-    "    another call held the executor or another thread is answering this one.";
-
-static PyObject* Deferred_wait(Deferred* self, PyObject* unused) {
-    deferred_block(self);
-    return deferred_answer(self);
-}
-
-/** Answers the iterator of <tt>uform._settled(self)</tt>, which re-polls the status once per turn of
- *  the running loop, so no thread is parked on the call. */
-static PyObject* Deferred_await(PyObject* self) {
-    PyObject* const package = PyImport_ImportModule("uform");
-    PyObject* const settled = package ? PyObject_GetAttrString(package, "_settled") : NULL;
-    Py_XDECREF(package);
-    PyObject* const coroutine = settled ? PyObject_Vectorcall(settled, &self, 1, NULL) : NULL;
-    Py_XDECREF(settled);
-    PyObject* const awaiting = coroutine ? PyObject_CallMethod(coroutine, "__await__", NULL) : NULL;
-    Py_XDECREF(coroutine);
-    return awaiting;
-}
-
-static void Deferred_dealloc(Deferred* self) {
-    PyObject_GC_UnTrack(self);
-    // The library writes into the held call and reads its inputs until the call is final
-    if (!atomic_load(&self->answering)) {
-        deferred_block(self);
-        call_release(self->verb, self->call);
-    }
-    Py_XDECREF(atomic_load(&self->answer));
-    Py_XDECREF(atomic_load(&self->raised));
-    Py_XDECREF(self->origin);
-    PyTypeObject* const type = Py_TYPE((PyObject*)self);
-    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
-    Py_DECREF(type);
-}
-
-/** Visits what @p self holds; an unfinished call's own objects stay unvisited, so every cycle
- *  through them waits for a later collection rather than being cleared while the library
- *  still reads them. */
-static int Deferred_traverse(Deferred* self, visitproc visit, void* arg) {
-    PyObject* const answer = atomic_load_explicit(&self->answer, memory_order_relaxed);
-    PyObject* const raised = atomic_load_explicit(&self->raised, memory_order_relaxed);
-    Py_VISIT(Py_TYPE((PyObject*)self));
-    Py_VISIT(self->origin);
-    Py_VISIT(answer);
-    Py_VISIT(raised);
-    if (atomic_load(&self->answering) || deferred_status(self) == uform_status_deferred_k) return 0;
-    uform_py_call_t const* const header = (uform_py_call_t const*)(void const*)self->call;
-    Py_VISIT(header->arena);
-    Py_VISIT(header->result);
-    return self->verb->traverse ? self->verb->traverse(self->call, visit, arg) : 0;
-}
-
-/** Breaks a garbage cycle through a final @p self; an unfinished one is left whole, as its
- *  traversal hid the cycle. */
-static int Deferred_clear(Deferred* self) {
-    if (deferred_status(self) == uform_status_deferred_k) return 0;
-    if (!atomic_exchange(&self->answering, 1)) call_release(self->verb, self->call);
-    Py_XDECREF(atomic_exchange(&self->answer, NULL));
-    Py_XDECREF(atomic_exchange(&self->raised, NULL));
-    Py_CLEAR(self->origin);
-    return 0;
-}
-
-static PyObject* Deferred_repr(Deferred* self) {
-    return PyUnicode_FromFormat("Deferred(status=%s)", uform_status_name(deferred_status(self)));
-}
-
-static PyMethodDef Deferred_methods[] = {
-    {"wait", (PyCFunction)Deferred_wait, METH_NOARGS, doc_Deferred_wait},
-    {"__class_getitem__", Py_GenericAlias, METH_O | METH_CLASS, "Names what `wait()` answers, as `Deferred[Encoded]`."},
-    {NULL, NULL, 0, NULL},
-};
-
-static PyGetSetDef Deferred_getset[] = {
-    {"status", (getter)Deferred_get_status, NULL, doc_Deferred_status, NULL},
-    {NULL, NULL, NULL, NULL, NULL},
-};
-
-static PyType_Slot Deferred_slots[] = {
-    {Py_tp_doc, (void*)doc_Deferred},
-    {Py_tp_dealloc, (void*)Deferred_dealloc},
-    {Py_tp_traverse, (void*)Deferred_traverse},
-    {Py_tp_clear, (void*)Deferred_clear},
-    {Py_tp_repr, (void*)Deferred_repr},
-    {Py_am_await, (void*)Deferred_await},
-    {Py_tp_methods, Deferred_methods},
-    {Py_tp_getset, Deferred_getset},
-    {0, NULL},
-};
-
-/** Answered by the verbs of a deferred receiver, never constructed by name. */
-PyType_Spec DeferredSpec = {
-    .name = "uform.Deferred",
-    .basicsize = sizeof(Deferred),
-    .itemsize = 1,
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION | Py_TPFLAGS_HAVE_GC,
-    .slots = Deferred_slots,
-};
-
-PyTypeObject* DeferredType;
-
-#pragma endregion Receivers and Deferred Calls
-
-#pragma region Executors
-
-static char const doc_Executor[] =                                                              //
-    "Executor\n"                                                                                //
-    "\n"                                                                                        //
-    "The threads or streams a verb runs on, the activation scratch and the staging, shared\n"   //
-    "across models.\n"                                                                          //
-    "\n"                                                                                        //
-    "An executor owns host threads or device streams; a model owns weights. Keeping them\n"     //
-    "apart is what lets one executor serve several models, and what makes the cost of\n"        //
-    "spawning visible at the line that spawns rather than hidden in a constructor.\n"           //
-    "\n"                                                                                        //
-    "Construct one through the residency it drives - `for_ram` or `for_vram` - since each\n"    //
-    "spawns something different and takes different arguments. A receiver names it:\n"          //
-    "`model.on(executor)` blocks on it, `model.deferred(executor)` submits to it. It runs\n"    //
-    "one call at a time, and a call finding another one holding it raises a `ContendedError`\n" //
-    "once waited for. In a `with` block, it closes on exit, refusing further verbs; its\n"      //
-    "threads are freed once every arena, result and receiver holding it is gone.\n"             //
-    "\n"                                                                                        //
-    "Example:\n"                                                                                //
-    "  >>> with uform.Executor.for_ram() as executor:\n"                                        //
-    "  ...     executor.drain(uform.Mood.PARKED)";
-
-/** Wraps a fresh handle, or frees it when the wrapper cannot be allocated; a new
- *  reference, or NULL. */
-static PyObject* executor_adopt(PyTypeObject* type, uform_executor_t handle) {
-    Executor* const executor = (Executor*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
-    if (!executor) {
-        uform_executor_free(handle);
-        return NULL;
-    }
-    executor->handle = handle;
-    return (PyObject*)executor;
-}
-
-static PyObject* Executor_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    PyErr_SetString(PyExc_TypeError, "Executor is built through Executor.for_ram() or .for_vram()");
-    return NULL;
-}
-
-static void Executor_dealloc(Executor* executor) {
-    // Every Arena holds its Executor, so no Arena outlives the threads this frees
-    Py_BEGIN_ALLOW_THREADS;
-    uform_executor_free(executor->handle);
-    Py_END_ALLOW_THREADS;
-    PyTypeObject* const type = Py_TYPE((PyObject*)executor);
-    ((freefunc)PyType_GetSlot(type, Py_tp_free))(executor);
-    Py_DECREF(type);
-}
-
-static char const doc_Executor_close[] =                                                       //
-    "close() -> None\n"                                                                        //
-    "\n"                                                                                       //
-    "Waits for the call holding the executor, then releases its threads or streams at once,\n" //
-    "unless an arena made with it remains, whose release does it. A receiver naming it\n"      //
-    "refuses calls afterwards, closing twice is safe, and leaving a `with` block closes it.";
-
-static PyObject* Executor_close(PyObject* self, PyObject* unused) {
-    // Closing waits for the call holding the executor, whose progress handler takes the GIL.
-    Py_BEGIN_ALLOW_THREADS;
-    uform_executor_close(((Executor*)self)->handle);
-    Py_END_ALLOW_THREADS;
-    Py_RETURN_NONE;
-}
-
-static PyObject* Executor_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
-
-static PyObject* Executor_exit(PyObject* self, PyObject* const* args, Py_ssize_t count) {
-    return Executor_close(self, NULL);
-}
-
-int uform_py_executor_from_object(PyObject* object, uform_executor_t* executor) {
-    if (!PyObject_TypeCheck(object, ExecutorType)) {
-        PyErr_Format(PyExc_TypeError, "expected an Executor, got %S", Py_TYPE(object));
-        return -1;
-    }
-    *executor = ((Executor*)object)->handle;
-    return 0;
-}
-
-int uform_py_executor_optional(PyObject* object, uform_executor_t* executor) {
-    *executor = NULL;
-    return !object || object == Py_None ? 0 : uform_py_executor_from_object(object, executor);
-}
-
-static char const doc_Executor_for_ram[] =                                                        //
-    "for_ram(threads=0, *, scratch_limit=0, memory_domains=None, "                                //
-    "cpu_class_ceiling=None) -> Executor\n"                                                       //
-    "\n"                                                                                          //
-    "Creates an executor of host threads for RAM-resident models, interleaved across the\n"       //
-    "compute domains local to the named memory domains.\n"                                        //
-    "Calls `uform_executor_for_ram`.\n"                                                           //
-    "\n"                                                                                          //
-    "Args:\n"                                                                                     //
-    "  threads (int, optional): Threads to spawn; 0 takes 7/8 of the cores the domains\n"         //
-    "    span.\n"                                                                                 //
-    "  scratch_limit (int, optional): The ceiling on each thread's scratch bytes; 0 lets\n"       //
-    "    scratch grow to the largest batch, and a call past the ceiling runs out of memory.\n"    //
-    "  memory_domains (Sequence[int], optional): NUMA node IDs of the models it will\n"           //
-    "    drive; None derives every node the process may allocate on.\n"                           //
-    "  cpu_class_ceiling (CPUClass, optional): The newest class to dispatch as, capped by what\n" //
-    "    the CPU runs; None sets no ceiling.\n"                                                   //
-    "\n"                                                                                          //
-    "Example:\n"                                                                                  //
-    "  >>> with uform.Executor.for_ram(threads=8) as executor:\n"                                 //
-    "  ...     executor.drain()";
-
-static PyObject* Executor_for_ram(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
-                                  PyObject* args_names_tuple) {
-    PyObject *threads_object, *scratch_limit_object, *memory_domains_object, *cpu_class_object;
-    uform_py_argument_t const arguments[] = {
-        {"threads", &threads_object},
-        {"scratch_limit", &scratch_limit_object},
-        {"memory_domains", &memory_domains_object},
-        {"cpu_class_ceiling", &cpu_class_object},
-    };
-    size_t threads = 0, scratch_limit = 0;
-    int cpu_class_ceiling = 0;
-    int32_t* memory_domains = NULL;
-    size_t memory_domains_count = 0;
-    if (uform_py_arguments_parse("for_ram", args, positional_args_count, args_names_tuple, 0, 1, arguments,
-                                 sizeof(arguments) / sizeof(*arguments)) != 0 ||
-        uform_py_size_from_object(threads_object, "threads", &threads) != 0 ||
-        uform_py_size_from_object(scratch_limit_object, "scratch_limit", &scratch_limit) != 0 ||
-        uform_py_class_from_object(cpu_class_object, "cpu_class_ceiling", &uform_py_cpu_class, &cpu_class_ceiling) !=
-            0 ||
-        uform_py_ordinals_from_object(memory_domains_object, "memory_domains", &memory_domains,
-                                      &memory_domains_count) != 0)
-        return NULL;
-
-    uform_executor_t handle = NULL;
-    uform_outcome_t outcome = {0};
-    uform_executor_for_ram_t executor_arguments = {.executor = &handle,
-                                                   .outcome = &outcome,
-                                                   .ram = {memory_domains, memory_domains_count},
-                                                   .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
-                                                   .threads = threads,
-                                                   .scratch_limit = scratch_limit};
-    Py_BEGIN_ALLOW_THREADS;
-    uform_executor_for_ram(&executor_arguments);
-    Py_END_ALLOW_THREADS;
-    PyMem_Free(memory_domains);
-
-    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
-    return executor_adopt(type, handle);
-}
-
-static char const doc_Executor_for_vram[] =                                                        //
-    "for_vram(devices=None, *, threads=0, scratch_limit=0, gpu_class_ceiling=None, "               //
-    "memory_domains=None, cpu_class_ceiling=None) -> Executor\n"                                   //
-    "\n"                                                                                           //
-    "Opens one submission stream on every named device, all of them driven by the host\n"          //
-    "thread running the call, and spawns the host threads that decode what the devices\n"          //
-    "cannot.\n"                                                                                    //
-    "Calls `uform_executor_for_vram`.\n"                                                           //
-    "\n"                                                                                           //
-    "Args:\n"                                                                                      //
-    "  devices (Sequence[int | str], optional): Positions in `gpu_devices` to drive, or\n"         //
-    "    names such as 'cuda:0'; None takes every listed device of the first vendor with a\n"      //
-    "    known class.\n"                                                                           //
-    "  threads (int, optional): Host decoder threads, the caller included; 0 takes the\n"          //
-    "    default for their placement.\n"                                                           //
-    "  scratch_limit (int, optional): The ceiling on scratch bytes per device; 0 lets\n"           //
-    "    scratch grow as batches ask, and a call past the ceiling runs out of memory.\n"           //
-    "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as, the\n" //
-    "    best class all of them load under it; None sets no ceiling.\n"                            //
-    "  memory_domains (Sequence[int], optional): NUMA node IDs whose cores the host\n"             //
-    "    decoders take; None derives every node the process may allocate on.\n"                    //
-    "  cpu_class_ceiling (CPUClass, optional): The newest class the host decoders dispatch as;\n"  //
-    "    None sets no ceiling.\n"                                                                  //
-    "\n"                                                                                           //
-    "Example:\n"                                                                                   //
-    "  >>> executor = uform.Executor.for_vram(['cuda:0', 'cuda:1'])   # doctest: +SKIP";
-
-static PyObject* Executor_for_vram(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
-                                   PyObject* args_names_tuple) {
-    PyObject *devices_object, *threads_object, *scratch_limit_object, *gpu_class_object, *memory_domains_object,
-        *cpu_class_object;
-    uform_py_argument_t const arguments[] = {
-        {"devices", &devices_object},
-        {"threads", &threads_object},
-        {"scratch_limit", &scratch_limit_object},
-        {"gpu_class_ceiling", &gpu_class_object},
-        {"memory_domains", &memory_domains_object},
-        {"cpu_class_ceiling", &cpu_class_object},
-    };
-    size_t threads = 0, scratch_limit = 0;
-    int gpu_class_ceiling = 0, cpu_class_ceiling = 0;
-    int32_t *devices = NULL, *memory_domains = NULL;
-    size_t devices_count = 0, memory_domains_count = 0;
-    if (uform_py_arguments_parse("for_vram", args, positional_args_count, args_names_tuple, 0, 1, arguments,
-                                 sizeof(arguments) / sizeof(*arguments)) != 0 ||
-        uform_py_size_from_object(threads_object, "threads", &threads) != 0 ||
-        uform_py_size_from_object(scratch_limit_object, "scratch_limit", &scratch_limit) != 0 ||
-        uform_py_class_from_object(gpu_class_object, "gpu_class_ceiling", &uform_py_gpu_class, &gpu_class_ceiling) !=
-            0 ||
-        uform_py_class_from_object(cpu_class_object, "cpu_class_ceiling", &uform_py_cpu_class, &cpu_class_ceiling) != 0)
-        return NULL;
-    if (uform_py_devices_from_object(devices_object, &devices, &devices_count) != 0) return NULL;
-    if (uform_py_ordinals_from_object(memory_domains_object, "memory_domains", &memory_domains,
-                                      &memory_domains_count) != 0) {
-        PyMem_Free(devices);
-        return NULL;
-    }
-
-    uform_executor_t handle = NULL;
-    uform_outcome_t outcome = {0};
-    uform_executor_for_vram_t executor_arguments = {.executor = &handle,
-                                                    .outcome = &outcome,
-                                                    .vram = {devices, devices_count},
-                                                    .gpu_class_ceiling = (uform_gpu_class_t)gpu_class_ceiling,
-                                                    .ram = {memory_domains, memory_domains_count},
-                                                    .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
-                                                    .scratch_limit = scratch_limit,
-                                                    .threads = threads};
-    Py_BEGIN_ALLOW_THREADS;
-    uform_executor_for_vram(&executor_arguments);
-    Py_END_ALLOW_THREADS;
-    PyMem_Free(devices);
-    PyMem_Free(memory_domains);
-
-    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
-    return executor_adopt(type, handle);
-}
-
-static char const doc_Executor_drain[] =                                                  //
-    "drain(mood=Mood.PARKED) -> None\n"                                                   //
-    "\n"                                                                                  //
-    "Waits until no call holds this executor, then sets what its threads or streams do\n" //
-    "until its next call.\n"                                                              //
-    "Calls `uform_executor_drain`.\n"                                                     //
-    "\n"                                                                                  //
-    "Args:\n"                                                                             //
-    "  mood (Mood, optional): `Mood.PARKED` frees the core, so the next call pays a\n"    //
-    "    wake-up; `Mood.SPINNING` keeps polling, trading a core for the next call's\n"    //
-    "    latency.\n"                                                                      //
-    "\n"                                                                                  //
-    "Raises:\n"                                                                           //
-    "  Error: What befell the executor itself, such as a lost device; every call\n"       //
-    "    reports its own failure through its own verb.";
-
-static PyObject* Executor_drain(Executor* executor, PyObject* const* args, Py_ssize_t positional_args_count,
-                                PyObject* args_names_tuple) {
-    PyObject* mood_object;
-    uform_py_argument_t const arguments[] = {{"mood", &mood_object}};
-    int mood = uform_mood_parked_k;
-    uform_executor_t handle = NULL;
-    if (uform_py_arguments_parse("drain", args, positional_args_count, args_names_tuple, 0, 1, arguments,
-                                 sizeof(arguments) / sizeof(*arguments)) != 0 ||
-        (mood_object && uform_py_enum_from_object(mood_object, "mood", &uform_py_mood, &mood) != 0) ||
-        uform_py_executor_from_object((PyObject*)executor, &handle) != 0)
-        return NULL;
-
-    uform_outcome_t outcome = {0};
-    uform_executor_drain_t drain_arguments = {.executor = handle, .outcome = &outcome, .mood = (uform_mood_t)mood};
-    Py_BEGIN_ALLOW_THREADS;
-    uform_executor_drain(&drain_arguments);
-    Py_END_ALLOW_THREADS;
-    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
-    Py_RETURN_NONE;
-}
-
-static PyObject* Executor_repr(Executor* executor) {
-    return PyUnicode_FromFormat("uform.Executor(at=%p)", (void*)executor->handle);
-}
-
-static PyMethodDef Executor_methods[] = {
-    {"for_ram", (PyCFunction)Executor_for_ram, uform_py_method_flags_k | METH_CLASS, doc_Executor_for_ram},
-    {"for_vram", (PyCFunction)Executor_for_vram, uform_py_method_flags_k | METH_CLASS, doc_Executor_for_vram},
-    {"drain", (PyCFunction)Executor_drain, uform_py_method_flags_k, doc_Executor_drain},
-    {"close", (PyCFunction)Executor_close, METH_NOARGS, doc_Executor_close},
-    {"__enter__", (PyCFunction)Executor_enter, METH_NOARGS, NULL},
-    {"__exit__", (PyCFunction)Executor_exit, METH_FASTCALL, NULL},
-    {NULL, NULL, 0, NULL},
-};
-
-static PyObject* Executor_get_residency(Executor* self, [[maybe_unused]] void* closure) {
-    return uform_py_enum_to_object(&uform_py_residency, uform_executor_residency(self->handle));
-}
-
-static PyGetSetDef Executor_getset[] = {
-    {"residency", (getter)Executor_get_residency, NULL,
-     "The `Residency` its calls compute in, closed or not. Calls `uform_executor_residency`.", NULL},
-    {NULL, NULL, NULL, NULL, NULL},
-};
-
-static PyType_Slot Executor_slots[] = {
-    {Py_tp_doc, (void*)doc_Executor},
-    {Py_tp_new, (void*)Executor_tp_new},
-    {Py_tp_dealloc, (void*)Executor_dealloc},
-    {Py_tp_methods, Executor_methods},
-    {Py_tp_getset, Executor_getset},
-    {Py_tp_repr, (void*)Executor_repr},
-    {0, NULL},
-};
-
-PyType_Spec ExecutorSpec = {
-    .name = "uform.Executor",
-    .basicsize = sizeof(Executor),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = Executor_slots,
-};
-
-PyTypeObject* ExecutorType;
-
-#pragma endregion Executors
-
 #pragma region DLPack
 
 /** The buffer formats a DLPack tensor crosses as, and the element type each stands for. */
@@ -1500,7 +851,7 @@ static int arena_device(PyObject* arena, DLDevice* device) {
     if (!on_gpu(arena_executor(arena))) return 0;
     int32_t type = ARROW_DEVICE_CPU;
     int64_t ordinal = -1;
-    uform_arena_export_device(((Arena*)arena)->handle, &type, &ordinal);
+    uform_arena_device(((Arena*)arena)->handle, &type, &ordinal);
     int const cuda = type == ARROW_DEVICE_CUDA || type == ARROW_DEVICE_CUDA_HOST;
     int const rocm = type == ARROW_DEVICE_ROCM || type == ARROW_DEVICE_ROCM_HOST;
     *device = cuda ? (DLDevice) {kDLCUDA, ordinal} : rocm ? (DLDevice) {kDLROCM, ordinal} : (DLDevice) {kDLCPU, 0};
@@ -1517,24 +868,6 @@ static uform_status_t arena_follow(Arena* arena, void* event, void* stream) {
                                                       .stream = stream,
                                                       .outcome = &outcome});
     return outcome.status;
-}
-
-/** Makes the host wait for a foreign @p event before reading what its producer wrote: the GPU
- *  @p arena's first stream follows it and a drain waits for that stream; 0, or -1 with an error. */
-static int arena_wait(PyObject* arena, void* event) {
-    DLDevice device;
-    if (!arena_device(arena, &device))
-        return uform_py_raise(uform_status_device_k, "only a call on a GPU arena waits for a producer");
-    uform_status_t const followed = arena_follow((Arena*)arena, event, NULL);
-    if (followed != uform_status_success_k)
-        return uform_py_raise(followed, "the arena's stream could not follow the Arrow array's producer");
-    uform_executor_t const executor = arena_executor(arena);
-    uform_outcome_t outcome = {0};
-    Py_BEGIN_ALLOW_THREADS;
-    uform_executor_drain(
-        &(uform_executor_drain_t) {.executor = executor, .outcome = &outcome, .mood = uform_mood_parked_k});
-    Py_END_ALLOW_THREADS;
-    return uform_py_raise_on_outcome(&outcome);
 }
 
 /**
@@ -1785,161 +1118,39 @@ static int cuda_array_interface_acquire(PyObject* object, PyObject* arena, Py_bu
 
 #pragma endregion DLPack
 
-#pragma region Arenas
+#pragma region Rows
 
-static char const doc_Arena[] =                                                                 //
-    "Arena(executor=None, /, *, residency=None)\n"                                              //
-    "\n"                                                                                        //
-    "The memory every output whose length scales with a call lands in - embeddings, states\n"   //
-    "and their offsets - which each call naming it rewinds, so a steady loop allocates once.\n" //
-    "A verb given none lands in one of host memory, which its result owns.\n"                   //
-    "\n"                                                                                        //
-    "`Arena()` is host pages for the calling thread, and an executor's names its residency:\n"  //
-    "`Residency.RAM` is host pages, page-locked for a GPU executor, whose calls copy their\n"   //
-    "outputs into them before they are final, so NumPy reads them in place, or storage an\n"    //
-    "Apple GPU shares with the host, with no copy, and `Residency.VRAM` is the memory of\n"     //
-    "its GPU.\n"                                                                                //
-    "Results are zero-copy views over it until the next call handed it rewinds it, after\n"     //
-    "which they raise `ValueError`. It serves one call at a time, and a call finding\n"         //
-    "another one holding it, or a view of a result still alive, raises `ContendedError`, a\n"   //
-    "`BufferError`, as `close` does under such a view. A deferred call holds it until it is\n"  //
-    "final. Results over memory the host may not read export `__dlpack__`, and host reads of\n" //
-    "them raise `BufferError`. A GPU arena serves only calls on the executor that made it,\n"   //
-    "which the arena holds, so that executor is freed only once the arena and every result\n"   //
-    "over it are gone. Calls `uform_arena_init`.\n"                                             //
-    "\n"                                                                                        //
-    "Args:\n"                                                                                   //
-    "  executor (Executor, optional): The executor whose calls it serves; None serves the\n"    //
-    "    calling thread.\n"                                                                     //
-    "  residency (Residency): Where the outputs land, required with an executor and refused\n"  //
-    "    with `InvalidArgumentError` when left out; `VRAM` needs a GPU executor.\n"             //
-    "\n"                                                                                        //
-    "Example:\n"                                                                                //
-    "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"                //
-    "  >>> arena = uform.Arena()\n"                                                             //
-    "  >>> first = model.text_encode(['first'], arena)  # stale once the next call rewinds\n"   //
-    "  >>> memoryview(model.text_encode(['second'], arena).embeddings).shape\n"                 //
-    "  (1, 64)";
-
-/** Makes the arena of @p residency for the calls of @p executor_object , an @c Executor or
- *  @c None; returns a new reference, or NULL with an exception set. */
-static PyObject* arena_make(PyTypeObject* type, PyObject* executor_object, uform_residency_t residency) {
-    uform_executor_t executor = NULL;
-    if (uform_py_executor_optional(executor_object, &executor) != 0) return NULL;
-    uform_arena_t handle = NULL;
-    uform_outcome_t outcome = {0};
-    uform_arena_init_t arguments = {.arena = &handle,
-                                    .executor = executor,
-                                    .residency = residency,
-                                    .outcome = &outcome};
-    uform_arena_init(&arguments);
-    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
-    Arena* const arena = (Arena*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
-    if (!arena) {
-        uform_arena_free(handle); // a new arena has no export open, so it frees
-        return NULL;
-    }
-    arena->handle = handle;
-    if (executor_object != Py_None) arena->executor = Py_NewRef(executor_object); // freed after the arena
-    return (PyObject*)arena;
-}
-
-static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    Py_ssize_t const positional_args_count = PyTuple_Size(args);
-    PyObject* const residency_object = keywords ? PyDict_GetItemString(keywords, "residency") : NULL;
-    if (positional_args_count > 1 || (keywords && PyDict_Size(keywords) != (residency_object != NULL))) {
-        PyErr_SetString(PyExc_TypeError, "Arena() takes one optional positional argument, the executor, and residency");
-        return NULL;
-    }
-    PyObject* const executor_object = positional_args_count ? PyTuple_GetItem(args, 0) : Py_None;
-    int residency = uform_residency_unknown_k;
-    if (uform_py_class_from_object(residency_object, "residency", &uform_py_residency, &residency) != 0) return NULL;
-    return arena_make(type, executor_object, (uform_residency_t)residency);
-}
-
-static uform_status_t arena_follow_unfollowed(Arena* arena);
-
-PyTypeObject* ArenaType;
-
-int uform_py_call_hold_arena(uform_py_call_t* call, uform_py_receiver_t const* receiver, PyObject* object) {
-    if (!object || object == Py_None) {
-        int const bound = receiver->origin != receiver->target; // an `On` or `DeferredOn` names its executor
-        // Host memory on a GPU executor too, so NumPy reads the results of a call given no arena
-        call->arena = arena_make(ArenaType, bound ? ((On*)receiver->origin)->executor : Py_None, uform_residency_ram_k);
-        return call->arena ? 0 : -1;
-    }
-    if (!PyObject_TypeCheck(object, ArenaType)) {
-        PyErr_Format(PyExc_TypeError, "the 'arena' argument must be an Arena, got %S", Py_TYPE(object));
-        return -1;
-    }
-    if (on_gpu(arena_executor(object)) != on_gpu(receiver->executor))
-        return uform_py_raise(uform_status_device_k, "the arena serves another executor's calls");
-    // Dropped exports still open wait for their consumers' kernels, which may still read the memory
-    uform_status_t const followed = arena_follow_unfollowed((Arena*)object);
-    if (followed != uform_status_success_k)
-        return uform_py_raise(followed, "the arena's stream could not wait for a dropped export's consumer");
-    call->arena = Py_NewRef(object);
-    return 0;
-}
-
-/** The rank of every output in an arena: rows by columns. */
-enum { rows_max_rank_k = 2 };
-
-/** One output a call left in an arena, exported zero-copy, and the base of every result
- *  that is one. */
-typedef struct Rows {
-    PyObject ob_base;
-
-    /** The arena the output lives in, kept alive so the memory outlives every other name for it. */
-    PyObject* arena;
-
-    /** The arena's generation the output was made under; a later one has rewound it. */
-    uint64_t generation;
-
-    /** Exports of the arena this object opened, one per read of @c __cuda_array_interface__, which
-     *  has no release of its own, so they close as the object dies. */
-    atomic_size_t cuda_array_interface_reads;
-
-    void const* data;
-    char const* format;
-    Py_ssize_t item_bytes;
-    int rank;
-    Py_ssize_t shape[rows_max_rank_k];
-    Py_ssize_t strides[rows_max_rank_k];
-} Rows;
-
-/** The format of rows whose scalar no buffer format names, @c bf16 among them, read as their bytes:
+/** The format of rows whose dtype no buffer format names, @c bf16 among them, read as their bytes:
  *  told apart from @c u8 rows by its address, since only DLPack and buffers can take raw bytes. */
 static char const opaque_rows_format[] = "B";
 
-/** A ragged run of rows in an arena, and the offsets around its items. */
-typedef struct RowsTape {
-    Rows rows;
-
-    /** The @c Rows of @c count plus one offsets into the rows. */
-    PyObject* offsets;
-} RowsTape;
+/** Raises the ValueError of a result a later call made stale; always -1. */
+static int result_stale(void) {
+    PyErr_SetString(PyExc_ValueError, "the arena was reused by a later call");
+    return -1;
+}
 
 /**
- *  @brief Opens one export of the arena the output @p buffer reads, then checks @p buffer is of
- *      its current generation, so no call rewinds the memory until @c uform_py_view_export_close.
- *      Every export of an output goes through it.
+ *  @brief Holds the outputs of the arena @p buffer reads, then checks @p buffer is of its current
+ *      generation, so no call rewinds the memory until @c uform_py_view_release_outputs. Every
+ *      export of an output goes through it.
  *  @return 0, or -1 raising ValueError for a result a later call made stale.
  */
-static int uform_py_view_export_open(Rows const* buffer) {
+static int uform_py_view_hold_outputs(Rows const* buffer) {
     uform_arena_t const arena = ((Arena*)buffer->arena)->handle;
-    uform_status_t const opened = uform_arena_export_open(arena);
+    uform_outcome_t held = {0};
+    uform_arena_hold_outputs(&(uform_arena_hold_outputs_t) {.arena = arena, .outcome = &held});
     // A call holding the arena may rewind it at any moment
-    if (opened == uform_status_contended_k) return result_stale();
-    if (opened != uform_status_success_k) return uform_py_raise(opened, "the arena could not count another export");
+    if (held.status == uform_status_contended_k) return result_stale();
+    if (uform_py_raise_on_outcome(&held) != 0) return -1;
     if (buffer->generation == uform_arena_generation(arena)) return 0;
-    uform_arena_export_close(arena);
+    uform_arena_release_outputs(arena);
     return result_stale();
 }
 
-/** Closes one export @c uform_py_view_export_open opened on the arena @p buffer reads. */
-static void uform_py_view_export_close(Rows const* buffer) {
-    uform_arena_export_close(((Arena*)buffer->arena)->handle);
+/** Releases one hold @c uform_py_view_hold_outputs took on the arena @p buffer reads. */
+static void uform_py_view_release_outputs(Rows const* buffer) {
+    uform_arena_release_outputs(((Arena*)buffer->arena)->handle);
 }
 
 /** The DLPack device of the output @p buffer : its GPU's memory, or host memory for the rest, as
@@ -1947,7 +1158,7 @@ static void uform_py_view_export_close(Rows const* buffer) {
 static DLDevice rows_device(Rows const* buffer) {
     int32_t type = ARROW_DEVICE_CPU;
     int64_t ordinal = -1;
-    uform_arena_export_device(((Arena*)buffer->arena)->handle, &type, &ordinal);
+    uform_arena_device(((Arena*)buffer->arena)->handle, &type, &ordinal);
     if (type == ARROW_DEVICE_CUDA) return (DLDevice) {kDLCUDA, ordinal};
     if (type == ARROW_DEVICE_ROCM) return (DLDevice) {kDLROCM, ordinal};
     return (DLDevice) {kDLCPU, 0};
@@ -1962,7 +1173,7 @@ static int Rows_getbuffer(Rows* self, Py_buffer* view, int flags) {
                      device.device_type == kDLCUDA ? "cuda" : "rocm", device.device_id);
         return -1;
     }
-    if (uform_py_view_export_open(self) != 0) return -1;
+    if (uform_py_view_hold_outputs(self) != 0) return -1;
     Py_ssize_t bytes = self->item_bytes;
     for (int axis = 0; axis != self->rank; ++axis) bytes *= self->shape[axis];
     view->obj = Py_NewRef((PyObject*)self);
@@ -1998,7 +1209,7 @@ static PyObject* Rows_get_cuda_array_interface(Rows* self, void* closure) {
         PyErr_SetString(PyExc_AttributeError, "only CUDA device memory crosses the CUDA Array Interface");
         return NULL;
     }
-    if (uform_py_view_export_open(self) != 0) return NULL; // a consumer reads the pointer while it holds this object
+    if (uform_py_view_hold_outputs(self) != 0) return NULL; // a consumer reads the pointer while it holds this object
     atomic_fetch_add(&self->cuda_array_interface_reads, 1);
     char const kind = strchr("bi", *self->format) ? 'i' : strchr("efd", *self->format) ? 'f' : 'u';
     char const typestr[3] = {self->item_bytes == 1 ? '|' : '<', kind, (char)('0' + self->item_bytes)};
@@ -2022,26 +1233,6 @@ static PyObject* Rows_get_cuda_array_interface(Rows* self, void* closure) {
     return array_interface;
 }
 
-/** What a DLPack capsule over a @c Rows owns: the managed tensor, its extents and strides,
- *  and the buffer, whose arena counts the export until the consumer lets go. */
-typedef struct dlpack_export_t {
-    union {
-        DLManagedTensor legacy;
-        DLManagedTensorVersioned versioned;
-    } managed;
-    Rows* buffer;
-
-    /** The stream the consumer's kernels read the tensor on, which the arena's stream follows
-     *  before the export closes, or NULL when the consumer named none. */
-    void* consumer_stream;
-
-    /** The next export on the arena's @c unfollowed stack, once this one waits there. */
-    struct dlpack_export_t* next;
-
-    int64_t shape[rows_max_rank_k];
-    int64_t strides[rows_max_rank_k];
-} dlpack_export_t;
-
 /** Pushes the exports @p first through @p last onto the @c unfollowed stack of @p arena. */
 static void arena_push_unfollowed(Arena* arena, dlpack_export_t* first, dlpack_export_t* last) {
     last->next = atomic_load(&arena->unfollowed);
@@ -2049,132 +1240,7 @@ static void arena_push_unfollowed(Arena* arena, dlpack_export_t* first, dlpack_e
     while (!atomic_compare_exchange_weak(&arena->unfollowed, &last->next, first)) {}
 }
 
-/** Follows and closes every export on the @c unfollowed stack of @p arena, answering the first
- *  failed follow's status with that export and the rest pushed back. */
-static uform_status_t arena_follow_unfollowed(Arena* arena) {
-    dlpack_export_t* exported = atomic_exchange(&arena->unfollowed, NULL);
-    while (exported) {
-        uform_status_t const followed = arena_follow(arena, NULL, exported->consumer_stream);
-        if (followed != uform_status_success_k) {
-            dlpack_export_t* last = exported;
-            while (last->next) last = last->next;
-            arena_push_unfollowed(arena, exported, last);
-            return followed;
-        }
-        dlpack_export_t* const next = exported->next;
-        uform_arena_export_close(arena->handle);
-        PyMem_Free(exported);
-        exported = next;
-    }
-    return uform_status_success_k;
-}
-
-/** Reports a failed @p status of an arena being freed, which has no caller to raise it to. */
-static void arena_report_freed(uform_status_t status, char const* message) {
-    if (status == uform_status_success_k) return;
-    PyObject* const pending = PyErr_GetRaisedException();
-    uform_py_raise(status, "%s", message);
-    PyErr_WriteUnraisable(NULL);
-    PyErr_SetRaisedException(pending);
-}
-
-static void Arena_dealloc(Arena* self) {
-    uform_status_t followed = arena_follow_unfollowed(self);
-    if (followed != uform_status_success_k) {
-        // A busy executor follows no stream, so it finishes its calls first
-        uform_outcome_t outcome = {0};
-        uform_executor_t const executor = arena_executor((PyObject*)self);
-        Py_BEGIN_ALLOW_THREADS;
-        if (executor)
-            uform_executor_drain(
-                &(uform_executor_drain_t) {.executor = executor, .outcome = &outcome, .mood = uform_mood_parked_k});
-        Py_END_ALLOW_THREADS;
-        followed = arena_follow_unfollowed(self);
-    }
-    uform_status_t released = uform_status_contended_k;
-    Py_BEGIN_ALLOW_THREADS;
-    if (followed == uform_status_success_k) released = uform_arena_close(self->handle);
-    // An open export's consumer may still read the memory, whose free needs the executor: both stay
-    if (released != uform_status_contended_k) uform_arena_free(self->handle);
-    Py_END_ALLOW_THREADS;
-    if (released == uform_status_contended_k)
-        arena_report_freed(followed == uform_status_success_k ? released : followed,
-                           "the arena stays allocated, as an export of its outputs is still open");
-    else {
-        arena_report_freed(released, "the arena's memory could not be freed and stays allocated");
-        Py_XDECREF(self->executor);
-    }
-    PyTypeObject* const type = Py_TYPE((PyObject*)self);
-    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
-    Py_DECREF(type);
-}
-
-static PyObject* Arena_get_residency(Arena* self, [[maybe_unused]] void* closure) {
-    return uform_py_enum_to_object(&uform_py_residency, uform_arena_residency(self->handle));
-}
-
-static PyGetSetDef Arena_getset[] = {
-    {"residency", (getter)Arena_get_residency, NULL,
-     "The `Residency` the arena was made with. Calls `uform_arena_residency`.", NULL},
-    {NULL, NULL, NULL, NULL, NULL},
-};
-
-static char const doc_Arena_close[] =                                                              //
-    "close() -> None\n"                                                                            //
-    "\n"                                                                                           //
-    "Refuses every later call naming the arena, waits out the calls writing it, and frees its\n"   //
-    "memory; closing twice is safe, and leaving a `with` block closes it. Calls\n"                 //
-    "`uform_arena_close`.\n"                                                                       //
-    "\n"                                                                                           //
-    "Raises:\n"                                                                                    //
-    "  ContendedError: A NumPy view, `memoryview` or DLPack export of a result is alive, so\n"     //
-    "    the arena stays open.\n"                                                                  //
-    "  Error: Its stream could not wait for a dropped export's consumer, for the reason raised,\n" //
-    "    as UninitializedError once its executor closed; the arena stays open.\n"                  //
-    "  DeviceError: The driver refused to free some memory; the arena is closed all the same.";
-
-static PyObject* Arena_close(PyObject* self, PyObject* unused) {
-    Arena* const arena = (Arena*)self;
-    // Dropped exports still open wait for their consumers' kernels, which may still read them
-    uform_status_t const followed = arena_follow_unfollowed(arena);
-    if (followed != uform_status_success_k)
-        return uform_py_raise(followed, "the arena's stream could not wait for a dropped export's consumer"), NULL;
-    uform_status_t released;
-    // The close waits for calls whose callbacks may need the GIL
-    Py_BEGIN_ALLOW_THREADS;
-    released = uform_arena_close(arena->handle);
-    Py_END_ALLOW_THREADS;
-    if (released == uform_status_contended_k)
-        return uform_py_raise(released, "a view of the arena is still open"), NULL;
-    if (released != uform_status_success_k)
-        return uform_py_raise(released, "the arena's memory could not be freed and stays allocated"), NULL;
-    Py_RETURN_NONE;
-}
-
-static PyObject* Arena_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
-
-static PyObject* Arena_exit(PyObject* self, PyObject* const* args, Py_ssize_t count) { return Arena_close(self, NULL); }
-
-static PyMethodDef Arena_methods[] = {
-    {"close", (PyCFunction)Arena_close, METH_NOARGS, doc_Arena_close},
-    {"__enter__", (PyCFunction)Arena_enter, METH_NOARGS, NULL},
-    {"__exit__", (PyCFunction)Arena_exit, METH_FASTCALL, NULL},
-    {NULL, NULL, 0, NULL},
-};
-
-static PyType_Slot Arena_slots[] = {
-    {Py_tp_doc, (void*)doc_Arena},  {Py_tp_new, (void*)Arena_tp_new},      {Py_tp_getset, Arena_getset},
-    {Py_tp_methods, Arena_methods}, {Py_tp_dealloc, (void*)Arena_dealloc}, {0, NULL},
-};
-
-PyType_Spec ArenaSpec = {
-    .name = "uform.Arena",
-    .basicsize = sizeof(Arena),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = Arena_slots,
-};
-
-/** Closes the export, or leaves it for the arena's next user to follow and close, taking the
+/** Releases the export, or leaves it for the arena's next user to follow and release, taking the
  *  interpreter, as a consumer may delete from a thread of its own. */
 static void dlpack_export_release(dlpack_export_t* exported) {
     PyGILState_STATE const state = PyGILState_Ensure();
@@ -2186,7 +1252,7 @@ static void dlpack_export_release(dlpack_export_t* exported) {
         // to follow, and the buffer goes, as the stack must not keep the arena alive
         arena_push_unfollowed(arena, exported, exported);
     else {
-        uform_arena_export_close(arena->handle);
+        uform_arena_release_outputs(arena->handle);
         PyMem_Free(exported);
     }
     Py_DECREF(buffer);
@@ -2276,7 +1342,7 @@ static PyObject* Rows_dlpack(Rows* self, PyObject* const* args, Py_ssize_t posit
 
     dlpack_export_t* const exported = (dlpack_export_t*)PyMem_Calloc(1, sizeof(dlpack_export_t));
     if (!exported) return PyErr_NoMemory();
-    if (uform_py_view_export_open(self) != 0) {
+    if (uform_py_view_hold_outputs(self) != 0) {
         PyMem_Free(exported);
         return NULL;
     }
@@ -2307,9 +1373,9 @@ static PyObject* Rows_dlpack(Rows* self, PyObject* const* args, Py_ssize_t posit
 }
 
 static PyObject* Rows_dlpack_device(Rows* self, PyObject* unused) {
-    if (uform_py_view_export_open(self) != 0) return NULL;
+    if (uform_py_view_hold_outputs(self) != 0) return NULL;
     DLDevice const device = rows_device(self);
-    uform_py_view_export_close(self);
+    uform_py_view_release_outputs(self);
     PyObject* const pair = PyTuple_New(2);
     if (!pair) return NULL;
     PyTuple_SetItem(pair, 0, PyLong_FromLong((long)device.device_type));
@@ -2319,35 +1385,13 @@ static PyObject* Rows_dlpack_device(Rows* self, PyObject* unused) {
     return NULL;
 }
 
-/** The levels an Arrow export of an output nests: offsets around rows, rows of columns, values. */
-enum { arrow_export_max_levels_k = 3 };
-
-/**
- *  @brief What one Arrow export over a @c Rows owns: its arrays and schemas level by level,
- *      outermost first, and the export it holds on the buffer's arena while any array is alive.
- *
- *  Every array and schema counts in @c alive, as a consumer may move a child out and release it
- *  after its parent, and the last release frees the block.
- */
-typedef struct arrow_export_t {
-    Rows* buffer;
-    int levels;
-    atomic_int alive;
-    struct ArrowArray arrays[arrow_export_max_levels_k];
-    struct ArrowArray* array_children[arrow_export_max_levels_k];
-    void const* array_buffers[arrow_export_max_levels_k][2];
-    struct ArrowSchema schemas[arrow_export_max_levels_k];
-    struct ArrowSchema* schema_children[arrow_export_max_levels_k];
-    char formats[arrow_export_max_levels_k][24];
-} arrow_export_t;
-
 /** Drops one of the arrays and schemas of @p exported, freeing it after the last, from whichever
  *  thread its consumer releases on. */
 static void arrow_export_drop(arrow_export_t* exported) {
     if (atomic_fetch_sub(&exported->alive, 1) != 1) return;
     PyGILState_STATE const state = PyGILState_Ensure();
     if (exported->buffer) {
-        uform_arena_export_close(((Arena*)exported->buffer->arena)->handle);
+        uform_arena_release_outputs(((Arena*)exported->buffer->arena)->handle);
         Py_DECREF(exported->buffer);
     }
     free(exported);
@@ -2390,7 +1434,7 @@ static char const* arrow_value_format(Rows const* buffer) {
  *  @brief Lays @p buffer out as Arrow: a run of values, rows as fixed-size lists of their
  *      columns, and a @c RowsTape as a large list of those, its @c size_t offsets read as
  *      @c int64 in place.
- *  @return A new export holding @p buffer and one export on its arena, or NULL with an error.
+ *  @return A new export holding @p buffer and the outputs of its arena, or NULL with an error.
  */
 static arrow_export_t* arrow_export_new(Rows* buffer) {
     char const* const value_format = arrow_value_format(buffer);
@@ -2403,7 +1447,7 @@ static arrow_export_t* arrow_export_new(Rows* buffer) {
                                     : NULL;
     arrow_export_t* const exported = (arrow_export_t*)calloc(1, sizeof(arrow_export_t));
     if (!exported) return (arrow_export_t*)PyErr_NoMemory();
-    if (uform_py_view_export_open(buffer) != 0) {
+    if (uform_py_view_hold_outputs(buffer) != 0) {
         free(exported);
         return NULL;
     }
@@ -2572,13 +1616,6 @@ static PyObject* Rows_arrow_c_device_array(Rows* self, PyObject* const* args, Py
     return arrow_export_pair(self, &device);
 }
 
-/** What an Arrow stream over a @c RowsTape owns: the tape, whose arena counts the stream as an
- *  export until it is released, and whether its one batch was handed out. */
-typedef struct arrow_stream_t {
-    Rows* buffer;
-    int exhausted;
-} arrow_stream_t;
-
 static int arrow_stream_get_schema(struct ArrowArrayStream* stream, struct ArrowSchema* out) {
     arrow_stream_t* const state = (arrow_stream_t*)stream->private_data;
     PyGILState_STATE const gil = PyGILState_Ensure();
@@ -2611,13 +1648,13 @@ static int arrow_stream_get_next(struct ArrowArrayStream* stream, struct ArrowAr
 }
 
 static char const* arrow_stream_get_last_error(struct ArrowArrayStream* stream) {
-    return "the output's arena could not count another export, or memory ran out";
+    return "the output's arena could not be held, or memory ran out";
 }
 
 static void arrow_stream_release(struct ArrowArrayStream* stream) {
     arrow_stream_t* const state = (arrow_stream_t*)stream->private_data;
     PyGILState_STATE const gil = PyGILState_Ensure();
-    uform_arena_export_close(((Arena*)state->buffer->arena)->handle);
+    uform_arena_release_outputs(((Arena*)state->buffer->arena)->handle);
     Py_DECREF(state->buffer);
     free(state);
     PyGILState_Release(gil);
@@ -2641,10 +1678,10 @@ static PyObject* RowsTape_arrow_c_stream(Rows* self, PyObject* const* args, Py_s
         free(state);
         return PyErr_NoMemory();
     }
-    int const opened = uform_py_view_export_open(self) == 0;
-    PyObject* const capsule = opened ? PyCapsule_New(stream, "arrow_array_stream", arrow_stream_capsule_release) : NULL;
+    int const held = uform_py_view_hold_outputs(self) == 0;
+    PyObject* const capsule = held ? PyCapsule_New(stream, "arrow_array_stream", arrow_stream_capsule_release) : NULL;
     if (!capsule) {
-        if (opened) uform_py_view_export_close(self);
+        if (held) uform_py_view_release_outputs(self);
         free(state);
         PyMem_Free(stream);
         return NULL;
@@ -2698,7 +1735,7 @@ static PyMethodDef Rows_methods[] = {
 
 static void Rows_dealloc(Rows* self) {
     for (size_t reads = atomic_load(&self->cuda_array_interface_reads); reads; --reads)
-        uform_arena_export_close(((Arena*)self->arena)->handle);
+        uform_arena_release_outputs(((Arena*)self->arena)->handle);
     Py_DECREF(self->arena);
     PyTypeObject* const type = Py_TYPE((PyObject*)self);
     ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
@@ -2707,7 +1744,9 @@ static void Rows_dealloc(Rows* self) {
 
 static Py_ssize_t Rows_length(Rows* self) { return self->shape[0]; }
 
-static void Rows_releasebuffer(Rows* self, Py_buffer* view) { uform_arena_export_close(((Arena*)self->arena)->handle); }
+static void Rows_releasebuffer(Rows* self, Py_buffer* view) {
+    uform_arena_release_outputs(((Arena*)self->arena)->handle);
+}
 
 static PyGetSetDef Rows_getset[] = {
     {"__cuda_array_interface__", (getter)Rows_get_cuda_array_interface, NULL,
@@ -2719,7 +1758,7 @@ static char const doc_Rows[] =                                                  
     "Rows\n"                                                                                  //
     "\n"                                                                                      //
     "One output a call left in an `Arena`, viewing it until it rewinds: a (rows, columns)\n"  //
-    "matrix for the scalars a buffer can format, and a (rows, stride) run of 'B' for the\n"   //
+    "matrix for the dtypes a buffer can format, and a (rows, stride) run of 'B' for the\n"    //
     "rest, `bf16` among them. Every output exports `__dlpack__` and the Arrow arrays;\n"      //
     "outputs the host may read also export the writable buffer protocol, and those in CUDA\n" //
     "device memory `__cuda_array_interface__`.";
@@ -2775,7 +1814,7 @@ static char const doc_RowsTape[] =                                              
     "after truncation, viewing it until it rewinds. The rows read as a `Rows` of\n"         //
     "(tokens, columns), and `offsets`, (count + 1,) unsigned words, splits them by item.\n" //
     "A run of one value per row, like the probabilities of `text_choose`, reads as a\n"     //
-    "flat (values,) buffer instead.";
+    "flat buffer of its values instead.";
 
 static PyType_Slot RowsTape_slots[] = {
     {Py_tp_doc, (void*)doc_RowsTape},
@@ -2795,14 +1834,14 @@ PyType_Spec RowsTapeSpec = {
 
 PyTypeObject* RowsTapeType;
 
-/** The buffer format of the scalars a @c memoryview can format, and the bytes one value takes. */
+/** The buffer format of the dtypes a @c memoryview can format, and the bytes one value takes. */
 static struct {
-    uform_scalar_t kind;
+    uform_dtype_t kind;
     char const* format;
     Py_ssize_t bytes;
-} const scalar_formats[] = {
-    {uform_scalar_f64_k, "d", 8}, {uform_scalar_f32_k, "f", 4}, {uform_scalar_f16_k, "e", 2},
-    {uform_scalar_i32_k, "i", 4}, {uform_scalar_i8_k, "b", 1},  {uform_scalar_u8_k, "B", 1},
+} const dtype_formats[] = {
+    {uform_dtype_f64_k, "d", 8}, {uform_dtype_f32_k, "f", 4}, {uform_dtype_f16_k, "e", 2},
+    {uform_dtype_i32_k, "i", 4}, {uform_dtype_i8_k, "b", 1},  {uform_dtype_u8_k, "B", 1},
 };
 
 /** A new @c Rows of @p type over @p data inside the arena @p call held, C-contiguous and
@@ -2832,11 +1871,11 @@ PyObject* uform_py_rows_answer(PyTypeObject* type, uform_py_call_t const* call, 
     char const* format = opaque_rows_format;
     Py_ssize_t item_bytes = 1;
     Py_ssize_t shape[2] = {(Py_ssize_t)count, (Py_ssize_t)rows->stride};
-    for (size_t row = 0; row != sizeof(scalar_formats) / sizeof(*scalar_formats); ++row)
-        if (scalar_formats[row].kind == rows->scalar &&
-            rows->stride == rows->columns * (size_t)scalar_formats[row].bytes) {
-            format = scalar_formats[row].format;
-            item_bytes = scalar_formats[row].bytes;
+    for (size_t row = 0; row != sizeof(dtype_formats) / sizeof(*dtype_formats); ++row)
+        if (dtype_formats[row].kind == rows->dtype &&
+            rows->stride == rows->columns * (size_t)dtype_formats[row].bytes) {
+            format = dtype_formats[row].format;
+            item_bytes = dtype_formats[row].bytes;
             shape[1] = (Py_ssize_t)rows->columns;
         }
     return (PyObject*)rows_new(type, call, rows->data, format, item_bytes, shape, 2);
@@ -2862,7 +1901,7 @@ PyObject* uform_py_tape_answer(uform_py_call_t const* call, uform_tape_view_t co
     return (PyObject*)rows_tape;
 }
 
-#pragma endregion Arenas
+#pragma endregion Rows
 
 #pragma region Tapes
 
@@ -2924,6 +1963,24 @@ static struct {
     {'C', "B", 1}, {'c', "b", 1}, {'I', "I", 4}, {'i', "i", 4},
     {'L', "Q", 8}, {'e', "e", 2}, {'f', "f", 4}, {'g', "d", 8},
 };
+
+/** Makes the host wait for a foreign @p event before reading what its producer wrote: the GPU
+ *  @p arena's first stream follows it and a drain waits for that stream; 0, or -1 with an error. */
+static int arena_wait(PyObject* arena, void* event) {
+    DLDevice device;
+    if (!arena_device(arena, &device))
+        return uform_py_raise(uform_status_device_k, "only a call on a GPU arena waits for a producer");
+    uform_status_t const followed = arena_follow((Arena*)arena, event, NULL);
+    if (followed != uform_status_success_k)
+        return uform_py_raise(followed, "the arena's stream could not follow the Arrow array's producer");
+    uform_executor_t const executor = arena_executor(arena);
+    uform_outcome_t outcome = {0};
+    Py_BEGIN_ALLOW_THREADS;
+    uform_executor_drain(
+        &(uform_executor_drain_t) {.executor = executor, .outcome = &outcome, .mood = uform_mood_parked_k});
+    Py_END_ALLOW_THREADS;
+    return uform_py_raise_on_outcome(&outcome);
+}
 
 /**
  *  @brief Reads the one primitive Arrow array @p object exports, through
@@ -3007,7 +2064,7 @@ static int uform_py_buffer_from_object(PyObject* object, PyObject* arena, int fl
 }
 
 /**
- *  @brief Acquires the offsets of a @c (data, offsets) pair into @p tape when @p candidate exports
+ *  @brief Acquires the offsets of a @b (data,offsets) pair into @p tape when @p candidate exports
  *      a C-contiguous run of unsigned words as wide as a @c size_t.
  *  @return 1 when it does, 0 when it is no offsets buffer at all, with no exception set.
  */
@@ -3041,7 +2098,7 @@ static int tape_data_acquire(PyObject* data, char const* field, uform_py_element
         return uform_py_raise(uform_status_shape_mismatch_k, "the '%s' offsets end at %zu, past its %zu elements",
                               field, offsets[tape->count], elements);
     tape->view = (uform_tape_view_t) {tape->data.buf, offsets,
-                                      element == uform_py_element_samples_k ? uform_scalar_f32_k : uform_scalar_u8_k};
+                                      element == uform_py_element_samples_k ? uform_dtype_f32_k : uform_dtype_u8_k};
     return 0;
 }
 
@@ -3122,22 +2179,13 @@ static int tape_gather(PyObject* sequence, char const* field, uform_py_element_t
         }
         tape->count = (size_t)count;
         tape->extents = extents;
-        tape->view = (uform_tape_view_t) {
-            data, offsets, element == uform_py_element_samples_k ? uform_scalar_f32_k : uform_scalar_u8_k};
+        tape->view = (uform_tape_view_t) {data, offsets,
+                                          element == uform_py_element_samples_k ? uform_dtype_f32_k : uform_dtype_u8_k};
     }
     while (acquired-- != 0) PyBuffer_Release(&views[acquired]);
     PyMem_Free(views);
     return failed ? -1 : 0;
 }
-
-/** One chunk of an Arrow import, as a tape reads it: the elements, and the offsets around them,
- *  either 32 or 64 bits wide. */
-typedef struct arrow_chunk_t {
-    void const* data;
-    void const* offsets;
-    size_t offset_bytes;
-    size_t count;
-} arrow_chunk_t;
 
 /**
  *  @brief Checks @p schema names a batch of @p element entries, strings, binaries or lists of
@@ -3216,7 +2264,7 @@ static int arrow_tape_in_place(PyObject* owner, arrow_chunk_t const* chunk, ufor
     }
     tape->count = chunk->count;
     tape->view = (uform_tape_view_t) {chunk->data, offsets,
-                                      element == uform_py_element_samples_k ? uform_scalar_f32_k : uform_scalar_u8_k};
+                                      element == uform_py_element_samples_k ? uform_dtype_f32_k : uform_dtype_u8_k};
     return 0;
 }
 
@@ -3249,7 +2297,7 @@ static int arrow_tape_gather(arrow_chunk_t const* chunks, size_t count, uform_py
     }
     tape->count = entries;
     tape->view = (uform_tape_view_t) {data, offsets,
-                                      element == uform_py_element_samples_k ? uform_scalar_f32_k : uform_scalar_u8_k};
+                                      element == uform_py_element_samples_k ? uform_dtype_f32_k : uform_dtype_u8_k};
     return 0;
 }
 
@@ -3451,59 +2499,49 @@ int uform_py_words_from_object(PyObject* object, char const* field, size_t count
 
 #pragma endregion Tapes
 
-#pragma region Library Probes
+#pragma region Progress
 
-char const doc_version[] =              //
-    "_version() -> str\n"               //
-    "\n"                                //
-    "The library's semantic version.\n" //
-    "Calls `uform_version_name`.";
-
-char const doc_capabilities_compiled[] =                                          //
-    "_capabilities_compiled() -> str\n"                                           //
-    "\n"                                                                          //
-    "The hardware capabilities this binary was compiled with, comma-separated.\n" //
-    "Calls `uform_capabilities_compiled`.";
-
-char const doc_training_compiled[] =                        //
-    "_training_compiled() -> bool\n"                        //
-    "\n"                                                    //
-    "Whether the linked library was built with training.\n" //
-    "Calls `uform_training_compiled`.";
-
-char const doc_encoder_dtypes_compiled[] =                                                       //
-    "_encoder_dtypes_compiled() -> int\n"                                                        //
-    "\n"                                                                                         //
-    "The block-product dtypes this build's encoder compiles, bit n standing for the Scalar n.\n" //
-    "Calls `uform_encoder_dtypes_compiled`.";
-
-char const doc_capabilities_available[] =                                          //
-    "_capabilities_available() -> str\n"                                           //
-    "\n"                                                                           //
-    "The hardware capabilities this machine offers at runtime, comma-separated.\n" //
-    "Calls `uform_capabilities_available`.";
-
-PyObject* api_version(PyObject* self, PyObject* unused) { return PyUnicode_FromString(uform_version_name()); }
-
-PyObject* api_capabilities_compiled(PyObject* self, PyObject* unused) {
-    return PyUnicode_FromString(uform_capabilities_compiled());
+int uform_py_callable_from_object(PyObject* object, char const* field, PyObject** callable) {
+    *callable = NULL;
+    if (!object || object == Py_None) return 0;
+    if (!PyCallable_Check(object)) {
+        PyErr_Format(PyExc_TypeError, "the '%s' handler must be callable, got %S", field, Py_TYPE(object));
+        return -1;
+    }
+    *callable = Py_NewRef(object);
+    return 0;
 }
 
-PyObject* api_training_compiled(PyObject* self, PyObject* unused) { return PyBool_FromLong(uform_training_compiled()); }
-
-PyObject* api_encoder_dtypes_compiled(PyObject* self, PyObject* unused) {
-    return PyLong_FromUnsignedLongLong(uform_encoder_dtypes_compiled());
+/**
+ *  @brief Re-enters Python for one progress report, from the thread running the call.
+ *
+ *  Reports are serialized, but a deferred call runs on the executor's thread 0, not on its caller,
+ *  so the GIL is taken here rather than assumed. A handler answering None continues and a falsy
+ *  one cancels; one that raises reports through the unraisable hook and cancels.
+ */
+static uform_continuation_t progress_trampoline(size_t completed, size_t total, void* state) {
+    PyObject* const callable = (PyObject*)state;
+    PyGILState_STATE const gil_state = PyGILState_Ensure();
+    PyObject* const completed_object = PyLong_FromSize_t(completed);
+    PyObject* const total_object = completed_object ? PyLong_FromSize_t(total) : NULL;
+    PyObject* const arguments[2] = {completed_object, total_object};
+    PyObject* const verdict = total_object ? PyObject_Vectorcall(callable, arguments, 2, NULL) : NULL;
+    int const truth = !verdict ? -1 : verdict == Py_None ? 1 : PyObject_IsTrue(verdict);
+    Py_XDECREF(verdict);
+    Py_XDECREF(total_object);
+    Py_XDECREF(completed_object);
+    if (truth < 0) PyErr_WriteUnraisable(callable);
+    PyGILState_Release(gil_state);
+    return truth > 0 ? uform_continue_k : uform_cancel_k;
 }
 
-PyObject* api_capabilities_available(PyObject* self, PyObject* unused) {
-    return PyUnicode_FromString(uform_capabilities_available());
+uform_progress_t uform_py_progress_registered(PyObject* callable, size_t steps) {
+    return (uform_progress_t) {.callback = callable ? progress_trampoline : NULL, .state = callable, .steps = steps};
 }
 
-/** One GPU this process can drive, as @c uform_gpu_devices listed it. */
-typedef struct GPUDevice {
-    PyObject ob_base;
-    uform_gpu_device_t device;
-} GPUDevice;
+#pragma endregion Progress
+
+#pragma region GPU Devices
 
 static PyObject* GPUDevice_get_vendor(GPUDevice* self, void* closure) {
     return uform_py_enum_to_object(&uform_py_gpu_vendor, (int)self->device.vendor);
@@ -3571,6 +2609,13 @@ char const doc_device_from_name[] =                                             
     "names themselves.\n"                                                                          //
     "Calls `uform_device_from_name`.";
 
+PyObject* api_device_from_name([[maybe_unused]] PyObject* self, PyObject* name) {
+    if (!PyUnicode_Check(name))
+        return PyErr_Format(PyExc_TypeError, "the 'name' argument must be a str, got %S", Py_TYPE(name));
+    int32_t position = 0;
+    return device_from_item(name, "name", &position) == 0 ? PyLong_FromLong(position) : NULL;
+}
+
 /** Lists up to @p capacity devices into @p devices; returns how many there are, or -1. */
 static Py_ssize_t gpu_devices_list(uform_gpu_device_t* devices, size_t capacity) {
     size_t devices_count = 0;
@@ -3583,13 +2628,6 @@ static Py_ssize_t gpu_devices_list(uform_gpu_device_t* devices, size_t capacity)
     uform_gpu_devices(&arguments);
     Py_END_ALLOW_THREADS;
     return uform_py_raise_on_outcome(&outcome) == 0 ? (Py_ssize_t)devices_count : -1;
-}
-
-PyObject* api_device_from_name([[maybe_unused]] PyObject* self, PyObject* name) {
-    if (!PyUnicode_Check(name))
-        return PyErr_Format(PyExc_TypeError, "the 'name' argument must be a str, got %S", Py_TYPE(name));
-    int32_t position = 0;
-    return device_from_item(name, "name", &position) == 0 ? PyLong_FromLong(position) : NULL;
 }
 
 PyObject* api_gpu_devices(PyObject* self, PyObject* unused) {
@@ -3608,6 +2646,1009 @@ PyObject* api_gpu_devices(PyObject* self, PyObject* unused) {
     }
     PyMem_Free(devices);
     return tuple;
+}
+
+#pragma endregion GPU Devices
+
+#pragma region Executors
+
+static char const doc_Executor[] =                                                              //
+    "Executor\n"                                                                                //
+    "\n"                                                                                        //
+    "The threads or streams a verb runs on, the activation scratch and the staging, shared\n"   //
+    "across models.\n"                                                                          //
+    "\n"                                                                                        //
+    "An executor owns host threads or device streams; a model owns weights. Keeping them\n"     //
+    "apart is what lets one executor serve several models, and what makes the cost of\n"        //
+    "spawning visible at the line that spawns rather than hidden in a constructor.\n"           //
+    "\n"                                                                                        //
+    "Construct one through the residency it drives - `for_ram` or `for_vram` - since each\n"    //
+    "spawns something different and takes different arguments. A receiver names it:\n"          //
+    "`model.on(executor)` blocks on it, `model.deferred(executor)` submits to it. It runs\n"    //
+    "one call at a time, and a call finding another one holding it raises a `ContendedError`\n" //
+    "once waited for. In a `with` block, it closes on exit, refusing further verbs and\n"       //
+    "releasing its threads or streams, while results in its arenas stay readable.\n"            //
+    "\n"                                                                                        //
+    "Example:\n"                                                                                //
+    "  >>> with uform.Executor.for_ram() as executor:\n"                                        //
+    "  ...     executor.drain(uform.Mood.PARKED)";
+
+static PyObject* Executor_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
+    PyErr_SetString(PyExc_TypeError, "Executor is built through Executor.for_ram() or .for_vram()");
+    return NULL;
+}
+
+static void Executor_dealloc(Executor* executor) {
+    // Every Arena holds its Executor, so no Arena outlives the threads this frees
+    Py_BEGIN_ALLOW_THREADS;
+    uform_executor_free(executor->handle);
+    Py_END_ALLOW_THREADS;
+    PyTypeObject* const type = Py_TYPE((PyObject*)executor);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(executor);
+    Py_DECREF(type);
+}
+
+static char const doc_Executor_close[] =                                                          //
+    "close() -> None\n"                                                                           //
+    "\n"                                                                                          //
+    "Waits for the call holding the executor, then releases its threads or streams at once,\n"    //
+    "with arenas made with it open or not. A receiver naming it refuses calls afterwards,\n"      //
+    "closing twice is safe, and leaving a `with` block closes it.\n"                              //
+    "\n"                                                                                          //
+    "Raises:\n"                                                                                   //
+    "  ContendedError: The thread serving a call of the executor closes it, as from a progress\n" //
+    "    handler; the executor stays open. Closing it from any other callback waits forever.\n"   //
+    "  DeviceError: A device could not finish its work, so the memory it may still write stays\n" //
+    "    allocated; the executor is closed all the same.";
+
+static PyObject* Executor_close(PyObject* self, PyObject* unused) {
+    uform_outcome_t outcome = {0};
+    // Closing waits for the call holding the executor, whose progress handler takes the GIL.
+    Py_BEGIN_ALLOW_THREADS;
+    uform_executor_close(&(uform_executor_close_t) {.executor = ((Executor*)self)->handle, .outcome = &outcome});
+    Py_END_ALLOW_THREADS;
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Executor_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
+
+static PyObject* Executor_exit(PyObject* self, PyObject* const* args, Py_ssize_t count) {
+    return Executor_close(self, NULL);
+}
+
+int uform_py_executor_from_object(PyObject* object, uform_executor_t* executor) {
+    if (!PyObject_TypeCheck(object, ExecutorType)) {
+        PyErr_Format(PyExc_TypeError, "expected an Executor, got %S", Py_TYPE(object));
+        return -1;
+    }
+    *executor = ((Executor*)object)->handle;
+    return 0;
+}
+
+int uform_py_executor_optional(PyObject* object, uform_executor_t* executor) {
+    *executor = NULL;
+    return !object || object == Py_None ? 0 : uform_py_executor_from_object(object, executor);
+}
+
+/** Wraps a fresh handle, or frees it when the wrapper cannot be allocated; a new
+ *  reference, or NULL. */
+static PyObject* executor_adopt(PyTypeObject* type, uform_executor_t handle) {
+    Executor* const executor = (Executor*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
+    if (!executor) {
+        uform_executor_free(handle);
+        return NULL;
+    }
+    executor->handle = handle;
+    return (PyObject*)executor;
+}
+
+static char const doc_Executor_for_ram[] =                                                        //
+    "for_ram(threads=0, *, memory_domains=None, cpu_class_ceiling=None, "                         //
+    "scratch_limit=0) -> Executor\n"                                                              //
+    "\n"                                                                                          //
+    "Creates an executor of host threads for RAM-resident models, interleaved across the\n"       //
+    "compute domains local to the named memory domains.\n"                                        //
+    "Calls `uform_executor_for_ram`.\n"                                                           //
+    "\n"                                                                                          //
+    "Args:\n"                                                                                     //
+    "  threads (int, optional): Threads to spawn; 0 takes 7/8 of the cores the domains\n"         //
+    "    span.\n"                                                                                 //
+    "  memory_domains (Sequence[int], optional): NUMA node IDs to spawn its threads near,\n"      //
+    "    while a load names its own; None derives every node the process may allocate on.\n"      //
+    "  cpu_class_ceiling (CPUClass, optional): The newest class whose waiting instructions the\n" //
+    "    threads use, while a load caps its own model; None sets no ceiling.\n"                   //
+    "  scratch_limit (int, optional): The ceiling on each thread's scratch bytes; 0 lets\n"       //
+    "    scratch grow to the largest batch, and a call past the ceiling runs out of memory.\n"    //
+    "\n"                                                                                          //
+    "Example:\n"                                                                                  //
+    "  >>> with uform.Executor.for_ram(threads=8) as executor:\n"                                 //
+    "  ...     executor.drain()";
+
+static PyObject* Executor_for_ram(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
+                                  PyObject* args_names_tuple) {
+    PyObject *threads_object, *scratch_limit_object, *memory_domains_object, *cpu_class_object;
+    uform_py_argument_t const arguments[] = {
+        {"threads", &threads_object},
+        {"memory_domains", &memory_domains_object},
+        {"cpu_class_ceiling", &cpu_class_object},
+        {"scratch_limit", &scratch_limit_object},
+    };
+    size_t threads = 0, scratch_limit = 0;
+    int cpu_class_ceiling = 0;
+    int32_t* memory_domains = NULL;
+    size_t memory_domains_count = 0;
+    if (uform_py_arguments_parse("for_ram", args, positional_args_count, args_names_tuple, 0, 1, arguments,
+                                 sizeof(arguments) / sizeof(*arguments)) != 0 ||
+        uform_py_size_from_object(threads_object, "threads", &threads) != 0 ||
+        uform_py_size_from_object(scratch_limit_object, "scratch_limit", &scratch_limit) != 0 ||
+        uform_py_class_from_object(cpu_class_object, "cpu_class_ceiling", &uform_py_cpu_class, &cpu_class_ceiling) !=
+            0 ||
+        uform_py_ordinals_from_object(memory_domains_object, "memory_domains", &memory_domains,
+                                      &memory_domains_count) != 0)
+        return NULL;
+
+    uform_executor_t handle = NULL;
+    uform_outcome_t outcome = {0};
+    uform_executor_for_ram_t executor_arguments = {.executor = &handle,
+                                                   .outcome = &outcome,
+                                                   .ram = {memory_domains, memory_domains_count},
+                                                   .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
+                                                   .threads = threads,
+                                                   .scratch_limit = scratch_limit};
+    Py_BEGIN_ALLOW_THREADS;
+    uform_executor_for_ram(&executor_arguments);
+    Py_END_ALLOW_THREADS;
+    PyMem_Free(memory_domains);
+
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
+    return executor_adopt(type, handle);
+}
+
+static char const doc_Executor_for_vram[] =                                                        //
+    "for_vram(*, devices=None, gpu_class_ceiling=None, memory_domains=None, "                      //
+    "cpu_class_ceiling=None, threads=0, scratch_limit=0) -> Executor\n"                            //
+    "\n"                                                                                           //
+    "Opens one submission stream on every named device, all of them driven by the host\n"          //
+    "thread running the call, and spawns the host threads that decode what the devices\n"          //
+    "cannot.\n"                                                                                    //
+    "Calls `uform_executor_for_vram`.\n"                                                           //
+    "\n"                                                                                           //
+    "Args:\n"                                                                                      //
+    "  devices (Sequence[int | str | GPUDevice], optional): GPUs to drive, as positions in\n"      //
+    "    `gpu_devices`, names such as 'cuda:0' or its entries; None takes every listed device\n"   //
+    "    of the first vendor with a known class.\n"                                                //
+    "  gpu_class_ceiling (GPUClass, optional): The newest class training runs as, the best that\n" //
+    "    all the devices load under it, while a load caps its own model; None sets no\n"           //
+    "    ceiling, and devices sharing no class under it are refused.\n"                            //
+    "  memory_domains (Sequence[int], optional): NUMA node IDs whose cores the host\n"             //
+    "    decoders take; None derives every node the process may allocate on.\n"                    //
+    "  cpu_class_ceiling (CPUClass, optional): The newest class whose waiting instructions the\n"  //
+    "    host decoders use; None sets no ceiling.\n"                                               //
+    "  threads (int, optional): Host decoder threads, the caller included; 0 takes the\n"          //
+    "    default for their placement.\n"                                                           //
+    "  scratch_limit (int, optional): The ceiling on scratch bytes per device; 0 lets\n"           //
+    "    scratch grow as batches ask, and a call past the ceiling runs out of memory.\n"           //
+    "\n"                                                                                           //
+    "Example:\n"                                                                                   //
+    "  >>> executor = uform.Executor.for_vram(devices=['cuda:0', 'cuda:1'])   # doctest: +SKIP";
+
+static PyObject* Executor_for_vram(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
+                                   PyObject* args_names_tuple) {
+    PyObject *devices_object, *threads_object, *scratch_limit_object, *gpu_class_object, *memory_domains_object,
+        *cpu_class_object;
+    uform_py_argument_t const arguments[] = {
+        {"devices", &devices_object},
+        {"gpu_class_ceiling", &gpu_class_object},
+        {"memory_domains", &memory_domains_object},
+        {"cpu_class_ceiling", &cpu_class_object},
+        {"threads", &threads_object},
+        {"scratch_limit", &scratch_limit_object},
+    };
+    size_t threads = 0, scratch_limit = 0;
+    int gpu_class_ceiling = 0, cpu_class_ceiling = 0;
+    int32_t *devices = NULL, *memory_domains = NULL;
+    size_t devices_count = 0, memory_domains_count = 0;
+    if (uform_py_arguments_parse("for_vram", args, positional_args_count, args_names_tuple, 0, 0, arguments,
+                                 sizeof(arguments) / sizeof(*arguments)) != 0 ||
+        uform_py_size_from_object(threads_object, "threads", &threads) != 0 ||
+        uform_py_size_from_object(scratch_limit_object, "scratch_limit", &scratch_limit) != 0 ||
+        uform_py_class_from_object(gpu_class_object, "gpu_class_ceiling", &uform_py_gpu_class, &gpu_class_ceiling) !=
+            0 ||
+        uform_py_class_from_object(cpu_class_object, "cpu_class_ceiling", &uform_py_cpu_class, &cpu_class_ceiling) != 0)
+        return NULL;
+    if (uform_py_devices_from_object(devices_object, &devices, &devices_count) != 0) return NULL;
+    if (uform_py_ordinals_from_object(memory_domains_object, "memory_domains", &memory_domains,
+                                      &memory_domains_count) != 0) {
+        PyMem_Free(devices);
+        return NULL;
+    }
+
+    uform_executor_t handle = NULL;
+    uform_outcome_t outcome = {0};
+    uform_executor_for_vram_t executor_arguments = {.executor = &handle,
+                                                    .outcome = &outcome,
+                                                    .vram = {devices, devices_count},
+                                                    .gpu_class_ceiling = (uform_gpu_class_t)gpu_class_ceiling,
+                                                    .ram = {memory_domains, memory_domains_count},
+                                                    .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
+                                                    .threads = threads,
+                                                    .scratch_limit = scratch_limit};
+    Py_BEGIN_ALLOW_THREADS;
+    uform_executor_for_vram(&executor_arguments);
+    Py_END_ALLOW_THREADS;
+    PyMem_Free(devices);
+    PyMem_Free(memory_domains);
+
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
+    return executor_adopt(type, handle);
+}
+
+static char const doc_Executor_drain[] =                                                  //
+    "drain(mood=Mood.PARKED) -> None\n"                                                   //
+    "\n"                                                                                  //
+    "Waits until no call holds this executor, then sets what its threads or streams do\n" //
+    "until its next call.\n"                                                              //
+    "Calls `uform_executor_drain`.\n"                                                     //
+    "\n"                                                                                  //
+    "Args:\n"                                                                             //
+    "  mood (Mood, optional): `Mood.PARKED` frees the core, so the next call pays a\n"    //
+    "    wake-up; `Mood.SPINNING` keeps polling, trading a core for the next call's\n"    //
+    "    latency.\n"                                                                      //
+    "\n"                                                                                  //
+    "Raises:\n"                                                                           //
+    "  Error: What befell the executor itself, such as a lost device; every call\n"       //
+    "    reports its own failure through its own verb.";
+
+static PyObject* Executor_drain(Executor* executor, PyObject* const* args, Py_ssize_t positional_args_count,
+                                PyObject* args_names_tuple) {
+    PyObject* mood_object;
+    uform_py_argument_t const arguments[] = {{"mood", &mood_object}};
+    int mood = uform_mood_parked_k;
+    uform_executor_t handle = NULL;
+    if (uform_py_arguments_parse("drain", args, positional_args_count, args_names_tuple, 0, 1, arguments,
+                                 sizeof(arguments) / sizeof(*arguments)) != 0 ||
+        (mood_object && uform_py_enum_from_object(mood_object, "mood", &uform_py_mood, &mood) != 0) ||
+        uform_py_executor_from_object((PyObject*)executor, &handle) != 0)
+        return NULL;
+
+    uform_outcome_t outcome = {0};
+    uform_executor_drain_t drain_arguments = {.executor = handle, .outcome = &outcome, .mood = (uform_mood_t)mood};
+    Py_BEGIN_ALLOW_THREADS;
+    uform_executor_drain(&drain_arguments);
+    Py_END_ALLOW_THREADS;
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Executor_repr(Executor* executor) {
+    return PyUnicode_FromFormat("uform.Executor(at=%p)", (void*)executor->handle);
+}
+
+static PyMethodDef Executor_methods[] = {
+    {"for_ram", (PyCFunction)Executor_for_ram, uform_py_method_flags_k | METH_CLASS, doc_Executor_for_ram},
+    {"for_vram", (PyCFunction)Executor_for_vram, uform_py_method_flags_k | METH_CLASS, doc_Executor_for_vram},
+    {"drain", (PyCFunction)Executor_drain, uform_py_method_flags_k, doc_Executor_drain},
+    {"close", (PyCFunction)Executor_close, METH_NOARGS, doc_Executor_close},
+    {"__enter__", (PyCFunction)Executor_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)Executor_exit, METH_FASTCALL, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyObject* Executor_get_residency(Executor* self, [[maybe_unused]] void* closure) {
+    return uform_py_enum_to_object(&uform_py_residency, uform_executor_residency(self->handle));
+}
+
+static PyGetSetDef Executor_getset[] = {
+    {"residency", (getter)Executor_get_residency, NULL,
+     "The `Residency` its calls compute in, closed or not. Calls `uform_executor_residency`.", NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
+static PyType_Slot Executor_slots[] = {
+    {Py_tp_doc, (void*)doc_Executor},
+    {Py_tp_new, (void*)Executor_tp_new},
+    {Py_tp_dealloc, (void*)Executor_dealloc},
+    {Py_tp_methods, Executor_methods},
+    {Py_tp_getset, Executor_getset},
+    {Py_tp_repr, (void*)Executor_repr},
+    {0, NULL},
+};
+
+PyType_Spec ExecutorSpec = {
+    .name = "uform.Executor",
+    .basicsize = sizeof(Executor),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Executor_slots,
+};
+
+PyTypeObject* ExecutorType;
+
+#pragma endregion Executors
+
+#pragma region Arenas
+
+static char const doc_Arena[] =                                                                 //
+    "Arena(executor=None, /, *, residency=None)\n"                                              //
+    "\n"                                                                                        //
+    "The memory every output whose length scales with a call lands in - embeddings, states\n"   //
+    "and their offsets - which each call naming it rewinds, so a steady loop allocates once.\n" //
+    "A verb given none lands in one of host memory, which its result owns.\n"                   //
+    "\n"                                                                                        //
+    "`Arena()` is host pages for the calling thread, and an executor's names its residency:\n"  //
+    "`Residency.RAM` is host pages, page-locked for a GPU executor, whose calls copy their\n"   //
+    "outputs into them before they are final, so NumPy reads them in place, or storage an\n"    //
+    "Apple GPU shares with the host, with no copy, and `Residency.VRAM` is the memory of its\n" //
+    "GPU. Results are zero-copy views over it until the next call handed it rewinds it,\n"      //
+    "after which they raise `ValueError`. It serves one call at a time, and a call finding\n"   //
+    "another one holding it, or a view of a result still alive, raises `ContendedError`, a\n"   //
+    "`BufferError`, as `close` does under such a view. A deferred call holds it until it is\n"  //
+    "final. Results over memory the host may not read export `__dlpack__`, and host reads of\n" //
+    "them raise `BufferError`. A GPU arena serves only calls on the executor that made it,\n"   //
+    "which the arena holds, so that executor is freed only once the arena and every result\n"   //
+    "over it are gone. Calls `uform_arena_init`.\n"                                             //
+    "\n"                                                                                        //
+    "Args:\n"                                                                                   //
+    "  executor (Executor, optional): The executor whose calls it serves; None serves the\n"    //
+    "    calling thread.\n"                                                                     //
+    "  residency (Residency): Where the outputs land, required with an executor and refused\n"  //
+    "    with `InvalidArgumentError` when left out; `VRAM` needs a GPU executor.\n"             //
+    "\n"                                                                                        //
+    "Example:\n"                                                                                //
+    "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"                //
+    "  >>> arena = uform.Arena()\n"                                                             //
+    "  >>> first = model.text_encode(['first'], arena)  # stale once the next call rewinds\n"   //
+    "  >>> memoryview(model.text_encode(['second'], arena).embeddings).shape\n"                 //
+    "  (1, 64)";
+
+/** Makes the arena of @p residency for the calls of @p executor_object , an @c Executor or
+ *  @c None; returns a new reference, or NULL with an exception set. */
+static PyObject* arena_make(PyTypeObject* type, PyObject* executor_object, uform_residency_t residency) {
+    uform_executor_t executor = NULL;
+    if (uform_py_executor_optional(executor_object, &executor) != 0) return NULL;
+    uform_arena_t handle = NULL;
+    uform_outcome_t outcome = {0};
+    uform_arena_init_t arguments = {.arena = &handle,
+                                    .executor = executor,
+                                    .residency = residency,
+                                    .outcome = &outcome};
+    uform_arena_init(&arguments);
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
+    Arena* const arena = (Arena*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
+    if (!arena) {
+        uform_arena_free(handle); // nothing holds a new arena, so it frees
+        return NULL;
+    }
+    arena->handle = handle;
+    if (executor_object != Py_None) arena->executor = Py_NewRef(executor_object); // freed after the arena
+    return (PyObject*)arena;
+}
+
+static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
+    Py_ssize_t const positional_args_count = PyTuple_Size(args);
+    PyObject* const residency_object = keywords ? PyDict_GetItemString(keywords, "residency") : NULL;
+    if (positional_args_count > 1 || (keywords && PyDict_Size(keywords) != (residency_object != NULL))) {
+        PyErr_SetString(PyExc_TypeError, "Arena() takes one optional positional argument, the executor, and residency");
+        return NULL;
+    }
+    PyObject* const executor_object = positional_args_count ? PyTuple_GetItem(args, 0) : Py_None;
+    int residency = uform_residency_unknown_k;
+    if (uform_py_class_from_object(residency_object, "residency", &uform_py_residency, &residency) != 0) return NULL;
+    return arena_make(type, executor_object, (uform_residency_t)residency);
+}
+
+PyTypeObject* ArenaType;
+
+static uform_status_t arena_follow_unfollowed(Arena* arena);
+
+int uform_py_call_hold_arena(uform_py_call_t* call, uform_py_receiver_t const* receiver, PyObject* object) {
+    if (!object || object == Py_None) {
+        int const bound = receiver->origin != receiver->target; // an `On` or `DeferredOn` names its executor
+        // Host memory on a GPU executor too, so NumPy reads the results of a call given no arena
+        call->arena = arena_make(ArenaType, bound ? ((On*)receiver->origin)->executor : Py_None, uform_residency_ram_k);
+        return call->arena ? 0 : -1;
+    }
+    if (!PyObject_TypeCheck(object, ArenaType)) {
+        PyErr_Format(PyExc_TypeError, "the 'arena' argument must be an Arena, got %S", Py_TYPE(object));
+        return -1;
+    }
+    if (on_gpu(arena_executor(object)) != on_gpu(receiver->executor))
+        return uform_py_raise(uform_status_device_k, "the arena serves another executor's calls");
+    // Dropped exports still open wait for their consumers' kernels, which may still read the memory
+    uform_status_t const followed = arena_follow_unfollowed((Arena*)object);
+    if (followed != uform_status_success_k)
+        return uform_py_raise(followed, "the arena's stream could not wait for a dropped export's consumer");
+    call->arena = Py_NewRef(object);
+    return 0;
+}
+
+/** Follows and releases every export on the @c unfollowed stack of @p arena, answering the first
+ *  failed follow's status with that export and the rest pushed back. */
+static uform_status_t arena_follow_unfollowed(Arena* arena) {
+    dlpack_export_t* exported = atomic_exchange(&arena->unfollowed, NULL);
+    while (exported) {
+        uform_status_t const followed = arena_follow(arena, NULL, exported->consumer_stream);
+        if (followed != uform_status_success_k) {
+            dlpack_export_t* last = exported;
+            while (last->next) last = last->next;
+            arena_push_unfollowed(arena, exported, last);
+            return followed;
+        }
+        dlpack_export_t* const next = exported->next;
+        uform_arena_release_outputs(arena->handle);
+        PyMem_Free(exported);
+        exported = next;
+    }
+    return uform_status_success_k;
+}
+
+/** Reports a failed @p status of an arena being freed, which has no caller to raise it to. */
+static void arena_report_freed(uform_status_t status, char const* message) {
+    if (status == uform_status_success_k) return;
+    PyObject* const pending = PyErr_GetRaisedException();
+    uform_py_raise(status, "%s", message);
+    PyErr_WriteUnraisable(NULL);
+    PyErr_SetRaisedException(pending);
+}
+
+static void Arena_dealloc(Arena* self) {
+    uform_status_t followed = arena_follow_unfollowed(self);
+    if (followed != uform_status_success_k) {
+        // A busy executor follows no stream, so it finishes its calls first
+        uform_outcome_t outcome = {0};
+        uform_executor_t const executor = arena_executor((PyObject*)self);
+        Py_BEGIN_ALLOW_THREADS;
+        if (executor)
+            uform_executor_drain(
+                &(uform_executor_drain_t) {.executor = executor, .outcome = &outcome, .mood = uform_mood_parked_k});
+        Py_END_ALLOW_THREADS;
+        followed = arena_follow_unfollowed(self);
+    }
+    uform_outcome_t released = {uform_status_contended_k, NULL};
+    Py_BEGIN_ALLOW_THREADS;
+    if (followed == uform_status_success_k)
+        uform_arena_close(&(uform_arena_close_t) {.arena = self->handle, .outcome = &released});
+    // A holder may still read the memory, whose free needs the executor: both stay
+    if (released.status != uform_status_contended_k) uform_arena_free(self->handle);
+    Py_END_ALLOW_THREADS;
+    if (released.status == uform_status_contended_k)
+        arena_report_freed(followed == uform_status_success_k ? released.status : followed,
+                           "the arena stays allocated, as its outputs are still held");
+    else {
+        arena_report_freed(released.status, "the arena's memory could not be freed and stays allocated");
+        Py_XDECREF(self->executor);
+    }
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
+}
+
+static PyObject* Arena_get_residency(Arena* self, [[maybe_unused]] void* closure) {
+    return uform_py_enum_to_object(&uform_py_residency, uform_arena_residency(self->handle));
+}
+
+static PyGetSetDef Arena_getset[] = {
+    {"residency", (getter)Arena_get_residency, NULL,
+     "The `Residency` the arena was made with. Calls `uform_arena_residency`.", NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
+static char const doc_Arena_close[] =                                                              //
+    "close() -> None\n"                                                                            //
+    "\n"                                                                                           //
+    "Refuses every later call naming the arena, waits out the calls writing it, and frees its\n"   //
+    "memory; closing twice is safe, and leaving a `with` block closes it. Calls\n"                 //
+    "`uform_arena_close`.\n"                                                                       //
+    "\n"                                                                                           //
+    "Raises:\n"                                                                                    //
+    "  ContendedError: A NumPy view, `memoryview` or DLPack export of a result is alive, so\n"     //
+    "    the arena stays open.\n"                                                                  //
+    "  Error: Its stream could not wait for a dropped export's consumer, for the reason raised,\n" //
+    "    as UninitializedError once its executor closed; the arena stays open.\n"                  //
+    "  DeviceError: The driver refused to free some memory; the arena is closed all the same.";
+
+static PyObject* Arena_close(PyObject* self, PyObject* unused) {
+    Arena* const arena = (Arena*)self;
+    // Dropped exports still open wait for their consumers' kernels, which may still read them
+    uform_status_t const followed = arena_follow_unfollowed(arena);
+    if (followed != uform_status_success_k)
+        return uform_py_raise(followed, "the arena's stream could not wait for a dropped export's consumer"), NULL;
+    uform_outcome_t outcome = {0};
+    // The close waits for calls whose callbacks may need the GIL
+    Py_BEGIN_ALLOW_THREADS;
+    uform_arena_close(&(uform_arena_close_t) {.arena = arena->handle, .outcome = &outcome});
+    Py_END_ALLOW_THREADS;
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Arena_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
+
+static PyObject* Arena_exit(PyObject* self, PyObject* const* args, Py_ssize_t count) { return Arena_close(self, NULL); }
+
+static PyMethodDef Arena_methods[] = {
+    {"close", (PyCFunction)Arena_close, METH_NOARGS, doc_Arena_close},
+    {"__enter__", (PyCFunction)Arena_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)Arena_exit, METH_FASTCALL, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyType_Slot Arena_slots[] = {
+    {Py_tp_doc, (void*)doc_Arena},  {Py_tp_new, (void*)Arena_tp_new},      {Py_tp_getset, Arena_getset},
+    {Py_tp_methods, Arena_methods}, {Py_tp_dealloc, (void*)Arena_dealloc}, {0, NULL},
+};
+
+PyType_Spec ArenaSpec = {
+    .name = "uform.Arena",
+    .basicsize = sizeof(Arena),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Arena_slots,
+};
+
+#pragma endregion Arenas
+
+#pragma region Receivers and Deferred Calls
+
+/** The @c Deferred whose trailing storage holds @p call. */
+static Deferred* deferred_of(void* call) { return (Deferred*)(void*)((char*)call - offsetof(Deferred, call)); }
+
+void* uform_py_call_open(uform_py_receiver_t const* receiver, uform_py_verb_t const* verb, void* stack) {
+    void* call = stack;
+    if (receiver->completion == uform_completion_deferred_k) {
+        Deferred* const deferred = PyObject_GC_NewVar(Deferred, DeferredType, (Py_ssize_t)verb->call_bytes);
+        if (!deferred) return NULL;
+        deferred->verb = verb;
+        deferred->origin = Py_NewRef(receiver->origin);
+        atomic_init(&deferred->answering, 0);
+        atomic_init(&deferred->answer, NULL);
+        atomic_init(&deferred->raised, NULL);
+        call = deferred->call;
+        memset(call, 0, verb->call_bytes);
+        PyObject_GC_Track(deferred);
+        return call;
+    }
+    memset(call, 0, verb->call_bytes);
+    return call;
+}
+
+/** Answers a final @p call: the outcome's failure, else a @c ValueError when a later call
+ *  rewound its arena, else the verb's answer. */
+static PyObject* call_answer(uform_py_verb_t const* verb, void* call) {
+    uform_py_call_t* const header = (uform_py_call_t*)call;
+    if (uform_py_raise_on_outcome(&header->outcome) != 0) return NULL; // the call's own failure comes first
+    if (!header->arena) return verb->answer(call);
+    // An answer may copy out of the arena, so it reads while holding it, never after a later rewind
+    uform_arena_t const arena = ((Arena*)header->arena)->handle;
+    uform_outcome_t held = {0};
+    uform_arena_hold_outputs(&(uform_arena_hold_outputs_t) {.arena = arena, .outcome = &held});
+    if (held.status == uform_status_contended_k) return result_stale(), NULL;
+    if (uform_py_raise_on_outcome(&held) != 0) return NULL;
+    PyObject* const answer = header->generation == uform_arena_generation(arena) ? verb->answer(call)
+                                                                                 : (result_stale(), NULL);
+    uform_arena_release_outputs(arena);
+    return answer;
+}
+
+/** Lets go of what @p call gathered, keeping whatever exception is set. */
+static void call_release(uform_py_verb_t const* verb, void* call) {
+    PyObject* const raised = PyErr_GetRaisedException();
+    verb->release(call);
+    PyErr_SetRaisedException(raised);
+}
+
+PyObject* uform_py_call_run(uform_py_receiver_t const* receiver, uform_py_verb_t const* verb, void* call) {
+    // The call's rewind makes the next generation; a racing one can only make the result read stale
+    uform_py_call_t* const header = (uform_py_call_t*)call;
+    if (header->arena) header->generation = uform_arena_generation(((Arena*)header->arena)->handle) + 1;
+    Py_BEGIN_ALLOW_THREADS;
+    verb->submit(call);
+    Py_END_ALLOW_THREADS;
+    if (receiver->completion == uform_completion_deferred_k) return (PyObject*)deferred_of(call);
+    PyObject* const answer = call_answer(verb, call);
+    call_release(verb, call);
+    return answer;
+}
+
+PyObject* uform_py_call_discard(uform_py_receiver_t const* receiver, uform_py_verb_t const* verb, void* call) {
+    call_release(verb, call);
+    if (receiver->completion == uform_completion_blocking_k) return NULL;
+    Deferred* const deferred = deferred_of(call);
+    atomic_store(&deferred->answering, 1); // never submitted, so nothing is left to answer or let go
+    PyObject* const raised = PyErr_GetRaisedException();
+    Py_DECREF(deferred);
+    PyErr_SetRaisedException(raised);
+    return NULL;
+}
+
+void uform_py_call_release(void* call) {
+    uform_py_call_t* const header = (uform_py_call_t*)call;
+    Py_CLEAR(header->arena);
+    Py_CLEAR(header->result);
+}
+
+void* uform_py_call_result(uform_py_call_t* call, PyTypeObject* type) {
+    call->result = ((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
+    return call->result;
+}
+
+PyObject* uform_py_call_answer_result(void* call) {
+    PyObject* const result = ((uform_py_call_t*)call)->result;
+    return Py_NewRef(result ? result : Py_None);
+}
+
+static char const doc_On[] =                                                                  //
+    "On[Model | Trainer]\n"                                                                   //
+    "\n"                                                                                      //
+    "A model or trainer bound to the executor its verbs block on, as `model.on(executor)`\n"  //
+    "answers it.\n"                                                                           //
+    "\n"                                                                                      //
+    "Offers the verbs of its target with the same arguments and answers; each call runs on\n" //
+    "the executor, and one that finds another call holding it raises `ContendedError`.\n"     //
+    "It holds the target and the executor, so it may outlive the names they were bound to.\n" //
+    "\n"                                                                                      //
+    "Example:\n"                                                                              //
+    "  >>> executor = uform.Executor.for_ram()\n"                                             //
+    "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"              //
+    "  >>> model.on(executor).describe().quantization\n"                                      //
+    "  <DType.BF16: 3>";
+
+static char const doc_DeferredOn[] =                                                                 //
+    "DeferredOn[Model | Trainer]\n"                                                                  //
+    "\n"                                                                                             //
+    "A model or trainer bound to the executor its verbs submit to, as `model.deferred(executor)`\n"  //
+    "answers it.\n"                                                                                  //
+    "\n"                                                                                             //
+    "Offers the verbs of its target with the same arguments, each answering a `Deferred` at once.\n" //
+    "Arguments the binding refuses raise at the call, while the library's refusals,\n"               //
+    "`ContendedError` from an executor another call holds included, raise at `await` or `wait()`.";
+
+int uform_py_receiver_from_object(PyObject* self, PyTypeObject* type, uform_py_receiver_t* receiver) {
+    int const deferred = Py_IS_TYPE(self, DeferredOnType);
+    receiver->origin = self;
+    receiver->target = self;
+    receiver->executor = NULL;
+    receiver->completion = deferred ? uform_completion_deferred_k : uform_completion_blocking_k;
+    if (deferred || Py_IS_TYPE(self, OnType)) receiver->target = ((On*)self)->target;
+    if (!Py_IS_TYPE(receiver->target, type)) {
+        PyObject* const name = PyType_GetName(type);
+        if (name)
+            PyErr_Format(PyExc_TypeError, "the verb addresses a uform.%U, got a receiver over %S", name,
+                         Py_TYPE(receiver->target));
+        Py_XDECREF(name);
+        return -1;
+    }
+    if (receiver->target == self) return 0;
+    return uform_py_executor_from_object(((On*)self)->executor, &receiver->executor);
+}
+
+PyObject* uform_py_on_new(PyTypeObject* type, PyObject* target, PyObject* executor) {
+    uform_executor_t handle = NULL;
+    if (uform_py_executor_from_object(executor, &handle) != 0) return NULL;
+    On* const on = PyObject_New(On, type);
+    if (!on) return NULL;
+    on->target = Py_NewRef(target);
+    on->executor = Py_NewRef(executor);
+    return (PyObject*)on;
+}
+
+static PyObject* On_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
+    PyErr_SetString(PyExc_TypeError, "receivers are built through model.on(executor) or model.deferred(executor)");
+    return NULL;
+}
+
+static void On_dealloc(On* self) {
+    Py_XDECREF(self->executor);
+    Py_XDECREF(self->target);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
+}
+
+static PyObject* On_repr(On* self) {
+    PyObject* const name = PyType_GetName(Py_TYPE((PyObject*)self));
+    PyObject* const repr = name ? PyUnicode_FromFormat("%U(%R, %R)", name, self->target, self->executor) : NULL;
+    Py_XDECREF(name);
+    return repr;
+}
+
+/** Binds the verb @p name of the target the receiver holds, from the tables its type shares with
+ *  its receivers; anything else resolves as on any object. */
+static PyObject* On_getattro(PyObject* self, PyObject* name) {
+    PyMethodDef* const model_tables[] = {uform_py_model_verbs, uform_py_encode_verbs, NULL};
+    PyMethodDef* const trainer_tables[] = {uform_py_trainer_verbs, NULL};
+    PyMethodDef* const* tables = Py_IS_TYPE(((On*)self)->target, ModelType) ? model_tables : trainer_tables;
+    for (; PyUnicode_Check(name) && *tables; ++tables)
+        for (PyMethodDef* verb = *tables; verb->ml_name; ++verb)
+            if (PyUnicode_CompareWithASCIIString(name, verb->ml_name) == 0) return PyCFunction_New(verb, self);
+    return PyObject_GenericGetAttr(self, name);
+}
+
+static PyMethodDef On_methods[] = {
+    {"__class_getitem__", Py_GenericAlias, METH_O | METH_CLASS,
+     "Names the target the receiver addresses, as `On[Model]` or `DeferredOn[Trainer]`."},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyType_Slot On_slots[] = {
+    {Py_tp_doc, (void*)doc_On},
+    {Py_tp_new, (void*)On_tp_new},
+    {Py_tp_dealloc, (void*)On_dealloc},
+    {Py_tp_repr, (void*)On_repr},
+    {Py_tp_getattro, (void*)On_getattro},
+    {Py_tp_methods, On_methods},
+    {0, NULL},
+};
+
+PyType_Spec OnSpec = {
+    .name = "uform.On",
+    .basicsize = sizeof(On),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = On_slots,
+};
+
+PyTypeObject* OnType;
+
+static PyType_Slot DeferredOn_slots[] = {
+    {Py_tp_doc, (void*)doc_DeferredOn},
+    {Py_tp_new, (void*)On_tp_new},
+    {Py_tp_dealloc, (void*)On_dealloc},
+    {Py_tp_repr, (void*)On_repr},
+    {Py_tp_getattro, (void*)On_getattro},
+    {Py_tp_methods, On_methods},
+    {0, NULL},
+};
+
+PyType_Spec DeferredOnSpec = {
+    .name = "uform.DeferredOn",
+    .basicsize = sizeof(On),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = DeferredOn_slots,
+};
+
+PyTypeObject* DeferredOnType;
+
+static char const doc_Deferred[] =                                                              //
+    "Deferred[Answer]\n"                                                                        //
+    "\n"                                                                                        //
+    "A call a `DeferredOn` submitted, which answers once it is final.\n"                        //
+    "\n"                                                                                        //
+    "`await` suspends the coroutine until the call is final, and `wait()` blocks the thread\n"  //
+    "instead. Either answers what the blocking verb would have answered, or raises what it\n"   //
+    "would have raised, as many times as it is asked; `status` polls without waiting. It\n"     //
+    "holds the call and the buffers it reads until the call is final, so dropping it waits,\n"  //
+    "and holds its arena as the blocking verb would. `await` polls `status` between turns\n"    //
+    "of the running event loop, so no thread waits for it.\n"                                   //
+    "\n"                                                                                        //
+    "Example:\n"                                                                                //
+    "  >>> import asyncio\n"                                                                    //
+    "  >>> executor = uform.Executor.for_ram()\n"                                               //
+    "  >>> model = uform.Model.load_ram_buffer(b'any bytes the stub accepts')\n"                //
+    "  >>> async def encode():\n"                                                               //
+    "  ...     call = model.deferred(executor).text_encode(['a photo of two cats on a mat'])\n" //
+    "  ...     return await call  # or: call.wait()\n"                                          //
+    "  >>> len(asyncio.run(encode()).embeddings)\n"                                             //
+    "  1";
+
+/** The outcome of the call @p deferred holds. */
+static uform_outcome_t* deferred_outcome(Deferred* deferred) {
+    return &((uform_py_call_t*)(void*)deferred->call)->outcome;
+}
+
+/** The status of the call @p deferred holds, as the library finishes it elsewhere. */
+static uform_status_t deferred_status(Deferred* deferred) { return uform_outcome_status(deferred_outcome(deferred)); }
+
+/** Blocks with the thread state detached until the call @p deferred holds is final. */
+static void deferred_block(Deferred* deferred) {
+    if (deferred_status(deferred) != uform_status_deferred_k) return;
+    uform_outcome_t* const outcome = deferred_outcome(deferred);
+    Py_BEGIN_ALLOW_THREADS;
+    uform_outcome_wait(outcome);
+    Py_END_ALLOW_THREADS;
+}
+
+/**
+ *  @brief Answers what a final @p self finished with.
+ *
+ *  The one thread taking the call answers it, lets go of its inputs and publishes; a thread asking
+ *  while that one still answers is refused as contended rather than made to wait.
+ */
+static PyObject* deferred_answer(Deferred* self) {
+    if (!atomic_exchange(&self->answering, 1)) {
+        PyObject* const answer = call_answer(self->verb, self->call);
+        PyObject* const raised = answer ? NULL : PyErr_GetRaisedException();
+        call_release(self->verb, self->call);
+        if (answer) atomic_store_explicit(&self->answer, answer, memory_order_release);
+        else atomic_store_explicit(&self->raised, raised, memory_order_release);
+    }
+    PyObject* const raised = atomic_load_explicit(&self->raised, memory_order_acquire);
+    if (raised) {
+        PyErr_SetRaisedException(Py_NewRef(raised));
+        return NULL;
+    }
+    PyObject* const answer = atomic_load_explicit(&self->answer, memory_order_acquire);
+    if (answer) return Py_NewRef(answer);
+    return uform_py_raise(uform_status_contended_k, "another thread is answering this call"), NULL;
+}
+
+static char const doc_Deferred_status[] =                                                        //
+    "The status of the call: `Status.DEFERRED` until it is final, then the final one, such as\n" //
+    "`Status.SUCCESS`. Calls `uform_outcome_status`.";
+
+static PyObject* Deferred_get_status(Deferred* self, void* closure) {
+    return uform_py_enum_to_object(&uform_py_status, (int)deferred_status(self));
+}
+
+static char const doc_Deferred_wait[] =                                                     //
+    "wait() -> object\n"                                                                    //
+    "\n"                                                                                    //
+    "Blocks the calling thread, letting other threads run, until the call is final, then\n" //
+    "answers what the blocking verb would have answered; `await` is the native form.\n"     //
+    "Calls `uform_outcome_wait`.\n"                                                         //
+    "\n"                                                                                    //
+    "Raises:\n"                                                                             //
+    "  Error: What the blocking verb would have raised, `ContendedError` included when\n"   //
+    "    another call held the executor or another thread is answering this one.";
+
+static PyObject* Deferred_wait(Deferred* self, PyObject* unused) {
+    deferred_block(self);
+    return deferred_answer(self);
+}
+
+/** Answers the iterator of <tt>uform._settled(self)</tt>, which re-polls the status once per turn of
+ *  the running loop, so no thread is parked on the call. */
+static PyObject* Deferred_await(PyObject* self) {
+    PyObject* const package = PyImport_ImportModule("uform");
+    PyObject* const settled = package ? PyObject_GetAttrString(package, "_settled") : NULL;
+    Py_XDECREF(package);
+    PyObject* const coroutine = settled ? PyObject_Vectorcall(settled, &self, 1, NULL) : NULL;
+    Py_XDECREF(settled);
+    PyObject* const awaiting = coroutine ? PyObject_CallMethod(coroutine, "__await__", NULL) : NULL;
+    Py_XDECREF(coroutine);
+    return awaiting;
+}
+
+static void Deferred_dealloc(Deferred* self) {
+    PyObject_GC_UnTrack(self);
+    // The library writes into the held call and reads its inputs until the call is final
+    if (!atomic_load(&self->answering)) {
+        deferred_block(self);
+        call_release(self->verb, self->call);
+    }
+    Py_XDECREF(atomic_load(&self->answer));
+    Py_XDECREF(atomic_load(&self->raised));
+    Py_XDECREF(self->origin);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
+}
+
+/** Visits what @p self holds; an unfinished call's own objects stay unvisited, so every cycle
+ *  through them waits for a later collection rather than being cleared while the library
+ *  still reads them. */
+static int Deferred_traverse(Deferred* self, visitproc visit, void* arg) {
+    PyObject* const answer = atomic_load_explicit(&self->answer, memory_order_relaxed);
+    PyObject* const raised = atomic_load_explicit(&self->raised, memory_order_relaxed);
+    Py_VISIT(Py_TYPE((PyObject*)self));
+    Py_VISIT(self->origin);
+    Py_VISIT(answer);
+    Py_VISIT(raised);
+    if (atomic_load(&self->answering) || deferred_status(self) == uform_status_deferred_k) return 0;
+    uform_py_call_t const* const header = (uform_py_call_t const*)(void const*)self->call;
+    Py_VISIT(header->arena);
+    Py_VISIT(header->result);
+    return self->verb->traverse ? self->verb->traverse(self->call, visit, arg) : 0;
+}
+
+/** Breaks a garbage cycle through a final @p self; an unfinished one is left whole, as its
+ *  traversal hid the cycle. */
+static int Deferred_clear(Deferred* self) {
+    if (deferred_status(self) == uform_status_deferred_k) return 0;
+    if (!atomic_exchange(&self->answering, 1)) call_release(self->verb, self->call);
+    Py_XDECREF(atomic_exchange(&self->answer, NULL));
+    Py_XDECREF(atomic_exchange(&self->raised, NULL));
+    Py_CLEAR(self->origin);
+    return 0;
+}
+
+static PyObject* Deferred_repr(Deferred* self) {
+    return PyUnicode_FromFormat("Deferred(status=%s)", uform_status_name(deferred_status(self)));
+}
+
+static PyMethodDef Deferred_methods[] = {
+    {"wait", (PyCFunction)Deferred_wait, METH_NOARGS, doc_Deferred_wait},
+    {"__class_getitem__", Py_GenericAlias, METH_O | METH_CLASS, "Names what `wait()` answers, as `Deferred[Encoded]`."},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyGetSetDef Deferred_getset[] = {
+    {"status", (getter)Deferred_get_status, NULL, doc_Deferred_status, NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
+static PyType_Slot Deferred_slots[] = {
+    {Py_tp_doc, (void*)doc_Deferred},
+    {Py_tp_dealloc, (void*)Deferred_dealloc},
+    {Py_tp_traverse, (void*)Deferred_traverse},
+    {Py_tp_clear, (void*)Deferred_clear},
+    {Py_tp_repr, (void*)Deferred_repr},
+    {Py_am_await, (void*)Deferred_await},
+    {Py_tp_methods, Deferred_methods},
+    {Py_tp_getset, Deferred_getset},
+    {0, NULL},
+};
+
+/** Answered by the verbs of a deferred receiver, never constructed by name. */
+PyType_Spec DeferredSpec = {
+    .name = "uform.Deferred",
+    .basicsize = sizeof(Deferred),
+    .itemsize = 1,
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION | Py_TPFLAGS_HAVE_GC,
+    .slots = Deferred_slots,
+};
+
+PyTypeObject* DeferredType;
+
+#pragma endregion Receivers and Deferred Calls
+
+#pragma region Library Probes
+
+char const doc_version[] =              //
+    "_version() -> str\n"               //
+    "\n"                                //
+    "The library's semantic version.\n" //
+    "Calls `uform_version_name`.";
+
+char const doc_capabilities_compiled[] =                                          //
+    "_capabilities_compiled() -> str\n"                                           //
+    "\n"                                                                          //
+    "The hardware capabilities this binary was compiled with, comma-separated.\n" //
+    "Calls `uform_capabilities_compiled`.";
+
+char const doc_training_compiled[] =                        //
+    "_training_compiled() -> bool\n"                        //
+    "\n"                                                    //
+    "Whether the linked library was built with training.\n" //
+    "Calls `uform_training_compiled`.";
+
+char const doc_encoder_dtypes_compiled[] =                                                      //
+    "_encoder_dtypes_compiled() -> int\n"                                                       //
+    "\n"                                                                                        //
+    "The block-product dtypes this build's encoder compiles, bit n standing for the DType n.\n" //
+    "Calls `uform_encoder_dtypes_compiled`.";
+
+char const doc_capabilities_available[] =                                          //
+    "_capabilities_available() -> str\n"                                           //
+    "\n"                                                                           //
+    "The hardware capabilities this machine offers at runtime, comma-separated.\n" //
+    "Calls `uform_capabilities_available`.";
+
+PyObject* api_version(PyObject* self, PyObject* unused) { return PyUnicode_FromString(uform_version_name()); }
+
+/** The list @p read writes, in a buffer grown until it fits. */
+static PyObject* read_names(size_t (*read)(char*, size_t)) {
+    for (size_t capacity = 64;; capacity *= 2) {
+        char* const names = (char*)PyMem_Malloc(capacity);
+        if (!names) return PyErr_NoMemory();
+        size_t const length = read(names, capacity);
+        int const fits = length + 1 < capacity;
+        PyObject* const list = fits ? PyUnicode_FromStringAndSize(names, (Py_ssize_t)length) : NULL;
+        PyMem_Free(names);
+        if (fits) return list;
+    }
+}
+
+PyObject* api_capabilities_compiled(PyObject* self, PyObject* unused) {
+    return read_names(uform_capabilities_compiled);
+}
+
+PyObject* api_training_compiled(PyObject* self, PyObject* unused) { return PyBool_FromLong(uform_training_compiled()); }
+
+PyObject* api_encoder_dtypes_compiled(PyObject* self, PyObject* unused) {
+    return PyLong_FromUnsignedLongLong(uform_encoder_dtypes_compiled());
+}
+
+PyObject* api_capabilities_available(PyObject* self, PyObject* unused) {
+    return read_names(uform_capabilities_available);
 }
 
 #pragma endregion Library Probes

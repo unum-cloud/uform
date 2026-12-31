@@ -64,6 +64,8 @@ namespace unum::uform::tools {
 
 namespace sz = ashvardanian::stringzilla;
 
+using verb_clock_t = std::chrono::steady_clock;
+
 /** Exits with status 1 after printing that @p what could not be allocated. */
 [[noreturn]] inline void exit_out_of_memory(std::string_view what) noexcept {
     fmt::println(stderr, "out of memory for {}", what);
@@ -522,8 +524,6 @@ inline void request_stop(int) noexcept {
     std::signal(SIGINT, SIG_DFL); // a second Ctrl-C ends the process at once
     std::signal(SIGTERM, SIG_DFL);
 }
-
-using verb_clock_t = std::chrono::steady_clock;
 
 /** The phase a verb is in: what the shared progress handler prints, and what a stop names. A call
  *  covering a slice of the phase starts at @c first of its @c total, which a zero @c total leaves

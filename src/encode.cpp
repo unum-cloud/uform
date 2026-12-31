@@ -208,14 +208,14 @@ struct samples_packer_t {
 static prepared_call_t serve_text_encode(uform_text_encode_t& arguments) noexcept {
     uform_tape_view_t const tape = arguments.texts;
     text_packer_t packer {tape_of<b8_t const>(tape, arguments.count)};
-    return encode_call(arguments, packer, tape, uform_scalar_u8_k, {tape.data, tape.offsets});
+    return encode_call(arguments, packer, tape, uform_dtype_u8_k, {tape.data, tape.offsets});
 }
 
 static prepared_call_t serve_text_choose(uform_text_choose_t& arguments) noexcept {
     uform_tape_view_t const tape = arguments.texts;
     choice_packer_t packer {tape_of<b8_t const>(tape, arguments.count)};
     return encode_call(
-        arguments, packer, tape, uform_scalar_u8_k,
+        arguments, packer, tape, uform_dtype_u8_k,
         {tape.data, tape.offsets, arguments.choices.data, arguments.choices.offsets, arguments.temperature_groups});
 }
 
@@ -225,14 +225,14 @@ static prepared_call_t serve_image_encode_pixels(uform_image_encode_pixels_t& ar
     pixels_packer_t packer {tape_of<b8_t const>(tape, count),
                             {arguments.heights, arguments.heights ? count : 0},
                             {arguments.widths, arguments.widths ? count : 0}};
-    return encode_call(arguments, packer, tape, uform_scalar_u8_k,
+    return encode_call(arguments, packer, tape, uform_dtype_u8_k,
                        {tape.data, tape.offsets, arguments.heights, arguments.widths});
 }
 
 static prepared_call_t serve_audio_encode_samples(uform_audio_encode_samples_t& arguments) noexcept {
     uform_tape_view_t const tape = arguments.samples;
     samples_packer_t packer {tape_of<f32_t const>(tape, arguments.count), arguments.sample_rate};
-    return encode_call(arguments, packer, tape, uform_scalar_f32_k, {tape.data, tape.offsets});
+    return encode_call(arguments, packer, tape, uform_dtype_f32_k, {tape.data, tape.offsets});
 }
 
 extern "C" {

@@ -19,8 +19,9 @@ if (EMSCRIPTEN)
         _uform_arena_init
         _uform_arena_close
         _uform_arena_free
+        _uform_arena_generation
         _uform_status_name
-        _uform_scalar_name
+        _uform_dtype_name
         _uform_modality_name
         _uform_objective_name
         _uform_negatives_name

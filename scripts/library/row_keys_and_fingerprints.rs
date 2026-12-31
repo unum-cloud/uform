@@ -83,7 +83,7 @@ const LANES_WORTH_A_GROUP: usize = 9;
 
 /// Appends the SHA-256 of each message to `digests`, in their order. Messages are hashed
 /// `SHA256_LANES` at a time in order of length, so that the lanes of a call end together.
-pub fn sha256_many(messages: &[&[u8]], digests: &mut Vec<sz::Sha256Digest>) -> Result<()> {
+pub fn sha256_many(messages: &[&[u8]], digests: &mut Vec<sz::SHA256Digest>) -> Result<()> {
     let start = digests.len();
     digests.resize(start + messages.len(), [0; 32]);
     let digests = &mut digests[start..];
@@ -91,10 +91,10 @@ pub fn sha256_many(messages: &[&[u8]], digests: &mut Vec<sz::Sha256Digest>) -> R
     order.sort_unstable_by_key(|&at| std::cmp::Reverse(messages[at].len()));
     for group in order.chunks(SHA256_LANES) {
         if group.len() < LANES_WORTH_A_GROUP {
-            group.iter().for_each(|&at| digests[at] = sz::Sha256::hash(messages[at]));
+            group.iter().for_each(|&at| digests[at] = sz::SHA256::hash(messages[at]));
             continue;
         }
-        let (mut states, mut hashed) = ([sz::Sha256::new(); SHA256_LANES], [[0; 32]; SHA256_LANES]);
+        let (mut states, mut hashed) = ([sz::SHA256::new(); SHA256_LANES], [[0; 32]; SHA256_LANES]);
         let mut lanes: [&[u8]; SHA256_LANES] = [&[]; SHA256_LANES];
         group.iter().zip(&mut lanes).for_each(|(&at, lane)| *lane = messages[at]);
         sz::sha256_multistate_update(&mut states[..group.len()], &lanes[..group.len()])?;
@@ -120,7 +120,7 @@ fn files(column: &ArrayRef) -> Result<Vec<&[u8]>> {
 
 /// A version 8 UUID of the SHA-256 of the kind, a zero byte and the name.
 pub fn uuid(kind: &str, name: &[&[u8]]) -> Uuid {
-    let mut state = sz::Sha256::new();
+    let mut state = sz::SHA256::new();
     state.update(kind.as_bytes()).update(&[0]);
     for part in name {
         state.update(part);
@@ -129,7 +129,7 @@ pub fn uuid(kind: &str, name: &[&[u8]]) -> Uuid {
 }
 
 /// The version 8 UUID of a digest: its first 16 bytes, with the version and the variant set.
-fn uuid_of(digest: &sz::Sha256Digest) -> Uuid {
+fn uuid_of(digest: &sz::SHA256Digest) -> Uuid {
     let mut uuid: Uuid = digest[..16].try_into().unwrap();
     uuid[6] = uuid[6] & 0x0F | 0x80;
     uuid[8] = uuid[8] & 0x3F | 0x80;
@@ -280,7 +280,7 @@ pub fn name_texts(column: &ArrayRef, names: &mut Vec<Uuid>) -> Result<()> {
     for row in 0..column.len() {
         ensure!(column.is_valid(row), "row {row} has no text");
         let (strings, places) = rows.places(row);
-        let mut state = sz::Sha256::new();
+        let mut state = sz::SHA256::new();
         state.update(b"text").update(&[0]);
         for (order, at) in places.enumerate() {
             if order > 0 {
@@ -702,13 +702,13 @@ mod tests {
         let mut digests = vec![[7; 32]];
         sha256_many(&messages, &mut digests).unwrap();
         assert_eq!(digests[0], [7; 32]);
-        assert!(messages.iter().zip(&digests[1..]).all(|(message, digest)| *digest == sz::Sha256::hash(message)));
+        assert!(messages.iter().zip(&digests[1..]).all(|(message, digest)| *digest == sz::SHA256::hash(message)));
         sha256_many(&messages[..5], &mut digests).unwrap();
         assert!(
             messages[..5]
                 .iter()
                 .zip(&digests[lengths.len() + 1..])
-                .all(|(message, digest)| *digest == sz::Sha256::hash(message))
+                .all(|(message, digest)| *digest == sz::SHA256::hash(message))
         );
     }
 
@@ -716,7 +716,7 @@ mod tests {
     fn a_file_named_by_its_old_digits_keeps_a_name_apart_from_its_digest() {
         // `abc` as its xxh64 digits named it before, and as its SHA-256 names it now.
         assert_eq!(hex(uuid("file", &[b"44bc2cf5ad770999"])), "ba8f55feca47872db2bf9ed72aa43e07");
-        assert_eq!(hex(uuid("file", &[&sz::Sha256::hash(b"abc")])), "1483b92dca428aa089b2dca87e9aaf83");
+        assert_eq!(hex(uuid("file", &[&sz::SHA256::hash(b"abc")])), "1483b92dca428aa089b2dca87e9aaf83");
     }
 
     #[test]

@@ -8,6 +8,8 @@
  */
 import type { Compiled, CompiledArena, CompiledDeferred, CompiledExecutor, Completion } from "./library.js";
 
+// region: Errors
+
 /**
  *  What went wrong, one member per `uform_status_*_k` of the C interface and spelled as its
  *  canonical name. Every error the library or this binding throws carries one as its `code`, so a
@@ -23,7 +25,7 @@ export enum Status {
   ShapeMismatch = "shape-mismatch",
   UnsupportedLayout = "unsupported-layout",
   UnknownKind = "unknown-kind",
-  Io = "io",
+  IO = "io",
   Device = "device",
   Malformed = "malformed",
   Internal = "internal",
@@ -37,33 +39,23 @@ export enum Status {
 }
 
 /** An error thrown by the library or this binding, its `code` naming the failure. */
-export interface UFormError extends Error {
+export interface StatusError extends Error {
   code: Status;
 }
 
 /** Builds the error this binding throws when it refuses a call before it crosses into a backend. */
-export function fail(status: Status, message: string): UFormError {
+export function fail(status: Status, message: string): StatusError {
   return Object.assign(new Error(message), { code: status });
 }
 
-/**
- *  What an executor does with its threads or streams once it goes idle.
- *  @enum {string}
- *  @readonly
- */
-export enum Mood {
-  /** Idle threads sleep; the next call pays a wake-up. */
-  Parked = "parked",
-  /** Idle threads stay hot, trading power for the next call's latency. */
-  Spinning = "spinning",
-}
+// endregion: Errors
 
-/**
- *  The scalar kinds a model computes in and its outputs land as, numbered as USearch numbers them.
+// region: DTypes
+
+/** The dtypes a model computes in and its outputs land as, numbered as USearch numbers them.
  *  @enum {string}
- *  @readonly
- */
-export enum Scalar {
+ *  @readonly */
+export enum DType {
   F64 = "f64",
   F32 = "f32",
   BF16 = "bf16",
@@ -80,6 +72,31 @@ export enum Scalar {
   U1x8 = "u1x8",
 }
 
+let bound: Compiled | undefined;
+
+/** Installs the backend every class made from now on runs on: the Node addon, or
+ *  the WebAssembly module. */
+export function bind(compiled: Compiled): void {
+  bound = compiled;
+}
+
+/** The backend classes are made on; refuses with {@link Status.Unsupported} before one is bound. */
+export function backend(): Compiled {
+  if (!bound)
+    throw fail(
+      Status.Unsupported,
+      "No backend is bound: import '@unum-cloud/uform' under Node, or await initialize() from '@unum-cloud/uform/wasm'.",
+    );
+  return bound;
+}
+
+/** The code `dtype` crosses a backend as, mapped from the C name tables. */
+export function dtypeCode(dtype: DType): number {
+  const code = backend().dtypes[dtype];
+  if (code === undefined) throw fail(Status.UnknownKind, `This build names no dtype ${dtype}.`);
+  return code;
+}
+
 /**
  *  What the bytes of one training item hold.
  *  @enum {string}
@@ -90,6 +107,13 @@ export enum Modality {
   Image = "image",
   Video = "video",
   Audio = "audio",
+}
+
+/** The code `modality` crosses a backend as, mapped from the C name tables. */
+export function modalityCode(modality: Modality): number {
+  const code = backend().modalities[modality];
+  if (code === undefined) throw fail(Status.UnknownKind, `This build names no modality ${modality}.`);
+  return code;
 }
 
 /**
@@ -106,6 +130,13 @@ export enum Objective {
   Joint = "joint",
 }
 
+/** The code `objective` crosses a backend as, mapped from the C name tables. */
+export function objectiveCode(objective: Objective): number {
+  const code = backend().objectives[objective];
+  if (code === undefined) throw fail(Status.UnknownKind, `This build names no objective ${objective}.`);
+  return code;
+}
+
 /**
  *  Which pairs the contrastive loss pushes apart.
  *  @enum {string}
@@ -116,6 +147,13 @@ export enum Negatives {
   Ambient = "ambient",
   /** Repel edges alone. */
   Named = "named",
+}
+
+/** The code `negatives` crosses a backend as, mapped from the C name tables. */
+export function negativesCode(negatives: Negatives): number {
+  const code = backend().negatives[negatives];
+  if (code === undefined) throw fail(Status.UnknownKind, `This build names no negatives policy ${negatives}.`);
+  return code;
 }
 
 /** How a mesh's NVLink domains reduce, as `uform_multimem_tier_name` spells it. */
@@ -152,18 +190,12 @@ export enum LateInteractionSide {
   QueryAndDocument = "query-and-document",
 }
 
+// endregion: DTypes
+
+// region: Classes and Devices
+
 /** The runtime that drives a GPU, one name per `uform_gpu_vendor_t`. */
 export type GPUVendor = "unknown" | "nvidia" | "amd" | "apple";
-
-/** Where an arena keeps its outputs or an executor computes, each value a name of
- *  `uform_residency_t`. */
-export enum Residency {
-  /** Host pages, page-locked for a GPU executor. For an Apple GPU they are storage it shares with
-   *  the host, with no copy. */
-  Ram = "ram",
-  /** One device's memory, which no host view reads, except on Apple. */
-  Vram = "vram",
-}
 
 /** One GPU this process can drive. Mirrors `uform_gpu_device_t`. */
 export interface GPUDevice {
@@ -182,86 +214,6 @@ export interface GPUDevice {
   name: string;
 }
 
-let bound: Compiled | undefined;
-
-/** Installs the backend every class made from now on runs on: the Node addon, or
- *  the WebAssembly module. */
-export function bind(compiled: Compiled): void {
-  bound = compiled;
-}
-
-/** The backend classes are made on; refuses with {@link Status.Unsupported} before one is bound. */
-export function backend(): Compiled {
-  if (!bound)
-    throw fail(
-      Status.Unsupported,
-      "No backend is bound: import '@unum-cloud/uform' under Node, or await initialize() from '@unum-cloud/uform/wasm'.",
-    );
-  return bound;
-}
-
-/** What the bound library is, each read asking it again. */
-export abstract class Library {
-  /** The library's version, like `4.0.0`. Calls `uform_version_name`. */
-  static get version(): string {
-    return backend().version();
-  }
-
-  /** The hardware capabilities the library was compiled with, comma-separated. Calls
-   *  `uform_capabilities_compiled`. */
-  static get capabilitiesCompiled(): string {
-    return backend().capabilitiesCompiled();
-  }
-
-  /** The hardware capabilities the current machine offers at runtime, comma-separated. Calls
-   *  `uform_capabilities_available`. */
-  static get capabilitiesAvailable(): string {
-    return backend().capabilitiesAvailable();
-  }
-
-  /** Whether the library was built with training. Calls `uform_training_compiled`. */
-  static get trainingCompiled(): boolean {
-    return backend().trainingCompiled();
-  }
-
-  /** Every GPU this process can drive, NVIDIA devices first, then AMD, then Apple, so a VRAM
-   *  placement names a device by its position; a machine without GPUs lists none. Each read lists
-   *  them anew and opens every GPU in the listing, while naming one, such as `cuda:1`, through
-   *  {@link deviceFromName} and making an executor for it opens that one alone.
-   *  Calls `uform_gpu_devices`. */
-  static get gpuDevices(): GPUDevice[] {
-    return backend().gpuDevices() as GPUDevice[];
-  }
-}
-
-/** The code `scalar` crosses a backend as, mapped from the C name tables. */
-export function scalarCode(scalar: Scalar): number {
-  const code = backend().scalars[scalar];
-  if (code === undefined) throw fail(Status.UnknownKind, `This build names no scalar ${scalar}.`);
-  return code;
-}
-
-/** The code `modality` crosses a backend as, mapped from the C name tables. */
-export function modalityCode(modality: Modality): number {
-  const code = backend().modalities[modality];
-  if (code === undefined) throw fail(Status.UnknownKind, `This build names no modality ${modality}.`);
-  return code;
-}
-
-/** The code `objective` crosses a backend as, mapped from the C name tables. */
-export function objectiveCode(objective: Objective): number {
-  const code = backend().objectives[objective];
-  if (code === undefined) throw fail(Status.UnknownKind, `This build names no objective ${objective}.`);
-  return code;
-}
-
-/** The code `negatives` crosses a backend as, mapped from the C name tables. */
-export function negativesCode(negatives: Negatives): number {
-  const code = backend().negatives[negatives];
-  if (code === undefined) throw fail(Status.UnknownKind, `This build names no negatives policy ${negatives}.`);
-  return code;
-}
-
 /** The position in {@link Library.gpuDevices} of the GPU its vendor's runtime names: `cuda:N`,
  *  `rocm:N` or `metal:N`, where `N` is its ordinal there. Another spelling throws
  *  {@link Status.InvalidArgument}, and a device this process cannot drive {@link Status.Device}.
@@ -270,13 +222,27 @@ export function deviceFromName(name: string): number {
   return backend().deviceFromName(name);
 }
 
+// endregion: Classes and Devices
+
+// region: Executors
+
+/** What an executor does with its threads or streams once it goes idle.
+ *  @enum {string}
+ *  @readonly */
+export enum Mood {
+  /** Idle threads sleep; the next call pays a wake-up. */
+  Parked = "parked",
+  /** Idle threads stay hot, trading power for the next call's latency. */
+  Spinning = "spinning",
+}
+
 /** Where the host threads of a RAM executor are placed, how many there are, and how many deferred
  *  calls it tracks. */
-export interface ExecutorForRamConfig {
+export interface ExecutorForRAMConfig {
   /** NUMA node IDs the threads are spread over; absent spreads them over every node. */
   memoryDomains?: number[];
-  /** The newest CPU class to dispatch as, spelled like "intel-haswell", capped by what the CPU
-   *  runs; absent sets no ceiling. */
+  /** The newest CPU class whose instructions the threads wait with, spelled like "intel-haswell",
+   *  never a limit on a model, whose load names its own; absent sets no ceiling. */
   cpuClassCeiling?: string;
   /** Threads to spawn; absent takes 7/8 of the cores the domains span. */
   threads?: number;
@@ -286,41 +252,39 @@ export interface ExecutorForRamConfig {
 }
 
 /** Which devices a VRAM executor drives, and on which streams. */
-export interface ExecutorForVramConfig {
+export interface ExecutorForVRAMConfig {
   /** Positions in {@link Library.gpuDevices} to drive; absent takes every listed device
    *  of the first vendor with a known class. */
   devices?: number[];
-  /** The newest GPU class every device dispatches as, spelled like "nvidia-hopper": the best
-   *  class all of them load at or under it; absent sets no ceiling. */
+  /** Limits which devices it accepts, all of which must load one class at or under it, spelled
+   *  like "nvidia-hopper", and what training runs as, never a model, whose load names its own;
+   *  absent sets no ceiling. */
   gpuClassCeiling?: string;
+  /** Caller stream addresses, one per device in `devices` order, a CUDA or HIP stream or a Metal
+   *  command queue; absent opens its own. The stream stays yours: the executor waits for it when it
+   *  closes, and you destroy it after. */
+  streams?: bigint[];
   /** NUMA node IDs whose cores the host decoders take; absent takes every node. */
   memoryDomains?: number[];
-  /** The newest CPU class the host decoders dispatch as, spelled like "intel-haswell"; absent
-   *  sets no ceiling. */
+  /** The newest CPU class whose instructions the host decoders wait with, spelled like
+   *  "intel-haswell"; absent sets no ceiling. */
   cpuClassCeiling?: string;
-  /** Caller stream addresses, one per device in `devices` order; absent opens its own. A CUDA or
-   *  HIP stream becomes the executor's, which synchronizes and destroys it; a Metal queue is
-   *  retained, the executor releasing its own reference while the caller keeps and releases
-   *  theirs. */
-  streams?: bigint[];
-  /** Ceiling on scratch bytes per device; absent lets scratch grow as batches ask. */
-  scratchLimit?: number;
   /** Host decoder threads, the caller included; absent takes the default for their placement. */
   threads?: number;
+  /** Ceiling on scratch bytes per device; absent lets scratch grow as batches ask. */
+  scratchLimit?: number;
 }
 
 /** The token the factories hold, which is what a direct `new Executor` cannot produce. */
 const executorSeal = Symbol("Executor");
 
-/**
- *  The threads or streams a verb runs on, shared across models.
+/** The threads or streams a verb runs on, shared across models.
  *
- *  An executor owns host threads or device streams and the activation scratch; a model owns
- *  weights. Keeping them apart is what lets one executor serve several models, and what makes the
- *  cost of spawning visible at the line that spawns it. The WebAssembly backend computes on the
- *  calling thread alone, so its executors only order calls. The collector frees it eventually;
- *  `free` joins the threads now.
- */
+ *  An executor owns the activation scratch and the host threads or device streams it opens, never
+ *  the streams it is lent; a model owns weights. Keeping them apart is what lets one executor
+ *  serve several models, and what makes the cost of spawning visible at the line that spawns it.
+ *  The WebAssembly backend computes on the calling thread alone, so its executors only order
+ *  calls. The collector frees it eventually; `free` joins the threads now. */
 export class Executor implements Disposable {
   /** The backend handle every verb is handed. */
   readonly compiled: CompiledExecutor;
@@ -328,25 +292,25 @@ export class Executor implements Disposable {
   /** Reached through the factories. */
   private constructor(seal: symbol, compiled: CompiledExecutor) {
     if (seal !== executorSeal)
-      throw fail(Status.InvalidArgument, "An Executor is made by Executor.forRam or Executor.forVram.");
+      throw fail(Status.InvalidArgument, "An Executor is made by Executor.forRAM or Executor.forVRAM.");
     this.compiled = compiled;
   }
 
-  /** Where the executor's calls compute: {@link Residency.Vram} when it drives GPUs, else
-   *  {@link Residency.Ram}, once closed too. Calls `uform_executor_residency`. */
+  /** Where the executor's calls compute: {@link Residency.VRAM} when it drives GPUs, else
+   *  {@link Residency.RAM}, once closed too. Calls `uform_executor_residency`. */
   get residency(): Residency {
     return this.compiled.residency;
   }
 
   /** Creates an executor of host threads for RAM-resident models.
    *  Calls `uform_executor_for_ram`. */
-  static forRam(config: ExecutorForRamConfig = {}): Executor {
-    return new Executor(executorSeal, backend().Executor.forRam(config));
+  static forRAM(config: ExecutorForRAMConfig = {}): Executor {
+    return new Executor(executorSeal, backend().Executor.forRAM(config));
   }
 
   /** Opens one stream per device for VRAM-resident models. Calls `uform_executor_for_vram`. */
-  static forVram(config: ExecutorForVramConfig = {}): Executor {
-    return new Executor(executorSeal, backend().Executor.forVram(config));
+  static forVRAM(config: ExecutorForVRAMConfig = {}): Executor {
+    return new Executor(executorSeal, backend().Executor.forVRAM(config));
   }
 
   /**
@@ -358,10 +322,13 @@ export class Executor implements Disposable {
     this.compiled.drain(mood);
   }
 
-  /** Waits for the call holding the executor, then releases its threads or streams, unless an
-   *  arena made with it is open, whose release does it; later calls and arenas on it throw
-   *  {@link Status.Uninitialized}. A second `close` does nothing, and never call it from a callback
-   *  of a call it holds. Calls `uform_executor_close`. */
+  /** Waits for the call holding the executor, then releases its threads or streams at once, open
+   *  arenas or not; later calls and arenas on it throw {@link Status.Uninitialized}. A second
+   *  `close` does nothing. Throws {@link Status.Device}, the executor closed all the same, when a
+   *  device could not finish its work, as the memory it may still write then stays allocated. Never
+   *  call it from a callback of a call it holds: the thread serving that call gets
+   *  {@link Status.Contended}, the executor left open, and any other waits forever.
+   *  Calls `uform_executor_close`. */
   close(): void {
     this.compiled.close();
   }
@@ -377,17 +344,30 @@ export class Executor implements Disposable {
   }
 }
 
-/**
- *  Memory the library writes every output whose length scales with a call into,
- *  reused across calls.
+// endregion: Executors
+
+// region: Arenas
+
+/** Where an arena keeps its outputs or an executor computes, each value a name of
+ *  `uform_residency_t`. */
+export enum Residency {
+  /** Host pages, page-locked for a GPU executor. For an Apple GPU they are storage it shares with
+   *  the host, with no copy. */
+  RAM = "ram",
+  /** One device's memory, which no host view reads, except on Apple. */
+  VRAM = "vram",
+}
+
+/** Memory the library writes every output whose length scales with a call into, and reuses.
  *
  *  Every verb with such an output takes one and answers a view into it rather than a copy, so a
  *  steady loop allocates once. Each call rewinds the arena it is handed and detaches every buffer
  *  over the previous call's outputs: a view refuses its reads with {@link Status.InvalidArgument}
- *  from then on. To keep one result past the next call, give that call another arena. A deferred
- *  call holds it until final: another call naming it before then finishes {@link Status.Contended}
- *  and leaves the first call's outputs alone, and `free` waits for it.
- */
+ *  from then on. A call refused at once leaves them readable, while a deferred one may end them
+ *  as it is submitted, even if refused later. To keep one result past the next call, give that
+ *  call another arena. A deferred call holds it until final: another call naming it before then
+ *  finishes {@link Status.Contended} and leaves the first call's outputs alone, and `free` waits
+ *  for it. */
 export class Arena implements Disposable {
   /** The backend handle every verb is handed. */
   readonly compiled: CompiledArena;
@@ -395,8 +375,8 @@ export class Arena implements Disposable {
   /** Makes host pages for calls on the calling thread. Calls `uform_arena_init`. */
   constructor();
   /** Makes memory for calls on `executor` in the `residency` named, or throws
-   *  {@link Status.InvalidArgument} without one. {@link Residency.Ram} is host pages, page-locked
-   *  for a GPU executor, whose calls copy their outputs into them, and {@link Residency.Vram} keeps
+   *  {@link Status.InvalidArgument} without one. {@link Residency.RAM} is host pages, page-locked
+   *  for a GPU executor, whose calls copy their outputs into them, and {@link Residency.VRAM} keeps
    *  the outputs on the GPU and needs a GPU executor. It holds `executor`, which is released only
    *  after the arena, whatever order their `free` calls come in. Calls `uform_arena_init`. */
   constructor(executor: Executor, residency: Residency);
@@ -411,7 +391,7 @@ export class Arena implements Disposable {
 
   /** Releases the memory once every deferred call writing it is final, detaching every view into
    *  it; later calls naming it throw {@link Status.Uninitialized}. Never call it from a callback of
-   *  a call it holds. Throws {@link Status.Contended} while an export of its outputs is open, the
+   *  a call it holds. Throws {@link Status.Contended} while its outputs are held, the
    *  arena and its views left as they were, and {@link Status.Device} when the GPU's driver refused
    *  to free the memory. Calls `uform_arena_close`. */
   close(): void {
@@ -419,7 +399,7 @@ export class Arena implements Disposable {
   }
 
   /** Releases the memory now, once every deferred call writing it is final, detaching every view
-   *  into it; every export of its outputs must be closed first. Calls `uform_arena_free`. */
+   *  into it; every hold on its outputs must be released first. Calls `uform_arena_free`. */
   free(): void {
     this.compiled.free();
   }
@@ -446,6 +426,10 @@ export abstract class ArenaView {
     return view;
   }
 }
+
+// endregion: Arenas
+
+// region: Deferred Calls
 
 /** Yields one turn of the event loop: `setImmediate` under Node, a zero timeout in a page. */
 const yieldTurn: (next: () => void) => void = globalThis.setImmediate ?? ((next) => setTimeout(next, 0));
@@ -506,6 +490,22 @@ export class Deferred<T> implements PromiseLike<T>, Disposable {
     return this.#call.status() as Status;
   }
 
+  #settle(): void {
+    if (this.#outcome) return;
+    try {
+      this.#outcome = { value: this.#answer(this.#call.result() as never) };
+    } catch (error) {
+      this.#outcome = { error };
+    }
+    unfinished.unregister(this);
+  }
+
+  #unwrap(): T {
+    const outcome = this.#outcome as { value: T } | { error: unknown };
+    if ("error" in outcome) throw outcome.error;
+    return outcome.value;
+  }
+
   /** Blocks the calling thread until the call is final, then answers its result or throws its
    *  failure. Calls `uform_outcome_wait`. */
   wait(): T {
@@ -537,22 +537,6 @@ export class Deferred<T> implements PromiseLike<T>, Disposable {
     this.#call.wait();
     this.#settle();
   }
-
-  #settle(): void {
-    if (this.#outcome) return;
-    try {
-      this.#outcome = { value: this.#answer(this.#call.result() as never) };
-    } catch (error) {
-      this.#outcome = { error };
-    }
-    unfinished.unregister(this);
-  }
-
-  #unwrap(): T {
-    const outcome = this.#outcome as { value: T } | { error: unknown };
-    if ("error" in outcome) throw outcome.error;
-    return outcome.value;
-  }
 }
 
 /** One verb's native call, given the completion its receiver picks, and how its answer lifts. */
@@ -578,3 +562,50 @@ export function block<Answered>(call: Call<Answered>): Answered {
 export function defer<Answered>(call: Call<Answered>): Deferred<Answered> {
   return new Deferred(call.run(1) as CompiledDeferred, call.answer);
 }
+
+// endregion: Deferred Calls
+
+// region: Introspection
+
+/** What the bound library is, each read asking it again. */
+export abstract class Library {
+  /** The library's version, like `4.0.0`. Calls `uform_version_name`. */
+  static get version(): string {
+    return backend().version();
+  }
+
+  /** The hardware capabilities the library was compiled with, comma-separated. Calls
+   *  `uform_capabilities_compiled`. */
+  static get capabilitiesCompiled(): string {
+    return backend().capabilitiesCompiled();
+  }
+
+  /** The hardware capabilities the current machine offers at runtime, comma-separated. Calls
+   *  `uform_capabilities_available`. */
+  static get capabilitiesAvailable(): string {
+    return backend().capabilitiesAvailable();
+  }
+
+  /** The block-product dtypes the encoder compiles, bit `n` for the dtype the library numbers
+   *  `n`; a model load in any other throws {@link Status.Unsupported}. Calls
+   *  `uform_encoder_dtypes_compiled`. */
+  static get encoderDTypesCompiled(): bigint {
+    return backend().encoderDTypesCompiled();
+  }
+
+  /** Whether the library was built with training. Calls `uform_training_compiled`. */
+  static get trainingCompiled(): boolean {
+    return backend().trainingCompiled();
+  }
+
+  /** Every GPU this process can drive, NVIDIA devices first, then AMD, then Apple, so a VRAM
+   *  placement names a device by its position; a machine without GPUs lists none. Each read lists
+   *  them anew and opens every GPU in the listing, while naming one, such as `cuda:1`, through
+   *  {@link deviceFromName} and making an executor for it opens that one alone.
+   *  Calls `uform_gpu_devices`. */
+  static get gpuDevices(): GPUDevice[] {
+    return backend().gpuDevices() as GPUDevice[];
+  }
+}
+
+// endregion: Introspection

@@ -16,22 +16,22 @@ import (
 )
 
 func Example() {
-	executor, err := uform.ExecutorForRam(nil) // the threads every receiver names
+	executor, err := uform.ExecutorForRAM(nil) // the threads every receiver names
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer executor.Close()
-	textsArena, err := uform.NewArena(executor, uform.ResidencyRam) // a call rewinds its arena, so two outputs need two
+	textsArena, err := uform.NewArena(executor, uform.ResidencyRAM) // a call rewinds its arena, so two outputs need two
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer textsArena.Close()
-	imagesArena, err := uform.NewArena(executor, uform.ResidencyRam)
+	imagesArena, err := uform.NewArena(executor, uform.ResidencyRAM)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer imagesArena.Close()
-	model, err := uform.ModelLoadRam("model.safetensors", nil) // BFloat16 blocks, as the checkpoint stores them
+	model, err := uform.ModelLoadRAM("model.safetensors", nil) // BFloat16 blocks, as the checkpoint stores them
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -42,11 +42,11 @@ func Example() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	texts, err := model.On(executor).TextEncode(uform.TapeOf(captions), uform.OutputsEmbeddings, uform.ScalarF32, textsArena, nil)
+	texts, err := model.On(executor).TextEncode(uform.TapeOf(captions), uform.OutputsEmbeddings, uform.DTypeF32, textsArena, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
-	images, err := model.On(executor).ImageEncode(uform.TapeOf([][]byte{photo}), uform.OutputsEmbeddings, uform.ScalarF32, imagesArena, nil)
+	images, err := model.On(executor).ImageEncode(uform.TapeOf([][]byte{photo}), uform.OutputsEmbeddings, uform.DTypeF32, imagesArena, nil)
 	if err != nil {
 		log.Fatal(err)
 	}

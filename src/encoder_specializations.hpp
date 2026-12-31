@@ -80,116 +80,6 @@ using vram_tower_of = encoder::vram_tower<typename kits_type_::products_t, typen
                                           typename kits_type_::elementwise_t, entries_kit_of<residency_>,
                                           elementwise_kit_of<cpu_ladder_floor_k>>;
 
-/** The nearest ancestor of host class @p cpu_class the build compiled, or @c unknown_k where it
- *  compiled none, as a monoversioned build's one class. */
-consteval cpu_class_t compiled_parent_of(cpu_class_t cpu_class) noexcept {
-    for (cpu_class_t parent = parent_class_of(cpu_class); parent != cpu_class_t::serial_k;
-         parent = parent_class_of(parent))
-        if (cpu_class_compiled(parent)) return parent;
-    return cpu_class_compiled(cpu_class_t::serial_k) ? cpu_class_t::serial_k : cpu_class_t::unknown_k;
-}
-
-/** Whether any kit of @p kits_type_ differs from the one of @p parent_type_ . */
-template <a_class_kits kits_type_, a_class_kits parent_type_>
-consteval bool kits_differ() noexcept {
-    return !std::is_same_v<typename kits_type_::products_t, typename parent_type_::products_t> ||
-           !std::is_same_v<typename kits_type_::attention_t, typename parent_type_::attention_t> ||
-           !std::is_same_v<typename kits_type_::block_products_t, typename parent_type_::block_products_t> ||
-           !std::is_same_v<typename kits_type_::block_attention_t, typename parent_type_::block_attention_t> ||
-           !std::is_same_v<typename kits_type_::elementwise_t, typename parent_type_::elementwise_t>;
-}
-
-/** The nearest ancestor of GPU class @p gpu_class the build compiled, or @c unknown_k where it
- *  compiled none, as for the oldest class of a vendor. */
-consteval gpu_class_t compiled_parent_of(gpu_class_t gpu_class) noexcept {
-    for (gpu_class_t parent = parent_class_of(gpu_class); parent != gpu_class_t::unknown_k;
-         parent = parent_class_of(parent))
-        if (gpu_class_compiled(parent)) return parent;
-    return gpu_class_t::unknown_k;
-}
-
-/** Whether host class @p cpu_class starts its ladder in this build: the serial floor, or a class
- *  without a compiled ancestor, like a monoversioned build's one class. */
-consteval bool starts_its_ladder(cpu_class_t cpu_class) noexcept {
-    return cpu_class == cpu_class_t::serial_k || compiled_parent_of(cpu_class) == cpu_class_t::unknown_k;
-}
-
-/** Whether GPU class @p gpu_class starts its ladder in this build, with no compiled ancestor. */
-consteval bool starts_its_ladder(gpu_class_t gpu_class) noexcept {
-    return compiled_parent_of(gpu_class) == gpu_class_t::unknown_k;
-}
-
-/** Whether a class picks kits in @p precision_ its nearest compiled ancestor does not, as every
- *  class starting its ladder does. */
-template <vendored_residency_t residency_, auto class_, encoder::a_block_precision precision_>
-consteval bool variant_advances() noexcept {
-    if constexpr (starts_its_ladder(class_)) return true;
-    else
-        return kits_differ<class_kits<residency_, class_, precision_>,
-                           class_kits<residency_, compiled_parent_of(class_), precision_>>();
-}
-
-/** Whether every kit of class @p class_ in @p precision_ is a rung the build compiled; a hardware
- *  class with no rung for a scalar picks @ref encoder::uncompiled_kit_t , never the serial kits,
- *  and refuses the precision. */
-template <vendored_residency_t residency_, auto class_, encoder::a_block_precision precision_>
-consteval bool class_runs() noexcept {
-    using kits_t = class_kits<residency_, class_, precision_>;
-    return !std::is_same_v<typename kits_t::products_t, encoder::uncompiled_kit_t> &&
-           !std::is_same_v<typename kits_t::attention_t, encoder::uncompiled_kit_t> &&
-           !std::is_same_v<typename kits_t::block_products_t, encoder::uncompiled_kit_t> &&
-           !std::is_same_v<typename kits_t::block_attention_t, encoder::uncompiled_kit_t> &&
-           !std::is_same_v<typename kits_t::elementwise_t, encoder::uncompiled_kit_t>;
-}
-
-/** The spelling a refusal note names a class by. */
-constexpr char const* class_name(cpu_class_t cpu_class) noexcept {
-    return cpu_class_name(static_cast<uform_cpu_class_t>(cpu_class));
-}
-constexpr char const* class_name(gpu_class_t gpu_class) noexcept {
-    return gpu_class_name(static_cast<uform_gpu_class_t>(gpu_class));
-}
-
-/** The parts of the note a load answers when class @p class_ has no kits for @p precision_ . */
-template <auto class_, encoder::a_block_precision precision_>
-inline constexpr std::string_view refusal_parts[] = {"The ", class_name(class_), " class has no kernels for ",
-                                                     scalar_name(quantization_of<precision_>), " blocks"};
-
-/** The length of @ref refusal_parts joined. */
-template <auto class_, encoder::a_block_precision precision_>
-consteval std::size_t refusal_length() noexcept {
-    std::size_t length = 0;
-    for (std::string_view const part : refusal_parts<class_, precision_>) length += part.size();
-    return length;
-}
-
-/** The note @ref refusal_parts join to, with its terminator. */
-template <auto class_, encoder::a_block_precision precision_>
-consteval std::array<char, refusal_length<class_, precision_>() + 1> joined_refusal() noexcept {
-    std::array<char, refusal_length<class_, precision_>() + 1> note {};
-    std::size_t length = 0;
-    for (std::string_view const part : refusal_parts<class_, precision_>)
-        for (char const letter : part) note[length++] = letter;
-    return note;
-}
-
-/** The note itself, joined once at compile time, as the C outcome keeps only static messages. */
-template <auto class_, encoder::a_block_precision precision_>
-inline constexpr std::array<char, refusal_length<class_, precision_>() + 1> refusal_note =
-    joined_refusal<class_, precision_>();
-
-/** Whether a host class runs and advances past its nearest compiled ancestor in any block
- *  precision. */
-template <cpu_class_t cpu_class_>
-consteval bool host_class_advances() noexcept {
-    bool advances = false;
-    encoder::block_precisions<>::for_each([&]<encoder::a_block_precision precision_>() noexcept {
-        advances = advances || (class_runs<vendored_residency_t::ram_k, cpu_class_, precision_>() &&
-                                variant_advances<vendored_residency_t::ram_k, cpu_class_, precision_>());
-    });
-    return advances;
-}
-
 #pragma endregion Residencies
 
 #pragma region Bodies
@@ -260,9 +150,111 @@ struct vram_bodies {
     }
 };
 
+#pragma endregion Bodies
+
+#pragma region Ladders and Tables
+
+/** Whether any kit of @p kits_type_ differs from the one of @p parent_type_ . */
+template <a_class_kits kits_type_, a_class_kits parent_type_>
+consteval bool kits_differ() noexcept {
+    return !std::is_same_v<typename kits_type_::products_t, typename parent_type_::products_t> ||
+           !std::is_same_v<typename kits_type_::attention_t, typename parent_type_::attention_t> ||
+           !std::is_same_v<typename kits_type_::block_products_t, typename parent_type_::block_products_t> ||
+           !std::is_same_v<typename kits_type_::block_attention_t, typename parent_type_::block_attention_t> ||
+           !std::is_same_v<typename kits_type_::elementwise_t, typename parent_type_::elementwise_t>;
+}
+
+/** The nearest ancestor of host class @p cpu_class the build compiled, or @c unknown_k where it
+ *  compiled none, as a monoversioned build's one class. */
+consteval cpu_class_t compiled_parent_of(cpu_class_t cpu_class) noexcept {
+    for (cpu_class_t parent = parent_class_of(cpu_class); parent != cpu_class_t::serial_k;
+         parent = parent_class_of(parent))
+        if (cpu_class_compiled(parent)) return parent;
+    return cpu_class_compiled(cpu_class_t::serial_k) ? cpu_class_t::serial_k : cpu_class_t::unknown_k;
+}
+
+/** The nearest ancestor of GPU class @p gpu_class the build compiled, or @c unknown_k where it
+ *  compiled none, as for the oldest class of a vendor. */
+consteval gpu_class_t compiled_parent_of(gpu_class_t gpu_class) noexcept {
+    for (gpu_class_t parent = parent_class_of(gpu_class); parent != gpu_class_t::unknown_k;
+         parent = parent_class_of(parent))
+        if (gpu_class_compiled(parent)) return parent;
+    return gpu_class_t::unknown_k;
+}
+
+/** Whether host class @p cpu_class starts its ladder in this build: the serial floor, or a class
+ *  without a compiled ancestor, like a monoversioned build's one class. */
+consteval bool starts_its_ladder(cpu_class_t cpu_class) noexcept {
+    return cpu_class == cpu_class_t::serial_k || compiled_parent_of(cpu_class) == cpu_class_t::unknown_k;
+}
+
+/** Whether GPU class @p gpu_class starts its ladder in this build, with no compiled ancestor. */
+consteval bool starts_its_ladder(gpu_class_t gpu_class) noexcept {
+    return compiled_parent_of(gpu_class) == gpu_class_t::unknown_k;
+}
+
+/** Whether a class picks kits in @p precision_ its nearest compiled ancestor does not, as every
+ *  class starting its ladder does. */
+template <vendored_residency_t residency_, auto class_, encoder::a_block_precision precision_>
+consteval bool variant_advances() noexcept {
+    if constexpr (starts_its_ladder(class_)) return true;
+    else
+        return kits_differ<class_kits<residency_, class_, precision_>,
+                           class_kits<residency_, compiled_parent_of(class_), precision_>>();
+}
+
+/** Whether every kit of class @p class_ in @p precision_ is a rung the build compiled; a hardware
+ *  class with no rung for a scalar picks @ref encoder::uncompiled_kit_t , never the serial kits,
+ *  and refuses the precision. */
+template <vendored_residency_t residency_, auto class_, encoder::a_block_precision precision_>
+consteval bool class_runs() noexcept {
+    using kits_t = class_kits<residency_, class_, precision_>;
+    return !std::is_same_v<typename kits_t::products_t, encoder::uncompiled_kit_t> &&
+           !std::is_same_v<typename kits_t::attention_t, encoder::uncompiled_kit_t> &&
+           !std::is_same_v<typename kits_t::block_products_t, encoder::uncompiled_kit_t> &&
+           !std::is_same_v<typename kits_t::block_attention_t, encoder::uncompiled_kit_t> &&
+           !std::is_same_v<typename kits_t::elementwise_t, encoder::uncompiled_kit_t>;
+}
+
+/** The spelling a refusal note names a class by. */
+constexpr char const* class_name(cpu_class_t cpu_class) noexcept {
+    return cpu_class_name(static_cast<uform_cpu_class_t>(cpu_class));
+}
+constexpr char const* class_name(gpu_class_t gpu_class) noexcept {
+    return gpu_class_name(static_cast<uform_gpu_class_t>(gpu_class));
+}
+
+/** The parts of the note a load answers when class @p class_ has no kits for @p precision_ . */
+template <auto class_, encoder::a_block_precision precision_>
+inline constexpr std::string_view refusal_parts[] = {"The ", class_name(class_), " class has no kernels for ",
+                                                     dtype_name(quantization_of<precision_>), " blocks"};
+
+/** The length of @ref refusal_parts joined. */
+template <auto class_, encoder::a_block_precision precision_>
+consteval std::size_t refusal_length() noexcept {
+    std::size_t length = 0;
+    for (std::string_view const part : refusal_parts<class_, precision_>) length += part.size();
+    return length;
+}
+
+/** The note @ref refusal_parts join to, with its terminator. */
+template <auto class_, encoder::a_block_precision precision_>
+consteval std::array<char, refusal_length<class_, precision_>() + 1> joined_refusal() noexcept {
+    std::array<char, refusal_length<class_, precision_>() + 1> note {};
+    std::size_t length = 0;
+    for (std::string_view const part : refusal_parts<class_, precision_>)
+        for (char const letter : part) note[length++] = letter;
+    return note;
+}
+
+/** The note itself, joined once at compile time, as the C outcome keeps only static messages. */
+template <auto class_, encoder::a_block_precision precision_>
+inline constexpr std::array<char, refusal_length<class_, precision_>() + 1> refusal_note =
+    joined_refusal<class_, precision_>();
+
 template <vendored_residency_t residency_, auto class_>
 expected<encoder_verbs<residency_> const*> encoder_class_tables<residency_, class_>::find(
-    uform_scalar_t quantization) noexcept {
+    uform_dtype_t quantization) noexcept {
     encoder_verbs<residency_> const* picked = nullptr;
     status_t status {};
     encoder::block_precisions<>::for_each([&]<encoder::a_block_precision precision_>() noexcept {
@@ -299,6 +291,18 @@ expected<encoder_verbs<residency_> const*> encoder_class_tables<residency_, clas
     return {std::move(picked), status};
 }
 
+/** Whether a host class runs and advances past its nearest compiled ancestor in any block
+ *  precision. */
+template <cpu_class_t cpu_class_>
+consteval bool host_class_advances() noexcept {
+    bool advances = false;
+    encoder::block_precisions<>::for_each([&]<encoder::a_block_precision precision_>() noexcept {
+        advances = advances || (class_runs<vendored_residency_t::ram_k, cpu_class_, precision_>() &&
+                                variant_advances<vendored_residency_t::ram_k, cpu_class_, precision_>());
+    });
+    return advances;
+}
+
 /** Returns @p word as soon as it differs from @p seen , reading it through the atomic reference of
  *  @p cpu_class_ and waiting between reads through its waiter. */
 template <cpu_class_t cpu_class_, an_enumeration value_type_>
@@ -326,6 +330,6 @@ host_verbs_t const* host_class_tables<cpu_class_>::find() noexcept {
     return &verbs_k;
 }
 
-#pragma endregion Bodies
+#pragma endregion Ladders and Tables
 
 } // namespace unum::uform

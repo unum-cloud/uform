@@ -399,6 +399,29 @@ static PyObject* Mesh_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywo
     return NULL;
 }
 
+static char const doc_Mesh_close[] =                                                        //
+    "close() -> None\n"                                                                     //
+    "\n"                                                                                    //
+    "Refuses later calls on the mesh and waits out those running. Its later verbs, and a\n" //
+    "trainer made over it afterwards, raise `UninitializedError`, while one made before\n"  //
+    "keeps stepping; a second call does nothing, it never raises, and leaving a `with`\n"   //
+    "block closes it.\n"                                                                    //
+    "Calls `uform_mesh_close`.";
+
+static PyObject* Mesh_close(Mesh* self, PyObject* unused) {
+    uform_outcome_t outcome = {0};
+    // Closing waits for the calls naming the mesh, whose progress handlers take the GIL.
+    Py_BEGIN_ALLOW_THREADS;
+    uform_mesh_close(&(uform_mesh_close_t) {.mesh = self->handle, .outcome = &outcome});
+    Py_END_ALLOW_THREADS;
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Mesh_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
+
+static PyObject* Mesh_exit(Mesh* self, PyObject* const* args, Py_ssize_t count) { return Mesh_close(self, NULL); }
+
 static void Mesh_dealloc(Mesh* self) {
     Py_BEGIN_ALLOW_THREADS;
     uform_mesh_free(self->handle);
@@ -428,7 +451,7 @@ static int optional_name(PyObject* object, char const* field, uform_bytes_view_t
     Py_ssize_t length = 0;
     char const* const text = PyUnicode_AsUTF8AndSize(object, &length);
     if (!text) return -1;
-    *view = (uform_bytes_view_t) {(uint8_t const*)text, (size_t)length};
+    *view = (uform_bytes_view_t) {(uform_byte_t const*)text, (size_t)length};
     return 0;
 }
 
@@ -560,6 +583,9 @@ static PyObject* Mesh_describe(Mesh* self, PyObject* unused) {
 static PyMethodDef Mesh_methods[] = {
     {"bootstrap", (PyCFunction)Mesh_bootstrap, uform_py_method_flags_k | METH_CLASS, doc_Mesh_bootstrap},
     {"describe", (PyCFunction)Mesh_describe, METH_NOARGS, doc_Mesh_describe},
+    {"close", (PyCFunction)Mesh_close, METH_NOARGS, doc_Mesh_close},
+    {"__enter__", (PyCFunction)Mesh_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)Mesh_exit, METH_FASTCALL, NULL},
     {NULL, NULL, 0, NULL},
 };
 
@@ -618,14 +644,19 @@ static char const doc_Trainer_close[] =                                         
     "\n"                                                                                            //
     "Waits out the calls in flight, then releases the trainer's state at once, leaving its mesh.\n" //
     "Its later verbs, and those of the `on` and `deferred` receivers made from it, raise\n"         //
-    "`UninitializedError`; a second call does nothing, it never raises, and leaving a `with`\n"     //
-    "block closes it.";
+    "`UninitializedError`; a second call does nothing, and leaving a `with` block closes it.\n"     //
+    "\n"                                                                                            //
+    "Raises:\n"                                                                                     //
+    "  DeviceError: A GPU could not finish its work, so everything the trainer held stays\n"        //
+    "    allocated; the trainer is closed all the same.";
 
 static PyObject* Trainer_close(Trainer* self, PyObject* unused) {
+    uform_outcome_t outcome = {0};
     // Closing waits for the calls naming the trainer, whose progress handlers take the GIL.
     Py_BEGIN_ALLOW_THREADS;
-    uform_trainer_close(self->handle);
+    uform_trainer_close(&(uform_trainer_close_t) {.trainer = self->handle, .outcome = &outcome});
     Py_END_ALLOW_THREADS;
+    if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
     Py_RETURN_NONE;
 }
 
@@ -1068,9 +1099,9 @@ static int sides_from_object(PyObject* object, size_t count, uform_late_interact
 }
 
 static char const doc_Trainer_step[] =                                                            //
-    "step(modalities, contents, /, *, cliques=None, temperature_groups=None, sides=None, "        //
-    "choices=None, choice_targets=None, relations=None, arena=None, "                             //
-    "outputs_scalar=Scalar.F32, stats=None) -> Rows | None\n"                                     //
+    "step(modalities, contents, /, arena=None, *, cliques=None, temperature_groups=None, "        //
+    "sides=None, choices=None, choice_targets=None, relations=None, "                             //
+    "outputs_dtype=DType.F32, stats=None) -> Rows | None\n"                                       //
     "\n"                                                                                          //
     "Applies one optimizer step over this process's items and every peer's: forward, losses,\n"   //
     "backward, the world gradient reduction and the update. Every process calls it once per\n"    //
@@ -1082,6 +1113,8 @@ static char const doc_Trainer_step[] =                                          
     "  contents (Sequence[str | bytes] | tuple[buffer, buffer]): UTF-8 text or an encoded file\n" //
     "    per item, gathered into one tape, or a (data, offsets) pair or an Arrow array read in\n" //
     "    place.\n"                                                                                //
+    "  arena (Arena, optional): Where the pooled embeddings the loss scored land; None skips\n"   //
+    "    the copy.\n"                                                                             //
     "  cliques (buffer | Sequence[int], optional): The clique of each item; items sharing one\n"  //
     "    land on one device. None keeps every item its own clique.\n"                             //
     "  temperature_groups (buffer | Sequence[int], optional): The temperature group of each\n"    //
@@ -1095,9 +1128,7 @@ static char const doc_Trainer_step[] =                                          
     "    of each choice, an entry as long as its item's choices and summing to one, as\n"         //
     "    `Model.text_choose` answers its probabilities; required with `choices`.\n"               //
     "  relations (Relations, optional): The contrastive targets over the step's items.\n"         //
-    "  arena (Arena, optional): Where the pooled embeddings the loss scored land; None skips\n"   //
-    "    the copy.\n"                                                                             //
-    "  outputs_scalar (Scalar, optional): The scalar the embeddings land as.\n"                   //
+    "  outputs_dtype (DType, optional): The dtype the embeddings land as.\n"                      //
     "  stats (TrainerStepStats, optional): Overwritten with this step's report.\n"                //
     "\n"                                                                                          //
     "Returns:\n"                                                                                  //
@@ -1106,27 +1137,26 @@ static char const doc_Trainer_step[] =                                          
 static PyObject* Trainer_step(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
                               PyObject* args_names_tuple) {
     PyObject *modalities_object, *contents_object, *cliques_object, *temperature_groups_object, *sides_object,
-        *choices_object, *choice_targets_object, *relations_object, *arena_object, *outputs_scalar_object,
-        *stats_object;
+        *choices_object, *choice_targets_object, *relations_object, *arena_object, *outputs_dtype_object, *stats_object;
     uform_py_argument_t const arguments[] = {
         {"modalities", &modalities_object},
         {"contents", &contents_object},
+        {"arena", &arena_object},
         {"cliques", &cliques_object},
         {"temperature_groups", &temperature_groups_object},
         {"sides", &sides_object},
         {"choices", &choices_object},
         {"choice_targets", &choice_targets_object},
         {"relations", &relations_object},
-        {"arena", &arena_object},
-        {"outputs_scalar", &outputs_scalar_object},
+        {"outputs_dtype", &outputs_dtype_object},
         {"stats", &stats_object},
     };
     uform_py_receiver_t receiver;
-    uform_scalar_t outputs_scalar = uform_scalar_f32_k;
-    if (uform_py_arguments_parse("step", args, positional_args_count, args_names_tuple, 2, 2, arguments,
+    uform_dtype_t outputs_dtype = uform_dtype_f32_k;
+    if (uform_py_arguments_parse("step", args, positional_args_count, args_names_tuple, 2, 3, arguments,
                                  sizeof(arguments) / sizeof(*arguments)) != 0 ||
         trainer_receiver(self, &receiver) != 0 ||
-        uform_py_scalar_from_object(outputs_scalar_object, "outputs_scalar", &outputs_scalar) != 0)
+        uform_py_dtype_from_object(outputs_dtype_object, "outputs_dtype", &outputs_dtype) != 0)
         return NULL;
     if (stats_object && stats_object != Py_None && !Py_IS_TYPE(stats_object, TrainerStepStatsType)) {
         PyErr_Format(PyExc_TypeError, "the 'stats' option must be a TrainerStepStats or None, got %S",
@@ -1180,7 +1210,7 @@ static PyObject* Trainer_step(PyObject* self, PyObject* const* args, Py_ssize_t 
         .relations = relations,
         .embeddings = call->call.arena ? &call->embeddings : NULL,
         .arena = call->call.arena ? ((Arena*)call->call.arena)->handle : NULL,
-        .outputs_scalar = outputs_scalar,
+        .outputs_dtype = outputs_dtype,
         .stats = call->stats_object ? &((TrainerStepStats*)call->stats_object)->stats : NULL,
     };
     return uform_py_call_run(&receiver, &step_verb, call);

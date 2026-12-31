@@ -24,11 +24,11 @@ func TestTrainingRefusals(t *testing.T) {
 	}
 	schedule := uform.ScheduleDefaults()
 	schedule.Steps = 1
-	if _, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{Depth: 2, Hidden: 256, Schedule: schedule}); !errors.Is(err, trainingRefusal) {
+	if _, err := uform.TrainerInitVRAM(executor, &uform.TrainerInitVRAMConfig{Depth: 2, Hidden: 256, Schedule: schedule}); !errors.Is(err, trainingRefusal) {
 		t.Fatalf("a trainer over a RAM executor answers %v", err)
 	}
-	unjoined := &uform.TrainerInitVramConfig{Depth: 2, Hidden: 256, Schedule: schedule, Mesh: new(uform.Mesh)}
-	if _, err := uform.TrainerInitVram(executor, unjoined); !errors.Is(err, uform.StatusUninitialized) {
+	unjoined := &uform.TrainerInitVRAMConfig{Depth: 2, Hidden: 256, Schedule: schedule, Mesh: new(uform.Mesh)}
+	if _, err := uform.TrainerInitVRAM(executor, unjoined); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a trainer over a closed mesh answers %v", err)
 	}
 	if _, err := (*uform.Mesh)(nil).Describe(); !errors.Is(err, uform.StatusUninitialized) {
@@ -69,23 +69,29 @@ func TestTrainingDefaultsAreTheLibrarys(t *testing.T) {
 	}
 }
 
-// A deferred step returns before its GPU ends, and the next one's report counts it.
-func TestADeferredStepReturnsBeforeItsGPUEnds(t *testing.T) {
-	gpu, err := uform.ExecutorForVram(&uform.ExecutorForVramConfig{Devices: []int32{0}})
-	if err != nil || !uform.TrainingCompiled() {
-		t.Skip("needs training and a GPU")
-	}
-	defer gpu.Close()
+// smallRun is a masked run of two steps over mesh, nil running this process alone.
+func smallRun(mesh *uform.Mesh) *uform.TrainerInitVRAMConfig {
 	schedule := uform.ScheduleDefaults()
 	schedule.Steps = 2
-	trainer, err := uform.TrainerInitVram(gpu, &uform.TrainerInitVramConfig{
+	return &uform.TrainerInitVRAMConfig{
+		Mesh:      mesh,
 		Depth:     4,
 		Hidden:    512,
 		Batch:     uform.BatchShape{MaxRowsPerDevice: 32, MaxSegmentsPerDevice: 64, MaxColumnsPerRow: 1024},
 		Objective: uform.ObjectiveMasked,
 		Masking:   uform.MaskingDefaults(),
 		Schedule:  schedule,
-	})
+	}
+}
+
+// A deferred step returns before its GPU ends, and the next one's report counts it.
+func TestADeferredStepReturnsBeforeItsGPUEnds(t *testing.T) {
+	gpu, err := uform.ExecutorForVRAM(&uform.ExecutorForVRAMConfig{Devices: []int32{0}})
+	if err != nil || !uform.TrainingCompiled() {
+		t.Skip("needs training and a GPU")
+	}
+	defer gpu.Close()
+	trainer, err := uform.TrainerInitVRAM(gpu, smallRun(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,5 +111,45 @@ func TestADeferredStepReturnsBeforeItsGPUEnds(t *testing.T) {
 	stats := new(uform.TrainerStepStats)
 	if _, err := trainer.On(gpu).Step(modalities, contents, &uform.TrainerStepConfig{Stats: stats}); err != nil || stats.Step != 2 {
 		t.Fatalf("the second step reports step %d, %v", stats.Step, err)
+	}
+}
+
+// A closed mesh refuses later calls while the trainer made over it keeps stepping, and a trainer
+// still closes after its executor did.
+func TestATrainerOutlivesItsClosedMeshAndExecutor(t *testing.T) {
+	gpu, err := uform.ExecutorForVRAM(&uform.ExecutorForVRAMConfig{Devices: []int32{0}})
+	if err != nil || !uform.TrainingCompiled() {
+		t.Skip("needs training and a GPU")
+	}
+	defer gpu.Close()
+	mesh, err := uform.MeshBootstrap(gpu, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trainer, err := uform.TrainerInitVRAM(gpu, smallRun(mesh))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if description, err := mesh.Describe(); err != nil || description.GPUsPerColocatedDomain != 1 {
+		t.Fatalf("an open mesh reads %+v, %v", description, err)
+	}
+	mesh.Close()
+	mesh.Close()
+	if _, err := mesh.Describe(); !errors.Is(err, uform.StatusUninitialized) {
+		t.Fatalf("a closed mesh answers %v", err)
+	}
+	if _, err := uform.TrainerInitVRAM(gpu, smallRun(mesh)); !errors.Is(err, uform.StatusUninitialized) {
+		t.Fatalf("a trainer over a closed mesh answers %v", err)
+	}
+	modalities, contents := []uform.Modality{uform.ModalityText}, uform.TapeOf([]string{"a caption"})
+	if _, err := trainer.On(gpu).Step(modalities, contents, nil); err != nil {
+		t.Fatalf("a trainer over a closed mesh steps with %v", err)
+	}
+	gpu.Close()
+	if _, err := trainer.On(gpu).Step(modalities, contents, nil); !errors.Is(err, uform.StatusUninitialized) {
+		t.Fatalf("a step on a closed executor answers %v", err)
+	}
+	if err := trainer.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

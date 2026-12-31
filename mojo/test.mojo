@@ -31,6 +31,7 @@ from uform import (
     GPUClass,
     GPUDevice,
     GPUVendor,
+    ImageShape,
     LateInteractionSide,
     Library,
     Mesh,
@@ -58,6 +59,10 @@ from uform import (
 )
 from uform.types import NULL_ADDRESS, Address, Call, Outcome, Unwritten, _block
 
+comptime library_missing_k = "the shared library is not on the loader path"
+comptime checkpoint_missing_k = "needs UFORM_TEST_CHECKPOINT"
+comptime bf16_missing_k = "needs bf16 in UFORM_ENCODER_DTYPES"
+
 
 # region Shared Testing
 def _skipped(reason: String):
@@ -82,11 +87,6 @@ def _stream_key(seed: UInt64, name: String, index: UInt64 = 0) -> UInt64:
 
 # endregion Shared Testing
 
-
-comptime library_missing_k = "the shared library is not on the loader path"
-comptime checkpoint_missing_k = "needs UFORM_TEST_CHECKPOINT"
-comptime bf16_missing_k = "needs bf16 in UFORM_ENCODER_DTYPES"
-
 # region Pure Logic
 
 
@@ -97,7 +97,7 @@ def test_outputs_combine_as_flags() raises:
     assert_false(both.contains(Outputs.TOKEN_VECTORS))
 
 
-def test_scalar_kinds_follow_their_element_types() raises:
+def test_dtypes_follow_their_element_types() raises:
     """Each Mojo element type maps to the kind that stores it, and the rest to `UNKNOWN`."""
     assert_true(ScalarKind.of[DType.float32]() == ScalarKind.F32)
     assert_true(ScalarKind.of[DType.bfloat16]() == ScalarKind.BF16)
@@ -169,19 +169,6 @@ def _library_is_present() raises -> Bool:
         return False
 
 
-def test_library_reports_its_version_and_capabilities() raises:
-    """The loaded engine is of the binding's major, and both capability lists are non-empty."""
-    if not _library_is_present():
-        _skipped(library_missing_k)
-        return
-    var library = Library()
-    var version = library.version()
-    assert_equal(version[0], 4)
-    assert_true(library.version_name().byte_length() > 0)
-    assert_true(library.capabilities_compiled().byte_length() > 0)
-    assert_true(library.capabilities_available().byte_length() > 0)
-
-
 def test_names_round_trip_through_the_library_and_refuse_strangers() raises:
     """Every enumerator's spelling reads back as the same enumerator, and a spelling no table holds is refused."""
     if not _library_is_present():
@@ -190,8 +177,8 @@ def test_names_round_trip_through_the_library_and_refuse_strangers() raises:
     var library = Library()
     assert_equal(library.status_name(Status.SHAPE_MISMATCH), "shape-mismatch")
     assert_true(library.status_from_name("io") == Status.IO)
-    assert_equal(library.scalar_name(ScalarKind.F32), "f32")
-    assert_true(library.scalar_from_name("bf16") == ScalarKind.BF16)
+    assert_equal(library.dtype_name(ScalarKind.F32), "f32")
+    assert_true(library.dtype_from_name("bf16") == ScalarKind.BF16)
     assert_equal(library.mood_name(Mood.SPINNING), "spinning")
     assert_true(library.mood_from_name("parked") == Mood.PARKED)
     assert_equal(library.cpu_class_name(CPUClass.INTEL_HASWELL), "intel-haswell")
@@ -214,7 +201,19 @@ def test_names_round_trip_through_the_library_and_refuse_strangers() raises:
     assert_equal(library.pair_loss_form_name(PairLossForm.SIGMOID), "sigmoid")
     assert_equal(library.late_interaction_side_name(LateInteractionSide.QUERY_AND_DOCUMENT), "query-and-document")
     assert_equal(library.gpu_vendor_name(GPUVendor.NVIDIA), "nvidia")
+    assert_equal(library.residency_name(Residency.VRAM), "vram")
     assert_equal(library.status_name(Status.UNINITIALIZED), "uninitialized")
+    for status in [
+        Status.SHAPE_MISMATCH,
+        Status.UNSUPPORTED_LAYOUT,
+        Status.INVALID_ARGUMENT,
+        Status.CONTENDED,
+        Status.UNINITIALIZED,
+        Status.OVERFLOW,
+        Status.DEVICE,
+    ]:
+        var printed = String(Error(status, "probe"))
+        assert_equal(printed, "UForm: " + library.status_name(status) + " [probe]", "as the engine spells it")
     var refused = Status.SUCCESS
     try:
         _ = library.mood_from_name("sleepy")
@@ -245,6 +244,31 @@ def test_gpu_devices_count_what_the_process_drives() raises:
     assert_true(refusals == [Status.INVALID_ARGUMENT, Status.DEVICE])
 
 
+def test_a_device_executor_needs_a_device() raises:
+    """Without a drivable GPU, a device executor is refused rather than made."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var library = Library()
+    var streams: List[Int] = [1 << 12]
+    var mismatched = Status.SUCCESS
+    try:
+        _ = Executor.for_vram(library, streams=streams)
+    except error:
+        mismatched = error.status
+    assert_true(mismatched == Status.SHAPE_MISMATCH, "streams beside no named device must be refused")
+    var none = List[GPUDevice]()
+    if library.gpu_devices(none) > 0:
+        _skipped("needs a machine without a GPU")
+        return
+    var refused = Status.SUCCESS
+    try:
+        _ = Executor.for_vram(library)
+    except error:
+        refused = error.status
+    assert_true(refused == Status.UNSUPPORTED or refused == Status.DEVICE, "a device executor needs a device")
+
+
 def test_executors_and_arenas_open_and_drain() raises:
     """A RAM executor drains, and arenas open in host pages on the calling thread and on the executor."""
     if not _library_is_present():
@@ -270,9 +294,52 @@ def test_executors_and_arenas_open_and_drain() raises:
     executor.drain()
 
 
-def _keeps(library: Library, scalar: ScalarKind) -> Bool:
-    """Whether this build's `UFORM_ENCODER_DTYPES` keeps `scalar`, so a model loads in it."""
-    return (library.encoder_dtypes_compiled() >> UInt64(scalar.code)) & 1 == 1
+def _stop_at_first_report(completed: Int, total: Int, reports: Pointer[Int, MutAnyOrigin]) -> Continuation:
+    """A progress handler counting its reports and cancelling at the first."""
+    reports[] += 1
+    return Continuation.CANCEL
+
+
+def test_negative_counts_are_refused() raises:
+    """A negative count raises before C can read it as a huge one, whether nested, blocking or deferred."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var library = Library()
+    var executor = Executor.for_ram(library, threads=1)
+    var refusals = List[String]()
+    try:
+        _ = Executor.for_ram(library, threads=1, scratch_limit=-1)
+    except error:
+        refusals.append(String(error))
+    var config = TrainerInitVRAMConfig()
+    config.batch.image = ImageShape(patch_side=-1)
+    try:
+        _ = Trainer.init_vram(executor, config)
+    except error:
+        refusals.append(String(error))
+    var trainer = Trainer(address=NULL_ADDRESS, mesh=None, executor=executor)
+    var reports = 0
+    var progress = Progress.of[_stop_at_first_report](Pointer(to=reports), steps=-1)
+    var saving = trainer.deferred(executor).save("uform-mojo-refused.safetensors", progress)
+    try:
+        _ = saving.wait()
+    except error:
+        refusals.append(String(error))
+    var reason = "]: Counts and limits must not be negative"
+    assert_equal(
+        refusals,
+        [
+            "UForm: invalid-argument [uform_executor_for_ram" + reason,
+            "UForm: invalid-argument [uform_trainer_init_vram" + reason,
+            "UForm: invalid-argument [uform_trainer_save" + reason,
+        ],
+    )
+
+
+def _keeps(library: Library, dtype: ScalarKind) -> Bool:
+    """Whether this build's `UFORM_ENCODER_DTYPES` keeps `dtype`, so a model loads in it."""
+    return (library.encoder_dtypes_compiled() >> UInt64(dtype.code)) & 1 == 1
 
 
 def test_a_missing_checkpoint_is_refused_with_its_status() raises:
@@ -299,13 +366,13 @@ def test_left_out_dtypes_load_as_unsupported() raises:
         return
     var library = Library()
     var left_out = 0
-    for scalar in [ScalarKind.BF16, ScalarKind.E4M3]:
-        if _keeps(library, scalar):
+    for dtype in [ScalarKind.BF16, ScalarKind.E4M3]:
+        if _keeps(library, dtype):
             continue
         left_out += 1
         var refused = Status.SUCCESS
         try:
-            _ = Model.load_ram(Executor(library), "/nonexistent/uform/model.safetensors", quantization=scalar)
+            _ = Model.load_ram(Executor(library), "/nonexistent/uform/model.safetensors", quantization=dtype)
         except error:
             refused = error.status
         assert_true(refused == Status.UNSUPPORTED, "a left-out dtype must be refused as unsupported")
@@ -326,31 +393,6 @@ def test_undecodable_bytes_are_refused() raises:
     except error:
         refused = error.status
     assert_true(refused != Status.SUCCESS and refused != Status.DEFERRED, "stand-in bytes must be refused")
-
-
-def test_a_device_executor_needs_a_device() raises:
-    """Without a drivable GPU, a device executor is refused rather than made."""
-    if not _library_is_present():
-        _skipped(library_missing_k)
-        return
-    var library = Library()
-    var streams: List[Int] = [1 << 12]
-    var mismatched = Status.SUCCESS
-    try:
-        _ = Executor.for_vram(library, streams=streams)
-    except error:
-        mismatched = error.status
-    assert_true(mismatched == Status.SHAPE_MISMATCH, "streams beside no named device must be refused")
-    var none = List[GPUDevice]()
-    if library.gpu_devices(none) > 0:
-        _skipped("needs a machine without a GPU")
-        return
-    var refused = Status.SUCCESS
-    try:
-        _ = Executor.for_vram(library)
-    except error:
-        refused = error.status
-    assert_true(refused == Status.UNSUPPORTED or refused == Status.DEVICE, "a device executor needs a device")
 
 
 def test_training_verbs_refuse_a_host_executor() raises:
@@ -409,6 +451,28 @@ def test_training_verbs_refuse_a_host_executor() raises:
         _ = embedding_step.wait()
     except error:
         statuses.append(error.status)
+    var no_offsets: List[UInt] = [0]
+    var past_ids: List[UInt] = [0, 2]
+    var ids: List[UInt32] = [0]
+    var short_choices = TrainerStepConfig(choices=TapeView.of(contents, no_offsets))
+    var short_edges = TrainerStepConfig(relations=Relations.of(Edges.of(no_offsets, ids, List[Float32]())))
+    var long_edges = TrainerStepConfig(relations=Relations.of(Edges.of(past_ids, ids, List[Float32]())))
+    var mismatches = List[Status]()
+    try:
+        trainer.on(executor).step(modalities, TapeView.of(contents, offsets), short_choices)
+    except error:
+        mismatches.append(error.status)
+    try:
+        trainer.on(executor).step(modalities, TapeView.of(contents, offsets), short_edges)
+    except error:
+        mismatches.append(error.status)
+    try:
+        trainer.on(executor).step(modalities, TapeView.of(contents, offsets), long_edges)
+    except error:
+        mismatches.append(error.status)
+    assert_equal(len(mismatches), 3, "every short tape or edge set must be refused")
+    for status in mismatches:
+        assert_true(status == Status.SHAPE_MISMATCH, "a short tape or edge set is refused before the library reads it")
     var training_refusal = Status.DEVICE if library.training_compiled() else Status.UNSUPPORTED
     assert_equal(len(statuses), 10, "every training verb must be refused")
     for position in range(len(statuses)):
@@ -418,6 +482,7 @@ def test_training_verbs_refuse_a_host_executor() raises:
             assert_true(statuses[position] == Status.UNINITIALIZED, "a null handle is refused before its executor")
     var refused = Status.SUCCESS
     try:
+        config.mesh.value().close()  # a null handle holds nothing to close
         _ = config.mesh.value().describe()
     except error:
         refused = error.status
@@ -458,7 +523,7 @@ def test_a_loaded_model_describes_itself_on_every_receiver() raises:
 
 
 def test_a_ceiling_loads_the_best_class_under_it() raises:
-    """Serial and foreign ceilings load what a serial cap runs, or refuse where it is refused."""
+    """A serial or foreign ceiling loads the serial class, or is refused without one, and an executor's caps no load."""
     if not _library_is_present():
         _skipped(library_missing_k)
         return
@@ -471,16 +536,17 @@ def test_a_ceiling_loads_the_best_class_under_it() raises:
         return
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
-    var is_monoversioned = Model.load_ram(executor, path).describe().cpu_class == CPUClass.MONOVERSIONED
+    var uncapped = Model.load_ram(executor, path).describe().cpu_class
+    var is_monoversioned = uncapped == CPUClass.MONOVERSIONED
     var floor = CPUClass.UNKNOWN  # stays unknown where the build refuses a serial ceiling
-    var capped_class = CPUClass.UNKNOWN
+    var under_capped_threads = uncapped
     try:
         var capped = Executor.for_ram(library, cpu_class_ceiling=CPUClass.SERIAL, threads=1)
         floor = CPUClass.MONOVERSIONED if is_monoversioned else CPUClass.SERIAL
-        capped_class = Model.load_ram(capped, path).describe().cpu_class
+        under_capped_threads = Model.load_ram(capped, path).describe().cpu_class
     except error:
         assert_true(is_monoversioned and error.status == Status.UNSUPPORTED)
-    assert_true(capped_class == floor)
+    assert_true(under_capped_threads == uncapped)
     for ceiling in [CPUClass.SERIAL, CPUClass.WASM64_EXTENDED]:
         var loaded = CPUClass.UNKNOWN
         try:
@@ -597,7 +663,13 @@ def test_a_gpu_writes_where_its_arena_is() raises:
     var host_model = Model.load_ram(host, path)
     var encoded = host_model.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, host_arena)
     var expected = encoded.embeddings().value()
-    var model = Model.load_vram(gpu, path)
+    var refused = Status.SUCCESS
+    try:
+        _ = Model.load_vram(gpu, path, VRAMOptions())
+    except error:
+        refused = error.status
+    assert_true(refused == Status.INVALID_ARGUMENT, "a load names its devices, whatever its executor drives")
+    var model = Model.load_vram(gpu, path, VRAMOptions.on(positions))
 
     var ram_arena = Arena(gpu, Residency.RAM)
     var in_ram = model.on(gpu).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, ram_arena)
@@ -644,7 +716,8 @@ def test_training_defaults_are_the_librarys() raises:
 
 
 def test_a_deferred_step_counts_in_the_next_report() raises:
-    """A deferred step its GPU's stream finishes answers once final, and the next step's report counts it."""
+    """A deferred step its GPU's stream finishes answers once final, and the next step's report counts it, over a
+    mesh closed once the trainer was made."""
     if not _library_is_present():
         _skipped(library_missing_k)
         return
@@ -664,7 +737,17 @@ def test_a_deferred_step_counts_in_the_next_report() raises:
     config.masking = library.masking_defaults()
     config.schedule = library.schedule_defaults()
     config.schedule.steps = 2
+    var mesh = Mesh.bootstrap(gpu)
+    config.mesh = mesh
     var trainer = Trainer.init_vram(gpu, config)
+    mesh.close()
+    mesh.close()
+    var refused = Status.SUCCESS
+    try:
+        _ = mesh.describe()
+    except error:
+        refused = error.status
+    assert_true(refused == Status.UNINITIALIZED, "a closed mesh refuses calls, while its trainer keeps stepping")
     var modalities: List[Modality] = [Modality.TEXT]
     var contents = "a caption".as_bytes()
     var offsets: List[UInt] = [0, 9]
@@ -1001,12 +1084,6 @@ def test_a_held_executor_refuses_other_calls() raises:
     _ = model.on(executor).describe()
 
 
-def _stop_at_first_report(completed: Int, total: Int, reports: Pointer[Int, MutAnyOrigin]) -> Continuation:
-    """A progress handler counting its reports and cancelling at the first."""
-    reports[] += 1
-    return Continuation.CANCEL
-
-
 def test_a_stopping_handler_cancels_the_call() raises:
     """A handler answering `CANCEL` stops the call, which finishes `CANCELLED` after one report."""
     if not _library_is_present():
@@ -1145,6 +1222,13 @@ def test_pixels_and_samples_encode_without_codecs() raises:
     assert_equal(len(image.embeddings().value()), 1)
     var samples = List[Float32](length=4096, fill=0.25)
     var sample_offsets: List[UInt] = [0, UInt(len(samples))]
+    for sample_rate in [-16000, 16000 + (1 << 32)]:
+        var refused = Status.SUCCESS
+        try:
+            _ = model.audio_encode_samples(TapeView.of(samples, sample_offsets), sample_rate, Outputs.EMBEDDINGS, arena)
+        except error:
+            refused = error.status
+        assert_true(refused == Status.INVALID_ARGUMENT, "a rate past 32 bits never wraps into another one")
     var recording = model.audio_encode_samples(TapeView.of(samples, sample_offsets), 16000, Outputs.EMBEDDINGS, arena)
     assert_equal(len(recording.embeddings().value()), 1)
 
@@ -1177,7 +1261,6 @@ def test_mismatched_pixel_shapes_are_refused_before_the_call() raises:
 
 
 # endregion Model
-
 
 # region Quickstart
 
@@ -1247,12 +1330,25 @@ def test_readme_quickstart() raises:
 # endregion Quickstart
 
 
+def test_library_reports_its_version_and_capabilities() raises:
+    """The loaded engine is of the binding's major, and both capability lists are non-empty."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var library = Library()
+    var version = library.version()
+    assert_equal(version[0], 4)
+    assert_true(library.version_name().byte_length() > 0)
+    assert_true(library.capabilities_compiled().byte_length() > 0)
+    assert_true(library.capabilities_available().byte_length() > 0)
+
+
 def main() raises:
     var suite = TestSuite()
     suite.test[test_outputs_combine_as_flags]()
     suite.test[test_arenas_serve_only_their_executors_calls]()
     suite.test[test_a_gpu_writes_where_its_arena_is]()
-    suite.test[test_scalar_kinds_follow_their_element_types]()
+    suite.test[test_dtypes_follow_their_element_types]()
     suite.test[test_empty_buffers_preserve_pointer_contracts]()
     suite.test[test_tapes_refuse_offsets_past_their_elements]()
     suite.test[test_relations_view_the_callers_arrays]()
@@ -1260,6 +1356,7 @@ def main() raises:
     suite.test[test_names_round_trip_through_the_library_and_refuse_strangers]()
     suite.test[test_gpu_devices_count_what_the_process_drives]()
     suite.test[test_executors_and_arenas_open_and_drain]()
+    suite.test[test_negative_counts_are_refused]()
     suite.test[test_a_missing_checkpoint_is_refused_with_its_status]()
     suite.test[test_left_out_dtypes_load_as_unsupported]()
     suite.test[test_undecodable_bytes_are_refused]()

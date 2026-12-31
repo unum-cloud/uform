@@ -46,6 +46,6 @@ function (uform_members_option family_ default_ description_)
     )
 endfunction ()
 
-# The block-product dtypes, by their `uform_scalar_t` values; entries and heads stay BFloat16 in every build.
+# The block-product dtypes, by their `uform_dtype_t` values; entries and heads stay BFloat16 in every build.
 uform_member(ENCODER_DTYPES bf16 VALUE 3)
 uform_member(ENCODER_DTYPES e4m3 VALUE 6)

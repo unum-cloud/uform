@@ -79,6 +79,15 @@ namespace nk = ashvardanian::numkong;
 /** One stream of a CUDA executor, which a training step queues on and the executor owns. */
 using executor_stream_t = cuda_executor_t::stream_t;
 
+/** Rank-1 token-ID device / host view — the batch's token currency. */
+using tokens_view_t = nk::tensor_view<token_id_t, 1>;
+
+/** Rank-1 token-ID mutable device / host span — the batch's token currency. */
+using tokens_span_t = nk::tensor_span<token_id_t, 1>;
+
+/** Rank-1 token-ID device-only buffer owned through a @ref cuda_arena_t — the token tape. */
+using tokens_tensor_arena_t = nk::tensor<token_id_t, cuda_arena_allocator<token_id_t>, 1>;
+
 /** The toolkit's handle of @p stream , which launches, copies and graph captures take. */
 inline CUstream native_stream(executor_stream_t const& stream) noexcept {
     return reinterpret_cast<CUstream>(static_cast<cuda_stream_handle_t>(stream.handle)); // vendor-boundary
@@ -88,15 +97,6 @@ inline CUstream native_stream(executor_stream_t const& stream) noexcept {
 inline nk_stream_t numkong_stream(executor_stream_t const& stream) noexcept {
     return reinterpret_cast<nk_stream_t>(static_cast<cuda_stream_handle_t>(stream.handle)); // vendor-boundary
 }
-
-/** Rank-1 token-id device / host view — the batch's token currency. */
-using tokens_view_t = nk::tensor_view<token_id_t, 1>;
-
-/** Rank-1 token-id mutable device / host span — the batch's token currency. */
-using tokens_span_t = nk::tensor_span<token_id_t, 1>;
-
-/** Rank-1 token-ID device-only buffer owned through a @ref cuda_arena_t — the token tape. */
-using tokens_tensor_arena_t = nk::tensor<token_id_t, cuda_arena_allocator<token_id_t>, 1>;
 
 /** One named weight matrix with its gradient — what models publish and optimizers consume.
  *  Vector parameters (norm scales, biases) are @b [1,cols] . The optimizer reads the gradient and

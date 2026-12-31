@@ -16,46 +16,6 @@ from typing import Any, Final, NoReturn, Protocol, Self, final, overload, type_c
 
 from _typeshed import structseq
 
-# region: Library Probes
-
-__version__: str
-
-def _version() -> str:
-    """The library's semantic version. Calls `uform_version_name`."""
-    ...
-
-def _capabilities_compiled() -> str:
-    """The hardware capabilities this binary was compiled with. Calls `uform_capabilities_compiled`."""
-    ...
-
-def _training_compiled() -> bool:
-    """Whether the linked library was built with training. Calls `uform_training_compiled`."""
-    ...
-
-def _encoder_dtypes_compiled() -> int:
-    """The block-product dtypes this build's encoder compiles, bit n standing for the Scalar n. Calls `uform_encoder_dtypes_compiled`."""
-    ...
-
-def _capabilities_available() -> str:
-    """The hardware capabilities this machine offers at runtime. Calls `uform_capabilities_available`."""
-    ...
-
-def _gpu_devices() -> tuple[GPUDevice, ...]:
-    """Every GPU this process can drive, each named by its position or as `cuda:0`. Calls `uform_gpu_devices`.
-
-    The listing opens every GPU in it, while naming one, as `devices=["cuda:1"]`, opens that one alone.
-    """
-    ...
-
-def device_from_name(name: str, /) -> int:
-    """The position in `gpu_devices` of the GPU its vendor names `cuda:N`, `rocm:N` or `metal:N`. Calls `uform_device_from_name`.
-
-    Another spelling raises `InvalidArgumentError`, and a device this process cannot drive `DeviceError`.
-    """
-    ...
-
-# endregion: Library Probes
-
 # region: Shared Vocabulary
 
 # Every input arrives through PEP 3118, so NumPy is never required - at runtime or here.
@@ -98,167 +58,6 @@ class Status(IntEnum):
     UNSUPPORTED = 16
     INVALID_ARGUMENT = 17
 
-class Scalar(IntEnum):
-    """A scalar type a model computes in or its outputs land as, valued as `uform_scalar_t`."""
-
-    F64 = 1
-    F32 = 2
-    BF16 = 3
-    F16 = 4
-    E5M2 = 5
-    E4M3 = 6
-    E3M2 = 7
-    E2M3 = 8
-    I8 = 10
-    I4X2 = 11
-    I32 = 12
-    U8 = 20
-    U4X2 = 21
-    U1X8 = 22
-
-class Mood(IntEnum):
-    """What an executor does once it goes idle, valued as `uform_mood_t`: sleep, or keep polling."""
-
-    PARKED = 0
-    SPINNING = 1
-
-class CPUClass(IntEnum):
-    """The CPU families dispatch picks from, valued as `uform_cpu_class_t`; a RAM placement may cap at one."""
-
-    SERIAL = 1
-    MONOVERSIONED = 2
-    INTEL_HASWELL = 3
-    INTEL_SIERRA = 4
-    INTEL_SKYLAKE = 5
-    INTEL_ICELAKE = 6
-    AMD_GENOA = 7
-    INTEL_SAPPHIRE = 8
-    INTEL_GRANITE = 9
-    INTEL_DIAMOND = 10
-    AWS_G2 = 12
-    APPLE_M2 = 13
-    APPLE_M4 = 14
-    AWS_G5 = 15
-    NVIDIA_VERA = 16
-    ALIBABA_C930 = 17
-    IBM_POWER10 = 18
-    WASM32_V128 = 19
-    WASM64_EXTENDED = 20
-    LOONGSON_3A6000 = 21
-
-class GPUClass(IntEnum):
-    """The GPU families dispatch picks from, valued as `uform_gpu_class_t`; a VRAM placement may cap at one."""
-
-    NVIDIA_AMPERE = 1
-    NVIDIA_ADA = 2
-    NVIDIA_HOPPER = 3
-    NVIDIA_BLACKWELL = 4
-    NVIDIA_BLACKWELLRTX = 5
-    NVIDIA_RUBIN = 6
-    AMD_CDNA3 = 7
-    AMD_CDNA4 = 8
-    AMD_CDNA5 = 9
-    APPLE_METAL7 = 10
-    APPLE_METAL9 = 11
-    APPLE_METAL10 = 12
-
-class GPUVendor(IntEnum):
-    """The vendor whose runtime drives a GPU, valued as `uform_gpu_vendor_t`."""
-
-    NVIDIA = 1
-    AMD = 2
-    APPLE = 3
-
-class Residency(IntEnum):
-    """Where an arena's outputs live, valued as `uform_residency_t`."""
-
-    RAM = 1
-    VRAM = 2
-
-@final
-class GPUDevice:
-    """One GPU this process can drive, named by its position in `gpu_devices` or as `cuda:0`."""
-
-    @property
-    def vendor(self) -> GPUVendor:
-        """The vendor whose runtime drives the device."""
-        ...
-
-    @property
-    def vendor_ordinal(self) -> int:
-        """The device's ordinal in its vendor's runtime, as nvidia-smi or rocm-smi list it."""
-        ...
-
-    @property
-    def gpu_class(self) -> GPUClass | None:
-        """The class whose kernels run on it, or None."""
-        ...
-
-    @property
-    def compute_units(self) -> int:
-        """Streaming multiprocessors or compute units."""
-        ...
-
-    @property
-    def memory_bytes(self) -> int:
-        """Device memory in bytes."""
-        ...
-
-    @property
-    def name(self) -> str:
-        """The vendor's own name for the device."""
-        ...
-
-class Outputs(IntFlag):
-    """Which surfaces an encoding keeps, deciding which of the C output pointers the binding passes."""
-
-    EMBEDDINGS = 1
-    STATES = 2
-    TOKEN_VECTORS = 4
-
-class Modality(IntEnum):
-    """What the bytes of one training item hold, valued as `uform_modality_t`."""
-
-    TEXT = 0
-    IMAGE = 1
-    VIDEO = 2
-    AUDIO = 3
-
-class Objective(IntEnum):
-    """Which losses a training step relaxes, valued as `uform_objective_t`."""
-
-    MASKED = 0
-    CONTRASTIVE = 1
-    JOINT = 2
-
-class Negatives(IntEnum):
-    """Which pairs the contrastive loss pushes apart, valued as `uform_negatives_t`."""
-
-    AMBIENT = 0
-    NAMED = 1
-
-class PairLossForm(IntEnum):
-    """How a contrastive term turns a row of scores into forces, valued as `uform_pair_loss_form_t`."""
-
-    DERIVED = 0
-    BALANCED = 1
-    RANKED = 2
-    SIGMOID = 3
-
-class LateInteractionSide(IntEnum):
-    """Which side of a late-interaction score an item takes, valued as `uform_late_interaction_side_t`."""
-
-    NONE = 0
-    QUERY = 1
-    DOCUMENT = 2
-    QUERY_AND_DOCUMENT = 3
-
-class MultimemTier(IntEnum):
-    """How a mesh's NVLink domains reduce, valued as `uform_multimem_tier_t`."""
-
-    SWITCH_REDUCED = 0
-    PEER_READ = 1
-
 class Error(RuntimeError):
     """The base of every failure the library reports, one subclass per status shared with the C API."""
 
@@ -280,7 +79,7 @@ class UnsupportedLayoutError(Error, ValueError):
     """A stride or packing the model cannot read."""
 
 class UnknownKindError(Error, ValueError):
-    """A scalar, modality, or name this build does not know."""
+    """A dtype, modality, or name this build does not know."""
 
 class InputOutputError(Error, OSError):
     """A checkpoint file could not be opened, read, or written."""
@@ -304,7 +103,7 @@ class ConfigMismatchError(Error, ValueError):
     """The request contradicts a frozen configuration, like resuming a checkpoint of another geometry."""
 
 class ContendedError(Error, BufferError):
-    """Another call holds the executor or the arena, an export of the arena is alive, or an arena of the executor is."""
+    """Another call holds the executor or the arena, or a view of the arena is alive."""
 
 class CancelledError(Error):
     """A progress handler stopped the call, which published nothing."""
@@ -315,108 +114,23 @@ class UnsupportedError(Error, NotImplementedError):
 class InvalidArgumentError(Error, ValueError):
     """An argument breaks the verb's contract."""
 
-@final
-class Executor:
-    """The threads or streams a verb runs on, shared across models and named by `on` and `deferred`."""
+class DType(IntEnum):
+    """A dtype a model computes in or its outputs land as, valued as `uform_dtype_t`."""
 
-    def __new__(cls, *args: object, **keywords: object) -> NoReturn: ...
-    @classmethod
-    def for_ram(
-        cls,
-        threads: int = 0,
-        *,
-        scratch_limit: int = 0,
-        memory_domains: Sequence[int] | None = None,
-        cpu_class_ceiling: CPUClass | None = None,
-    ) -> Executor:
-        """Creates an executor of host threads for RAM-resident models. Calls `uform_executor_for_ram`."""
-        ...
-
-    @classmethod
-    def for_vram(
-        cls,
-        devices: Sequence[int | str] | None = None,
-        *,
-        threads: int = 0,
-        scratch_limit: int = 0,
-        gpu_class_ceiling: GPUClass | None = None,
-        memory_domains: Sequence[int] | None = None,
-        cpu_class_ceiling: CPUClass | None = None,
-    ) -> Executor:
-        """Opens one submission stream on every named device. Calls `uform_executor_for_vram`."""
-        ...
-
-    @property
-    def residency(self) -> Residency:
-        """The residency its calls compute in, closed or not. Calls `uform_executor_residency`."""
-        ...
-
-    def drain(self, mood: Mood = ...) -> None:
-        """Waits until no call holds the executor, then sets its mood until the next call. Calls `uform_executor_drain`."""
-        ...
-
-    def close(self) -> None:
-        """Stops it serving verbs, closing twice being safe.
-
-        Its threads are freed once the last arena, result and receiver holding it is gone.
-        """
-        ...
-
-    def __enter__(self) -> Self: ...
-    def __exit__(
-        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
-    ) -> None:
-        """Stops it serving verbs and never raises; it is freed through `uform_executor_free` once the last arena,
-        result and receiver holding it is gone."""
-        ...
-
-    def __repr__(self) -> str: ...
-
-@final
-class Arena:
-    """The memory every output whose length scales with a call lands in, rewound by each call handed it.
-
-    The arena holds the executor that made it, which is freed only once the arena and every result over it are gone.
-    A call given no arena lands in a fresh one its result owns, in host memory even on a GPU executor. A result of an
-    earlier call on a reused arena raises `ValueError` once read, and while a view of one is alive, a call naming the
-    arena and `close` raise `ContendedError`.
-    """
-
-    @overload
-    def __new__(cls) -> Self:
-        """Makes host pages for calls on the calling thread. Calls `uform_arena_init`."""
-        ...
-
-    @overload
-    def __new__(cls, executor: Executor | None, /, *, residency: Residency) -> Self:
-        """Makes memory for calls on `executor`, or on the calling thread for `None`. Calls `uform_arena_init`.
-
-        `Residency.RAM` is host pages, page-locked for a GPU executor, whose calls copy their outputs into them, or
-        storage an Apple GPU shares with the host, with no copy. `Residency.VRAM` keeps the outputs on the GPU.
-        """
-        ...
-
-    @property
-    def residency(self) -> Residency:
-        """The residency the arena was made with. Calls `uform_arena_residency`."""
-        ...
-
-    def close(self) -> None:
-        """Refuses later calls naming the arena, waits out the calls writing it, and frees its memory.
-
-        Raises `ContendedError`, also a `BufferError`, while a NumPy view, `memoryview` or DLPack tensor of a result
-        is alive, and leaves the arena open then. It stays open too if its stream could not wait for a dropped export's
-        consumer, raising why, as `UninitializedError` once its executor closed. Raises `DeviceError`, the arena closed
-        all the same, if its memory could not be freed. Closing twice is safe. Calls `uform_arena_close`.
-        """
-        ...
-
-    def __enter__(self) -> Self: ...
-    def __exit__(
-        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
-    ) -> None:
-        """Closes it, as `close` does."""
-        ...
+    F64 = 1
+    F32 = 2
+    BF16 = 3
+    F16 = 4
+    E5M2 = 5
+    E4M3 = 6
+    E3M2 = 7
+    E2M3 = 8
+    I8 = 10
+    I4X2 = 11
+    I32 = 12
+    U8 = 20
+    U4X2 = 21
+    U1X8 = 22
 
 class Rows:
     """One output a call left in an `Arena`, readable until a later call rewinds it."""
@@ -471,6 +185,268 @@ class RowsTape(Rows):
         """An Arrow stream of one batch, the tape as a large list of its items' rows."""
         ...
 
+class CPUClass(IntEnum):
+    """The CPU families dispatch picks from, valued as `uform_cpu_class_t`; a RAM placement may cap at one."""
+
+    SERIAL = 1
+    MONOVERSIONED = 2
+    INTEL_HASWELL = 3
+    INTEL_SIERRA = 4
+    INTEL_SKYLAKE = 5
+    INTEL_ICELAKE = 6
+    AMD_GENOA = 7
+    INTEL_SAPPHIRE = 8
+    INTEL_GRANITE = 9
+    INTEL_DIAMOND = 10
+    AWS_G2 = 12
+    APPLE_M2 = 13
+    APPLE_M4 = 14
+    AWS_G5 = 15
+    NVIDIA_VERA = 16
+    ALIBABA_C930 = 17
+    IBM_POWER10 = 18
+    WASM32_V128 = 19
+    WASM64_EXTENDED = 20
+    LOONGSON_3A6000 = 21
+
+class GPUClass(IntEnum):
+    """The GPU families dispatch picks from, valued as `uform_gpu_class_t`; a VRAM placement may cap at one."""
+
+    NVIDIA_AMPERE = 1
+    NVIDIA_ADA = 2
+    NVIDIA_HOPPER = 3
+    NVIDIA_BLACKWELL = 4
+    NVIDIA_BLACKWELLRTX = 5
+    NVIDIA_RUBIN = 6
+    AMD_CDNA3 = 7
+    AMD_CDNA4 = 8
+    AMD_CDNA5 = 9
+    APPLE_METAL7 = 10
+    APPLE_METAL9 = 11
+    APPLE_METAL10 = 12
+
+class GPUVendor(IntEnum):
+    """The vendor whose runtime drives a GPU, valued as `uform_gpu_vendor_t`."""
+
+    NVIDIA = 1
+    AMD = 2
+    APPLE = 3
+
+@final
+class GPUDevice:
+    """One GPU this process can drive, named by its position in `gpu_devices` or as `cuda:0`."""
+
+    @property
+    def vendor(self) -> GPUVendor:
+        """The vendor whose runtime drives the device."""
+        ...
+
+    @property
+    def vendor_ordinal(self) -> int:
+        """The device's ordinal in its vendor's runtime, as nvidia-smi or rocm-smi list it."""
+        ...
+
+    @property
+    def gpu_class(self) -> GPUClass | None:
+        """The class whose kernels run on it, or None."""
+        ...
+
+    @property
+    def compute_units(self) -> int:
+        """Streaming multiprocessors or compute units."""
+        ...
+
+    @property
+    def memory_bytes(self) -> int:
+        """Device memory in bytes."""
+        ...
+
+    @property
+    def name(self) -> str:
+        """The vendor's own name for the device."""
+        ...
+
+def _gpu_devices() -> tuple[GPUDevice, ...]:
+    """Every GPU this process can drive, each named by its position or as `cuda:0`. Calls `uform_gpu_devices`.
+
+    The listing opens every GPU in it, while naming one, as `devices=["cuda:1"]`, opens that one alone.
+    """
+    ...
+
+def device_from_name(name: str, /) -> int:
+    """The position in `gpu_devices` of the GPU its vendor names `cuda:N`, `rocm:N` or `metal:N`. Calls `uform_device_from_name`.
+
+    Another spelling raises `InvalidArgumentError`, and a device this process cannot drive `DeviceError`.
+    """
+    ...
+
+class Mood(IntEnum):
+    """What an executor does once it goes idle, valued as `uform_mood_t`: sleep, or keep polling."""
+
+    PARKED = 0
+    SPINNING = 1
+
+class Outputs(IntFlag):
+    """Which surfaces an encoding keeps, deciding which of the C output pointers the binding passes."""
+
+    EMBEDDINGS = 1
+    STATES = 2
+    TOKEN_VECTORS = 4
+
+class Modality(IntEnum):
+    """What the bytes of one training item hold, valued as `uform_modality_t`."""
+
+    TEXT = 0
+    IMAGE = 1
+    VIDEO = 2
+    AUDIO = 3
+
+class Objective(IntEnum):
+    """Which losses a training step relaxes, valued as `uform_objective_t`."""
+
+    MASKED = 0
+    CONTRASTIVE = 1
+    JOINT = 2
+
+class Negatives(IntEnum):
+    """Which pairs the contrastive loss pushes apart, valued as `uform_negatives_t`."""
+
+    AMBIENT = 0
+    NAMED = 1
+
+class PairLossForm(IntEnum):
+    """How a contrastive term turns a row of scores into forces, valued as `uform_pair_loss_form_t`."""
+
+    DERIVED = 0
+    BALANCED = 1
+    RANKED = 2
+    SIGMOID = 3
+
+class LateInteractionSide(IntEnum):
+    """Which side of a late-interaction score an item takes, valued as `uform_late_interaction_side_t`."""
+
+    NONE = 0
+    QUERY = 1
+    DOCUMENT = 2
+    QUERY_AND_DOCUMENT = 3
+
+class MultimemTier(IntEnum):
+    """How a mesh's NVLink domains reduce, valued as `uform_multimem_tier_t`."""
+
+    SWITCH_REDUCED = 0
+    PEER_READ = 1
+
+@final
+class Executor:
+    """The threads or streams a verb runs on, shared across models and named by `on` and `deferred`."""
+
+    def __new__(cls, *args: object, **keywords: object) -> NoReturn: ...
+    @classmethod
+    def for_ram(
+        cls,
+        threads: int = 0,
+        *,
+        memory_domains: Sequence[int] | None = None,
+        cpu_class_ceiling: CPUClass | None = None,
+        scratch_limit: int = 0,
+    ) -> Executor:
+        """Creates an executor of host threads for RAM-resident models. Calls `uform_executor_for_ram`."""
+        ...
+
+    @classmethod
+    def for_vram(
+        cls,
+        *,
+        devices: Sequence[int | str | GPUDevice] | None = None,
+        gpu_class_ceiling: GPUClass | None = None,
+        memory_domains: Sequence[int] | None = None,
+        cpu_class_ceiling: CPUClass | None = None,
+        threads: int = 0,
+        scratch_limit: int = 0,
+    ) -> Executor:
+        """Opens one submission stream on every named device. Calls `uform_executor_for_vram`."""
+        ...
+
+    @property
+    def residency(self) -> Residency:
+        """The residency its calls compute in, closed or not. Calls `uform_executor_residency`."""
+        ...
+
+    def drain(self, mood: Mood = ...) -> None:
+        """Waits until no call holds the executor, then sets its mood until the next call. Calls `uform_executor_drain`."""
+        ...
+
+    def close(self) -> None:
+        """Waits for the call holding it, then releases its threads or streams at once. Calls `uform_executor_close`.
+
+        Arenas made on it may stay open, and closing twice is safe. Never close it from a callback of a call it runs:
+        the thread serving that call gets `ContendedError`, the executor left open, and any other waits forever. Raises
+        `DeviceError`, the executor closed all the same, if a device could not finish its work, as the memory it may
+        still write then stays allocated.
+        """
+        ...
+
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
+    ) -> None:
+        """Closes it, as `close` does."""
+        ...
+
+    def __repr__(self) -> str: ...
+
+class Residency(IntEnum):
+    """Where an arena's outputs live, valued as `uform_residency_t`."""
+
+    RAM = 1
+    VRAM = 2
+
+@final
+class Arena:
+    """The memory every output whose length scales with a call lands in, rewound by each call handed it.
+
+    The arena holds the executor that made it, which is freed only once the arena and every result over it are gone.
+    A call given no arena lands in a fresh one its result owns, in host memory even on a GPU executor. A result of an
+    earlier call on a reused arena raises `ValueError` once read, and while a view of one is alive, a call naming the
+    arena and `close` raise `ContendedError`.
+    """
+
+    @overload
+    def __new__(cls) -> Self:
+        """Makes host pages for calls on the calling thread. Calls `uform_arena_init`."""
+        ...
+
+    @overload
+    def __new__(cls, executor: Executor | None = None, /, *, residency: Residency) -> Self:
+        """Makes memory for calls on `executor`, or on the calling thread for `None`. Calls `uform_arena_init`.
+
+        `Residency.RAM` is host pages, page-locked for a GPU executor, whose calls copy their outputs into them, or
+        storage an Apple GPU shares with the host, with no copy. `Residency.VRAM` keeps the outputs on the GPU.
+        """
+        ...
+
+    @property
+    def residency(self) -> Residency:
+        """The residency the arena was made with. Calls `uform_arena_residency`."""
+        ...
+
+    def close(self) -> None:
+        """Refuses later calls naming the arena, waits out the calls writing it, and frees its memory.
+
+        Raises `ContendedError`, also a `BufferError`, while a NumPy view, `memoryview` or DLPack tensor of a result
+        is alive, and leaves the arena open then. It stays open too if its stream could not wait for a dropped export's
+        consumer, raising why, as `UninitializedError` once its executor closed. Raises `DeviceError`, the arena closed
+        all the same, if its memory could not be freed. Closing twice is safe. Calls `uform_arena_close`.
+        """
+        ...
+
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
+    ) -> None:
+        """Closes it, as `close` does."""
+        ...
+
 @final
 class Deferred[AnswerT]:
     """A call a `DeferredOn` submitted: `await` it, or `wait()` for it; dropping it waits."""
@@ -514,8 +490,8 @@ class ModelDescription:
         ...
 
     @property
-    def quantization(self) -> Scalar:
-        """The scalar the transformer blocks run in."""
+    def quantization(self) -> DType:
+        """The dtype the transformer blocks run in."""
         ...
 
     @property
@@ -593,7 +569,7 @@ class Model:
         memory_domains: Sequence[int] | None = None,
         cpu_class_ceiling: CPUClass | None = None,
         executor: Executor | None = None,
-        quantization: Scalar = ...,
+        quantization: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
     ) -> Model:
@@ -609,7 +585,7 @@ class Model:
         memory_domains: Sequence[int] | None = None,
         cpu_class_ceiling: CPUClass | None = None,
         executor: Executor | None = None,
-        quantization: Scalar = ...,
+        quantization: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
     ) -> Model:
@@ -622,10 +598,10 @@ class Model:
         path: _PathLike,
         /,
         *,
-        devices: Sequence[int | str] | None = None,
+        devices: Sequence[int | str | GPUDevice],
         gpu_class_ceiling: GPUClass | None = None,
         executor: Executor | None = None,
-        quantization: Scalar = ...,
+        quantization: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
     ) -> Model:
@@ -638,10 +614,10 @@ class Model:
         buffer: Buffer,
         /,
         *,
-        devices: Sequence[int | str] | None = None,
+        devices: Sequence[int | str | GPUDevice],
         gpu_class_ceiling: GPUClass | None = None,
         executor: Executor | None = None,
-        quantization: Scalar = ...,
+        quantization: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
     ) -> Model:
@@ -679,7 +655,7 @@ class Model:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -694,7 +670,7 @@ class Model:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -709,7 +685,7 @@ class Model:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -724,7 +700,7 @@ class Model:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -739,7 +715,7 @@ class Model:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -755,7 +731,7 @@ class Model:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1043,6 +1019,19 @@ class Mesh:
         """The mesh's shape and this process's place in it. Calls `uform_mesh_describe`."""
         ...
 
+    def close(self) -> None:
+        """Refuses later calls on the mesh and waits out those running. Calls `uform_mesh_close`.
+
+        Later verbs on it, and a trainer made over it afterwards, raise `UninitializedError`, while one made before
+        keeps stepping. A second call does nothing, and it never raises.
+        """
+        ...
+
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
+    ) -> None: ...
+
 @final
 class TrainerStepStats:
     """What the steps since the last read report, overwritten by every call it is passed to.
@@ -1153,7 +1142,8 @@ class Trainer:
         """Waits out the calls in flight, then releases the trainer's state at once. Calls `uform_trainer_close`.
 
         Later verbs on it, and on the `on` and `deferred` receivers made from it, raise `UninitializedError`;
-        its mesh stays. A second call does nothing, and it never raises.
+        its mesh stays. A second call does nothing. Raises `DeviceError`, the trainer closed all the same, if a GPU
+        could not finish its work, as everything the trainer held then stays allocated.
         """
         ...
 
@@ -1166,6 +1156,7 @@ class Trainer:
         modalities: Sequence[Modality],
         contents: _Texts,
         /,
+        arena: Arena | None = None,
         *,
         cliques: _Words | None = None,
         temperature_groups: _Words | None = None,
@@ -1173,8 +1164,7 @@ class Trainer:
         choices: _Texts | None = None,
         choice_targets: Sequence[Buffer] | _Tape | None = None,
         relations: Relations | None = None,
-        arena: Arena | None = None,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         stats: TrainerStepStats | None = None,
     ) -> Rows | None:
         """Applies one optimizer step over this process's items and every peer's. Calls `uform_trainer_step`."""
@@ -1209,7 +1199,7 @@ class On[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1221,7 +1211,7 @@ class On[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1233,7 +1223,7 @@ class On[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1245,7 +1235,7 @@ class On[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1257,7 +1247,7 @@ class On[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1270,7 +1260,7 @@ class On[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1292,6 +1282,7 @@ class On[TargetT]:
         modalities: Sequence[Modality],
         contents: _Texts,
         /,
+        arena: Arena | None = None,
         *,
         cliques: _Words | None = None,
         temperature_groups: _Words | None = None,
@@ -1299,8 +1290,7 @@ class On[TargetT]:
         choices: _Texts | None = None,
         choice_targets: Sequence[Buffer] | _Tape | None = None,
         relations: Relations | None = None,
-        arena: Arena | None = None,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         stats: TrainerStepStats | None = None,
     ) -> Rows | None: ...
     def save(
@@ -1328,7 +1318,7 @@ class DeferredOn[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1340,7 +1330,7 @@ class DeferredOn[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1352,7 +1342,7 @@ class DeferredOn[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1364,7 +1354,7 @@ class DeferredOn[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1376,7 +1366,7 @@ class DeferredOn[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1389,7 +1379,7 @@ class DeferredOn[TargetT]:
         arena: Arena | None = None,
         *,
         outputs: Outputs = ...,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: EncodeStats | None = None,
@@ -1411,6 +1401,7 @@ class DeferredOn[TargetT]:
         modalities: Sequence[Modality],
         contents: _Texts,
         /,
+        arena: Arena | None = None,
         *,
         cliques: _Words | None = None,
         temperature_groups: _Words | None = None,
@@ -1418,8 +1409,7 @@ class DeferredOn[TargetT]:
         choices: _Texts | None = None,
         choice_targets: Sequence[Buffer] | _Tape | None = None,
         relations: Relations | None = None,
-        arena: Arena | None = None,
-        outputs_scalar: Scalar = ...,
+        outputs_dtype: DType = ...,
         stats: TrainerStepStats | None = None,
     ) -> Deferred[Rows | None]: ...
     def save(
@@ -1427,3 +1417,29 @@ class DeferredOn[TargetT]:
     ) -> Deferred[None]: ...
 
 # endregion: Receivers
+
+# region: Library Probes
+
+__version__: str
+
+def _version() -> str:
+    """The library's semantic version. Calls `uform_version_name`."""
+    ...
+
+def _capabilities_compiled() -> str:
+    """The hardware capabilities this binary was compiled with. Calls `uform_capabilities_compiled`."""
+    ...
+
+def _training_compiled() -> bool:
+    """Whether the linked library was built with training. Calls `uform_training_compiled`."""
+    ...
+
+def _encoder_dtypes_compiled() -> int:
+    """The block-product dtypes this build's encoder compiles, bit n standing for the DType n. Calls `uform_encoder_dtypes_compiled`."""
+    ...
+
+def _capabilities_available() -> str:
+    """The hardware capabilities this machine offers at runtime. Calls `uform_capabilities_available`."""
+    ...
+
+# endregion: Library Probes

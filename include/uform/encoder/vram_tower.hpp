@@ -31,7 +31,7 @@ struct vram_placer {
     /** A device's fused products read their weights paired. */
     static constexpr pack_order_t pack_order_k = pack_order_t::paired_k;
 
-    [[no_unique_address]] nk::allocator<b8_t> allocator {};
+    [[no_unique_address]] nk::policy_allocator<b8_t> allocator {};
 
     /** The raw handle of @c stream_record , which the packs queue on. */
     nk_stream_t stream = nullptr;
@@ -41,7 +41,7 @@ struct vram_placer {
     template <a_trivially_copyable value_type_>
     [[nodiscard]] expected_t place(std::span<value_type_ const> values, placed_array<value_type_>& target,
                                    sz::string_view_t what) const noexcept {
-        target = placed_array<value_type_> {nk::allocator<value_type_> {allocator}};
+        target = placed_array<value_type_> {nk::policy_allocator<value_type_> {allocator}};
         if (values.empty()) return {};
         if (st::failed(target.resize(st::assume_uninitialized, values.size())))
             return expected_t::fail(status_code_t::out_of_memory_k, "{} allocation failed ({} bytes)", what,
@@ -231,7 +231,7 @@ struct vram_tower {
                                                   "fused device products tile {}-wide heads, not {}",
                                                   steps_t::fused_head_width_k, geometry.head_width);
         // The weights allocate and free on no stream, outliving the one their packs queue on
-        vram_placer<entries_kit_type_> const placer {nk::allocator<b8_t> {policy, nullptr},
+        vram_placer<entries_kit_type_> const placer {nk::policy_allocator<b8_t> {policy, nullptr},
                                                      entries_kit_type_::raw(stream), &stream};
         auto [weights, status] = pack_weights<products_kit_type_, block_products_kit_type_, staging_kit_type_>(
             checkpoint, geometry, placer);

@@ -73,7 +73,7 @@
  *  uform_trainer_step_stats_t stats = {0};
  *  uform_trainer_step(&(uform_trainer_step_t){
  *      .trainer = trainer, .executor = executor, .outcome = &outcome, .count = 4,
- *      .modalities = modalities, .contents = {bytes, offsets, uform_scalar_u8_k}, .cliques = (uint32_t[]){0, 0, 1, 1},
+ *      .modalities = modalities, .contents = {bytes, offsets, uform_dtype_u8_k}, .cliques = (uint32_t[]){0, 0, 1, 1},
  *      .relations = {.attract = {attract_offsets, attract_ids, NULL}}, .stats = &stats});
  *
  *  uform_trainer_save(&(uform_trainer_save_t){
@@ -286,6 +286,14 @@ typedef enum uform_pair_loss_form_t {
     uform_pair_loss_form_sigmoid_k = 3,
 } uform_pair_loss_form_t;
 
+/** The canonical spelling of a pair-loss form, as @c uform_pair_loss_form_ranked_k spells
+ *  "ranked". */
+UFORM_EXPORT char const* uform_pair_loss_form_name(uform_pair_loss_form_t form);
+
+/** Reads a pair-loss form back from its spelling into @p form, or fails with
+ *  @c uform_status_invalid_argument_k. */
+UFORM_EXPORT uform_status_t uform_pair_loss_form_from_name(uform_bytes_view_t name, uform_pair_loss_form_t* form);
+
 /** How the contrastive loss scores the pooled embeddings; @c uform_contrastive_defaults hands
  *  out the default each field names. */
 typedef struct uform_contrastive_t {
@@ -390,6 +398,15 @@ typedef enum uform_late_interaction_side_t {
     uform_late_interaction_side_query_and_document_k = 3,
 } uform_late_interaction_side_t;
 
+/** The canonical spelling of a late-interaction side, as
+ *  @c uform_late_interaction_side_query_and_document_k spells "query-and-document". */
+UFORM_EXPORT char const* uform_late_interaction_side_name(uform_late_interaction_side_t side);
+
+/** Reads a late-interaction side back from its spelling into @p side, or fails with
+ *  @c uform_status_invalid_argument_k. */
+UFORM_EXPORT uform_status_t uform_late_interaction_side_from_name(uform_bytes_view_t name,
+                                                                  uform_late_interaction_side_t* side);
+
 /** SearchJev's calibrated choices over the byte decoder, the masked head's untied byte logits
  *  read at a mask byte appended to a state and restricted to the item's legal bytes. Each choice
  *  item scores @c −Σt · log(p) + brier_weight · Σ(p − t)², with @c p that restricted softmax and
@@ -476,7 +493,7 @@ typedef struct uform_mesh_bootstrap_t {
     /** Output for the new mesh, written once every process has joined. */
     uform_mesh_t* mesh;
 
-    /** A VRAM executor whose devices are this process's members of the mesh. */
+    /** Required: a VRAM executor, whose devices are this process's members of the mesh. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -506,6 +523,14 @@ typedef enum uform_multimem_tier_t {
      *  absent; bit-identical results. */
     uform_multimem_tier_peer_read_k = 1,
 } uform_multimem_tier_t;
+
+/** The canonical spelling of a multimem tier, as
+ *  @c uform_multimem_tier_peer_read_k spells "peer-read". */
+UFORM_EXPORT char const* uform_multimem_tier_name(uform_multimem_tier_t tier);
+
+/** Reads a multimem tier back from its spelling into @p tier, or fails with
+ *  @c uform_status_invalid_argument_k. */
+UFORM_EXPORT uform_status_t uform_multimem_tier_from_name(uform_bytes_view_t name, uform_multimem_tier_t* tier);
 
 /** What a mesh reports about itself. */
 typedef struct uform_mesh_description_t {
@@ -550,34 +575,31 @@ typedef struct uform_mesh_describe_t {
 /** Reports a mesh's shape and this process's place in it. */
 UFORM_EXPORT void uform_mesh_describe(uform_mesh_describe_t* arguments);
 
-/** Waits for the calls naming the mesh, then frees it; @c NULL is safe, and it cannot fail, so
- *  takes no outcome. Free every trainer made over it first. */
+/** The arguments of @c uform_mesh_close. */
+typedef struct uform_mesh_close_t {
+
+    /** The mesh to be closed; @c NULL and one already closed succeed. */
+    uform_mesh_t mesh;
+
+    /** Output for the outcome, final on return. */
+    uform_outcome_t* outcome;
+} uform_mesh_close_t;
+
+/**
+ *  @brief Closes a mesh: refuses every later call naming it with @c uform_status_uninitialized_k
+ *      and waits out those running. It holds nothing to release, so a trainer made over it keeps
+ *      stepping until its own close. @c NULL and a second close do nothing.
+ *
+ *  For bindings whose references are shared, where the last reference may die long after the
+ *  caller is done; C, C++ and Rust may call @c uform_mesh_free alone. Never call it from a
+ *  callback of a call it holds, such as a progress handler, as the close waits for that call. The
+ *  outcome is always @c uform_status_success_k .
+ */
+UFORM_EXPORT void uform_mesh_close(uform_mesh_close_t* arguments);
+
+/** Frees a mesh, closing it first if no close did; @c NULL is safe, and it cannot fail, so takes
+ *  no outcome. Free every trainer made over it first. */
 UFORM_EXPORT void uform_mesh_free(uform_mesh_t mesh);
-
-/** The canonical spelling of a multimem tier, as
- *  @c uform_multimem_tier_peer_read_k spells "peer-read". */
-UFORM_EXPORT char const* uform_multimem_tier_name(uform_multimem_tier_t tier);
-
-/** Reads a multimem tier back from its spelling into @p tier, or fails with
- *  @c uform_status_invalid_argument_k. */
-UFORM_EXPORT uform_status_t uform_multimem_tier_from_name(uform_bytes_view_t name, uform_multimem_tier_t* tier);
-
-/** The canonical spelling of a pair-loss form, as @c uform_pair_loss_form_ranked_k spells
- *  "ranked". */
-UFORM_EXPORT char const* uform_pair_loss_form_name(uform_pair_loss_form_t form);
-
-/** Reads a pair-loss form back from its spelling into @p form, or fails with
- *  @c uform_status_invalid_argument_k. */
-UFORM_EXPORT uform_status_t uform_pair_loss_form_from_name(uform_bytes_view_t name, uform_pair_loss_form_t* form);
-
-/** The canonical spelling of a late-interaction side, as
- *  @c uform_late_interaction_side_query_and_document_k spells "query-and-document". */
-UFORM_EXPORT char const* uform_late_interaction_side_name(uform_late_interaction_side_t side);
-
-/** Reads a late-interaction side back from its spelling into @p side, or fails with
- *  @c uform_status_invalid_argument_k. */
-UFORM_EXPORT uform_status_t uform_late_interaction_side_from_name(uform_bytes_view_t name,
-                                                                  uform_late_interaction_side_t* side);
 
 /** A training run: the tower replicas, gradients, optimizer moments, heads, temperatures and the
  *  collectives sized by them, queued on the streams of the executor it was made with. It must not
@@ -591,7 +613,7 @@ typedef struct uform_trainer_init_vram_t {
     /** Output for the new trainer, written once the call completes. */
     uform_trainer_t* trainer;
 
-    /** A VRAM executor, every device of which holds one replica. */
+    /** Required: a VRAM executor, every device of which holds one replica. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -731,7 +753,8 @@ typedef struct uform_trainer_step_t {
     /** The run to advance. */
     uform_trainer_t trainer;
 
-    /** The executor the trainer was created on; any other is undefined. */
+    /** Scheduled: the executor the trainer was created on runs the call, where @c NULL answers
+     *  @c uform_status_device_k and any other is undefined. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -748,7 +771,7 @@ typedef struct uform_trainer_step_t {
      *  reports @c uform_status_unsupported_k. */
     uform_modality_t const* modalities;
 
-    /** The items' bytes, one entry each, of @c uform_scalar_u8_k: UTF-8 text or an encoded
+    /** The items' bytes, one entry each, of @c uform_dtype_u8_k: UTF-8 text or an encoded
      *  file, as @c modalities tags it. One tape mixes the modalities, so it is not the encode
      *  verbs' @c texts. */
     uform_tape_view_t contents;
@@ -765,14 +788,14 @@ typedef struct uform_trainer_step_t {
      *  @c NULL makes every item @c uform_late_interaction_side_none_k. */
     uform_late_interaction_side_t const* sides;
 
-    /** The @b optional legal choices of each item, one byte each, @c uform_scalar_u8_k, as
+    /** The @b optional legal choices of each item, one byte each, @c uform_dtype_u8_k, as
      *  @c uform_text_choose_t reads them; @c NULL offsets make no choices, and an item offering
      *  none makes none. Read when the run trains choices: a text item offering any is the state
      *  its answer follows, and the call appends the mask byte, cutting a state longer than a row
      *  at its head. */
     uform_tape_view_t choices;
 
-    /** The target probability of each choice, @c uform_scalar_f32_k, in @c choices order, as
+    /** The target probability of each choice, @c uform_dtype_f32_k, in @c choices order, as
      *  @c uform_text_choose_t lands its probabilities: each item's entry as long as its entry of
      *  @c choices, summing to one. Read with @c choices. */
     uform_tape_view_t choice_targets;
@@ -788,8 +811,8 @@ typedef struct uform_trainer_step_t {
     /** Memory for @c embeddings, rewound by the call. */
     uform_arena_t arena;
 
-    /** The scalar type @c embeddings lands as. */
-    uform_scalar_t outputs_scalar;
+    /** The dtype @c embeddings lands as. */
+    uform_dtype_t outputs_dtype;
 
     /** The @b optional report; @c NULL skips it, and with it the readback of the losses. */
     uform_trainer_step_stats_t* stats;
@@ -812,7 +835,8 @@ typedef struct uform_trainer_save_t {
     /** The run to save. */
     uform_trainer_t trainer;
 
-    /** The executor the trainer was created on; any other is undefined. */
+    /** Scheduled: the executor the trainer was created on runs the call, where @c NULL answers
+     *  @c uform_status_device_k and any other is undefined. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -833,6 +857,16 @@ typedef struct uform_trainer_save_t {
  *  return at once. */
 UFORM_EXPORT void uform_trainer_save(uform_trainer_save_t* arguments);
 
+/** The arguments of @c uform_trainer_close. */
+typedef struct uform_trainer_close_t {
+
+    /** The trainer to be closed; @c NULL and one already closed succeed. */
+    uform_trainer_t trainer;
+
+    /** Output for the outcome, final on return. */
+    uform_outcome_t* outcome;
+} uform_trainer_close_t;
+
 /**
  *  @brief Closes a trainer: waits out the calls already naming it, then releases its optimizer
  *      state, device buffers, threads and a one-process mesh of its own at once, keeping a shell
@@ -842,8 +876,14 @@ UFORM_EXPORT void uform_trainer_save(uform_trainer_save_t* arguments);
  *  For bindings whose references are shared, where the last reference may die long after the
  *  caller is done; C, C++ and Rust may call @c uform_trainer_free alone. Never call it from a
  *  callback of a call it holds, such as a progress handler, as the close waits for that call.
+ *  While its executor is closing, it waits for that close too, so call neither it nor the free from
+ *  a callback of a call on another executor.
+ *
+ *  @par Statuses:
+ *  - @c uform_status_device_k A GPU could not finish what was queued on it. The trainer is closed
+ *    all the same, and everything it held stays allocated until the process ends.
  */
-UFORM_EXPORT void uform_trainer_close(uform_trainer_t trainer);
+UFORM_EXPORT void uform_trainer_close(uform_trainer_close_t* arguments);
 
 /** Frees a trainer, closing it first if no close did; @c NULL is safe, and it cannot fail, so
  *  takes no outcome. */

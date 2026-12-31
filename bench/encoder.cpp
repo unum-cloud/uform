@@ -29,7 +29,7 @@
 
 #include "uform/encode.h" // `uform_text_encode`, `uform_text_choose`
 #include "uform/model.h"  // `uform_model_load_ram`, `uform_model_load_vram`, `uform_model_describe`
-#include "uform/types.h"  // `uform_executor_for_ram`, `uform_arena_init`, the class and scalar names
+#include "uform/types.h"  // `uform_executor_for_ram`, `uform_arena_init`, the class and dtype names
 
 #include "harness.hpp" // `loop_t`, `run`, `read_bench_settings`, `setting_text`
 
@@ -69,7 +69,7 @@ struct tape_t {
     std::vector<std::size_t> offsets;
 
     /** The tape as a C view into @c bytes and @c offsets , valid while the tape stays unchanged. */
-    [[nodiscard]] uform_tape_view_t view() const noexcept { return {bytes.data(), offsets.data(), uform_scalar_u8_k}; }
+    [[nodiscard]] uform_tape_view_t view() const noexcept { return {bytes.data(), offsets.data(), uform_dtype_u8_k}; }
 };
 
 /** @p count items of @p length lowercase letters each, drawn from @p seed . */
@@ -114,7 +114,7 @@ static void encode_texts(loop_t& loop, session_t const& session, std::size_t bat
                                    .texts = texts.view(),
                                    .embeddings = &embeddings,
                                    .arena = session.arena,
-                                   .outputs_scalar = uform_scalar_f32_k,
+                                   .outputs_dtype = uform_dtype_f32_k,
                                    .stats = &stats};
     uform_text_encode(&arguments);
     if (outcome.status != uform_status_success_k) return loop.fail(message_of(outcome));
@@ -181,9 +181,9 @@ int main(int argc, char** argv) {
         return fmt::println(stderr, "uform_bench_encoder: --cpu-class-ceiling caps ram, " //
                                     "--gpu-class-ceiling caps vram"),
                1;
-    uform_scalar_t precision = uform_scalar_unknown_k;
-    if (uform_scalar_from_name(bytes_of(precision_text), &precision) != uform_status_success_k ||
-        (precision != uform_scalar_bf16_k && precision != uform_scalar_e4m3_k))
+    uform_dtype_t precision = uform_dtype_unknown_k;
+    if (uform_dtype_from_name(bytes_of(precision_text), &precision) != uform_status_success_k ||
+        (precision != uform_dtype_bf16_k && precision != uform_dtype_e4m3_k))
         return fmt::println(stderr, "uform_bench_encoder: --precision takes bf16 or e4m3, not {}", precision_text), 1;
 
     bench_settings_t const settings = read_bench_settings(argc, argv);
@@ -246,7 +246,7 @@ int main(int argc, char** argv) {
     char const* const class_name = home == "vram" ? uform_gpu_class_name(session.description.gpu_class)
                                                   : uform_cpu_class_name(session.description.cpu_class);
     fmt::println("- Model: {} in {} as {}, {} dimensions, context {}", class_name, home,
-                 uform_scalar_name(session.description.quantization), session.description.dimensions,
+                 uform_dtype_name(session.description.quantization), session.description.dimensions,
                  session.description.context);
 
     bool failed = false;

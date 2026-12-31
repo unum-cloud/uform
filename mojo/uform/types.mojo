@@ -1,4 +1,4 @@
-"""The vocabulary every verb shares: statuses, scalars, views, executors, arenas, and the one error type.
+"""The vocabulary every verb shares: statuses, dtypes, views, executors, arenas, and the one error type.
 
 `Error` is the only error type the binding raises: Mojo allows at most one per function, so a second
 would force every caller raising `Error` to catch and convert. A refusal is a failure, not an
@@ -23,6 +23,7 @@ from std.ffi import c_char, c_int, c_size_t
 from std.builtin._coroutine import AnyCoroutine, _suspend_async
 from std.memory import ArcPointer, stack_allocation
 from std.os import abort
+from std.reflection import reflect
 from std.runtime._asyncrt import _async_execute
 from std.sys.info import size_of
 from std.utils import StaticTuple
@@ -39,6 +40,13 @@ AArch64, so it lands in the same register a pointer would."""
 comptime NULL_ADDRESS = 0
 """The null pointer, as `Address` spells it."""
 
+comptime ARROW_DEVICE_CPU = Int32(1)
+"""Arrow's number for memory the host reads."""
+comptime ARROW_DEVICE_CUDA = Int32(2)
+"""Arrow's number for CUDA device memory."""
+comptime ARROW_DEVICE_ROCM = Int32(10)
+"""Arrow's number for ROCm device memory."""
+
 comptime CString = Pointer[c_char, ImmUntrackedOrigin]
 """A static null-terminated C string the engine owns, as the name tables and messages hand them out."""
 
@@ -51,8 +59,177 @@ def _anchor[origin: Origin]() -> ref[origin] NoneType:
 comptime _UnionOrigin[first: ImmOrigin, second: ImmOrigin] = ImmOrigin(origin_of(_anchor[first](), _anchor[second]()))
 """Both origins at once, for a value that borrows from each."""
 
-
 # endregion Pointers
+
+# region Signatures
+
+comptime Verb[Arguments: AnyType] = def(Pointer[Arguments, MutAnyOrigin]) thin abi("C") -> None
+"""Every struct verb: one argument structure named after it, its outputs written through its pointers."""
+
+comptime Release = def(Address) thin abi("C") -> None
+"""The positional `_free` family; `NULL` is safe."""
+
+comptime ArenaGeneration = def(Address) thin abi("C") -> UInt64
+"""`uform_arena_generation`: the calls that landed outputs in an arena, advanced once by each as it rewinds it."""
+
+comptime ResidencyOf = def(Address) thin abi("C") -> c_int
+"""`uform_arena_residency` and `uform_executor_residency`: where an arena's outputs live or an executor computes."""
+
+comptime ArenaDevice = def(Address, Pointer[Int32, MutAnyOrigin], Pointer[Int64, MutAnyOrigin]) thin abi("C") -> None
+"""`uform_arena_device`: Arrow's device type and the vendor's ordinal of an arena's outputs."""
+
+comptime OutcomeStatus = def(Pointer[Outcome, MutAnyOrigin]) thin abi("C") -> c_int
+"""`uform_outcome_wait` and `uform_outcome_status`: an outcome's status, the first once it is final."""
+
+comptime NameOf = def(c_int) thin abi("C") -> CString
+"""The `_name` family: an enumerator's static spelling."""
+
+comptime FromName = def(BytesViewArguments, Pointer[c_int, MutAnyOrigin]) thin abi("C") -> c_int
+"""The `_from_name` family: reads a spelling back into its enumerator, or fails with `INVALID_ARGUMENT`."""
+
+comptime GPUDevices = Verb[GPUDevicesArguments]
+"""`uform_gpu_devices`."""
+comptime ExecutorForRAM = Verb[ExecutorForRAMArguments]
+"""`uform_executor_for_ram`."""
+comptime ExecutorForVRAM = Verb[ExecutorForVRAMArguments]
+"""`uform_executor_for_vram`."""
+comptime ExecutorDrain = Verb[ExecutorDrainArguments]
+"""`uform_executor_drain`."""
+comptime ArenaInit = Verb[ArenaInitArguments]
+"""`uform_arena_init`."""
+comptime ArenaHoldOutputs = Verb[ArenaHoldOutputsArguments]
+"""`uform_arena_hold_outputs`: `contended`, with nothing held, while a call holds the arena."""
+
+
+@fieldwise_init
+struct BytesViewArguments(ImplicitlyCopyable, TrivialRegisterPassable):
+    """`uform_bytes_view_t`, laid out as the ABI declares it; register-passable, since the name tables
+    take it by value, which an `Optional` field would forbid."""
+
+    var data: Address
+    var length: c_size_t
+
+
+@fieldwise_init
+struct TapeViewArguments(Defaultable, ImplicitlyCopyable):
+    """`uform_tape_view_t`, laid out as the ABI declares it."""
+
+    var data: Address
+    var offsets: Optional[Pointer[c_size_t, ImmUntrackedOrigin]]
+    var dtype: ScalarKind
+
+    def __init__(out self):
+        """Nothing written, which is what a failed call leaves and an absent tape crosses as."""
+        self = Self(NULL_ADDRESS, None, ScalarKind.UNKNOWN)
+
+
+@fieldwise_init
+struct RowsViewArguments(Defaultable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """`uform_rows_view_t`, laid out as the ABI declares it."""
+
+    var data: Address
+    var stride: c_size_t
+    var columns: c_size_t
+    var dtype: ScalarKind
+
+    def __init__(out self):
+        """Nothing written, which is what a failed call leaves."""
+        self = Self(NULL_ADDRESS, 0, 0, ScalarKind.UNKNOWN)
+
+
+@fieldwise_init
+struct RowsTapeViewArguments(Defaultable, ImplicitlyCopyable):
+    """`uform_rows_tape_view_t`, laid out as the ABI declares it."""
+
+    var rows: RowsViewArguments
+    var offsets: Optional[Pointer[c_size_t, ImmUntrackedOrigin]]
+
+    def __init__(out self):
+        """Nothing written, which is what a failed call leaves."""
+        self = Self(RowsViewArguments(), None)
+
+
+@fieldwise_init
+struct RAMOptionsArguments(ImplicitlyCopyable):
+    """`uform_ram_options_t`, laid out as the ABI declares it."""
+
+    var memory_domains: Optional[Pointer[Int32, ImmUntrackedOrigin]]
+    var memory_domains_count: c_size_t
+
+
+@fieldwise_init
+struct VRAMOptionsArguments(ImplicitlyCopyable):
+    """`uform_vram_options_t`, laid out as the ABI declares it."""
+
+    var devices: Optional[Pointer[Int32, ImmUntrackedOrigin]]
+    var devices_count: c_size_t
+
+
+@fieldwise_init
+struct GPUDevicesArguments(ImplicitlyCopyable):
+    """`uform_gpu_devices_t`, laid out as the ABI declares it."""
+
+    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
+    var devices: Optional[Pointer[GPUDevice, MutUntrackedOrigin]]
+    var devices_capacity: c_size_t
+    var devices_count: Optional[Pointer[c_size_t, MutUntrackedOrigin]]
+
+
+@fieldwise_init
+struct ExecutorForRAMArguments(ImplicitlyCopyable):
+    """`uform_executor_for_ram_t`, laid out as the ABI declares it."""
+
+    var executor: Optional[Pointer[Address, MutUntrackedOrigin]]
+    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
+    var ram: RAMOptionsArguments
+    var cpu_class_ceiling: CPUClass
+    var threads: c_size_t
+    var scratch_limit: c_size_t
+
+
+@fieldwise_init
+struct ExecutorForVRAMArguments(ImplicitlyCopyable):
+    """`uform_executor_for_vram_t`, laid out as the ABI declares it."""
+
+    var executor: Optional[Pointer[Address, MutUntrackedOrigin]]
+    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
+    var vram: VRAMOptionsArguments
+    var gpu_class_ceiling: GPUClass
+    var streams: Optional[Pointer[Address, ImmUntrackedOrigin]]
+    var ram: RAMOptionsArguments
+    var cpu_class_ceiling: CPUClass
+    var threads: c_size_t
+    var scratch_limit: c_size_t
+
+
+@fieldwise_init
+struct ExecutorDrainArguments(ImplicitlyCopyable):
+    """`uform_executor_drain_t`, laid out as the ABI declares it."""
+
+    var executor: Address
+    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
+    var mood: Mood
+
+
+@fieldwise_init
+struct ArenaInitArguments(ImplicitlyCopyable):
+    """`uform_arena_init_t`, laid out as the ABI declares it."""
+
+    var arena: Optional[Pointer[Address, MutUntrackedOrigin]]
+    var executor: Address
+    var residency: Residency
+    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
+
+
+@fieldwise_init
+struct ArenaHoldOutputsArguments(ImplicitlyCopyable):
+    """`uform_arena_hold_outputs_t`, laid out as the ABI declares it."""
+
+    var arena: Address
+    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
+
+
+# endregion Signatures
 
 # region Errors
 
@@ -78,7 +255,7 @@ struct Status(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     comptime UNSUPPORTED_LAYOUT = Self(4)
     """A stride or packing the model cannot read."""
     comptime UNKNOWN_KIND = Self(5)
-    """A scalar, modality or name this build does not know."""
+    """A dtype, modality or name this build does not know."""
     comptime IO = Self(7)
     """A checkpoint file could not be opened, read or written."""
     comptime DEVICE = Self(8)
@@ -90,7 +267,7 @@ struct Status(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     comptime OVERFLOW = Self(11)
     """A count would pass the largest value its type holds."""
     comptime UNINITIALIZED = Self(12)
-    """The handle the call operates on is missing, refused before any other check."""
+    """The handle the call operates on is missing or closed, refused before any other check."""
     comptime CONFIG_MISMATCH = Self(13)
     """The request contradicts a frozen configuration, like resuming a checkpoint of another geometry."""
     comptime CONTENDED = Self(14)
@@ -176,11 +353,27 @@ struct Error(Copyable, ImplicitlyCopyable, Writable):
                     writer.write("symbol-missing")
                 case == Status.VERSION_MISMATCH:
                     writer.write("version-mismatch")
+                case == Status.SHAPE_MISMATCH:
+                    writer.write("shape-mismatch")
+                case == Status.UNSUPPORTED_LAYOUT:
+                    writer.write("unsupported-layout")
+                case == Status.INVALID_ARGUMENT:
+                    writer.write("invalid-argument")
+                case == Status.CONTENDED:
+                    writer.write("contended")
+                case == Status.UNINITIALIZED:
+                    writer.write("uninitialized")
+                case == Status.OVERFLOW:
+                    writer.write("overflow")
+                case == Status.DEVICE:
+                    writer.write("device")
                 case _:
                     writer.write("status ", self.status.code)
         writer.write(" [", self.detail, "]")
         if case .some(message) = self.message:
-            writer.write(": ", text_at(message))
+            var text = text_at(message)
+            if not self.name or text != text_at(self.name.value()):
+                writer.write(": ", text)
 
 
 def text_at(text: CString) -> String:
@@ -190,22 +383,22 @@ def text_at(text: CString) -> String:
 
 # endregion Errors
 
-# region Scalars
+# region DTypes
 
 
 @fieldwise_init
 struct ScalarKind(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """The scalar types a model computes in and its outputs land as, `uform_scalar_t` named by width.
+    """The dtypes a model computes in and its outputs land as, `uform_dtype_t` named by width.
 
-    Named `ScalarKind` because Mojo's own `Scalar` is the element type it describes. The `xN`
-    suffixes spell how many logical dimensions share one byte. `Library.scalar_name` spells each one
+    Named `ScalarKind` because `DType` and `Scalar` are Mojo's own names. The `xN`
+    suffixes spell how many logical dimensions share one byte. `Library.dtype_name` spells each one
     as the engine does.
     """
 
     var code: c_int
-    """The raw `uform_scalar_t` value the ABI exchanges."""
+    """The raw `uform_dtype_t` value the ABI exchanges."""
     comptime UNKNOWN = Self(0)
-    """No scalar named, an unset field refused rather than written at the wrong width."""
+    """No dtype named, an unset field refused rather than written at the wrong width."""
     comptime F64 = Self(1)
     """IEEE-754 binary64."""
     comptime F32 = Self(2)
@@ -289,50 +482,380 @@ struct ScalarKind(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
         return size_of[dtype]() * 8 == bits
 
 
-# endregion Scalars
+# endregion DTypes
 
-# region Execution
+# region Inputs
 
 
 @fieldwise_init
-struct Completion(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """Whether a verb returns with its final status or once submitted, `uform_completion_t`.
+struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
+    """A run of the caller's bytes and its length, never null-terminated: every path, buffer and name.
 
-    The receiver picks it: the model and `model.on(executor)` pass `BLOCKING`, and
-    `model.deferred(executor)` passes `DEFERRED`, so no verb takes it as an argument.
+    Parameters:
+        origin: The caller's storage, which the view keeps alive for as long as it is used.
     """
 
-    var code: c_int
-    """The raw `uform_completion_t` value the ABI exchanges."""
-    comptime BLOCKING = Self(0)
-    """Return with the final status stored and every output readable."""
-    comptime DEFERRED = Self(1)
-    """Return once submitted; the status reads `DEFERRED` until final."""
+    var data: Pointer[UInt8, Self.origin]
+    """The first byte."""
+    var length: Int
+    """How many bytes the run covers, since nothing terminates it."""
+
+    @staticmethod
+    def of[text_origin: ImmOrigin, //](text: StringSpan[text_origin]) -> BytesView[text_origin]:
+        """Points at a string's bytes, with no terminator manufactured."""
+        return BytesView[text_origin](text.unsafe_ptr(), text.byte_length())
+
+    @staticmethod
+    def of[bytes_origin: ImmOrigin, //](bytes: Span[UInt8, bytes_origin]) -> BytesView[bytes_origin]:
+        """Points at a run of raw bytes, such as a checkpoint held in memory."""
+        if len(bytes) == 0:
+            return BytesView[bytes_origin](BytesView.of(StaticString("")).data.unsafe_origin_cast[bytes_origin](), 0)
+        return BytesView[bytes_origin](bytes.unsafe_ptr(), len(bytes))
+
+    def arguments(self) -> BytesViewArguments:
+        """The C layout, erased only inside a verb so the storage outlives the call."""
+        return BytesViewArguments(Int(self.data), c_size_t(self.length))
 
 
 @fieldwise_init
-struct Mood(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """What an executor does with its threads or streams once it goes idle, `uform_mood_t`."""
+struct TapeView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Sized):
+    """A ragged batch the caller owns, laid out as Apache Arrow lays one out: elements end to end, and one more
+    offset than entries around them.
 
-    var code: c_int
-    """The raw `uform_mood_t` value the ABI exchanges."""
-    comptime PARKED = Self(0)
-    """Sleep in the kernel until the next call, freeing the cores."""
-    comptime SPINNING = Self(1)
-    """Keep polling, trading the cores for the lowest wake-up latency."""
+    Entry `i` spans elements `offsets[i]` up to `offsets[i + 1]`. The elements may live in host or
+    device memory; the offsets always live in host memory, since they drive host-side dispatch.
+
+    Parameters:
+        origin: The caller's elements and offsets, which the view keeps alive for as long as it is used.
+    """
+
+    var data: Pointer[NoneType, Self.origin]
+    """The first element, which every offset counts from."""
+    var offsets: Pointer[c_size_t, Self.origin]
+    """The entries' boundaries, one more of them than entries."""
+    var count: Int
+    """Entries in the tape, which the verb takes as its `count`."""
+    var dtype: ScalarKind
+    """The dtype the elements hold: `U8` for text and encoded files, `F32` for decoded samples."""
+
+    def __len__(self) -> Int:
+        """The entries in the tape."""
+        return self.count
+
+    @staticmethod
+    def of[
+        dtype: DType, data_origin: ImmOrigin, offsets_origin: ImmOrigin, //
+    ](
+        data: Span[Scalar[dtype], data_origin],
+        offsets: Span[c_size_t, offsets_origin],
+        kind: ScalarKind = ScalarKind.of[dtype](),
+    ) raises Error -> TapeView[_UnionOrigin[data_origin, offsets_origin]]:
+        """Reads host elements and their offsets as a tape, refusing offsets that end past the elements.
+
+        Raises:
+            `Error` with `SHAPE_MISMATCH` when no offset is given or the last one exceeds `len(data)`.
+        """
+        if len(offsets) == 0 or Int(offsets[len(offsets) - 1]) > len(data):
+            raise Error(Status.SHAPE_MISMATCH, "TapeView.of")
+        # An empty run is never read, so the offsets' address stands in for its possibly null base.
+        if len(data) == 0:
+            comptime combined = _UnionOrigin[data_origin, offsets_origin]
+            return TapeView[combined](
+                offsets.unsafe_ptr().unsafe_bitcast[NoneType](), offsets.unsafe_ptr(), len(offsets) - 1, kind
+            )
+        return Self.of(data.unsafe_ptr(), offsets, kind)
+
+    @staticmethod
+    def of[
+        dtype: DType, data_origin: ImmOrigin, offsets_origin: ImmOrigin, //
+    ](
+        data: Pointer[Scalar[dtype], data_origin],
+        offsets: Span[c_size_t, offsets_origin],
+        kind: ScalarKind = ScalarKind.of[dtype](),
+    ) raises Error -> TapeView[_UnionOrigin[data_origin, offsets_origin]]:
+        """Reads elements behind a host or device pointer, such as `buffer.unsafe_ptr()` of a MAX
+        `DeviceBuffer`, with their offsets in host memory.
+
+        Raises:
+            `Error` with `SHAPE_MISMATCH` when no offset is given.
+        """
+        comptime combined = _UnionOrigin[data_origin, offsets_origin]
+        if len(offsets) == 0:
+            raise Error(Status.SHAPE_MISMATCH, "TapeView.of")
+        return TapeView[combined](
+            data.unsafe_bitcast[NoneType](),
+            offsets.unsafe_ptr(),
+            len(offsets) - 1,
+            kind,
+        )
+
+    def arguments(self) -> TapeViewArguments:
+        """The C layout, erased only inside a verb so the storage outlives the call."""
+        return TapeViewArguments(Int(self.data), self.offsets.unsafe_origin_cast[ImmUntrackedOrigin](), self.dtype)
+
+
+# endregion Inputs
+
+# region Outputs
+
+
+def _address_of[T: AnyType, origin: Origin, //](pointer: Optional[Pointer[T, origin]]) -> Address:
+    """The numeric value of a pointer the engine may have left null."""
+    if case .some(present) = pointer:
+        return Int(present)
+    return NULL_ADDRESS
+
+
+def _in_arena[T: Copyable, origin: Origin](address: Address, length: Int) -> Span[T, origin]:
+    """`length` values a call wrote into an arena; a failed or empty call left `address` null."""
+    if length == 0 or address == NULL_ADDRESS:
+        return Span[T, origin]()
+    return Span[T, origin](unsafe_ptr=Pointer[T, origin](unsafe_from_address=address), length=length)
 
 
 @fieldwise_init
-struct Residency(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """Where an arena's outputs live or an executor computes, `uform_residency_t`."""
+struct Rows[origin: ImmOrigin](ImplicitlyCopyable, Sized):
+    """Rows a call wrote into the caller's arena, one per item, packed, `uform_rows_view_t` read in place.
+
+    Parameters:
+        origin: The arena the rows live in, kept alive by this result.
+    """
+
+    var arena: Pointer[Arena, Self.origin]
+    """The arena holding the rows."""
+    var generation: Int
+    """The arena's call these rows came from, so a read after a later call is refused."""
+    var view: RowsViewArguments
+    """The first row, the stride, the width and the kind, as the engine wrote them."""
+    var count: Int
+    """Rows written."""
+
+    def __len__(self) -> Int:
+        """The rows written."""
+        return self.count
+
+    def columns(self) -> Int:
+        """Values per row, the model's embedding dimensions or token width."""
+        return Int(self.view.columns)
+
+    def stride(self) -> Int:
+        """Bytes between the starts of consecutive rows."""
+        return Int(self.view.stride)
+
+    def dtype(self) -> ScalarKind:
+        """The dtype the rows hold."""
+        return self.view.dtype
+
+    def row[dtype: DType](ref self, row: Int) raises Error -> Span[Scalar[dtype], Self.origin]:
+        """One row's values, or its packed bytes for a sub-byte kind, read in place from the arena.
+
+        Raises:
+            `Error` with `DEVICE` over device memory, `CONTENDED` once a later call rewound the arena, or when the rows hold
+            a kind `dtype` does not store.
+        """
+        _readable(self.arena, self.generation, "Rows.row")
+        if not self.view.dtype.stores[dtype]():
+            raise Error(Status.INVALID_ARGUMENT, "Rows.row")
+        var row_bytes = (Int(self.view.columns) * self.view.dtype.bits_per_scalar() + 7) // 8
+        return _in_arena[Scalar[dtype], Self.origin](
+            self.view.data + row * Int(self.view.stride), row_bytes // size_of[dtype]()
+        )
+
+    def values[dtype: DType](ref self) raises Error -> Span[Scalar[dtype], Self.origin]:
+        """Every row's values end to end, refused for padded rows.
+
+        Raises:
+            `Error` with `DEVICE` over device memory, `CONTENDED` once a later call rewound the arena or for another kind,
+            and with `UNSUPPORTED_LAYOUT` when the rows are padded.
+        """
+        _readable(self.arena, self.generation, "Rows.values")
+        if not self.view.dtype.stores[dtype]():
+            raise Error(Status.INVALID_ARGUMENT, "Rows.values")
+        var row_bytes = (Int(self.view.columns) * self.view.dtype.bits_per_scalar() + 7) // 8
+        if row_bytes != Int(self.view.stride):
+            raise Error(Status.UNSUPPORTED_LAYOUT, "Rows.values")
+        return _in_arena[Scalar[dtype], Self.origin](self.view.data, self.count * row_bytes // size_of[dtype]())
+
+
+@fieldwise_init
+struct RowsTape[origin: ImmOrigin](ImplicitlyCopyable, Sized):
+    """A ragged run of rows a call wrote into the caller's arena, as many per item as the item had
+    tokens left after truncation, `uform_rows_tape_view_t` read in place.
+
+    Parameters:
+        origin: The arena the rows live in, kept alive by this result.
+    """
+
+    var arena: Pointer[Arena, Self.origin]
+    """The arena holding the rows."""
+    var generation: Int
+    """The arena's call these rows came from, so a read after a later call is refused."""
+    var view: RowsTapeViewArguments
+    """The rows and their offsets, as the engine wrote them."""
+    var count: Int
+    """Items the call wrote rows for."""
+
+    def __len__(self) -> Int:
+        """The items the call wrote rows for."""
+        return self.count
+
+    def offsets(
+        ref self,
+    ) raises Error -> Span[c_size_t, Self.origin]:
+        """The items' boundaries in rows, one more of them than items.
+
+        Raises:
+            `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
+        """
+        _readable(self.arena, self.generation, "RowsTape.offsets")
+        return _in_arena[c_size_t, Self.origin](_address_of(self.view.offsets), self.count + 1)
+
+    def rows(self) raises Error -> Rows[Self.origin]:
+        """Every item's rows end to end, as one run.
+
+        Raises:
+            `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
+        """
+        _open_read(self.arena, self.generation, "RowsTape.rows")
+        var total = _in_arena[c_size_t, ImmUntrackedOrigin](_address_of(self.view.offsets), self.count + 1)
+        var count = Int(total[self.count])
+        _close_read(self.arena)
+        return Rows[Self.origin](self.arena, self.generation, self.view.rows, count)
+
+    def item(self, item: Int) raises Error -> Rows[Self.origin]:
+        """One item's rows.
+
+        Raises:
+            `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
+        """
+        _open_read(self.arena, self.generation, "RowsTape.item")
+        var offsets = _in_arena[c_size_t, ImmUntrackedOrigin](_address_of(self.view.offsets), self.count + 1)
+        var first = Int(offsets[item])
+        var count = Int(offsets[item + 1]) - first
+        _close_read(self.arena)
+        var view = self.view.rows
+        view.data += first * Int(view.stride)
+        return Rows[Self.origin](self.arena, self.generation, view, count)
+
+
+@fieldwise_init
+struct Tape[origin: ImmOrigin](ImplicitlyCopyable, Sized):
+    """A ragged run of values a call wrote into the caller's arena, `uform_tape_view_t` read in place.
+
+    Parameters:
+        origin: The arena the values live in, kept alive by this result.
+    """
+
+    var arena: Pointer[Arena, Self.origin]
+    """The arena holding the values."""
+    var generation: Int
+    """The arena's call these values came from, so a read after a later call is refused."""
+    var view: TapeViewArguments
+    """The values and their offsets, as the engine wrote them."""
+    var count: Int
+    """Items the call wrote values for."""
+
+    def __len__(self) -> Int:
+        """The items the call wrote values for."""
+        return self.count
+
+    def dtype(self) -> ScalarKind:
+        """The dtype the values hold."""
+        return self.view.dtype
+
+    def offsets(
+        ref self,
+    ) raises Error -> Span[c_size_t, Self.origin]:
+        """The items' boundaries in values, one more of them than items.
+
+        Raises:
+            `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
+        """
+        _readable(self.arena, self.generation, "Tape.offsets")
+        return _in_arena[c_size_t, Self.origin](_address_of(self.view.offsets), self.count + 1)
+
+    def item[dtype: DType](ref self, item: Int) raises Error -> Span[Scalar[dtype], Self.origin]:
+        """One item's values.
+
+        Raises:
+            `Error` with `DEVICE` over device memory, `CONTENDED` once a later call rewound the arena, or when the values
+            hold a kind `dtype` does not store.
+        """
+        if not self.view.dtype.stores[dtype]():
+            raise Error(Status.INVALID_ARGUMENT, "Tape.item")
+        _open_read(self.arena, self.generation, "Tape.item")
+        var offsets = _in_arena[c_size_t, ImmUntrackedOrigin](_address_of(self.view.offsets), self.count + 1)
+        var first = Int(offsets[item])
+        var count = Int(offsets[item + 1]) - first
+        _close_read(self.arena)
+        return _in_arena[Scalar[dtype], Self.origin](self.view.data + first * size_of[dtype](), count)
+
+
+# endregion Outputs
+
+# region Progress and Classes
+
+
+@fieldwise_init
+struct Continuation(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """Whether the call a progress handler is watching continues or unwinds, `uform_continuation_t`."""
 
     var code: c_int
-    """The raw `uform_residency_t` value the ABI exchanges."""
-    comptime RAM = Self(1)
-    """Host pages, page-locked for a GPU executor, which the host reads directly. For an Apple GPU they are
-    storage it shares with the host, with no copy."""
-    comptime VRAM = Self(2)
-    """One GPU's memory, which the host reads only on an Apple GPU."""
+    """The raw `uform_continuation_t` value the ABI exchanges."""
+    comptime CONTINUE = Self(0)
+    """Continue to the next unit of work."""
+    comptime CANCEL = Self(1)
+    """Stop, and finish the call with `CANCELLED`."""
+
+
+def _progress[
+    T: AnyType, handler: def(Int, Int, Pointer[T, MutAnyOrigin]) thin -> Continuation
+](completed: c_size_t, total: c_size_t, state: Pointer[T, MutAnyOrigin]) abi("C") -> c_int:
+    """The C callback of one handler, instantiated per handler since a capturing closure cannot cross."""
+    return handler(Int(completed), Int(total), state).code
+
+
+@fieldwise_init
+struct Progress[origin: MutOrigin = MutUntrackedOrigin](Defaultable, ImplicitlyCopyable):
+    """How a long call reports its advance, `uform_progress_t`: a handler, its state, and how many reports
+    it hears. The handler is never invoked concurrently, nor after its call is final.
+
+    Parameters:
+        origin: The handler's state, kept alive for as long as a call may report to it.
+    """
+
+    var callback: Address
+    """The handler's C entry point; `NULL_ADDRESS` skips every report."""
+    var state: Address
+    """Forwarded into every report."""
+    var steps: c_size_t
+    """Reports a call makes at most, the last at completion; zero derives to ten."""
+
+    def __init__(out self):
+        """No handler: the call runs as one slice and reports nothing."""
+        self = Self(NULL_ADDRESS, NULL_ADDRESS, 0)
+
+    @staticmethod
+    def of[
+        T: AnyType, state_origin: MutOrigin, //, handler: def(Int, Int, Pointer[T, MutAnyOrigin]) thin -> Continuation
+    ](state: Pointer[T, state_origin], steps: Int = 0) -> Progress[state_origin]:
+        """Reports to `handler` with `state`, which returns `Continuation.CANCEL` to stop the call.
+
+        Parameters:
+            T: What `state` points at, inferred from it.
+            state_origin: The state's origin, inferred with it.
+            handler: Called with the units completed, the units in total, and `state`.
+
+        Args:
+            state: Forwarded into every report.
+            steps: Reports the call makes at most; zero derives to ten.
+        """
+        var callback = _progress[T, handler]
+        return {Pointer(to=callback).unsafe_bitcast[Int]()[], Int(state), c_size_t(steps)}
+
+    def arguments(self) -> Progress[MutUntrackedOrigin]:
+        """The handler as it crosses into C, whose call holds the origin instead."""
+        return {self.callback, self.state, self.steps}
 
 
 @fieldwise_init
@@ -466,510 +989,21 @@ struct GPUDevice(Copyable, Defaultable, Movable):
         return text_at(Pointer(to=self._name).unsafe_bitcast[c_char]().unsafe_origin_cast[ImmUntrackedOrigin]())
 
 
+# endregion Progress and Classes
+
+# region Executors
+
+
 @fieldwise_init
-struct Continuation(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """Whether the call a progress handler is watching continues or unwinds, `uform_continuation_t`."""
+struct Mood(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """What an executor does with its threads or streams once it goes idle, `uform_mood_t`."""
 
     var code: c_int
-    """The raw `uform_continuation_t` value the ABI exchanges."""
-    comptime CONTINUE = Self(0)
-    """Continue to the next unit of work."""
-    comptime CANCEL = Self(1)
-    """Stop, and finish the call with `CANCELLED`."""
-
-
-def _progress[
-    T: AnyType, handler: def(Int, Int, Pointer[T, MutAnyOrigin]) thin -> Continuation
-](completed: c_size_t, total: c_size_t, state: Pointer[T, MutAnyOrigin]) abi("C") -> c_int:
-    """The C callback of one handler, instantiated per handler since a capturing closure cannot cross."""
-    return handler(Int(completed), Int(total), state).code
-
-
-@fieldwise_init
-struct Progress[origin: MutOrigin = MutUntrackedOrigin](Defaultable, ImplicitlyCopyable):
-    """How a long call reports its advance, `uform_progress_t`: a handler, its state, and how many reports
-    it hears. The handler is never invoked concurrently, nor after its call is final.
-
-    Parameters:
-        origin: The handler's state, kept alive for as long as a call may report to it.
-    """
-
-    var callback: Address
-    """The handler's C entry point; `NULL_ADDRESS` skips every report."""
-    var state: Address
-    """Forwarded into every report."""
-    var steps: c_size_t
-    """Reports a call makes at most, the last at completion; zero derives to ten."""
-
-    def __init__(out self):
-        """No handler: the call runs as one slice and reports nothing."""
-        self = Self(NULL_ADDRESS, NULL_ADDRESS, 0)
-
-    @staticmethod
-    def of[
-        T: AnyType, state_origin: MutOrigin, //, handler: def(Int, Int, Pointer[T, MutAnyOrigin]) thin -> Continuation
-    ](state: Pointer[T, state_origin], steps: Int = 0) -> Progress[state_origin]:
-        """Reports to `handler` with `state`, which returns `Continuation.CANCEL` to stop the call.
-
-        Parameters:
-            T: What `state` points at, inferred from it.
-            state_origin: The state's origin, inferred with it.
-            handler: Called with the units completed, the units in total, and `state`.
-
-        Args:
-            state: Forwarded into every report.
-            steps: Reports the call makes at most; zero derives to ten.
-        """
-        var callback = _progress[T, handler]
-        return {Pointer(to=callback).unsafe_bitcast[Int]()[], Int(state), c_size_t(steps)}
-
-    def arguments(self) -> Progress[MutUntrackedOrigin]:
-        """The handler as it crosses into C, whose call holds the origin instead."""
-        return {self.callback, self.state, self.steps}
-
-
-# endregion Execution
-
-# region Signatures
-
-comptime Verb[Arguments: AnyType] = def(Pointer[Arguments, MutAnyOrigin]) thin abi("C") -> None
-"""Every struct verb: one argument structure named after it, its outputs written through its pointers."""
-
-comptime Release = def(Address) thin abi("C") -> None
-"""The positional `_free` family; `NULL` is safe."""
-
-comptime StatusRelease = def(Address) thin abi("C") -> c_int
-"""`uform_arena_export_open`: `contended`, with nothing opened, while a call holds the arena."""
-
-comptime ArenaGeneration = def(Address) thin abi("C") -> UInt64
-"""`uform_arena_generation`: the calls that landed outputs in an arena, advanced once by each as it rewinds it."""
-
-comptime ResidencyOf = def(Address) thin abi("C") -> c_int
-"""`uform_arena_residency` and `uform_executor_residency`: where an arena's outputs live or an executor computes."""
-
-comptime ArenaExportDevice = def(Address, Pointer[Int32, MutAnyOrigin], Pointer[Int64, MutAnyOrigin]) thin abi(
-    "C"
-) -> None
-"""`uform_arena_export_device`: Arrow's device type and the vendor's ordinal of an arena's outputs."""
-comptime ARROW_DEVICE_CPU = Int32(1)
-"""Arrow's number for memory the host reads."""
-comptime ARROW_DEVICE_CUDA = Int32(2)
-"""Arrow's number for CUDA device memory."""
-comptime ARROW_DEVICE_ROCM = Int32(10)
-"""Arrow's number for ROCm device memory."""
-
-comptime OutcomeStatus = def(Pointer[Outcome, MutAnyOrigin]) thin abi("C") -> c_int
-"""`uform_outcome_wait` and `uform_outcome_status`: an outcome's status, the first once it is final."""
-
-comptime NameOf = def(c_int) thin abi("C") -> CString
-"""The `_name` family: an enumerator's static spelling."""
-
-comptime FromName = def(BytesViewArguments, Pointer[c_int, MutAnyOrigin]) thin abi("C") -> c_int
-"""The `_from_name` family: reads a spelling back into its enumerator, or fails with `INVALID_ARGUMENT`."""
-
-comptime GPUDevices = Verb[GPUDevicesArguments]
-"""`uform_gpu_devices`."""
-comptime ExecutorForRAM = Verb[ExecutorForRAMArguments]
-"""`uform_executor_for_ram`."""
-comptime ExecutorForVRAM = Verb[ExecutorForVRAMArguments]
-"""`uform_executor_for_vram`."""
-comptime ExecutorDrain = Verb[ExecutorDrainArguments]
-"""`uform_executor_drain`."""
-comptime ArenaInit = Verb[ArenaInitArguments]
-"""`uform_arena_init`."""
-
-
-def _slot[
-    T: AnyType, origin: MutOrigin, //
-](slot: Optional[Pointer[T, origin]]) -> Optional[Pointer[T, MutUntrackedOrigin]]:
-    """The caller's output slot with its origin erased, as the C layout names it."""
-    if case .some(pointer) = slot:
-        return pointer.unsafe_origin_cast[MutUntrackedOrigin]()
-    return None
-
-
-def _array[T: AnyType, origin: ImmOrigin, //](items: Span[T, origin]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
-    """The caller's host array with its origin erased, absent when empty, as the C layout names it."""
-    if len(items) == 0:
-        return None
-    return items.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
-
-
-def _cross[Arguments: ImplicitlyCopyable & Deinitable, //](arguments: Arguments, verb: Verb[Arguments]):
-    """Materializes one argument structure in a stack slot and hands its address to `verb`."""
-    var slot = stack_allocation[1, Arguments]()
-    slot[unsafe_offset=0] = arguments
-    verb(slot.unsafe_origin_cast[MutAnyOrigin]())
-
-
-# endregion Signatures
-
-# region Inputs
-
-
-@fieldwise_init
-struct BytesViewArguments(ImplicitlyCopyable, TrivialRegisterPassable):
-    """`uform_bytes_view_t`, laid out as the ABI declares it; register-passable, since the name tables
-    take it by value, which an `Optional` field would forbid."""
-
-    var data: Address
-    var length: c_size_t
-
-
-@fieldwise_init
-struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
-    """A run of the caller's bytes and its length, never null-terminated: every path, buffer and name.
-
-    Parameters:
-        origin: The caller's storage, which the view keeps alive for as long as it is used.
-    """
-
-    var data: Pointer[UInt8, Self.origin]
-    """The first byte."""
-    var length: Int
-    """How many bytes the run covers, since nothing terminates it."""
-
-    @staticmethod
-    def of[text_origin: ImmOrigin, //](text: StringSpan[text_origin]) -> BytesView[text_origin]:
-        """Points at a string's bytes, with no terminator manufactured."""
-        return BytesView[text_origin](text.unsafe_ptr(), text.byte_length())
-
-    @staticmethod
-    def of[bytes_origin: ImmOrigin, //](bytes: Span[UInt8, bytes_origin]) -> BytesView[bytes_origin]:
-        """Points at a run of raw bytes, such as a checkpoint held in memory."""
-        if len(bytes) == 0:
-            return BytesView[bytes_origin](BytesView.of(StaticString("")).data.unsafe_origin_cast[bytes_origin](), 0)
-        return BytesView[bytes_origin](bytes.unsafe_ptr(), len(bytes))
-
-    def arguments(self) -> BytesViewArguments:
-        """The C layout, erased only inside a verb so the storage outlives the call."""
-        return BytesViewArguments(Int(self.data), c_size_t(self.length))
-
-
-@fieldwise_init
-struct TapeViewArguments(Defaultable, ImplicitlyCopyable):
-    """`uform_tape_view_t`, laid out as the ABI declares it."""
-
-    var data: Address
-    var offsets: Optional[Pointer[c_size_t, ImmUntrackedOrigin]]
-    var scalar: ScalarKind
-
-    def __init__(out self):
-        """Nothing written, which is what a failed call leaves and an absent tape crosses as."""
-        self = Self(NULL_ADDRESS, None, ScalarKind.UNKNOWN)
-
-
-@fieldwise_init
-struct TapeView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Sized):
-    """A ragged batch the caller owns, laid out as Apache Arrow lays one out: elements end to end, and one more
-    offset than entries around them.
-
-    Entry `i` spans elements `offsets[i]` up to `offsets[i + 1]`. The elements may live in host or
-    device memory; the offsets always live in host memory, since they drive host-side dispatch.
-
-    Parameters:
-        origin: The caller's elements and offsets, which the view keeps alive for as long as it is used.
-    """
-
-    var data: Pointer[NoneType, Self.origin]
-    """The first element, which every offset counts from."""
-    var offsets: Pointer[c_size_t, Self.origin]
-    """The entries' boundaries, one more of them than entries."""
-    var count: Int
-    """Entries in the tape, which the verb takes as its `count`."""
-    var scalar: ScalarKind
-    """The scalar type the elements hold: `U8` for text and encoded files, `F32` for decoded samples."""
-
-    def __len__(self) -> Int:
-        """The entries in the tape."""
-        return self.count
-
-    @staticmethod
-    def of[
-        dtype: DType, data_origin: ImmOrigin, offsets_origin: ImmOrigin, //
-    ](
-        data: Span[Scalar[dtype], data_origin],
-        offsets: Span[c_size_t, offsets_origin],
-        scalar: ScalarKind = ScalarKind.of[dtype](),
-    ) raises Error -> TapeView[_UnionOrigin[data_origin, offsets_origin]]:
-        """Reads host elements and their offsets as a tape, refusing offsets that end past the elements.
-
-        Raises:
-            `Error` with `SHAPE_MISMATCH` when no offset is given or the last one exceeds `len(data)`.
-        """
-        if len(offsets) == 0 or Int(offsets[len(offsets) - 1]) > len(data):
-            raise Error(Status.SHAPE_MISMATCH, "TapeView.of")
-        # An empty run is never read, so the offsets' address stands in for its possibly null base.
-        if len(data) == 0:
-            comptime combined = _UnionOrigin[data_origin, offsets_origin]
-            return TapeView[combined](
-                offsets.unsafe_ptr().unsafe_bitcast[NoneType](), offsets.unsafe_ptr(), len(offsets) - 1, scalar
-            )
-        return Self.of(data.unsafe_ptr(), offsets, scalar)
-
-    @staticmethod
-    def of[
-        dtype: DType, data_origin: ImmOrigin, offsets_origin: ImmOrigin, //
-    ](
-        data: Pointer[Scalar[dtype], data_origin],
-        offsets: Span[c_size_t, offsets_origin],
-        scalar: ScalarKind = ScalarKind.of[dtype](),
-    ) raises Error -> TapeView[_UnionOrigin[data_origin, offsets_origin]]:
-        """Reads elements behind a host or device pointer, such as `buffer.unsafe_ptr()` of a MAX
-        `DeviceBuffer`, with their offsets in host memory.
-
-        Raises:
-            `Error` with `SHAPE_MISMATCH` when no offset is given.
-        """
-        comptime combined = _UnionOrigin[data_origin, offsets_origin]
-        if len(offsets) == 0:
-            raise Error(Status.SHAPE_MISMATCH, "TapeView.of")
-        return TapeView[combined](
-            data.unsafe_bitcast[NoneType](),
-            offsets.unsafe_ptr(),
-            len(offsets) - 1,
-            scalar,
-        )
-
-    def arguments(self) -> TapeViewArguments:
-        """The C layout, erased only inside a verb so the storage outlives the call."""
-        return TapeViewArguments(Int(self.data), self.offsets.unsafe_origin_cast[ImmUntrackedOrigin](), self.scalar)
-
-
-# endregion Inputs
-
-# region Outputs
-
-
-@fieldwise_init
-struct RowsViewArguments(Defaultable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """`uform_rows_view_t`, laid out as the ABI declares it."""
-
-    var data: Address
-    var stride: c_size_t
-    var columns: c_size_t
-    var scalar: ScalarKind
-
-    def __init__(out self):
-        """Nothing written, which is what a failed call leaves."""
-        self = Self(NULL_ADDRESS, 0, 0, ScalarKind.UNKNOWN)
-
-
-@fieldwise_init
-struct RowsTapeViewArguments(Defaultable, ImplicitlyCopyable):
-    """`uform_rows_tape_view_t`, laid out as the ABI declares it."""
-
-    var rows: RowsViewArguments
-    var offsets: Optional[Pointer[c_size_t, ImmUntrackedOrigin]]
-
-    def __init__(out self):
-        """Nothing written, which is what a failed call leaves."""
-        self = Self(RowsViewArguments(), None)
-
-
-@fieldwise_init
-struct Rows[origin: ImmOrigin](ImplicitlyCopyable, Sized):
-    """Rows a call wrote into the caller's arena, one per item, packed, `uform_rows_view_t` read in place.
-
-    Parameters:
-        origin: The arena the rows live in, kept alive by this result.
-    """
-
-    var arena: Pointer[Arena, Self.origin]
-    """The arena holding the rows."""
-    var generation: Int
-    """The arena's call these rows came from, so a read after a later call is refused."""
-    var view: RowsViewArguments
-    """The first row, the stride, the width and the kind, as the engine wrote them."""
-    var count: Int
-    """Rows written."""
-
-    def __len__(self) -> Int:
-        """The rows written."""
-        return self.count
-
-    def columns(self) -> Int:
-        """Values per row, the model's embedding dimensions or token width."""
-        return Int(self.view.columns)
-
-    def stride(self) -> Int:
-        """Bytes between the starts of consecutive rows."""
-        return Int(self.view.stride)
-
-    def scalar(self) -> ScalarKind:
-        """The scalar type the rows hold."""
-        return self.view.scalar
-
-    def row[dtype: DType](ref self, row: Int) raises Error -> Span[Scalar[dtype], Self.origin]:
-        """One row's values, or its packed bytes for a sub-byte kind, read in place from the arena.
-
-        Raises:
-            `Error` with `DEVICE` over device memory, `CONTENDED` once a later call rewound the arena, or when the rows hold
-            a kind `dtype` does not store.
-        """
-        _readable(self.arena, self.generation, "Rows.row")
-        if not self.view.scalar.stores[dtype]():
-            raise Error(Status.INVALID_ARGUMENT, "Rows.row")
-        var row_bytes = (Int(self.view.columns) * self.view.scalar.bits_per_scalar() + 7) // 8
-        return _in_arena[Scalar[dtype], Self.origin](
-            self.view.data + row * Int(self.view.stride), row_bytes // size_of[dtype]()
-        )
-
-    def values[dtype: DType](ref self) raises Error -> Span[Scalar[dtype], Self.origin]:
-        """Every row's values end to end, refused for padded rows.
-
-        Raises:
-            `Error` with `DEVICE` over device memory, `CONTENDED` once a later call rewound the arena or for another kind,
-            and with `UNSUPPORTED_LAYOUT` when the rows are padded.
-        """
-        _readable(self.arena, self.generation, "Rows.values")
-        if not self.view.scalar.stores[dtype]():
-            raise Error(Status.INVALID_ARGUMENT, "Rows.values")
-        var row_bytes = (Int(self.view.columns) * self.view.scalar.bits_per_scalar() + 7) // 8
-        if row_bytes != Int(self.view.stride):
-            raise Error(Status.UNSUPPORTED_LAYOUT, "Rows.values")
-        return _in_arena[Scalar[dtype], Self.origin](self.view.data, self.count * row_bytes // size_of[dtype]())
-
-
-@fieldwise_init
-struct RowsTape[origin: ImmOrigin](ImplicitlyCopyable, Sized):
-    """A ragged run of rows a call wrote into the caller's arena, as many per item as the item had
-    tokens left after truncation, `uform_rows_tape_view_t` read in place.
-
-    Parameters:
-        origin: The arena the rows live in, kept alive by this result.
-    """
-
-    var arena: Pointer[Arena, Self.origin]
-    """The arena holding the rows."""
-    var generation: Int
-    """The arena's call these rows came from, so a read after a later call is refused."""
-    var view: RowsTapeViewArguments
-    """The rows and their offsets, as the engine wrote them."""
-    var count: Int
-    """Items the call wrote rows for."""
-
-    def __len__(self) -> Int:
-        """The items the call wrote rows for."""
-        return self.count
-
-    def offsets(
-        ref self,
-    ) raises Error -> Span[c_size_t, Self.origin]:
-        """The items' boundaries in rows, one more of them than items.
-
-        Raises:
-            `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
-        """
-        _readable(self.arena, self.generation, "RowsTape.offsets")
-        return _in_arena[c_size_t, Self.origin](_address_of(self.view.offsets), self.count + 1)
-
-    def rows(self) raises Error -> Rows[Self.origin]:
-        """Every item's rows end to end, as one run.
-
-        Raises:
-            `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
-        """
-        _open_read(self.arena, self.generation, "RowsTape.rows")
-        var total = _in_arena[c_size_t, ImmUntrackedOrigin](_address_of(self.view.offsets), self.count + 1)
-        var count = Int(total[self.count])
-        _close_read(self.arena)
-        return Rows[Self.origin](self.arena, self.generation, self.view.rows, count)
-
-    def item(self, item: Int) raises Error -> Rows[Self.origin]:
-        """One item's rows.
-
-        Raises:
-            `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
-        """
-        _open_read(self.arena, self.generation, "RowsTape.item")
-        var offsets = _in_arena[c_size_t, ImmUntrackedOrigin](_address_of(self.view.offsets), self.count + 1)
-        var first = Int(offsets[item])
-        var count = Int(offsets[item + 1]) - first
-        _close_read(self.arena)
-        var view = self.view.rows
-        view.data += first * Int(view.stride)
-        return Rows[Self.origin](self.arena, self.generation, view, count)
-
-
-@fieldwise_init
-struct Tape[origin: ImmOrigin](ImplicitlyCopyable, Sized):
-    """A ragged run of values a call wrote into the caller's arena, `uform_tape_view_t` read in place.
-
-    Parameters:
-        origin: The arena the values live in, kept alive by this result.
-    """
-
-    var arena: Pointer[Arena, Self.origin]
-    """The arena holding the values."""
-    var generation: Int
-    """The arena's call these values came from, so a read after a later call is refused."""
-    var view: TapeViewArguments
-    """The values and their offsets, as the engine wrote them."""
-    var count: Int
-    """Items the call wrote values for."""
-
-    def __len__(self) -> Int:
-        """The items the call wrote values for."""
-        return self.count
-
-    def scalar(self) -> ScalarKind:
-        """The scalar type the values hold."""
-        return self.view.scalar
-
-    def offsets(
-        ref self,
-    ) raises Error -> Span[c_size_t, Self.origin]:
-        """The items' boundaries in values, one more of them than items.
-
-        Raises:
-            `Error` with `CONTENDED` once a later call rewound the arena, or `DEVICE` over device memory.
-        """
-        _readable(self.arena, self.generation, "Tape.offsets")
-        return _in_arena[c_size_t, Self.origin](_address_of(self.view.offsets), self.count + 1)
-
-    def item[dtype: DType](ref self, item: Int) raises Error -> Span[Scalar[dtype], Self.origin]:
-        """One item's values.
-
-        Raises:
-            `Error` with `DEVICE` over device memory, `CONTENDED` once a later call rewound the arena, or when the values
-            hold a kind `dtype` does not store.
-        """
-        if not self.view.scalar.stores[dtype]():
-            raise Error(Status.INVALID_ARGUMENT, "Tape.item")
-        _open_read(self.arena, self.generation, "Tape.item")
-        var offsets = _in_arena[c_size_t, ImmUntrackedOrigin](_address_of(self.view.offsets), self.count + 1)
-        var first = Int(offsets[item])
-        var count = Int(offsets[item + 1]) - first
-        _close_read(self.arena)
-        return _in_arena[Scalar[dtype], Self.origin](self.view.data + first * size_of[dtype](), count)
-
-
-def _address_of[T: AnyType, origin: Origin, //](pointer: Optional[Pointer[T, origin]]) -> Address:
-    """The numeric value of a pointer the engine may have left null."""
-    if case .some(present) = pointer:
-        return Int(present)
-    return NULL_ADDRESS
-
-
-def _in_arena[T: Copyable, origin: Origin](address: Address, length: Int) -> Span[T, origin]:
-    """`length` values a call wrote into an arena; a failed or empty call left `address` null."""
-    if length == 0 or address == NULL_ADDRESS:
-        return Span[T, origin]()
-    return Span[T, origin](unsafe_ptr=Pointer[T, origin](unsafe_from_address=address), length=length)
-
-
-# endregion Outputs
-
-# region Placement
-
-
-@fieldwise_init
-struct RAMOptionsArguments(ImplicitlyCopyable):
-    """`uform_ram_options_t`, laid out as the ABI declares it."""
-
-    var memory_domains: Optional[Pointer[Int32, ImmUntrackedOrigin]]
-    var memory_domains_count: c_size_t
+    """The raw `uform_mood_t` value the ABI exchanges."""
+    comptime PARKED = Self(0)
+    """Sleep in the kernel until the next call, freeing the cores."""
+    comptime SPINNING = Self(1)
+    """Keep polling, trading the cores for the lowest wake-up latency."""
 
 
 @fieldwise_init
@@ -981,12 +1015,13 @@ struct RAMOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """
 
     var memory_domains: Optional[Pointer[Int32, Self.origin]]
-    """NUMA node IDs; absent derives every node the process may allocate on."""
+    """NUMA node IDs; absent places a model in one copy where its load allocates, while an executor takes
+    every node the process may allocate on."""
     var memory_domains_count: Int
-    """Entries in `memory_domains`; zero derives."""
+    """Entries in `memory_domains`; zero takes what absent does."""
 
     def __init__(out self):
-        """Derives every memory domain the process may allocate on."""
+        """Names no memory domain, which takes what absent `memory_domains` does."""
         self.memory_domains = None
         self.memory_domains_count = 0
 
@@ -1006,14 +1041,6 @@ struct RAMOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct VRAMOptionsArguments(ImplicitlyCopyable):
-    """`uform_vram_options_t`, laid out as the ABI declares it."""
-
-    var devices: Optional[Pointer[Int32, ImmUntrackedOrigin]]
-    var devices_count: c_size_t
-
-
-@fieldwise_init
 struct VRAMOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """The devices a VRAM-resident model, trainer and executor place their bytes in.
 
@@ -1022,13 +1049,13 @@ struct VRAMOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """
 
     var devices: Optional[Pointer[Int32, Self.origin]]
-    """Positions in `Library.gpu_devices`; absent places a model on every device of its
-    executor, while an executor takes every listed device of the first vendor with a known class."""
+    """Positions in `Library.gpu_devices`; absent gives an executor every listed device of the first
+    vendor with a known class, while a model load refuses it."""
     var devices_count: Int
     """Entries in `devices`; zero takes what absent does."""
 
     def __init__(out self):
-        """Names no devices, which takes what absent `devices` does."""
+        """Names no devices, which an executor alone takes."""
         self.devices = None
         self.devices_count = 0
 
@@ -1046,57 +1073,6 @@ struct VRAMOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
         if case .some(named) = self.devices:
             devices = named.unsafe_origin_cast[ImmUntrackedOrigin]()
         return VRAMOptionsArguments(devices, c_size_t(self.devices_count))
-
-
-# endregion Placement
-
-# region Executors
-
-
-@fieldwise_init
-struct GPUDevicesArguments(ImplicitlyCopyable):
-    """`uform_gpu_devices_t`, laid out as the ABI declares it."""
-
-    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
-    var devices: Optional[Pointer[GPUDevice, MutUntrackedOrigin]]
-    var devices_capacity: c_size_t
-    var devices_count: Optional[Pointer[c_size_t, MutUntrackedOrigin]]
-
-
-@fieldwise_init
-struct ExecutorForRAMArguments(ImplicitlyCopyable):
-    """`uform_executor_for_ram_t`, laid out as the ABI declares it."""
-
-    var executor: Optional[Pointer[Address, MutUntrackedOrigin]]
-    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
-    var ram: RAMOptionsArguments
-    var cpu_class_ceiling: CPUClass
-    var threads: c_size_t
-    var scratch_limit: c_size_t
-
-
-@fieldwise_init
-struct ExecutorForVRAMArguments(ImplicitlyCopyable):
-    """`uform_executor_for_vram_t`, laid out as the ABI declares it."""
-
-    var executor: Optional[Pointer[Address, MutUntrackedOrigin]]
-    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
-    var vram: VRAMOptionsArguments
-    var gpu_class_ceiling: GPUClass
-    var ram: RAMOptionsArguments
-    var cpu_class_ceiling: CPUClass
-    var streams: Optional[Pointer[Address, ImmUntrackedOrigin]]
-    var scratch_limit: c_size_t
-    var threads: c_size_t
-
-
-@fieldwise_init
-struct ExecutorDrainArguments(ImplicitlyCopyable):
-    """`uform_executor_drain_t`, laid out as the ABI declares it."""
-
-    var executor: Address
-    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
-    var mood: Mood
 
 
 struct _Spawned:
@@ -1122,6 +1098,35 @@ struct _Spawned:
         """
         self.library.symbols().executor_free(self.address)
         _ = self.library^
+
+
+def _holds_negative_count[Arguments: AnyType, //](arguments: Arguments) -> Bool:
+    """Whether a `size_t` of the structure, or of one nested in it, was a negative `Int` before its conversion."""
+    comptime for position in range(reflect[Arguments].field_count()):
+        comptime Field = reflect[Arguments].field_types()[position]
+        ref field = reflect[Arguments].field_ref[position](arguments)
+        comptime if Field == c_size_t:
+            if Int(rebind[c_size_t](field)) < 0:
+                return True
+        elif not conforms_to(Field, TrivialRegisterPassable):  # Handles, enums and views hold no caller's count
+            if _holds_negative_count(field):
+                return True
+    return False
+
+
+def _cross[Arguments: ImplicitlyCopyable & Deinitable, //](arguments: Arguments, verb: Verb[Arguments]):
+    """Materializes one argument structure in a stack slot and hands its address to `verb`, or finishes the call
+    as `INVALID_ARGUMENT` for a negative count, which C would read as a huge one."""
+    if _holds_negative_count(arguments):
+        ref outcome = reflect[Arguments].field_ref[reflect[Arguments].field_index["outcome"]()](arguments)
+        var reason = StaticString("Counts and limits must not be negative\0").unsafe_ptr().unsafe_bitcast[c_char]()
+        rebind[Optional[Pointer[Outcome, MutUntrackedOrigin]]](outcome).value()[] = Outcome(
+            c_int(Status.INVALID_ARGUMENT.code), reason.unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        return
+    var slot = stack_allocation[1, Arguments]()
+    slot[unsafe_offset=0] = arguments
+    verb(slot.unsafe_origin_cast[MutAnyOrigin]())
 
 
 struct Executor:
@@ -1166,10 +1171,10 @@ struct Executor:
 
         Args:
             library: The loaded engine, kept so the shared object stays mapped.
-            ram: The memory domains of the models it will drive, copied at creation, so the caller may free
-                them once the call returns.
-            cpu_class_ceiling: The newest class to dispatch as, capped by what the CPU runs; `UNKNOWN` sets no
-                ceiling.
+            ram: The memory domains to spawn its threads near, while a load names its own; copied at creation,
+                so the caller may free them once the call returns.
+            cpu_class_ceiling: The newest class whose waiting instructions the threads use, while a load caps
+                its own model; `UNKNOWN` sets no ceiling.
             threads: Threads to spawn; zero takes 7/8 of the cores those domains span.
             scratch_limit: Ceiling on each thread's scratch bytes, past which a call runs out of memory; zero
                 lets scratch grow to the largest batch.
@@ -1200,34 +1205,35 @@ struct Executor:
 
     @staticmethod
     def for_vram[
-        vram_origin: ImmOrigin, ram_origin: ImmOrigin, streams_origin: ImmOrigin, //
+        vram_origin: ImmOrigin, streams_origin: ImmOrigin, ram_origin: ImmOrigin, //
     ](
         library: Library,
         vram: VRAMOptions[vram_origin] = VRAMOptions(),
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
+        streams: Span[Address, streams_origin] = Span[Address, ImmUntrackedOrigin](),
         ram: RAMOptions[ram_origin] = RAMOptions(),
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
-        streams: Span[Address, streams_origin] = Span[Address, ImmUntrackedOrigin](),
-        scratch_limit: Int = 0,
         threads: Int = 0,
+        scratch_limit: Int = 0,
     ) raises Error -> Self:
         """Drives every named device from the thread running the call, and spawns host threads for
         the decoding the devices cannot do. Calls `uform_executor_for_vram`.
 
         Args:
             library: The loaded engine, kept so the shared object stays mapped.
-            vram: The devices of the models it will drive, copied at creation, so the caller may free them
-                once the call returns.
-            gpu_class_ceiling: The newest class every named device dispatches as, the best all of them load;
-                `UNKNOWN` sets no ceiling.
+            vram: The devices it will drive, copied at creation, so the caller may free them once the call
+                returns.
+            gpu_class_ceiling: The newest class training runs as, the best that all the devices load under it,
+                while a load caps its own model; `UNKNOWN` sets no ceiling.
+            streams: The caller's streams to adopt, one per device in `vram` order, an
+                `id<MTLCommandQueue>` on Apple. The stream stays yours: the executor waits for it
+                when it closes, and you destroy it after. None opens its own.
             ram: The memory domains of its host decoders, copied at creation, so the caller may free them
                 once the call returns.
-            cpu_class_ceiling: The newest class its host decoders dispatch as; `UNKNOWN` sets no ceiling.
-            streams: Caller streams, one per device, or none to open its own: a CUDA or HIP
-                stream becomes the executor's, which synchronizes and destroys it; a Metal queue is
-                retained, the executor releasing its own reference while the caller keeps theirs.
-            scratch_limit: Ceiling on scratch bytes per device; zero lets scratch grow as batches ask.
+            cpu_class_ceiling: The newest class whose waiting instructions its host decoders use; `UNKNOWN`
+                sets no ceiling.
             threads: Host decoder threads, the caller included; zero takes the default for their placement.
+            scratch_limit: Ceiling on scratch bytes per device; zero lets scratch grow as batches ask.
 
         Raises:
             `Error` if a device cannot be selected, with `UNSUPPORTED` in a build without one, or with
@@ -1248,11 +1254,11 @@ struct Executor:
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 vram.arguments(),
                 gpu_class_ceiling,
+                stream_handles,
                 ram.arguments(),
                 cpu_class_ceiling,
-                stream_handles,
-                c_size_t(scratch_limit),
                 c_size_t(threads),
+                c_size_t(scratch_limit),
             ),
             library.symbols().executor_for_vram,
         )
@@ -1287,13 +1293,16 @@ struct Executor:
 
 
 @fieldwise_init
-struct ArenaInitArguments(ImplicitlyCopyable):
-    """`uform_arena_init_t`, laid out as the ABI declares it."""
+struct Residency(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """Where an arena's outputs live or an executor computes, `uform_residency_t`."""
 
-    var arena: Optional[Pointer[Address, MutUntrackedOrigin]]
-    var executor: Address
-    var residency: Residency
-    var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
+    var code: c_int
+    """The raw `uform_residency_t` value the ABI exchanges."""
+    comptime RAM = Self(1)
+    """Host pages, page-locked for a GPU executor, which the host reads directly. For an Apple GPU they are
+    storage it shares with the host, with no copy."""
+    comptime VRAM = Self(2)
+    """One GPU's memory, which the host reads only on an Apple GPU."""
 
 
 def _on_gpu(library: Library, executor: Address) -> Address:
@@ -1334,7 +1343,7 @@ struct Arena:
     A result refuses every read with `CONTENDED` once a later call rewinds its arena, and a
     result over CUDA or ROCm device memory refuses every host read with `DEVICE`. A device arena serves only
     calls on the executor that made it. An arena shares that executor, so a variable given another
-    executor frees the old one only with its last arena. The arena must outlive every export opened on it.
+    executor frees the old one only with its last arena. The arena must outlive every hold on its outputs.
     """
 
     var _executor: ArcPointer[_Spawned]
@@ -1342,7 +1351,7 @@ struct Arena:
     var _address: Address
     """The `uform_arena_t`, never null."""
     var _device_type: Int32
-    """Arrow's device type of the outputs, read once as it never changes. Calls `uform_arena_export_device`."""
+    """Arrow's device type of the outputs, read once as it never changes. Calls `uform_arena_device`."""
 
     def __init__(out self, library: Library) raises Error:
         """Host pages for calls on the calling thread. Calls `uform_arena_init`."""
@@ -1362,7 +1371,7 @@ struct Arena:
         self._address = address
         var device_type = stack_allocation[1, Int32]().unsafe_origin_cast[MutAnyOrigin]()
         var device_id = stack_allocation[1, Int64]().unsafe_origin_cast[MutAnyOrigin]()
-        spawned.library.symbols().arena_export_device(address, device_type, device_id)
+        spawned.library.symbols().arena_device(address, device_type, device_id)
         self._device_type = device_type[]
 
     def __deinit__(deinit self):
@@ -1395,23 +1404,29 @@ def _served[origin: ImmOrigin](arena: Pointer[Arena, origin]) -> Int:
 
 
 def _open_read[origin: ImmOrigin](arena: Pointer[Arena, origin], generation: Int, detail: StaticString) raises Error:
-    """Opens an export on the arena, so no call takes it until `_close_read`, after refusing a read of a result
-    over memory the host may not read. An arena a later call rewound, like one a call holds, reads as `CONTENDED`."""
-    var opened = Status(arena[]._executor[].library.symbols().arena_export_open(arena[]._address))
-    if opened != Status.SUCCESS:
-        raise Error(opened, detail)
+    """Holds the arena's outputs, so no call takes it until `_close_read`, after refusing a read of a result over
+    memory the host may not read. An arena a later call rewound, like one a call holds, reads as `CONTENDED`."""
+    var outcome = stack_allocation[1, Outcome]()
+    outcome[unsafe_offset=0] = Outcome()
+    _cross(
+        ArenaHoldOutputsArguments(arena[]._address, outcome.unsafe_origin_cast[MutUntrackedOrigin]()),
+        arena[]._executor[].library.symbols().arena_hold_outputs,
+    )
+    var held = Status(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0].status)
+    if held != Status.SUCCESS:
+        raise Error(held, detail)
     try:
         arena[]._host(detail)
         if Int(arena[]._executor[].library.symbols().arena_generation(arena[]._address)) != generation:
             raise Error(Status.CONTENDED, detail)
     except error:
-        arena[]._executor[].library.symbols().arena_export_close(arena[]._address)
+        arena[]._executor[].library.symbols().arena_release_outputs(arena[]._address)
         raise error
 
 
 def _close_read[origin: ImmOrigin](arena: Pointer[Arena, origin]):
-    """Closes the export `_open_read` opened."""
-    arena[]._executor[].library.symbols().arena_export_close(arena[]._address)
+    """Releases what `_open_read` held."""
+    arena[]._executor[].library.symbols().arena_release_outputs(arena[]._address)
 
 
 def _readable[origin: ImmOrigin](arena: Pointer[Arena, origin], generation: Int, detail: StaticString) raises Error:
@@ -1423,6 +1438,38 @@ def _readable[origin: ImmOrigin](arena: Pointer[Arena, origin], generation: Int,
 # endregion Arenas
 
 # region Deferred Calls
+
+
+@fieldwise_init
+struct Completion(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """Whether a verb returns with its final status or once submitted, `uform_completion_t`.
+
+    The receiver picks it: the model and `model.on(executor)` pass `BLOCKING`, and
+    `model.deferred(executor)` passes `DEFERRED`, so no verb takes it as an argument.
+    """
+
+    var code: c_int
+    """The raw `uform_completion_t` value the ABI exchanges."""
+    comptime BLOCKING = Self(0)
+    """Return with the final status stored and every output readable."""
+    comptime DEFERRED = Self(1)
+    """Return once submitted; the status reads `DEFERRED` until final."""
+
+
+def _slot[
+    T: AnyType, origin: MutOrigin, //
+](slot: Optional[Pointer[T, origin]]) -> Optional[Pointer[T, MutUntrackedOrigin]]:
+    """The caller's output slot with its origin erased, as the C layout names it."""
+    if case .some(pointer) = slot:
+        return pointer.unsafe_origin_cast[MutUntrackedOrigin]()
+    return None
+
+
+def _array[T: AnyType, origin: ImmOrigin, //](items: Span[T, origin]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
+    """The caller's host array with its origin erased, absent when empty, as the C layout names it."""
+    if len(items) == 0:
+        return None
+    return items.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 
 struct Unwritten(Defaultable, ImplicitlyCopyable):
@@ -1552,6 +1599,10 @@ struct Deferred[C: Call, origin: ImmOrigin]:
     var generation: Int
     """The stamp `served` answered before submission, so a result waited on late still reads as stale."""
 
+    def _slots(mut self) -> Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin]:
+        """The slots, through the origin the engine's writes need."""
+        return Pointer(to=self.slots).unsafe_origin_cast[MutAnyOrigin]()
+
     def __init__(out self, library: Library, var call: Self.C, handle: Address, executor: Address):
         """Submits `call` deferred, on the receiver's executor, or refuses it final at once where it refuses
         `executor`."""
@@ -1585,10 +1636,6 @@ struct Deferred[C: Call, origin: ImmOrigin]:
             _ = pending.take().conclude(slots[].outputs, self.generation)
         _ = self.library^
 
-    def _slots(mut self) -> Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin]:
-        """The slots, through the origin the engine's writes need."""
-        return Pointer(to=self.slots).unsafe_origin_cast[MutAnyOrigin]()
-
     def _outcome(self) -> Pointer[Outcome, MutAnyOrigin]:
         """The status word and detail shared with the engine."""
         return Pointer(to=self.slots.outcome).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
@@ -1598,20 +1645,6 @@ struct Deferred[C: Call, origin: ImmOrigin]:
         if case .pending(_) = self.state:
             return Status(self.library.symbols().outcome_status(self._outcome()))
         return Status(self.slots.outcome.status)
-
-    def wait(mut self) raises Error -> ref[self] Self.C.Result:
-        """Blocks until the call is final, then answers its result or raises its failure, every time it
-        is asked. Calls `uform_outcome_wait`.
-
-        Returns:
-            The result, owned by this `Deferred` and valid for as long as it is.
-
-        Raises:
-            `Error` carrying the call's failure, whether the engine or the binding refused it.
-        """
-        if case .pending(_) = self.state:
-            _ = self.library.symbols().outcome_wait(self._outcome())
-        return self._finish()
 
     def _finish(mut self) raises Error -> ref[self] Self.C.Result:
         """Concludes the call once a wait or a final status has published its outputs."""
@@ -1630,6 +1663,20 @@ struct Deferred[C: Call, origin: ImmOrigin]:
                 raise error
             case .pending(_):
                 abort()
+
+    def wait(mut self) raises Error -> ref[self] Self.C.Result:
+        """Blocks until the call is final, then answers its result or raises its failure, every time it
+        is asked. Calls `uform_outcome_wait`.
+
+        Returns:
+            The result, owned by this `Deferred` and valid for as long as it is.
+
+        Raises:
+            `Error` carrying the call's failure, whether the engine or the binding refused it.
+        """
+        if case .pending(_) = self.state:
+            _ = self.library.symbols().outcome_wait(self._outcome())
+        return self._finish()
 
     @always_inline
     def __await__(mut self) raises Error -> ref[self] Self.C.Result:

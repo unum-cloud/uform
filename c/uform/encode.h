@@ -13,22 +13,22 @@
  *      states        one per token left per item    nothing; the surface rerankers and masked heads read
  *
  *  A @c NULL output skips its surface, and naming neither is refused with
- *  @c uform_status_invalid_argument_k. Both land in the call's arena, written as @c outputs_scalar,
+ *  @c uform_status_invalid_argument_k. Both land in the call's arena, written as @c outputs_dtype,
  *  and the embeddings come without normalization. An item longer than the model's @c context is
  *  truncated, and the call's stats count how many were.
  *
  *  Encoded files and decoded signals are separate verbs rather than one verb with a layout tag, so
  *  each takes only the fields its input needs. Models are tokenizer-free: text arrives as UTF-8
- *  bytes and every byte is a token. JPEG decodes on the device; PNG, WebP, container demux and
- *  audio on the executor's host threads.
+ *  bytes and every byte is a token. Images, clips and recordings are decoded by the executor's
+ *  host threads, whatever its residency.
  *
  *  @code{.c}
  *  uform_rows_view_t embeddings = {0};
  *  uform_rows_tape_view_t states = {0};
  *  uform_text_encode(&(uform_text_encode_t){
  *      .model = model, .executor = executor, .outcome = &outcome, .count = n,
- *      .texts = {bytes, offsets, uform_scalar_u8_k}, .embeddings = &embeddings, .states = &states,
- *      .arena = arena, .outputs_scalar = uform_scalar_bf16_k});
+ *      .texts = {bytes, offsets, uform_dtype_u8_k}, .embeddings = &embeddings, .states = &states,
+ *      .arena = arena, .outputs_dtype = uform_dtype_bf16_k});
  *  // `embeddings.data` holds `n` rows, and item `i` of `states` spans its rows `states.offsets[i]` up to
  *  // `states.offsets[i + 1]`, both valid until the next call given `arena`.
  *  @endcode
@@ -58,7 +58,8 @@ typedef struct uform_text_encode_t {
     /** The model to encode with. */
     uform_model_t model;
 
-    /** The executor the call runs on; it must share the model's residency. */
+    /** Scheduled: the executor runs the call and shares the model's residency, where @c NULL runs
+     *  a RAM model on the calling thread and refuses a VRAM one with @c uform_status_device_k. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -89,8 +90,8 @@ typedef struct uform_text_encode_t {
     /** Memory for every output, rewound by the call. */
     uform_arena_t arena;
 
-    /** The scalar type every output lands as. */
-    uform_scalar_t outputs_scalar;
+    /** The dtype every output lands as. */
+    uform_dtype_t outputs_dtype;
 
     /** The @b optional handler, called with items encoded. */
     uform_progress_t progress;
@@ -110,7 +111,8 @@ typedef struct uform_text_choose_t {
      *  @c choice_temperature_groups nonzero. */
     uform_model_t model;
 
-    /** The executor the call runs on; it must share the model's residency. */
+    /** Scheduled: the executor runs the call and shares the model's residency, where @c NULL runs
+     *  a RAM model on the calling thread and refuses a VRAM one with @c uform_status_device_k. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -126,7 +128,7 @@ typedef struct uform_text_choose_t {
      *  byte, and a state longer than the model's context loses its head, never its end. */
     uform_tape_view_t texts;
 
-    /** Each item's legal choices, one byte each, @c uform_scalar_u8_k; an item with
+    /** Each item's legal choices, one byte each, @c uform_dtype_u8_k; an item with
      *  none chooses nothing. */
     uform_tape_view_t choices;
 
@@ -134,7 +136,7 @@ typedef struct uform_text_choose_t {
      *  @c choice_temperature_groups; @c NULL puts every item in group zero. */
     uint32_t const* temperature_groups;
 
-    /** Output for one probability per choice in @c choices order, @c uform_scalar_f32_k, inside
+    /** Output for one probability per choice in @c choices order, @c uform_dtype_f32_k, inside
      *  @c arena: the shape a training step reads its @c choice_targets in. */
     uform_tape_view_t* probabilities;
 
@@ -160,7 +162,8 @@ typedef struct uform_image_encode_t {
     /** The model to encode with. */
     uform_model_t model;
 
-    /** The executor the call runs on; it must share the model's residency. */
+    /** Scheduled: the executor runs the call and shares the model's residency, where @c NULL runs
+     *  a RAM model on the calling thread and refuses a VRAM one with @c uform_status_device_k. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -188,8 +191,8 @@ typedef struct uform_image_encode_t {
     /** Memory for every output, rewound by the call. */
     uform_arena_t arena;
 
-    /** The scalar type every output lands as. */
-    uform_scalar_t outputs_scalar;
+    /** The dtype every output lands as. */
+    uform_dtype_t outputs_dtype;
 
     /** The @b optional handler, called with items encoded. */
     uform_progress_t progress;
@@ -209,7 +212,8 @@ typedef struct uform_image_encode_pixels_t {
     /** The model to encode with. */
     uform_model_t model;
 
-    /** The executor the call runs on; it must share the model's residency. */
+    /** Scheduled: the executor runs the call and shares the model's residency, where @c NULL runs
+     *  a RAM model on the calling thread and refuses a VRAM one with @c uform_status_device_k. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -244,8 +248,8 @@ typedef struct uform_image_encode_pixels_t {
     /** Memory for every output, rewound by the call. */
     uform_arena_t arena;
 
-    /** The scalar type every output lands as. */
-    uform_scalar_t outputs_scalar;
+    /** The dtype every output lands as. */
+    uform_dtype_t outputs_dtype;
 
     /** The @b optional handler, called with items encoded. */
     uform_progress_t progress;
@@ -265,7 +269,8 @@ typedef struct uform_video_encode_t {
     /** The model to encode with. */
     uform_model_t model;
 
-    /** The executor the call runs on; it must share the model's residency. */
+    /** Scheduled: the executor runs the call and shares the model's residency, where @c NULL runs
+     *  a RAM model on the calling thread and refuses a VRAM one with @c uform_status_device_k. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -294,8 +299,8 @@ typedef struct uform_video_encode_t {
     /** Memory for every output, rewound by the call. */
     uform_arena_t arena;
 
-    /** The scalar type every output lands as. */
-    uform_scalar_t outputs_scalar;
+    /** The dtype every output lands as. */
+    uform_dtype_t outputs_dtype;
 
     /** The @b optional handler, called with items encoded. */
     uform_progress_t progress;
@@ -314,7 +319,8 @@ typedef struct uform_audio_encode_t {
     /** The model to encode with. */
     uform_model_t model;
 
-    /** The executor the call runs on; it must share the model's residency. */
+    /** Scheduled: the executor runs the call and shares the model's residency, where @c NULL runs
+     *  a RAM model on the calling thread and refuses a VRAM one with @c uform_status_device_k. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -343,8 +349,8 @@ typedef struct uform_audio_encode_t {
     /** Memory for every output, rewound by the call. */
     uform_arena_t arena;
 
-    /** The scalar type every output lands as. */
-    uform_scalar_t outputs_scalar;
+    /** The dtype every output lands as. */
+    uform_dtype_t outputs_dtype;
 
     /** The @b optional handler, called with items encoded. */
     uform_progress_t progress;
@@ -363,7 +369,8 @@ typedef struct uform_audio_encode_samples_t {
     /** The model to encode with. */
     uform_model_t model;
 
-    /** The executor the call runs on; it must share the model's residency. */
+    /** Scheduled: the executor runs the call and shares the model's residency, where @c NULL runs
+     *  a RAM model on the calling thread and refuses a VRAM one with @c uform_status_device_k. */
     uform_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
@@ -375,7 +382,7 @@ typedef struct uform_audio_encode_samples_t {
     /** Items in @c samples, and the batch axis of every output. */
     size_t count;
 
-    /** Mono samples, one item per entry, in samples, of @c uform_scalar_f32_k. */
+    /** Mono samples, one item per entry, in samples, of @c uform_dtype_f32_k. */
     uform_tape_view_t samples;
 
     /** Samples per second shared by every item; resampled to the model's rate where it differs. */
@@ -394,8 +401,8 @@ typedef struct uform_audio_encode_samples_t {
     /** Memory for every output, rewound by the call. */
     uform_arena_t arena;
 
-    /** The scalar type every output lands as. */
-    uform_scalar_t outputs_scalar;
+    /** The dtype every output lands as. */
+    uform_dtype_t outputs_dtype;
 
     /** The @b optional handler, called with items encoded. */
     uform_progress_t progress;

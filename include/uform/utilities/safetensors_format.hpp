@@ -45,22 +45,21 @@
 
 namespace unum::uform::utilities {
 
-/** The scalar types a checkpoint stores: BFloat16 weights, and the Float32 training
+/** The dtypes a checkpoint stores: BFloat16 weights, and the Float32 training
  *  state beside them. */
 enum class checkpoint_dtype_t : u32_t {
     bf16_k = 0,
     f32_k = 1,
 };
 
-/** One indexed checkpoint entry: the owned name, its scalar type, the logical
- *  @b [rows,cols] extents (vectors are @b [1,cols] ), and where the tensor's bytes start
- *  inside the owner's payload. */
+/** One indexed checkpoint entry: the owned name, its dtype, its logical @b [rows,cols]
+ *  extents, @b [1,cols] for a vector, and where its bytes start inside the owner's payload. */
 struct checkpoint_entry_t {
 
     /** The owned name text — short names ride StringZilla's inline buffer. */
     sz::string_t name {};
 
-    /** The scalar type the payload holds this tensor in. */
+    /** The dtype the payload holds this tensor in. */
     checkpoint_dtype_t dtype = checkpoint_dtype_t::bf16_k;
 
     /** Leading extent; @c 1 for vector parameters. */

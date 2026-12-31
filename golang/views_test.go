@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,7 +20,7 @@ import (
 // encodedOn keeps the states of one text encoded on the receiver.
 func encodedOn(t *testing.T, on ModelOn, arena *Arena, config *EncodeConfig) Encoded {
 	t.Helper()
-	encoded, err := on.TextEncode(TapeOf([]string{"a cat"}), OutputsStates, ScalarF32, arena, config)
+	encoded, err := on.TextEncode(TapeOf([]string{"a cat"}), OutputsStates, DTypeF32, arena, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,14 +45,14 @@ func CheckpointBytes(t *testing.T) []byte {
 // loaded makes a model of [CheckpointBytes] and an arena for it.
 func loaded(t *testing.T) (*Model, *Arena) {
 	t.Helper()
-	if EncoderDTypesCompiled()>>uint(ScalarBF16)&1 == 0 {
+	if EncoderDTypesCompiled()>>uint(DTypeBF16)&1 == 0 {
 		t.Skip("needs bf16 in UFORM_ENCODER_DTYPES")
 	}
-	model, err := ModelLoadRamBuffer(CheckpointBytes(t), nil)
+	model, err := ModelLoadRAMBuffer(CheckpointBytes(t), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	arena, err := NewArena(nil, ResidencyRam)
+	arena, err := NewArena(nil, ResidencyRAM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +66,7 @@ func TestTapesRefuseALaterCallAndAClose(t *testing.T) {
 	defer model.Close()
 	tapeOver := func(states RowsTape) Tape {
 		tape := Tape{count: states.count, arena: states.arena}
-		tape.raw.data, tape.raw.offsets, tape.raw.scalar = states.raw.rows.data, states.raw.offsets, states.raw.rows.scalar
+		tape.raw.data, tape.raw.offsets, tape.raw.dtype = states.raw.rows.data, states.raw.offsets, states.raw.rows.dtype
 		return tape
 	}
 	first := tapeOver(encodedOn(t, model.ModelOn, arena, nil).States)
@@ -88,13 +89,13 @@ func TestAnOpenViewKeepsItsArenaUsable(t *testing.T) {
 	model, arena := loaded(t)
 	defer model.Close()
 	states := encodedOn(t, model.ModelOn, arena, nil).States
-	if err := states.arena.open(); err != nil {
+	if err := states.arena.hold(); err != nil {
 		t.Fatal(err)
 	}
 	if err := arena.Close(); !errors.Is(err, StatusContended) {
 		t.Errorf("an arena closed under a view with %v", err)
 	}
-	states.arena.close()
+	states.arena.release()
 	if _, err := states.Offsets(); err != nil {
 		t.Errorf("a refused close ended the views: %v", err)
 	}
@@ -106,7 +107,7 @@ func TestAnOpenViewKeepsItsArenaUsable(t *testing.T) {
 
 // Two closers race two drains, which -race watches.
 func TestExecutorsCloseFromAnyGoroutine(t *testing.T) {
-	executor, err := ExecutorForRam(&ExecutorForRamConfig{Threads: 1})
+	executor, err := ExecutorForRAM(&ExecutorForRAMConfig{Threads: 1})
 	if err != nil {
 		t.Fatalf("the executor must spawn: %v", err)
 	}
@@ -122,16 +123,86 @@ func TestExecutorsCloseFromAnyGoroutine(t *testing.T) {
 	}
 }
 
+// A kept child keeps what it was made over, and a dropped one is freed first. Training needs a GPU,
+// so the trainer and its mesh wrap null handles.
+func TestDroppedHandlesFinalizeChildrenFirst(t *testing.T) {
+	for child, over := range map[string]func(*testing.T, *Executor, chan<- string) any{
+		"arena": func(t *testing.T, executor *Executor, freed chan<- string) any {
+			arena, err := NewArena(executor, ResidencyRAM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recordFree(freed, "arena", arena, (*Arena).free)
+			return arena
+		},
+		"trainer": func(t *testing.T, executor *Executor, freed chan<- string) any {
+			mesh := new(Mesh)
+			trainer, err := trainerOf(executor, mesh, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recordFree(freed, "mesh", mesh, (*Mesh).free)
+			recordFree(freed, "trainer", trainer.held, func(*trainerHandle) {})
+			return trainer
+		},
+	} {
+		t.Run(child, func(t *testing.T) {
+			freed := make(chan string, 3)
+			// Its own frame, so no stack slot here names the executor afterwards.
+			kept := func() any {
+				executor, err := ExecutorForRAM(&ExecutorForRAMConfig{Threads: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				recordFree(freed, "executor", executor, (*Executor).free)
+				return over(t, executor, freed)
+			}()
+			for range 10 {
+				runtime.GC()
+				time.Sleep(time.Millisecond)
+			}
+			if len(freed) != 0 {
+				t.Fatalf("the collector freed the %s under its %s", <-freed, child)
+			}
+			runtime.KeepAlive(kept)
+			var order []string
+			for range 1000 {
+				if slices.Contains(order, "executor") {
+					break
+				}
+				runtime.GC()
+				select {
+				case name := <-freed:
+					order = append(order, name)
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if !slices.Contains(order, "executor") || order[0] != child {
+				t.Fatalf("the collector freed %v", order)
+			}
+		})
+	}
+}
+
+// recordFree has the collector name a handle in freed before it frees it.
+func recordFree[Handle any](freed chan<- string, name string, handle *Handle, free func(*Handle)) {
+	runtime.SetFinalizer(handle, nil)
+	runtime.SetFinalizer(handle, func(handle *Handle) {
+		freed <- name
+		free(handle)
+	})
+}
+
 // Nothing but the call names the model and the executor while its handler runs the collector.
 func TestCallsKeepTheirHandles(t *testing.T) {
 	texts := TapeOf([]string{"a cat"})
 	for name, encode := range map[string]func(ModelOn, *Arena, *EncodeConfig) error{
 		"blocking": func(on ModelOn, arena *Arena, config *EncodeConfig) error {
-			_, err := on.TextEncode(texts, OutputsStates, ScalarF32, arena, config)
+			_, err := on.TextEncode(texts, OutputsStates, DTypeF32, arena, config)
 			return err
 		},
 		"dropped": func(on ModelOn, arena *Arena, config *EncodeConfig) error {
-			_, err := on.Deferred(on.executor).TextEncode(texts, OutputsStates, ScalarF32, arena, config)
+			_, err := on.Deferred(on.executor).TextEncode(texts, OutputsStates, DTypeF32, arena, config)
 			return err
 		},
 	} {
@@ -181,7 +252,7 @@ func TestCallsKeepTheirHandles(t *testing.T) {
 func droppable(t *testing.T, dropped *atomic.Uint32) (ModelOn, *Arena) {
 	t.Helper()
 	model, arena := loaded(t)
-	executor, err := ExecutorForRam(&ExecutorForRamConfig{Threads: 2})
+	executor, err := ExecutorForRAM(&ExecutorForRAMConfig{Threads: 2})
 	if err != nil {
 		t.Fatal(err)
 	}

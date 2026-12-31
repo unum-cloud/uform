@@ -44,7 +44,7 @@
 #define NUMKONG_TARGET_CDNA5 0
 
 #include <numkong/cast/simt.cuh>  // `nk_f32_to_bf16_simt_`, `nk_f32_to_e4m3_simt_`
-#include <numkong/dots/cdna5.cuh> // `nk_cross_tile_mainloop_bf16_cdna{3,4,5}_`, the piece walk
+#include <numkong/dots/cdna5.cuh> // `nk_dots_tile_mainloop_bf16_cdna{3,4,5}_`, the piece walk
 #include <numkong/each/rocm.cuh>  // `nk_swiglu_scaled_rocm_`, `nk_each_rms_scale_f32_simt_`
 
 #include "encoder/vram_products.cuh" // the product bodies every tier shares
@@ -86,18 +86,18 @@ struct amd_scalars_t {
 /** The CDNA3 and CDNA4 tier over the MFMA mainloop @p mainloop_ of one input scalar. */
 template <auto mainloop_>
 struct cdna3_tier {
-    using shared_t = nk_cross_shared_cdna3_t;
+    using shared_t = nk_dots_shared_cdna3_t;
     using scalars_t = amd_scalars_t;
-    using accumulators_t = nk_cross_accumulators_cdna3_t;
-    static constexpr unsigned tile_k = nk_cross_tile_cdna3_k, threads_k = nk_cross_threads_cdna3_k;
-    static constexpr unsigned step_bytes_k = nk_cross_slab_bytes_cdna3_k;
+    using accumulators_t = nk_dots_accumulators_cdna3_t;
+    static constexpr unsigned tile_k = nk_dots_tile_cdna3_k, threads_k = nk_dots_threads_cdna3_k;
+    static constexpr unsigned step_bytes_k = nk_dots_slab_bytes_cdna3_k;
 
     [[nodiscard]] static __device__ __forceinline__ bool mainloop(shared_t* shared,
-                                                                  nk_cross_tile_arguments_t const* arguments,
-                                                                  nk_cross_piece_t const& piece,
+                                                                  nk_dots_tile_arguments_t const* arguments,
+                                                                  nk_dots_piece_t const& piece,
                                                                   accumulators_t& accumulators,
-                                                                  nk_cross_tile_position_t* position) noexcept {
-        return mainloop_(shared, nk_cross_metric_dot_k, whole_band_k, arguments, piece, &accumulators, position);
+                                                                  nk_dots_tile_position_t* position) noexcept {
+        return mainloop_(shared, nk_dots_metric_dot_k, whole_band_k, arguments, piece, &accumulators, position);
     }
 
     template <typename visit_type_>
@@ -119,18 +119,18 @@ struct cdna3_tier {
 /** The CDNA5 tier over the WMMA mainloop @p mainloop_ of one input scalar. */
 template <auto mainloop_>
 struct cdna5_tier {
-    using shared_t = nk_cross_shared_cdna3_t;
+    using shared_t = nk_dots_shared_cdna3_t;
     using scalars_t = amd_scalars_t;
-    using accumulators_t = nk_cross_accumulators_cdna5_t;
-    static constexpr unsigned tile_k = nk_cross_tile_cdna5_k, threads_k = nk_cross_threads_cdna5_k;
-    static constexpr unsigned step_bytes_k = nk_cross_slab_bytes_cdna3_k;
+    using accumulators_t = nk_dots_accumulators_cdna5_t;
+    static constexpr unsigned tile_k = nk_dots_tile_cdna5_k, threads_k = nk_dots_threads_cdna5_k;
+    static constexpr unsigned step_bytes_k = nk_dots_slab_bytes_cdna3_k;
 
     [[nodiscard]] static __device__ __forceinline__ bool mainloop(shared_t* shared,
-                                                                  nk_cross_tile_arguments_t const* arguments,
-                                                                  nk_cross_piece_t const& piece,
+                                                                  nk_dots_tile_arguments_t const* arguments,
+                                                                  nk_dots_piece_t const& piece,
                                                                   accumulators_t& accumulators,
-                                                                  nk_cross_tile_position_t* position) noexcept {
-        return mainloop_(shared, nk_cross_metric_dot_k, whole_band_k, arguments, piece, &accumulators, position);
+                                                                  nk_dots_tile_position_t* position) noexcept {
+        return mainloop_(shared, nk_dots_metric_dot_k, whole_band_k, arguments, piece, &accumulators, position);
     }
 
     template <typename visit_type_>
@@ -150,27 +150,27 @@ struct cdna5_tier {
 };
 
 #if defined(__gfx1250__) || defined(__gfx1251__)
-using bf16_cdna_tier_t = cdna5_tier<nk_cross_tile_mainloop_bf16_cdna5_>;
+using bf16_cdna_tier_t = cdna5_tier<nk_dots_tile_mainloop_bf16_cdna5_>;
 #elif defined(__gfx950__)
-using bf16_cdna_tier_t = cdna3_tier<nk_cross_tile_mainloop_bf16_cdna4_>;
+using bf16_cdna_tier_t = cdna3_tier<nk_dots_tile_mainloop_bf16_cdna4_>;
 #else
-using bf16_cdna_tier_t = cdna3_tier<nk_cross_tile_mainloop_bf16_cdna3_>;
+using bf16_cdna_tier_t = cdna3_tier<nk_dots_tile_mainloop_bf16_cdna3_>;
 #endif // the gfx target this code object compiles for
 
 /** __grid_size__ @c [tiles,1,1] of 256 threads and the tier's static shared memory, as every
  *  kernel of this bundle. */
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_cdna3_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_cdna3_k, 1)
     uform_swiglu_product_bf16_cdna_kernel(bf16r2_view_t a, b8r1_view_t packed, bf16r2_span_t silu_up) {
     swiglu_product<bf16_cdna_tier_t>(a, packed, unscaled_t {}, silu_up, no_stash_t {});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_cdna3_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_cdna3_k, 1)
     uform_residual_product_bf16_cdna_kernel(bf16r2_view_t a, b8r1_view_t packed, f32r2_view_t residual,
                                             f32r2_span_t output) {
     residual_product<bf16_cdna_tier_t>(a, packed, residual, output);
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_cdna3_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_cdna3_k, 1)
     uform_qk_norm_rope_product_bf16_cdna_kernel(bf16r2_view_t a, b8r1_view_t packed, rope_grids_t angles,
                                                 i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv) {
     qk_norm_rope_product<bf16_cdna_tier_t>(a, packed, unscaled_t {}, angles, coords, epsilon, qkv.extent(1),

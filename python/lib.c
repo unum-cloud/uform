@@ -62,15 +62,6 @@ enum { merged_methods_max_k = 24 };
 
 PyMethodDef Model_methods[merged_methods_max_k], Trainer_methods[merged_methods_max_k];
 
-/** Copies the rows of the @p count NULL-terminated @p tables into @p merged, ending it
- *  with a sentinel. */
-static void methods_merge(PyMethodDef* merged, PyMethodDef const* const* tables, size_t count) {
-    size_t written = 0;
-    for (size_t table = 0; table != count; ++table)
-        for (PyMethodDef const* row = tables[table]; row->ml_name; ++row) merged[written++] = *row;
-    merged[written] = (PyMethodDef) {NULL, NULL, 0, NULL};
-}
-
 static PyMethodDef module_methods[] = {
     {"_version", (PyCFunction)api_version, METH_NOARGS, doc_version},
     {"_capabilities_compiled", (PyCFunction)api_capabilities_compiled, METH_NOARGS, doc_capabilities_compiled},
@@ -88,6 +79,15 @@ static PyMethodDef module_methods[] = {
 static PyModuleDef module_definition = {
     PyModuleDef_HEAD_INIT, .m_name = "uform.lib", .m_doc = doc_module, .m_size = -1, .m_methods = module_methods,
 };
+
+/** Copies the rows of the @p count NULL-terminated @p tables into @p merged, ending it
+ *  with a sentinel. */
+static void methods_merge(PyMethodDef* merged, PyMethodDef const* const* tables, size_t count) {
+    size_t written = 0;
+    for (size_t table = 0; table != count; ++table)
+        for (PyMethodDef const* row = tables[table]; row->ml_name; ++row) merged[written++] = *row;
+    merged[written] = (PyMethodDef) {NULL, NULL, 0, NULL};
+}
 
 PyMODINIT_FUNC PyInit_lib(void) {
     PyMethodDef const* const model_tables[] = {uform_py_model_methods, uform_py_model_verbs, uform_py_encode_verbs};

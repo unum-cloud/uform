@@ -12,23 +12,23 @@ import {
   Arena,
   type Call,
   type Deferred,
+  DType,
   Executor,
   LateInteractionSide,
   Modality,
   Negatives,
   Objective,
   PairLossForm,
-  Scalar,
   Status,
   backend,
   block,
   callOf,
   defer,
+  dtypeCode,
   fail,
   modalityCode,
   negativesCode,
   objectiveCode,
-  scalarCode,
 } from "./types.js";
 
 /** Where this process sits among the processes training one model, and how they
@@ -81,14 +81,20 @@ export class Mesh implements Disposable {
     return this.compiled.describe();
   }
 
-  /** Refuses every later call on the mesh; it is released once it and every trainer made over it
-   *  are collected. A second `free` does nothing. */
+  /** Waits for the calls already naming the mesh, while every later one refuses and a trainer made
+   *  over it keeps stepping; a second `close` does nothing. Calls `uform_mesh_close`. */
+  close(): void {
+    this.compiled.close();
+  }
+
+  /** Closes the mesh; the collector frees what is left once it and every trainer made over it are
+   *  gone. A second `free` does nothing. */
   free(): void {
     this.compiled.free();
   }
 
   [Symbol.dispose](): void {
-    this.free();
+    this.close();
   }
 }
 
@@ -238,8 +244,8 @@ export type TrainerStepStats = NonNullable<CompiledStepped["stats"]>;
 export interface TrainerStepConfig {
   /** The memory the embeddings land in; absent skips the copy. */
   arena?: Arena;
-  /** The scalar they land as; absent lands `f32`. */
-  outputsScalar?: Scalar;
+  /** The dtype they land as; absent lands `f32`. */
+  outputsDType?: DType;
   /** Overwritten with the step's report once a caller has its answer; absent skips reading the
    *  losses back, which a deferred step would wait for. */
   stats?: Partial<TrainerStepStats>;
@@ -273,7 +279,7 @@ function trainerStep(
   const choices = batch.choices && bytesTape(batch.choices);
   const choiceTargets = batch.choiceTargets && samplesTape(batch.choiceTargets);
   const arena = config.arena?.compiled;
-  const scalar = arena ? scalarCode(config.outputsScalar ?? Scalar.F32) : undefined;
+  const dtype = arena ? dtypeCode(config.outputsDType ?? DType.F32) : undefined;
   const { stats } = config;
   return callOf(
     (completion: Completion) =>
@@ -299,7 +305,7 @@ function trainerStep(
         uint32Of(ignore?.offsets),
         uint32Of(ignore?.ids),
         arena,
-        scalar,
+        dtype,
         stats,
       ),
     (stepped: CompiledStepped) => {
@@ -353,9 +359,9 @@ export class Trainer implements Disposable {
   /** The VRAM executor every verb blocks on. */
   readonly executor: Executor;
 
-  /** Reached through `Trainer.initVram`. */
+  /** Reached through `Trainer.initVRAM`. */
   private constructor(seal: symbol, compiled: CompiledTrainer, executor: Executor) {
-    if (seal !== trainerSeal) throw fail(Status.InvalidArgument, "A Trainer is made by Trainer.initVram.");
+    if (seal !== trainerSeal) throw fail(Status.InvalidArgument, "A Trainer is made by Trainer.initVRAM.");
     this.#trainer = compiled;
     this.executor = executor;
   }
@@ -385,7 +391,7 @@ export class Trainer implements Disposable {
    *  @param config - The geometry, objectives and schedule.
    *  @param mesh - The mesh the trainer holds until it is freed; absent runs this process alone.
    */
-  static initVram(executor: Executor, config: TrainerConfig, mesh?: Mesh): Trainer {
+  static initVRAM(executor: Executor, config: TrainerConfig, mesh?: Mesh): Trainer {
     const coded = {
       ...config,
       objective: objectiveCode(config.objective),
@@ -394,7 +400,7 @@ export class Trainer implements Disposable {
         negatives: config.contrastive.negatives && negativesCode(config.contrastive.negatives),
       },
     };
-    return new Trainer(trainerSeal, backend().CompiledTrainer.initVram(executor.compiled, mesh?.compiled, coded), executor);
+    return new Trainer(trainerSeal, backend().CompiledTrainer.initVRAM(executor.compiled, mesh?.compiled, coded), executor);
   }
 
   /** The same verbs, each submitted to the trainer's executor and answered as a
@@ -405,7 +411,9 @@ export class Trainer implements Disposable {
 
   /** Waits for the calls already naming the trainer, then releases its run at once, while every
    *  later step or save refuses; a second `close` does nothing, and `free` or the collector frees
-   *  what remains. Never throws. Calls `uform_trainer_close`. */
+   *  what remains. Throws {@link Status.Device}, the trainer closed all the same, when a GPU could
+   *  not finish its work, as everything the trainer held then stays allocated.
+   *  Calls `uform_trainer_close`. */
   close(): void {
     this.#trainer.close();
   }

@@ -213,7 +213,7 @@ public struct MeshDescription: Sendable {
     /// This process's index among the run's processes.
     public var hostDomainIndex: Int
     /// The run-wide index of this process's first GPU, where its share of a sharded dataset begins.
-    public var firstGpuIndex: Int
+    public var firstGPUIndex: Int
     /// How its NVLink domains reduce.
     public var multimemTier: MultimemTier
     /// The class every GPU of the run dispatches as: the best class its devices load under the
@@ -225,7 +225,7 @@ public struct MeshDescription: Sendable {
         gpusPerMultimemDomain = raw.gpus_per_multimem_domain
         gpusPerColocatedDomain = raw.gpus_per_colocated_domain
         hostDomainIndex = raw.host_domain_index
-        firstGpuIndex = raw.first_gpu_index
+        firstGPUIndex = raw.first_gpu_index
         multimemTier = MultimemTier(raw: raw.multimem_tier)
         gpuClass = GPUClass(reported: raw.gpu_class)
     }
@@ -247,10 +247,20 @@ public final class Mesh: @unchecked Sendable {
     /// Calls `uform_mesh_free`.
     deinit { uform_mesh_free(raw) }
 
+    /// Waits out the calls naming the mesh, so every later one fails `.uninitialized`, while a
+    /// trainer made over it keeps stepping; closing again does nothing, and `deinit` frees what
+    /// remains. Calls `uform_mesh_close`.
+    public func close() throws(Error) {
+        let landing = Landing()
+        var arguments = uform_mesh_close_t(mesh: raw, outcome: landing.outcome)
+        uform_mesh_close(&arguments)
+        try landing.read {}
+    }
+
     /// Joins this process to the run's mesh over the devices of `executor`; every
     /// process of the run calls it with the same count, multicast extent, directory and
     /// job. Calls `uform_mesh_bootstrap`.
-    public static func bootstrap(executor: Executor, options: MeshOptions = MeshOptions()) throws(UFormError) -> Mesh {
+    public static func bootstrap(executor: Executor, options: MeshOptions = MeshOptions()) throws(Error) -> Mesh {
         let landing = Landing()
         let mesh = landing.slots(uform_mesh_t?.none)
         var arguments = uform_mesh_bootstrap_t(
@@ -268,11 +278,11 @@ public final class Mesh: @unchecked Sendable {
             )
         )
         uform_mesh_bootstrap(&arguments)
-        return try landing.read { () throws(UFormError) in Mesh(raw: try created(mesh), executor: executor) }
+        return try landing.read { () throws(Error) in Mesh(raw: try created(mesh), executor: executor) }
     }
 
     /// Reports the mesh's shape and this process's place in it. Calls `uform_mesh_describe`.
-    public func describe() throws(UFormError) -> MeshDescription {
+    public func describe() throws(Error) -> MeshDescription {
         let landing = Landing()
         let description = landing.slots(uform_mesh_description_t())
         var arguments = uform_mesh_describe_t(mesh: raw, outcome: landing.outcome, description: description)
@@ -708,14 +718,20 @@ public final class Trainer: @unchecked Sendable {
 
     /// Closes the trainer: waits for the calls already naming it, then releases its optimizer
     /// state, device buffers and threads at once, while every later step or save fails with
-    /// `.uninitialized`; closing again does nothing, and `deinit` frees what remains.
-    /// Calls `uform_trainer_close`.
-    public func close() { uform_trainer_close(raw) }
+    /// `.uninitialized`; closing again does nothing, and `deinit` frees what remains. Throws
+    /// `.device`, the trainer closed all the same, when a GPU could not finish its work, as
+    /// everything the trainer held then stays allocated. Calls `uform_trainer_close`.
+    public func close() throws(Error) {
+        let landing = Landing()
+        var arguments = uform_trainer_close_t(trainer: raw, outcome: landing.outcome)
+        uform_trainer_close(&arguments)
+        try landing.read {}
+    }
 
     /// Builds one replica per device of `executor` and starts the run from `seed`, or continues it
     /// from the `resume` checkpoint; every process of the run calls it with the same geometry,
     /// objective and seed. Calls `uform_trainer_init_vram`.
-    public static func initVram(
+    public static func initVRAM(
         executor: Executor,
         depth: Int,
         hidden: Int,
@@ -731,9 +747,9 @@ public final class Trainer: @unchecked Sendable {
         seed: UInt64 = 0,
         progress: Progress? = nil,
         progressSteps: Int = 0
-    ) throws(UFormError) -> Trainer {
+    ) throws(Error) -> Trainer {
         if let mesh, mesh.executor !== executor {
-            throw UFormError(status: .invalidArgument, message: "the mesh was made over another executor")
+            throw Error(status: .invalidArgument, message: "the mesh was made over another executor")
         }
         let landing = Landing()
         let trainer = landing.slots(uform_trainer_t?.none)
@@ -771,7 +787,7 @@ public final class Trainer: @unchecked Sendable {
         arguments.seed = seed
         arguments.progress = landing.progress(progress, steps: progressSteps)
         uform_trainer_init_vram(&arguments)
-        return try landing.read { () throws(UFormError) in
+        return try landing.read { () throws(Error) in
             Trainer(raw: try created(trainer), executor: executor, mesh: mesh)
         }
     }
@@ -792,7 +808,7 @@ public final class Trainer: @unchecked Sendable {
 
     /// Applies one optimizer step over this process's items and every peer's; every process of the
     /// run calls it once per step. With an `arena`, the step also lands the pooled embeddings it
-    /// scored there, as `outputsScalar`. `sides` places each item in the late-interaction loss, nil
+    /// scored there, as `outputsDType`. `sides` places each item in the late-interaction loss, nil
     /// leaving every item out, `choices` names each item's legal bytes as `textChoose` takes them,
     /// and `choiceTargets` their target probabilities, an entry as long as the item's choices.
     /// `stats` takes the step's losses, nil skipping their readback. Each list of items is gathered
@@ -809,9 +825,9 @@ public final class Trainer: @unchecked Sendable {
         choices: [[UInt8]]? = nil,
         choiceTargets: [[Float]]? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32,
+        outputsDType: DType = .f32,
         stats: TrainerStepStats? = nil
-    ) throws(UFormError) -> TrainerStep {
+    ) throws(Error) -> TrainerStep {
         try here.step(
             modalities: modalities,
             contents: contents,
@@ -822,7 +838,7 @@ public final class Trainer: @unchecked Sendable {
             choices: choices,
             choiceTargets: choiceTargets,
             arena: arena,
-            outputsScalar: outputsScalar,
+            outputsDType: outputsDType,
             stats: stats
         )
     }
@@ -841,9 +857,9 @@ public final class Trainer: @unchecked Sendable {
         choices: (data: [UInt8], offsets: [Int])? = nil,
         choiceTargets: (data: [Float], offsets: [Int])? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32,
+        outputsDType: DType = .f32,
         stats: TrainerStepStats? = nil
-    ) throws(UFormError) -> TrainerStep {
+    ) throws(Error) -> TrainerStep {
         try here.step(
             modalities: modalities,
             contents: contents,
@@ -854,15 +870,15 @@ public final class Trainer: @unchecked Sendable {
             choices: choices,
             choiceTargets: choiceTargets,
             arena: arena,
-            outputsScalar: outputsScalar,
+            outputsDType: outputsDType,
             stats: stats
         )
     }
 
-    /// Writes the weights and the step to a safetensors checkpoint, which `Model.loadVram`
-    /// and its siblings serve and `initVram` resumes; only the process of index zero
+    /// Writes the weights and the step to a safetensors checkpoint, which `Model.loadVRAM`
+    /// and its siblings serve and `initVRAM` resumes; only the process of index zero
     /// writes. Calls `uform_trainer_save`.
-    public func save(path: String, progress: Progress? = nil, progressSteps: Int = 0) throws(UFormError) {
+    public func save(path: String, progress: Progress? = nil, progressSteps: Int = 0) throws(Error) {
         try here.save(path: path, progress: progress, progressSteps: progressSteps)
     }
 }
@@ -890,9 +906,9 @@ public struct TrainerOn: Sendable {
         choices: [[UInt8]]? = nil,
         choiceTargets: [[Float]]? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32,
+        outputsDType: DType = .f32,
         stats: TrainerStepStats? = nil
-    ) throws(UFormError) -> TrainerStep {
+    ) throws(Error) -> TrainerStep {
         try step(
             modalities: modalities,
             contents: packed(contents),
@@ -903,7 +919,7 @@ public struct TrainerOn: Sendable {
             choices: choices.map(packed),
             choiceTargets: choiceTargets.map(packed),
             arena: arena,
-            outputsScalar: outputsScalar,
+            outputsDType: outputsDType,
             stats: stats
         )
     }
@@ -920,18 +936,18 @@ public struct TrainerOn: Sendable {
         choices: (data: [UInt8], offsets: [Int])? = nil,
         choiceTargets: (data: [Float], offsets: [Int])? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32,
+        outputsDType: DType = .f32,
         stats: TrainerStepStats? = nil
-    ) throws(UFormError) -> TrainerStep {
+    ) throws(Error) -> TrainerStep {
         try checkStep(modalities.count, contents, cliques, temperatureGroups, sides, relations, choices, choiceTargets)
         let call = TrainerCall(trainer: trainer, executor: executor, landing: Landing())
         // The step blocks, so the tapes' own storage outlives the call that reads it.
         var submission: Submission<TrainerStep>?
-        var failure: UFormError?
+        var failure: Error?
         withTape(contents, .u8) { contents in
             withTape(choices, .u8) { choices in
                 withTape(choiceTargets, .f32) { choiceTargets in
-                    do throws(UFormError) {
+                    do throws(Error) {
                         submission = try call.step(
                             modalities: modalities,
                             tapes: (contents, choices, choiceTargets),
@@ -940,7 +956,7 @@ public struct TrainerOn: Sendable {
                             sides: sides,
                             relations: relations,
                             arena: arena,
-                            outputsScalar: outputsScalar,
+                            outputsDType: outputsDType,
                             stats: stats
                         )
                     }
@@ -955,7 +971,7 @@ public struct TrainerOn: Sendable {
     }
 
     /// Calls `uform_trainer_save`.
-    public func save(path: String, progress: Progress? = nil, progressSteps: Int = 0) throws(UFormError) {
+    public func save(path: String, progress: Progress? = nil, progressSteps: Int = 0) throws(Error) {
         let call = TrainerCall(trainer: trainer, executor: executor, landing: Landing())
         try call.save(path: path, progress: progress, progressSteps: progressSteps).wait()
     }
@@ -984,9 +1000,9 @@ public struct TrainerDeferredOn: Sendable {
         choices: [[UInt8]]? = nil,
         choiceTargets: [[Float]]? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32,
+        outputsDType: DType = .f32,
         stats: TrainerStepStats? = nil
-    ) throws(UFormError) -> Deferred<TrainerStep> {
+    ) throws(Error) -> Deferred<TrainerStep> {
         try step(
             modalities: modalities,
             contents: packed(contents),
@@ -997,7 +1013,7 @@ public struct TrainerDeferredOn: Sendable {
             choices: choices.map(packed),
             choiceTargets: choiceTargets.map(packed),
             arena: arena,
-            outputsScalar: outputsScalar,
+            outputsDType: outputsDType,
             stats: stats
         )
     }
@@ -1013,9 +1029,9 @@ public struct TrainerDeferredOn: Sendable {
         choices: (data: [UInt8], offsets: [Int])? = nil,
         choiceTargets: (data: [Float], offsets: [Int])? = nil,
         arena: Arena? = nil,
-        outputsScalar: Scalar = .f32,
+        outputsDType: DType = .f32,
         stats: TrainerStepStats? = nil
-    ) throws(UFormError) -> Deferred<TrainerStep> {
+    ) throws(Error) -> Deferred<TrainerStep> {
         try checkStep(modalities.count, contents, cliques, temperatureGroups, sides, relations, choices, choiceTargets)
         let landing = Landing(uform_completion_deferred_k)
         let call = TrainerCall(trainer: trainer, executor: executor, landing: landing)
@@ -1029,14 +1045,14 @@ public struct TrainerDeferredOn: Sendable {
                 sides: sides,
                 relations: relations,
                 arena: arena,
-                outputsScalar: outputsScalar,
+                outputsDType: outputsDType,
                 stats: stats
             )
         )
     }
 
     /// Calls `uform_trainer_save`.
-    public func save(path: String, progress: Progress? = nil, progressSteps: Int = 0) throws(UFormError)
+    public func save(path: String, progress: Progress? = nil, progressSteps: Int = 0) throws(Error)
         -> Deferred<Void>
     {
         let call = TrainerCall(trainer: trainer, executor: executor, landing: Landing(uform_completion_deferred_k))
@@ -1056,9 +1072,9 @@ struct TrainerCall {
 
     /// Throws `.invalidArgument` for an executor other than the trainer's own, which C leaves
     /// undefined.
-    private func owned() throws(UFormError) {
+    private func owned() throws(Error) {
         guard executor === trainer.executor else {
-            throw UFormError(status: .invalidArgument, message: "the trainer runs on its own executor")
+            throw Error(status: .invalidArgument, message: "the trainer runs on its own executor")
         }
     }
 
@@ -1072,9 +1088,9 @@ struct TrainerCall {
         sides: [LateInteractionSide]?,
         relations: Relations,
         arena: Arena?,
-        outputsScalar: Scalar,
+        outputsDType: DType,
         stats: TrainerStepStats?
-    ) throws(UFormError) -> Submission<TrainerStep> {
+    ) throws(Error) -> Submission<TrainerStep> {
         let count = modalities.count
         let report = stats.map { _ in landing.slots(uform_trainer_step_stats_t()) }
         try owned()
@@ -1109,7 +1125,7 @@ struct TrainerCall {
         )
         arguments.embeddings = embeddings
         arguments.arena = arena?.raw
-        arguments.outputs_scalar = outputsScalar.raw
+        arguments.outputs_dtype = outputsDType.raw
         arguments.stats = report
         uform_trainer_step(&arguments)
         return try landing.submitted {
@@ -1118,7 +1134,7 @@ struct TrainerCall {
         }
     }
 
-    func save(path: String, progress: Progress?, progressSteps: Int) throws(UFormError) -> Submission<Void> {
+    func save(path: String, progress: Progress?, progressSteps: Int) throws(Error) -> Submission<Void> {
         try owned()
         var arguments = uform_trainer_save_t(
             trainer: trainer.raw,
@@ -1144,7 +1160,7 @@ private func checkStep(
     _ relations: Relations,
     _ choices: (data: [UInt8], offsets: [Int])?,
     _ choiceTargets: (data: [Float], offsets: [Int])?
-) throws(UFormError) {
+) throws(Error) {
     let edges = [relations.attract, relations.repel, relations.ignore].compactMap { $0 }
     guard bounds(contents.offsets, count, contents.data.count), cliques.map({ $0.count == count }) ?? true,
         temperatureGroups.map({ $0.count == count }) ?? true, sides.map({ $0.count == count }) ?? true,
@@ -1153,7 +1169,7 @@ private func checkStep(
         choices.map({ bounds($0.offsets, count, $0.data.count) }) ?? true,
         choiceTargets.map({ bounds($0.offsets, count, $0.data.count) }) ?? true
     else {
-        throw UFormError(status: .shapeMismatch, message: "every per-item list must name one entry per item")
+        throw Error(status: .shapeMismatch, message: "every per-item list must name one entry per item")
     }
 }
 
@@ -1182,13 +1198,13 @@ extension Landing {
     /// returns; nil answers an empty tape.
     fileprivate func copy<Element: BitwiseCopyable>(
         _ tape: (data: [Element], offsets: [Int])?,
-        _ scalar: Scalar
+        _ dtype: DType
     ) -> uform_tape_view_t {
         guard let tape else { return uform_tape_view_t() }
         return uform_tape_view_t(
             data: copy(tape.data).map(UnsafeRawPointer.init),
             offsets: copy(tape.offsets),
-            scalar: scalar.raw
+            dtype: dtype.raw
         )
     }
 }
@@ -1197,13 +1213,13 @@ extension Landing {
 /// returns; nil passes an empty tape.
 private func withTape<Element: BitwiseCopyable>(
     _ tape: (data: [Element], offsets: [Int])?,
-    _ scalar: Scalar,
+    _ dtype: DType,
     _ body: (uform_tape_view_t) -> Void
 ) {
     guard let tape else { return body(uform_tape_view_t()) }
     tape.data.withUnsafeBytes { data in
         tape.offsets.withUnsafeBufferPointer { offsets in
-            body(uform_tape_view_t(data: data.baseAddress, offsets: offsets.baseAddress, scalar: scalar.raw))
+            body(uform_tape_view_t(data: data.baseAddress, offsets: offsets.baseAddress, dtype: dtype.raw))
         }
     }
 }

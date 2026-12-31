@@ -8,13 +8,13 @@
 
 /** The generic Metal tier: NumKong's BFloat16 SIMT tile. */
 struct metal_products_tier_t {
-    using shared_t = nk_cross_shared_bf16_metal_t;
+    using shared_t = nk_dots_shared_bf16_metal_t;
 
     struct accumulators_t {
         float sums[4][4];
     };
 
-    static uint threads() { return nk_cross_threads_metal_k; }
+    static uint threads() { return nk_dots_threads_metal_k; }
 
     static accumulators_t cleared() {
         accumulators_t accumulators;
@@ -23,11 +23,11 @@ struct metal_products_tier_t {
         return accumulators;
     }
 
-    static void mainloop(threadgroup shared_t& shared, constant nk_cross_tile_arguments_metal_t& tile,
-                         thread nk_cross_piece_metal_t const& piece, thread accumulators_t& accumulators,
-                         thread nk_cross_tile_position_t& position, uint thread_index, uint simdgroup, uint lane) {
-        nk_cross_tile_mainloop_bf16_metal_(shared, nk_cross_metric_dot_k, tile, piece, accumulators.sums, position,
-                                           thread_index, simdgroup, lane);
+    static void mainloop(threadgroup shared_t& shared, constant nk_dots_tile_arguments_metal_t& tile,
+                         thread nk_dots_piece_metal_t const& piece, thread accumulators_t& accumulators,
+                         thread nk_dots_tile_position_t& position, uint thread_index, uint simdgroup, uint lane) {
+        nk_dots_tile_mainloop_bf16_metal_(shared, nk_dots_metric_dot_k, tile, piece, accumulators.sums, position,
+                                          thread_index, simdgroup, lane);
     }
 
     static void stage(thread accumulators_t& accumulators, threadgroup float* strip, uint thread_index, uint, uint) {
@@ -42,18 +42,18 @@ struct metal_products_tier_t {
 /** The generic Metal E4M3 tier: NumKong's E4M3 SIMT tile, which widens each code to Float32, so
  *  its sums are the products of the codes. */
 struct e4m3_metal_products_tier_t {
-    using shared_t = nk_cross_shared_e4m3_metal_t;
+    using shared_t = nk_dots_shared_e4m3_metal_t;
     using accumulators_t = metal_products_tier_t::accumulators_t;
 
     static uint threads() { return metal_products_tier_t::threads(); }
     static accumulators_t cleared() { return metal_products_tier_t::cleared(); }
     static int sum_exponent() { return 0; }
 
-    static void mainloop(threadgroup shared_t& shared, constant nk_cross_tile_arguments_metal_t& tile,
-                         thread nk_cross_piece_metal_t const& piece, thread accumulators_t& accumulators,
-                         thread nk_cross_tile_position_t& position, uint thread_index, uint simdgroup, uint lane) {
-        nk_cross_tile_mainloop_e4m3_metal_(shared, nk_cross_metric_dot_k, tile, piece, accumulators.sums, position,
-                                           thread_index, simdgroup, lane);
+    static void mainloop(threadgroup shared_t& shared, constant nk_dots_tile_arguments_metal_t& tile,
+                         thread nk_dots_piece_metal_t const& piece, thread accumulators_t& accumulators,
+                         thread nk_dots_tile_position_t& position, uint thread_index, uint simdgroup, uint lane) {
+        nk_dots_tile_mainloop_e4m3_metal_(shared, nk_dots_metric_dot_k, tile, piece, accumulators.sums, position,
+                                          thread_index, simdgroup, lane);
     }
 
     static void stage(thread accumulators_t& accumulators, threadgroup float* strip, uint thread_index, uint simdgroup,

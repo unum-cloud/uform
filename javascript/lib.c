@@ -37,7 +37,7 @@ NAPI_MODULE_INIT() {
     };
 
     uform_js_addon_t* const addon = (uform_js_addon_t*)calloc(1, sizeof(uform_js_addon_t));
-    napi_value seal = NULL, scalars = NULL, modalities = NULL, objectives = NULL, negatives = NULL;
+    napi_value seal = NULL, dtypes = NULL, modalities = NULL, objectives = NULL, negatives = NULL;
     if (!addon) { // the state goes first, since instantiating a class checks the seal
         uform_js_throw(env, uform_status_out_of_memory_k, "Could not allocate the addon state");
         return NULL;
@@ -72,7 +72,7 @@ NAPI_MODULE_INIT() {
 
     if (napi_define_properties(env, exports, sizeof(module_properties) / sizeof(module_properties[0]),
                                module_properties) != napi_ok ||
-        !(scalars = uform_js_scalars(env)) || napi_set_named_property(env, exports, "scalars", scalars) != napi_ok ||
+        !(dtypes = uform_js_dtypes(env)) || napi_set_named_property(env, exports, "dtypes", dtypes) != napi_ok ||
         !(modalities = uform_js_modalities(env)) ||
         napi_set_named_property(env, exports, "modalities", modalities) != napi_ok ||
         !(objectives = uform_js_objectives(env)) ||

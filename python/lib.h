@@ -25,12 +25,11 @@
  *  submitted, so one body serves every receiver and nothing the library points at ever moves. A
  *  report or description is the output slot the library writes into, so a deferred call answers it
  *  as a blocking one does. The binding starts no threads, takes no locks and re-checks nothing the
- *  library refuses, an arena serving two calls included; it counts only the GPU arenas an executor
- *  made, since each frees on the executor's stream, so a close leaves its handle to the last of
- *  them. Callbacks never raise into the library: an exception escaping one goes to
- *  @c sys.unraisablehook and the callback answers cancel. Dropping a @c Deferred waits on its
- *  outcome, and @c await polls it through the running event loop; any other wait is the C library's
- *  own, inside @c uform_outcome_wait .
+ *  library refuses, an arena serving two calls included. An arena holds its executor, which closes
+ *  at any time and is freed after it. Callbacks never raise into the library: an exception escaping
+ *  one goes to @c sys.unraisablehook and the callback answers cancel. Dropping a @c Deferred waits
+ *  on its outcome, and @c await polls it through the running event loop; any other wait is the C
+ *  library's own, inside @c uform_outcome_wait .
  *
  *  @section python_buffers Buffer Protocol
  *
@@ -175,7 +174,7 @@ typedef struct Arena {
     PyObject* executor;
 
     /** Dropped DLPack exports whose consumer stream the arena's stream could not follow yet, still
-     *  open, which the next call naming the arena or its dealloc follows and closes first. */
+     *  holding it, which its dealloc or the next call naming it follows and releases first. */
     _Atomic(struct dlpack_export_t*) unfollowed;
 } Arena;
 
@@ -206,7 +205,7 @@ typedef struct uform_py_enum_t {
     PyObject* type;
 } uform_py_enum_t;
 
-extern uform_py_enum_t uform_py_status, uform_py_scalar, uform_py_mood, uform_py_cpu_class, uform_py_gpu_class,
+extern uform_py_enum_t uform_py_status, uform_py_dtype, uform_py_mood, uform_py_cpu_class, uform_py_gpu_class,
     uform_py_gpu_vendor, uform_py_residency, uform_py_outputs, uform_py_modality, uform_py_objective,
     uform_py_negatives, uform_py_pair_loss_form, uform_py_late_interaction_side, uform_py_multimem_tier;
 
@@ -500,10 +499,10 @@ PyObject* uform_py_struct_sequence_steal(PyTypeObject* type, PyObject** fields, 
 PyObject* uform_py_size_getter(PyObject* self, void* closure);
 
 /**
- *  @brief Reads a @c Scalar member, leaving @p kind alone when @p object is NULL.
+ *  @brief Reads a @c DType member, leaving @p kind alone when @p object is NULL.
  *  @return 0 on success, -1 with an exception set otherwise.
  */
-int uform_py_scalar_from_object(PyObject* object, char const* field, uform_scalar_t* kind);
+int uform_py_dtype_from_object(PyObject* object, char const* field, uform_dtype_t* kind);
 
 /** Reads a non-negative count, leaving @p value alone when @p object is NULL; returns 0 or -1 with
  *  an exception set. */
@@ -518,7 +517,7 @@ int uform_py_size_from_object(PyObject* object, char const* field, size_t* value
 int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t** ordinals, size_t* count);
 
 /** Reads as @ref uform_py_ordinals_from_object does the GPUs of a @c devices option, each a
- *  position in @c gpu_devices or a name such as "cuda:0", as that position. */
+ *  position in @c gpu_devices , a name such as "cuda:0" or one of its entries, as that position. */
 int uform_py_devices_from_object(PyObject* object, int32_t** positions, size_t* count);
 
 /**
@@ -627,8 +626,8 @@ int uform_py_call_hold_arena(uform_py_call_t* call, uform_py_receiver_t const* r
  *  @brief A @c Rows over the @p count rows a call wrote packed into the @c Arena
  *      @p arena it holds.
  *
- *  Scalars a @c memoryview can format leave as a @c (count, columns) matrix, and the rest - @c bf16
- *  and the mini-floats among them - as a @c (count, stride) run of @c 'B'.
+ *  Dtypes a @c memoryview can format leave as a @b (count,columns) matrix, and the rest - @c bf16
+ *  and the mini-floats among them - as a @b (count,stride) run of @c 'B'.
  *
  *  @param[in] type @c RowsType or a subtype.
  *  @return A new reference, or NULL with an exception set.

@@ -2,12 +2,12 @@
  *  @file c/uform/types.h
  *  @author Ash Vardanian
  *  @date October 8, 2026
- *  @brief Shared vocabulary of the UForm C interface: scalar types, shapes, outcomes, executors,
+ *  @brief Shared vocabulary of the UForm C interface: dtypes, shapes, outcomes, executors,
  *      arenas, and library introspection.
  *
  *  Everything @c model.h, @c encode.h and @c train.h have in common, and nothing they don't.
  *  Include @c uform.h for all of them, or one alone, since each pulls this one in. Statuses,
- *  scalars, rows, tapes, progress, arenas and the executor contract mirror USearch's @c types.h
+ *  dtypes, rows, tapes, progress, arenas and the executor contract equal USearch's @c types.h
  *  value for value, so embeddings and failures cross between the two libraries unchanged.
  *
  *  @section types_verbs Verbs
@@ -18,6 +18,10 @@
  *  Every structure opens in the same order: the handle, @c executor, @c outcome, then
  *  @c completion. Inputs follow, then outputs and the @c arena they land in, then knobs, and last
  *  @c progress and @c stats.
+ *
+ *  Each closed set's @c _name lookup answers the canonical lowercase, dash-separated spelling of an
+ *  enumerator, in static storage that is never deallocated, or "unrecognized" for a value the set
+ *  doesn't hold, and its @c _from_name inverse reads one back.
  *
  *  Structures have no size or version field, so they grow source-compatibly only: initialize them
  *  by designator, which zeroes every field left out, and expect the major version to change
@@ -89,8 +93,8 @@
  *  - Every output whose length scales with the call lands in an arena: pooled embeddings, per-token states
  *    and their offsets alike. Only fixed-size reports, such as stats and descriptions, stay caller fields.
  *  - Executors make arenas. @c uform_arena_init places one in the @c residency it must name, host
- *    pages on a RAM executor's memory domains, or a VRAM executor's GPU memory or page-locked host
- *    pages, decided once.
+ *    pages for a RAM executor, or a VRAM executor's GPU memory or page-locked host pages, decided
+ *    once.
  *  - A call rewinds the arena it is given, invalidating the previous call's outputs, and writes views into
  *    it. Any verb may reuse any arena of its residency, one call at a time.
  *  - A call holds its arena from its start until final.
@@ -239,12 +243,16 @@ extern "C" {
 #define UFORM_VERSION_MINOR 0
 #define UFORM_VERSION_PATCH 0
 
+/** One byte of raw storage, read or written without interpretation: a path's, a name's, or a
+ *  checkpoint buffer's. */
+typedef uint8_t uform_byte_t;
+
 /** A run of bytes the caller owns, with its length, never null-terminated by contract - the shape
  *  every path, checkpoint buffer and name arrives in. */
 typedef struct uform_bytes_view_t {
 
     /** First byte of the run. */
-    uint8_t const* data;
+    uform_byte_t const* data;
 
     /** Bytes the run spans, with no terminator assumed or written. */
     size_t length;
@@ -254,8 +262,8 @@ typedef struct uform_bytes_view_t {
  *  @brief What went wrong, numbered as USearch numbers it, so one failure has one identity
  *      across the two libraries and every binding that validates before calling them.
  *
- *  Values USearch spends on index states UForm has no counterpart for - a read-only handle and an
- *  exhausted ID space - stay unused here rather than renumbered.
+ *  Value 6, which USearch spends on a read-only handle UForm has no counterpart for, stays unused
+ *  here rather than renumbered.
  *
  *  Statuses fall into five categories: resources, for memory, I/O and devices; input, for shapes,
  *  layouts, kinds, malformed data and invalid arguments; state, for missing handles, frozen
@@ -282,7 +290,7 @@ typedef enum uform_status_t {
     /** A stride or packing the model cannot read. */
     uform_status_unsupported_layout_k = 4,
 
-    /** A scalar, modality, or name this build does not know. */
+    /** A dtype, modality, or name this build does not know. */
     uform_status_unknown_kind_k = 5,
 
     /** A checkpoint file could not be opened, read, or written. */
@@ -310,7 +318,8 @@ typedef enum uform_status_t {
     uform_status_config_mismatch_k = 13,
 
     /** The call was refused rather than waited for: another call or a drain holds its executor,
-     *  another call its arena, or a drain came from a callback of the call it would wait on. */
+     *  another call its arena, a callback serving the call drains or closes its executor, or an
+     *  arena's outputs are held. */
     uform_status_contended_k = 14,
 
     /** A progress handler asked the call to stop; it unwound and published nothing. */
@@ -326,6 +335,14 @@ typedef enum uform_status_t {
     uform_status_invalid_argument_k = 17,
 } uform_status_t;
 
+/** The canonical lowercase spelling of a status, such as "out-of-memory", in static storage, or
+ *  "unrecognized" for a value no status holds. */
+UFORM_EXPORT char const* uform_status_name(uform_status_t status);
+
+/** Reads a status back from its spelling into @p status, or fails with
+ *  @c uform_status_invalid_argument_k. */
+UFORM_EXPORT uform_status_t uform_status_from_name(uform_bytes_view_t name, uform_status_t* status);
+
 /** Outcome of one call: the status word a deferred call completes through and every binding
  *  branches on, and a static message naming what broke, a library invariant or a rule of this
  *  call, else the status's own @ref uform_status_name. Messages are never freed, and are
@@ -339,64 +356,93 @@ typedef struct uform_outcome_t {
     char const* message;
 } uform_outcome_t;
 
-/** Scalar types a model computes in and its outputs land as, numbered as USearch's
- *  @c usearch_scalar_t, so a run of embeddings is a run USearch indexes without conversion.
- *  Sub-byte types pack several dimensions per byte, as their @c xN suffixes spell. */
-typedef enum uform_scalar_t {
+/**
+ *  @brief Blocks on an atomic wait until @p outcome is final, with acquire ordering.
+ *  @param[in] outcome An outcome passed to a call, read until its status
+ *      leaves @c uform_status_deferred_k.
+ *  @return The final status.
+ *
+ *  Never wait on a call's own outcome from inside its progress handler: the call finishes only
+ *  after it returns.
+ */
+UFORM_EXPORT uform_status_t uform_outcome_wait(uform_outcome_t* outcome);
 
-    /** No scalar named - an unset field, refused rather than written at the wrong width. */
-    uform_scalar_unknown_k = 0,
+/**
+ *  @brief Reads the status of @p outcome without waiting, with the acquire ordering its final store
+ *      pairs with, so a final status also publishes every output of the call.
+ *  @param[in] outcome An outcome passed to a call.
+ *  @return @c uform_status_deferred_k while the call is not final, then its final status.
+ *
+ *  The one way to poll: the status word is atomic only by this contract, so a caller reading the
+ *  field directly needs an atomic load its language may not offer on foreign memory.
+ */
+UFORM_EXPORT uform_status_t uform_outcome_status(uform_outcome_t* outcome);
+
+/** Dtypes a model computes in and its outputs land as, numbered as USearch's
+ *  @c usearch_dtype_t, so a run of embeddings is a run USearch indexes without conversion.
+ *  Sub-byte types pack several dimensions per byte, as their @c xN suffixes spell. */
+typedef enum uform_dtype_t {
+
+    /** No dtype named - an unset field, refused rather than written at the wrong width. */
+    uform_dtype_unknown_k = 0,
 
     /** IEEE-754 binary64. */
-    uform_scalar_f64_k = 1,
+    uform_dtype_f64_k = 1,
 
     /** IEEE-754 binary32. */
-    uform_scalar_f32_k = 2,
+    uform_dtype_f32_k = 2,
 
     /** Truncated f32 with an 8-bit exponent and a 7-bit mantissa. */
-    uform_scalar_bf16_k = 3,
+    uform_dtype_bf16_k = 3,
 
     /** IEEE-754 binary16. */
-    uform_scalar_f16_k = 4,
+    uform_dtype_f16_k = 4,
 
     /** FP8 with a 5-bit exponent: ±57344, with infinities and NaNs. */
-    uform_scalar_e5m2_k = 5,
+    uform_dtype_e5m2_k = 5,
 
     /** FP8 with a 4-bit exponent: ±448, no infinities, and two NaN codes. */
-    uform_scalar_e4m3_k = 6,
+    uform_dtype_e4m3_k = 6,
 
     /** FP6 with a 3-bit exponent, byte-aligned with two padding bits. */
-    uform_scalar_e3m2_k = 7,
+    uform_dtype_e3m2_k = 7,
 
     /** FP6 with a 2-bit exponent, byte-aligned with two padding bits. */
-    uform_scalar_e2m3_k = 8,
+    uform_dtype_e2m3_k = 8,
 
     /** 8-bit signed integer. */
-    uform_scalar_i8_k = 10,
+    uform_dtype_i8_k = 10,
 
     /** Two signed nibbles per byte, even dimensions in the low nibble. */
-    uform_scalar_i4x2_k = 11,
+    uform_dtype_i4x2_k = 11,
 
     /** 32-bit signed integer. */
-    uform_scalar_i32_k = 12,
+    uform_dtype_i32_k = 12,
 
     /** 8-bit unsigned integer - the element of UTF-8 text and of encoded files. */
-    uform_scalar_u8_k = 20,
+    uform_dtype_u8_k = 20,
 
     /** Two unsigned nibbles per byte, even dimensions in the low nibble. */
-    uform_scalar_u4x2_k = 21,
+    uform_dtype_u4x2_k = 21,
 
     /** Eight single-bit dimensions per byte, the sign of each embedding dimension - the form
      *  USearch's Hamming and Jaccard metrics score. */
-    uform_scalar_u1x8_k = 22,
-} uform_scalar_t;
+    uform_dtype_u1x8_k = 22,
+} uform_dtype_t;
+
+/** The canonical spelling of a dtype, as @c uform_dtype_f32_k spells "f32". */
+UFORM_EXPORT char const* uform_dtype_name(uform_dtype_t dtype);
+
+/** Reads a dtype back from its spelling into @p dtype, or fails with
+ *  @c uform_status_invalid_argument_k. */
+UFORM_EXPORT uform_status_t uform_dtype_from_name(uform_bytes_view_t name, uform_dtype_t* dtype);
 
 /**
  *  @brief A run of rows along a call's batch axis - written packed into an arena as an output, one
  *      row per item, field for field USearch's @c usearch_rows_view_t, so pooled embeddings feed an
  *      index as they are.
  *
- *  The call writes one row's bytes as @c stride, and @c columns and @c scalar as it wrote them.
+ *  The call writes one row's bytes as @c stride, and @c columns and @c dtype as it wrote them.
  */
 typedef struct uform_rows_view_t {
 
@@ -409,8 +455,8 @@ typedef struct uform_rows_view_t {
     /** Values per row, the model's embedding @c dimensions. */
     size_t columns;
 
-    /** The scalar type the rows hold. */
-    uform_scalar_t scalar;
+    /** The dtype the rows hold. */
+    uform_dtype_t dtype;
 } uform_rows_view_t;
 
 /**
@@ -431,9 +477,9 @@ typedef struct uform_tape_view_t {
      *  in debug builds. */
     size_t const* offsets;
 
-    /** The scalar type the elements hold: @c u8 for text and encoded files, @c f32
+    /** The dtype the elements hold: @c u8 for text and encoded files, @c f32
      *  for decoded samples. */
-    uform_scalar_t scalar;
+    uform_dtype_t dtype;
 } uform_tape_view_t;
 
 /**
@@ -464,7 +510,8 @@ typedef enum uform_continuation_t {
 
 /**
  *  @brief Periodic report of a long call's advance, and the caller's chance to stop it. Counts are
- *      in the units the verb consumes - items for an encoding, tensors for a load.
+ *      in the units the verb consumes - items for an encoding, GPUs for a VRAM load, the one model
+ *      for a RAM load, tensors for a resumed or saved run.
  *
  *  Never invoked concurrently, and never after the call it was passed to stores its final status.
  *
@@ -480,9 +527,8 @@ typedef uform_continuation_t (*uform_progress_callback_t)( //
  *  @brief How a long call reports its advance: a handler, its state, and how many reports it hears.
  *
  *  A batch verb splits its items into @c steps nearly equal slices, hands each to its engine
- *  whole and reports after each; a load, whose engine counts its own tensors, forwards only
- *  the ticks that cross into the next slice. Without a handler the call runs as one slice
- *  and reports nothing.
+ *  whole and reports after each; a load forwards only the ticks that cross into the next slice.
+ *  Without a handler the call runs as one slice and reports nothing.
  */
 typedef struct uform_progress_t {
 
@@ -495,28 +541,6 @@ typedef struct uform_progress_t {
     /** Reports a call makes at most, the last at completion; zero derives to ten. */
     size_t steps;
 } uform_progress_t;
-
-/**
- *  @brief Blocks on an atomic wait until @p outcome is final, with acquire ordering.
- *  @param[in] outcome An outcome passed to a call, read until its status
- *      leaves @c uform_status_deferred_k.
- *  @return The final status.
- *
- *  Never wait on a call's own outcome from inside its progress handler: the call finishes only
- *  after it returns.
- */
-UFORM_EXPORT uform_status_t uform_outcome_wait(uform_outcome_t* outcome);
-
-/**
- *  @brief Reads the status of @p outcome without waiting, with the acquire ordering its final store
- *      pairs with, so a final status also publishes every output of the call.
- *  @param[in] outcome An outcome passed to a call.
- *  @return @c uform_status_deferred_k while the call is not final, then its final status.
- *
- *  The one way to poll: the status word is atomic only by this contract, so a caller reading the
- *  field directly needs an atomic load its language may not offer on foreign memory.
- */
-UFORM_EXPORT uform_status_t uform_outcome_status(uform_outcome_t* outcome);
 
 /** Whether a call returns with its final status, or once submitted to its executor. */
 typedef enum uform_completion_t {
@@ -617,6 +641,14 @@ typedef enum uform_cpu_class_t {
     uform_cpu_class_loongson_3a6000_k = 21,
 } uform_cpu_class_t;
 
+/** The canonical spelling of a CPU class, as @c uform_cpu_class_intel_haswell_k spells
+ *  "intel-haswell" and @c uform_cpu_class_unknown_k spells "unknown". */
+UFORM_EXPORT char const* uform_cpu_class_name(uform_cpu_class_t cpu_class);
+
+/** Reads a CPU class back from its spelling into @p cpu_class, or fails with
+ *  @c uform_status_invalid_argument_k. */
+UFORM_EXPORT uform_status_t uform_cpu_class_from_name(uform_bytes_view_t name, uform_cpu_class_t* cpu_class);
+
 /** The GPU families UForm ships tuned variants for, the device twin of @c uform_cpu_class_t:
  *  one class per generation of kernel kits. The enumerators and their values are USearch's. */
 typedef enum uform_gpu_class_t {
@@ -668,6 +700,14 @@ typedef enum uform_gpu_class_t {
     uform_gpu_class_apple_metal10_k = 12,
 } uform_gpu_class_t;
 
+/** The canonical spelling of a GPU class, as
+ *  @c uform_gpu_class_nvidia_hopper_k spells "nvidia-hopper". */
+UFORM_EXPORT char const* uform_gpu_class_name(uform_gpu_class_t gpu_class);
+
+/** Reads a GPU class back from its spelling into @p gpu_class, or fails with
+ *  @c uform_status_invalid_argument_k. */
+UFORM_EXPORT uform_status_t uform_gpu_class_from_name(uform_bytes_view_t name, uform_gpu_class_t* gpu_class);
+
 /** The GPU vendors one binary drives at once. */
 typedef enum uform_gpu_vendor_t {
     uform_gpu_vendor_unknown_k = 0,
@@ -681,6 +721,9 @@ typedef enum uform_gpu_vendor_t {
     /** Apple, through Metal. */
     uform_gpu_vendor_apple_k,
 } uform_gpu_vendor_t;
+
+/** The canonical spelling of a GPU vendor, as @c uform_gpu_vendor_nvidia_k spells "nvidia". */
+UFORM_EXPORT char const* uform_gpu_vendor_name(uform_gpu_vendor_t vendor);
 
 /** One GPU as @c uform_gpu_devices lists it: every VRAM call names it by its position there, which
  *  @c uform_device_from_name reads from a name like "cuda:0". */
@@ -732,15 +775,25 @@ typedef struct uform_gpu_devices_t {
  */
 UFORM_EXPORT void uform_gpu_devices(uform_gpu_devices_t* arguments);
 
+/**
+ *  @brief Reads a GPU's position in @c uform_gpu_devices from its vendor's name for it: @c cuda:N ,
+ *      @c rocm:N or @c metal:N , where the decimal @c N is its ordinal in that vendor's runtime.
+ *  @param[in] name The name, whose number is required.
+ *  @param[out] device Receives the position, untouched on failure.
+ *  @return @c uform_status_success_k ; @c uform_status_invalid_argument_k for any other spelling or
+ *      a @c NULL output; or @c uform_status_device_k for a device this process cannot drive.
+ */
+UFORM_EXPORT uform_status_t uform_device_from_name(uform_bytes_view_t name, int32_t* device);
+
 /** The host memory domains a RAM-resident model and executor place their bytes in - one
  *  NUMA node each. */
 typedef struct uform_ram_options_t {
 
-    /** NUMA node IDs, read only during the call; @c NULL derives every node the process
-     *  may allocate on. */
+    /** NUMA node IDs, read only during the call. @c NULL places a model in one copy wherever the
+     *  calling thread allocates, while an executor takes every node the process may allocate on. */
     int32_t const* memory_domains;
 
-    /** Number of entries in @c memory_domains; zero derives. */
+    /** Number of entries in @c memory_domains; zero names none, as @c NULL does. */
     size_t memory_domains_count;
 } uform_ram_options_t;
 
@@ -748,11 +801,11 @@ typedef struct uform_ram_options_t {
 typedef struct uform_vram_options_t {
 
     /** Positions in the listing @c uform_gpu_devices reports, read only during the call. @c NULL
-     *  places a model on every device of its executor, while an executor takes every listed device
-     *  of a known class from the first vendor that has one. */
+     *  is refused by a model's load, while an executor takes every listed device of a known class
+     *  from the first vendor that has one. */
     int32_t const* devices;
 
-    /** Number of entries in @c devices; zero takes the devices @c NULL does. */
+    /** Number of entries in @c devices; zero names none, as @c NULL does. */
     size_t devices_count;
 } uform_vram_options_t;
 
@@ -772,6 +825,15 @@ typedef struct uform_vram_options_t {
  *  @c completion says: RAM work runs single-threaded, a VRAM load runs on each device's null legacy
  *  stream and synchronizes before returning, and every other VRAM verb answers
  *  @c uform_status_device_k. Its outputs land in an arena made without an executor.
+ *
+ *  Every executor field names what it is there for, unless the verb acts on the executor itself:
+ *
+ *  @verbatim
+ *  Kind            It is there for                         When busy  When closed
+ *  Allocation      the memory the new object hands out     works      uninitialized
+ *  Scheduled       running the call, now or deferred       contended  uninitialized
+ *  Required        the GPUs the new object keeps for life  contended  uninitialized
+ *  @endverbatim
  *
  *  The library stages only to change layout on the side that computes, or to make pageable memory DMA-able:
  *
@@ -796,15 +858,15 @@ typedef struct uform_executor_for_ram_t {
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
     uform_outcome_t* outcome;
 
-    /** The memory domains of the models it will drive; copied at creation, so the caller may free
-     *  it once the call returns. */
+    /** The memory domains to spawn its threads near; copied at creation, so the caller may free it
+     *  once the call returns. A model's load names its own. */
     uform_ram_options_t ram;
 
-    /** The newest class to dispatch as, intersected with what this CPU runs: the newest compiled
-     *  class whose features both hold runs, so a ceiling above this CPU runs as the CPU's own;
-     *  @c uform_cpu_class_unknown_k sets no ceiling. A value no class takes reports
-     *  @c uform_status_invalid_argument_k, and a ceiling no compiled class fits, like one below a
-     *  monoversioned build's class, @c uform_status_unsupported_k. */
+    /** The newest class whose instructions its threads wait with, intersected with what this CPU
+     *  runs, so a ceiling above this CPU runs as the CPU's own; @c uform_cpu_class_unknown_k sets
+     *  no ceiling. It never limits a model, whose load names its own ceiling. A value no class
+     *  takes reports @c uform_status_invalid_argument_k, and a ceiling no compiled class fits, like
+     *  one below a monoversioned build's class, @c uform_status_unsupported_k. */
     uform_cpu_class_t cpu_class_ceiling;
 
     /** Threads to spawn; zero takes seven eighths of the cores near the one memory domain @c ram
@@ -819,7 +881,7 @@ typedef struct uform_executor_for_ram_t {
 
 /** Creates an executor of host threads for RAM-resident models, spawned near the one memory domain
  *  @c ram names, or interleaved across the machine for none or several; where the build has
- *  threads, they run deferred calls on their own. */
+ *  threads, they run deferred calls on their own, and sleep until the first call. */
 UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments);
 
 /** The arguments of @c uform_executor_for_vram. */
@@ -831,38 +893,38 @@ typedef struct uform_executor_for_vram_t {
     /** Output for the outcome, final once its status leaves @c uform_status_deferred_k. */
     uform_outcome_t* outcome;
 
-    /** The devices of the models it will drive; copied at creation, so the caller may free it once
-     *  the call returns. */
+    /** The devices it will drive; copied at creation, so the caller may free it once the call
+     *  returns. */
     uform_vram_options_t vram;
 
-    /** The newest class every named device dispatches as: the best class all of them load, never
-     *  above it; @c uform_gpu_class_unknown_k sets no ceiling. Devices of different vendors report
-     *  @c uform_status_config_mismatch_k, and devices sharing no compiled class at or under the
-     *  ceiling @c uform_status_unsupported_k. */
+    /** Limits which devices it accepts, all of which must load one compiled class at or under it,
+     *  and the class training runs as, the best such class; @c uform_gpu_class_unknown_k sets no
+     *  ceiling. It never limits a model, whose load names its own ceiling. Devices of different
+     *  vendors report @c uform_status_config_mismatch_k, and devices sharing no compiled class at
+     *  or under the ceiling @c uform_status_unsupported_k. */
     uform_gpu_class_t gpu_class_ceiling;
+
+    /** The @b optional streams to adopt, one per entry of @c vram.devices and on that device, an
+     *  @c id<MTLCommandQueue> on Apple. The stream stays yours: the executor waits for it when it
+     *  closes, and you destroy it after. Default streams are refused, and @c NULL has the executor
+     *  open streams of its own. */
+    void* const* streams;
 
     /** The memory domains of its host decoders; copied at creation, so the caller may free it once
      *  the call returns. */
     uform_ram_options_t ram;
 
-    /** The newest class its host decoders dispatch as, as @c uform_executor_for_ram_t reads it. */
+    /** The newest class whose instructions its host decoders wait with, as
+     *  @c uform_executor_for_ram_t reads it. */
     uform_cpu_class_t cpu_class_ceiling;
 
-    /** The @b optional streams to adopt, one per entry of @c vram.devices and on that device, an
-     *  @c id<MTLCommandQueue> on Apple. On success a CUDA or HIP stream becomes the executor's,
-     *  which synchronizes and destroys it in @c uform_executor_free; a Metal queue is retained,
-     *  the executor releasing its own reference there while the caller keeps and releases theirs.
-     *  On failure every stream stays the caller's as it was. @c NULL has the executor open its
-     *  own; default streams are refused. */
-    void* const* streams;
+    /** Host decoder threads, the caller included; zero takes the default for their placement. */
+    size_t threads;
 
     /** The @b optional ceiling on scratch bytes per device, so N devices hold N × scratch_limit at
      *  most; zero lets scratch grow as batches ask. A call whose activations would pass the
      *  ceiling answers @c uform_status_out_of_memory_k . */
     size_t scratch_limit;
-
-    /** Host decoder threads, the caller included; zero takes the default for their placement. */
-    size_t threads;
 } uform_executor_for_vram_t;
 
 /**
@@ -879,14 +941,13 @@ typedef struct uform_executor_for_vram_t {
  *
  *  @c uform_status_config_mismatch_k Devices of more than one vendor, or a stream on another device
  *  than its entry names. @c uform_status_invalid_argument_k A @c gpu_class_ceiling no class takes,
- *  a null or default stream, which no executor can destroy, a device named twice beside @c streams,
- *  or @c streams beside no named device at all.
+ *  a null or default stream, a device named twice beside @c streams, or @c streams beside no named
+ *  device at all.
  *
- *  Text and JPEG images never leave the device; the rest of decoding - container demux, PNG and
- *  WebP, audio, and every modality on AMD - runs on host threads the executor spawns beside its
- *  streams, @c threads of them near the one memory domain @c ram names, dispatching under its
- *  @c cpu_class_ceiling . The submitting thread joins them as their first, and a GPU executor never
- *  changes any device flag that spans the process.
+ *  Encoding decodes every image, clip and recording on host threads the executor spawns beside its
+ *  streams, @c threads of them near the one memory domain @c ram names, which sleep until the first
+ *  call and wait under its @c cpu_class_ceiling . The submitting thread joins them as their first,
+ *  and a GPU executor never changes any device flag that spans the process.
  */
 UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments);
 
@@ -899,6 +960,13 @@ typedef enum uform_mood_t {
     /** Keep polling, trading the cores for the lowest wake-up latency. */
     uform_mood_spinning_k = 1,
 } uform_mood_t;
+
+/** The canonical spelling of a mood, as @c uform_mood_parked_k spells "parked". */
+UFORM_EXPORT char const* uform_mood_name(uform_mood_t mood);
+
+/** Reads a mood back from its spelling into @p mood, or fails with
+ *  @c uform_status_invalid_argument_k. */
+UFORM_EXPORT uform_status_t uform_mood_from_name(uform_bytes_view_t name, uform_mood_t* mood);
 
 /** The arguments of @c uform_executor_drain. */
 typedef struct uform_executor_drain_t {
@@ -916,26 +984,9 @@ typedef struct uform_executor_drain_t {
 
 /** Waits until no call holds the executor, then holds it as a call would while its devices go idle
  *  and it applies the mood. Reports only executor-level failures, and @c uform_status_contended_k
- *  from a callback of the call it would wait on. */
+ *  from a callback on the thread serving the call it would wait on; from any other callback of that
+ *  call it waits forever. */
 UFORM_EXPORT void uform_executor_drain(uform_executor_drain_t* arguments);
-
-/**
- *  @brief Closes an executor: refuses every later call on it and every new arena made with it with
- *      @c uform_status_uninitialized_k, waits until no call holds it, then joins its threads and
- *      releases its devices and streams at once, keeping a shell; while arenas made with it are
- *      open, the free of the last one releases instead. @c NULL and a second close do nothing.
- *
- *  For bindings whose references are shared, where the last reference may die long after the
- *  caller is done; C, C++ and Rust may call @c uform_executor_free alone. Never call it from a
- *  callback of a call it holds, as the close waits for that call.
- */
-UFORM_EXPORT void uform_executor_close(uform_executor_t executor);
-
-/** Frees an executor, closing it first if no close did; @c NULL is safe, and it cannot fail, so
- *  takes no outcome. Free every arena, trainer and mesh made with it first; a thread must not free
- *  an executor another thread still submits to. Never call it from a callback of a call it holds:
- *  it would wait on that call forever. */
-UFORM_EXPORT void uform_executor_free(uform_executor_t executor);
 
 /** The arguments of @c uform_executor_stream. */
 typedef struct uform_executor_stream_t {
@@ -960,7 +1011,7 @@ typedef struct uform_executor_stream_t {
  *
  *  @par Statuses:
  *  - @c uform_status_unsupported_k A RAM executor.
- *  - @c uform_status_uninitialized_k A @c NULL executor.
+ *  - @c uform_status_uninitialized_k A @c NULL or closed executor.
  *  - @c uform_status_invalid_argument_k A @c NULL output, or a position
  *    past every stream the executor drives.
  */
@@ -999,7 +1050,7 @@ typedef struct uform_executor_follow_t {
  *  - @c uform_status_contended_k A call holds the executor.
  *  - @c uform_status_config_mismatch_k A foreign stream on another device.
  *  - @c uform_status_unsupported_k A RAM or Metal executor.
- *  - @c uform_status_uninitialized_k A @c NULL executor.
+ *  - @c uform_status_uninitialized_k A @c NULL or closed executor.
  *  - @c uform_status_invalid_argument_k Neither or both of @c event and @c stream, or a position
  *    past the executor's streams.
  *  - @c uform_status_device_k The driver refused the wait.
@@ -1032,22 +1083,61 @@ typedef struct uform_executor_accepts_t {
  *  @par Statuses:
  *  - @c uform_status_config_mismatch_k The foreign stream sits on another device.
  *  - @c uform_status_unsupported_k A RAM or Metal executor.
- *  - @c uform_status_uninitialized_k A @c NULL executor.
+ *  - @c uform_status_uninitialized_k A @c NULL or closed executor.
  *  - @c uform_status_invalid_argument_k A position past the executor's streams.
  *  - @c uform_status_device_k The driver could not name the foreign stream's device.
  */
 UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments);
 
+/** The arguments of @c uform_executor_close. */
+typedef struct uform_executor_close_t {
+
+    /** The executor to be closed; @c NULL and one already closed succeed. */
+    uform_executor_t executor;
+
+    /** Output for the outcome, final on return. */
+    uform_outcome_t* outcome;
+} uform_executor_close_t;
+
+/**
+ *  @brief Closes an executor: refuses every later call on it and every new arena made with it with
+ *      @c uform_status_uninitialized_k, waits until no call holds it and its devices finished, then
+ *      joins its threads and releases its devices and streams at once, keeping a shell. @c NULL and
+ *      a second close do nothing.
+ *
+ *  Arenas made with it may still be open, and their outputs stay readable. A caller may destroy an
+ *  adopted stream as soon as this returns, and of several threads closing one executor, none
+ *  returns while another still releases it. It may return just before the last call's outcome is
+ *  final, so wait on an outcome before freeing it.
+ *  For bindings whose references are shared, where the last reference may die long after the caller
+ *  is done; C, C++ and Rust may call @c uform_executor_free alone. Never call it from a callback of
+ *  a call it holds, as the close waits for that call: the thread serving it is refused, while any
+ *  other waits forever.
+ *
+ *  @par Statuses:
+ *  - @c uform_status_contended_k The calling thread serves the call the executor holds; nothing is
+ *    closed.
+ *  - @c uform_status_device_k A device could not finish what was queued on it. The executor closes
+ *    all the same, and the memory that device may still write stays allocated for good.
+ */
+UFORM_EXPORT void uform_executor_close(uform_executor_close_t* arguments);
+
+/** Frees an executor, closing it first if no close did; @c NULL is safe, and it cannot fail, so
+ *  takes no outcome. Free every arena, trainer and mesh made with it first; a thread must not free
+ *  an executor another thread still submits to. Never call it from a callback of a call it holds:
+ *  it would wait on that call forever. */
+UFORM_EXPORT void uform_executor_free(uform_executor_t executor);
+
 /**
  *  @brief Memory the library allocates for the outputs only a call can size, reused across
  *      calls. @ref types_memory
  *
- *  Made by @c uform_arena_init in host pages on a RAM executor's memory domains, or on a VRAM
- *  executor in its GPU's memory or page-locked host pages its results are copied to; a GPU that
- *  runs out reports @c uform_status_out_of_memory_k rather than falling back to the host. Each call
- *  given the arena rewinds it, which invalidates every output of the previous call, and refills it,
- *  growing only when the new outputs outsize everything it held, so a steady loop allocates once.
- *  To keep one call's outputs alive past the next call, pass the next call another arena.
+ *  Made by @c uform_arena_init in host pages for a RAM executor, or on a VRAM executor in its GPU's
+ *  memory or page-locked host pages its results are copied to; a GPU that runs out reports
+ *  @c uform_status_out_of_memory_k rather than falling back to the host. Each call given the arena
+ *  rewinds it, which invalidates every output of the previous call, and refills it, growing only
+ *  when the new outputs outsize everything it held, so a steady loop allocates once. To keep one
+ *  call's outputs alive past the next call, pass the next call another arena.
  *
  *  - A @c NULL arena is refused with @c uform_status_uninitialized_k.
  *  - A call whose inputs point into the arena it is about to rewind reports
@@ -1089,14 +1179,17 @@ typedef enum uform_residency_t {
     uform_residency_vram_k = 2,
 } uform_residency_t;
 
+/** The canonical spelling of a residency, as @c uform_residency_ram_k spells "ram". */
+UFORM_EXPORT char const* uform_residency_name(uform_residency_t residency);
+
 /** The arguments of @c uform_arena_init. */
 typedef struct uform_arena_init_t {
 
     /** Output for the new arena. */
     uform_arena_t* arena;
 
-    /** The executor whose calls the arena serves; @c NULL serves calls on the calling thread from
-     *  host pages. */
+    /** Allocation: the executor whose calls the arena serves, where @c NULL serves calls on the
+     *  calling thread from host pages. */
     uform_executor_t executor;
 
     /** Where the outputs land, named whenever @ref executor is. @c uform_residency_ram_k is host
@@ -1113,9 +1206,9 @@ typedef struct uform_arena_init_t {
  *  @brief Creates an empty arena in the @c residency named, or in host pages without an executor,
  *      so its placement is decided once.
  *
- *  Nothing is allocated until a call writes into it. An arena must not outlive the executor that
- *  made it: free every arena before its executor. An arena made with a @c NULL executor has none,
- *  and lives until it is freed.
+ *  Nothing is allocated until a call writes into it. An arena may outlive the close of the executor
+ *  that made it, but not its free: free every arena before its executor. An arena made with a
+ *  @c NULL executor has none, and lives until it is freed.
  *
  *  @par Statuses:
  *  - @c uform_status_uninitialized_k A closed executor.
@@ -1125,49 +1218,75 @@ typedef struct uform_arena_init_t {
  */
 UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments);
 
+/** The arguments of @c uform_arena_close. */
+typedef struct uform_arena_close_t {
+
+    /** The arena to be closed; @c NULL and one already closed succeed. */
+    uform_arena_t arena;
+
+    /** Output for the outcome, final on return. */
+    uform_outcome_t* outcome;
+} uform_arena_close_t;
+
 /**
  *  @brief Closes an arena: waits until every deferred call naming it is final, then frees every
  *      output in it, keeping a shell that refuses every later call naming it with
  *      @c uform_status_uninitialized_k . @c NULL and a second close do nothing.
- *  @return @c uform_status_success_k ; @c uform_status_contended_k while an export of its outputs
- *      is open, which leaves the arena open and serving calls once the last export closes; or
- *      @c uform_status_device_k when a device could not drain, a failed call gave the memory up, or
- *      the driver refused to free some of it, even an older block a successful call outgrew, all of
- *      which stays allocated until the process ends.
  *
  *  Of several threads closing one arena, none returns while another still frees its memory.
  *  For bindings whose references are shared, where the last reference may die long after the
  *  caller is done; C, C++ and Rust may call @c uform_arena_free alone. Never call it from a
- *  callback of a call it holds, as the close waits for that call.
+ *  callback of a call it holds, as the close waits for that call. While its executor is closing, it
+ *  waits for that close too, so a callback closes or frees only arenas of the executor running it,
+ *  and none that another thread is closing.
+ *
+ *  @par Statuses:
+ *  - @c uform_status_contended_k Its outputs are held, which leaves the arena open and serving
+ *    calls once the last hold is released.
+ *  - @c uform_status_device_k A device could not drain, a failed call gave the memory up, or the
+ *    driver refused to free some of it, even an older block a successful call outgrew. The arena is
+ *    closed all the same, and that memory stays allocated until the process ends.
  */
-UFORM_EXPORT uform_status_t uform_arena_close(uform_arena_t arena);
+UFORM_EXPORT void uform_arena_close(uform_arena_close_t* arguments);
 
 /**
  *  @brief Frees the arena and every output in it, closing it first if no close did; @c NULL is
- *      safe, and it cannot fail, so takes no outcome and never refuses under an open export: close
- *      every export of its outputs first.
+ *      safe, and it cannot fail, so takes no outcome and never refuses while its outputs are held:
+ *      release every hold first.
  *  @param[in,out] arena The arena to be freed; invalid afterwards.
  *
  *  Waits until every deferred call naming the handle is final.
  */
 UFORM_EXPORT void uform_arena_free(uform_arena_t arena);
 
-/**
- *  @brief Counts one more export of the arena's outputs, a view a consumer reads in place, so no
- *      call rewinds them and no close frees them until @c uform_arena_export_close ; a free never
- *      refuses, so it comes after.
- *  @return @c uform_status_success_k once counted; @c uform_status_uninitialized_k for a @c NULL
- *      or closed arena; @c uform_status_contended_k while a call or a close holds it; and
- *      @c uform_status_overflow_k past @c UINT32_MAX open exports.
- *
- *  While any export is open, every call naming the arena and its close answer
- *  @c uform_status_contended_k .
- */
-UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena);
+/** The arguments of @c uform_arena_hold_outputs. */
+typedef struct uform_arena_hold_outputs_t {
 
-/** Closes one export @c uform_arena_export_open counted, from the consumer's release on any thread;
- *  a @c NULL arena or one with no open export is left as it is. */
-UFORM_EXPORT void uform_arena_export_close(uform_arena_t arena);
+    /** The arena whose outputs to hold. */
+    uform_arena_t arena;
+
+    /** Output for the outcome, final on return. */
+    uform_outcome_t* outcome;
+} uform_arena_hold_outputs_t;
+
+/**
+ *  @brief Counts one more hold on the arena's outputs, for a view a consumer reads in place, so no
+ *      call rewinds them and no close frees them until @c uform_arena_release_outputs ; a free
+ *      never refuses, so it comes after.
+ *
+ *  While the outputs are held, every call naming the arena and its close answer
+ *  @c uform_status_contended_k .
+ *
+ *  @par Statuses:
+ *  - @c uform_status_uninitialized_k A @c NULL or closed arena.
+ *  - @c uform_status_contended_k A call or a close holds the arena.
+ *  - @c uform_status_overflow_k The outputs are held @c UINT32_MAX times already.
+ */
+UFORM_EXPORT void uform_arena_hold_outputs(uform_arena_hold_outputs_t* arguments);
+
+/** Releases one hold @c uform_arena_hold_outputs counted, once the consumer is done, on any thread;
+ *  a @c NULL arena or one whose outputs nobody holds is left as it is. */
+UFORM_EXPORT void uform_arena_release_outputs(uform_arena_t arena);
 
 /** The arena's generation: every call landing outputs in the arena advances it exactly once, as it
  *  rewinds the arena and before it writes, and a call refused before that leaves it. An output made
@@ -1184,8 +1303,8 @@ UFORM_EXPORT uform_residency_t uform_arena_residency(uform_arena_t arena);
 UFORM_EXPORT uform_residency_t uform_executor_residency(uform_executor_t executor);
 
 /**
- *  @brief Where an export of @p arena 's outputs says they are: Arrow's device type and the
- *      vendor's ordinal, with -1 for plain host pages and Apple's RAM.
+ *  @brief Where the outputs of @p arena are, as Arrow and DLPack name it: Arrow's device type and
+ *      the vendor's ordinal, with -1 for plain host pages and Apple's RAM.
  *  @param[in] arena The arena, whose @c NULL reads as plain host pages.
  *  @param[out] device_type Receives one of the @c ARROW_DEVICE_* numbers, which DLPack shares: CPU,
  *      CUDA, CUDA_HOST, ROCM, ROCM_HOST or METAL. The host may read all but CUDA and ROCM ones.
@@ -1194,66 +1313,7 @@ UFORM_EXPORT uform_residency_t uform_executor_residency(uform_executor_t executo
  *  Page-locked pages name the GPU they are locked for, and an Apple GPU's RAM arena reads as CPU.
  *  The answer never changes, also while a call holds the arena and once it is closed.
  */
-UFORM_EXPORT void uform_arena_export_device(uform_arena_t arena, int32_t* device_type, int64_t* device_id);
-
-/**
- *  @brief The canonical lowercase, dash-separated spelling of each closed set's enumerators, and
- *      the inverse that reads one back.
- *
- *  The names are static storage and are never deallocated. A value no status
- *  matches spells "unrecognized".
- */
-UFORM_EXPORT char const* uform_status_name(uform_status_t status);
-
-/** Reads a status back from its spelling into @p status, or fails with
- *  @c uform_status_invalid_argument_k. */
-UFORM_EXPORT uform_status_t uform_status_from_name(uform_bytes_view_t name, uform_status_t* status);
-
-/** The canonical spelling of a scalar kind, as @c uform_scalar_f32_k spells "f32". */
-UFORM_EXPORT char const* uform_scalar_name(uform_scalar_t scalar);
-
-/** Reads a scalar kind back from its spelling into @p scalar, or fails with
- *  @c uform_status_invalid_argument_k. */
-UFORM_EXPORT uform_status_t uform_scalar_from_name(uform_bytes_view_t name, uform_scalar_t* scalar);
-
-/** The canonical spelling of a mood, as @c uform_mood_parked_k spells "parked". */
-UFORM_EXPORT char const* uform_mood_name(uform_mood_t mood);
-
-/** Reads a mood back from its spelling into @p mood, or fails with
- *  @c uform_status_invalid_argument_k. */
-UFORM_EXPORT uform_status_t uform_mood_from_name(uform_bytes_view_t name, uform_mood_t* mood);
-
-/** The canonical spelling of a CPU class, as @c uform_cpu_class_intel_haswell_k spells
- *  "intel-haswell" and @c uform_cpu_class_unknown_k spells "unknown". */
-UFORM_EXPORT char const* uform_cpu_class_name(uform_cpu_class_t cpu_class);
-
-/** Reads a CPU class back from its spelling into @p cpu_class, or fails with
- *  @c uform_status_invalid_argument_k. */
-UFORM_EXPORT uform_status_t uform_cpu_class_from_name(uform_bytes_view_t name, uform_cpu_class_t* cpu_class);
-
-/** The canonical spelling of a GPU class, as
- *  @c uform_gpu_class_nvidia_hopper_k spells "nvidia-hopper". */
-UFORM_EXPORT char const* uform_gpu_class_name(uform_gpu_class_t gpu_class);
-
-/** Reads a GPU class back from its spelling into @p gpu_class, or fails with
- *  @c uform_status_invalid_argument_k. */
-UFORM_EXPORT uform_status_t uform_gpu_class_from_name(uform_bytes_view_t name, uform_gpu_class_t* gpu_class);
-
-/** The canonical spelling of a GPU vendor, as @c uform_gpu_vendor_nvidia_k spells "nvidia". */
-UFORM_EXPORT char const* uform_gpu_vendor_name(uform_gpu_vendor_t vendor);
-
-/** The canonical spelling of a residency, as @c uform_residency_ram_k spells "ram". */
-UFORM_EXPORT char const* uform_residency_name(uform_residency_t residency);
-
-/**
- *  @brief Reads a GPU's position in @c uform_gpu_devices from its vendor's name for it: @c cuda:N ,
- *      @c rocm:N or @c metal:N , where the decimal @c N is its ordinal in that vendor's runtime.
- *  @param[in] name The name, whose number is required.
- *  @param[out] device Receives the position, untouched on failure.
- *  @return @c uform_status_success_k ; @c uform_status_invalid_argument_k for any other spelling or
- *      a @c NULL output; or @c uform_status_device_k for a device this process cannot drive.
- */
-UFORM_EXPORT uform_status_t uform_device_from_name(uform_bytes_view_t name, int32_t* device);
+UFORM_EXPORT void uform_arena_device(uform_arena_t arena, int32_t* device_type, int64_t* device_id);
 
 /**
  *  @brief Reports the version of the library this process linked, which may differ from the
@@ -1267,16 +1327,28 @@ UFORM_EXPORT void uform_version(int* major, int* minor, int* patch);
 /** The version of the library as a static null-terminated string. */
 UFORM_EXPORT char const* uform_version_name(void);
 
-/** The hardware capabilities this binary was compiled with, as a comma-separated static string. */
-UFORM_EXPORT char const* uform_capabilities_compiled(void);
+/**
+ *  @brief Writes the hardware capabilities this binary was compiled with, like
+ *      "serial,haswell,skylake".
+ *  @param[out] names Destination, always null-terminated; the list is cut to fit.
+ *  @param[in] capacity Bytes in @p names; zero writes nothing.
+ *  @return Bytes written, excluding the null terminator. At @c capacity - 1 the list may be cut, so
+ *      grow @p names and call again.
+ */
+UFORM_EXPORT size_t uform_capabilities_compiled(char* names, size_t capacity);
 
-/** The block-product dtypes the encoder compiles, bit @c n standing for the @c uform_scalar_t
+/** The block-product dtypes the encoder compiles, bit @c n standing for the @c uform_dtype_t
  *  valued @c n ; a model load in any other answers @c uform_status_unsupported_k . */
 UFORM_EXPORT uint64_t uform_encoder_dtypes_compiled(void);
 
-/** The hardware capabilities the current machine offers at runtime, as a
- *  comma-separated static string. The first call opens every GPU to read them. */
-UFORM_EXPORT char const* uform_capabilities_available(void);
+/**
+ *  @brief Writes the hardware capabilities the current machine offers at runtime, as
+ *      @c uform_capabilities_compiled does. The first call opens every GPU to read them.
+ *  @param[out] names Destination, always null-terminated; the list is cut to fit.
+ *  @param[in] capacity Bytes in @p names; zero writes nothing.
+ *  @return Bytes written, excluding the null terminator.
+ */
+UFORM_EXPORT size_t uform_capabilities_available(char* names, size_t capacity);
 
 #ifdef __cplusplus
 }

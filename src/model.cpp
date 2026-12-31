@@ -13,7 +13,8 @@
  */
 #include <cstring> // `std::memchr` - a NUL inside a checkpoint path
 
-#include <concepts> // `std::same_as`, `std::convertible_to` - the arguments every load names
+#include <algorithm> // `std::find` - a device a load names twice
+#include <concepts>  // `std::same_as`, `std::convertible_to` - the arguments every load names
 
 #include "encoder_punned.hpp" // `encoder_verbs`, `pick_cpu_variant`, `pick_gpu_variant`
 
@@ -27,7 +28,7 @@ void uform_model_handle_t::release() noexcept {
             if constexpr (residency_ == vendored_residency_t::ram_k || !gpu_vendor_compiled(vendor_of(residency_)))
                 for (uf::vram_replica_t& replica : towers) verbs->destroy(replica.tower);
             else {
-                [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), executor_of<residency_> {});
+                [[maybe_unused]] auto const caller = caller_of<executor_of<residency_>>();
                 std::span<gpu_device_t const> const listed = gpu_devices();
                 for (uf::vram_replica_t& replica : towers) {
                     // Its weights free on the device they were packed on
@@ -75,7 +76,7 @@ static failure_t load_failure(status_t status, load_phase_t phase) noexcept {
 }
 
 /** Refuses a @p quantization no block runs in, or one this build left out. */
-static failure_t validate_quantization(uform_scalar_t quantization) noexcept {
+static failure_t validate_quantization(uform_dtype_t quantization) noexcept {
     bool named = false;
     ue::block_precisions<>::for_each([&]<ue::a_block_precision precision_>() noexcept {
         named = named || quantization == quantization_of<precision_>;
@@ -89,10 +90,10 @@ static failure_t validate_quantization(uform_scalar_t quantization) noexcept {
 /** Bytes one tower of @p geometry holds with its blocks in @p quantization : the block products
  *  in its dtype, the entries, pool and head in BFloat16, the norm gains and pixel statistics
  *  widened to Float32, and the rotary angle grids. */
-static std::size_t tower_bytes(ue::geometry_t const& geometry, uform_scalar_t quantization,
+static std::size_t tower_bytes(ue::geometry_t const& geometry, uform_dtype_t quantization,
                                std::size_t copies = 1) noexcept {
     std::size_t const hidden = geometry.hidden, ffn = geometry.ffn();
-    std::size_t const product_bytes = quantization == uform_scalar_e4m3_k ? 1 : 2;
+    std::size_t const product_bytes = quantization == uform_dtype_e4m3_k ? 1 : 2;
     std::size_t const block = (3 * hidden * hidden + hidden * hidden + 2 * ffn * hidden + hidden * ffn) *
                                   product_bytes * copies +
                               2 * hidden * sizeof(float);
@@ -109,7 +110,7 @@ static std::size_t tower_bytes(ue::geometry_t const& geometry, uform_scalar_t qu
 
 /** Parses the checkpoint @p loaded holds into a @p model whose blocks run in @p quantization , its
  *  towers still to be packed. */
-static failure_t start_model(expected<checkpoint_to_load_t> const& loaded, uform_scalar_t quantization,
+static failure_t start_model(expected<checkpoint_to_load_t> const& loaded, uform_dtype_t quantization,
                              allocated_pointer<uform_model_handle_t, st::default_allocator_t>& model) noexcept {
     if (!loaded) return load_failure(loaded.status_, load_phase_t::reading_k);
     auto [geometry, status] = ue::geometry_t::from(*loaded);
@@ -128,37 +129,21 @@ static failure_t start_model(expected<checkpoint_to_load_t> const& loaded, uform
     return {};
 }
 
-/** The ceiling a RAM load picks its class under: the machine's masks intersected with the class
- *  @p ceiling_class names and with the executor's ceiling, so a load never runs above either. */
-static failure_t host_ceiling(uform_executor_t executor, uform_cpu_class_t const& ceiling_class,
-                              cpu_ceiling_t& ceiling) noexcept {
-    if (executor && !std::holds_alternative<std::monostate>(executor->device))
-        return {uform_status_device_k, "A RAM load needs a RAM executor or none"};
-    if (executor && stored_enum_value(ceiling_class) == uform_cpu_class_unknown_k)
-        return ceiling = executor->cpu_ceiling, failure_t {};
-    auto [class_ceiling, status] = pick_cpu_ceiling(ceiling_class);
-    if (!status) return failure_of(status.status_);
-    ceiling = class_ceiling;
-    if (executor) {
-        ceiling.compute &= executor->cpu_ceiling.compute;
-        ceiling.sync = static_cast<fu::capabilities_t>(ceiling.sync & executor->cpu_ceiling.sync);
-    }
-    return {};
-}
-
 /** Packs a RAM model from @p loaded where @p ram names, with its blocks in @p quantization for the
  *  newest class under @p cpu_class_ceiling , and publishes it into @p output once the handler lets
  *  the load finish. */
 static failure_t load_ram(uform_model_t* output, uform_executor_t executor, uform_ram_options_t const& ram,
                           uform_cpu_class_t const& cpu_class_ceiling, expected<checkpoint_to_load_t> loaded,
-                          uform_scalar_t quantization, uform_progress_t progress) noexcept {
-    cpu_ceiling_t ceiling;
-    if (failure_t const refused = host_ceiling(executor, cpu_class_ceiling, ceiling); refused.message) return refused;
+                          uform_dtype_t quantization, uform_progress_t progress) noexcept {
+    if (executor && !std::holds_alternative<std::monostate>(executor->device))
+        return {uform_status_device_k, "A RAM load needs a RAM executor or none"};
+    auto [ceiling, ceiling_status] = pick_cpu_ceiling(cpu_class_ceiling);
+    if (!ceiling_status) return failure_of(ceiling_status.status_);
     auto [verbs, status] = pick_cpu_variant(cpu_ladder_t {}, quantization, ceiling);
     if (!status) return failure_of(status.status_);
-    if (!verbs) return {uform_status_unsupported_k, "No compiled class fits both ceilings"};
+    if (!verbs) return {uform_status_unsupported_k, "No compiled class fits the ceiling"};
     ue::ram_placement_t placement;
-    if (failure_t const refused = place_in_ram(ram, executor, placement); refused.message) return refused;
+    if (failure_t const refused = place_in_ram(ram, placement); refused.message) return refused;
     std::size_t const copies = fu::max_of<std::size_t>(placement.memory_domains.size(), 1);
     allocated_pointer<uform_model_handle_t, st::default_allocator_t> model;
     if (failure_t const refused = start_model(loaded, quantization, model); refused.message) return refused;
@@ -174,101 +159,9 @@ static failure_t load_ram(uform_model_t* output, uform_executor_t executor, ufor
     return {};
 }
 
-/** Packs one replica per stream of @p gpus whose device @p options names, through the newest class
- *  of @p ladder_type_ under @p gpu_class_ceiling and @p gpu_class every one of them runs, waiting
- *  on each stream until its weights landed. */
-template <vendored_residency_t residency_, a_gpu_ladder ladder_type_>
-static failure_t load_replicas(uform_model_handle_t& model, checkpoint_to_load_t const& checkpoint,
-                               executor_of<residency_>& gpus, gpu_class_t gpu_class,
-                               uform_vram_options_t const& options, uform_gpu_class_t gpu_class_ceiling,
-                               progress_ticks_t& ticks) noexcept {
-    [[maybe_unused]] auto const caller = caller_of(gpu_drivers(), gpus);
-    auto [verbs, status] = pick_gpu_variant<residency_>(ladder_type_ {}, model.quantization, gpu_class_ceiling,
-                                                        numkong_capabilities_of(gpu_class));
-    if (!status) return failure_of(status.status_);
-    if (!verbs) return {uform_status_unsupported_k, "A device runs no compiled class under the ceiling"};
-    model.tables = verbs;
-    std::size_t placed = 0;
-    for (std::size_t index = 0; index != gpus.size(); ++index) {
-        auto& stream = gpus.stream(index);
-        i32_t const ordinal = listed_ordinal_of<executor_of<residency_>>(stream);
-        std::size_t named = !options.devices_count;
-        for (std::size_t listed = 0; listed != options.devices_count; ++listed)
-            named += ordinal == options.devices[listed];
-        if (!named) continue;
-        if (stream.bind().failed()) return {uform_status_device_k, "A device failed to become current"};
-        auto [tower, pack_status] = verbs->create(checkpoint, model.geometry, stream);
-        if (!pack_status) return load_failure(pack_status.status_, load_phase_t::packing_k);
-        model.memory_usage += tower_bytes(model.geometry, model.quantization);
-        if (model.towers.push_back(vram_replica_t {ordinal, tower}) != status_code_t::success_k)
-            return verbs->destroy(tower), failure_t {uform_status_out_of_memory_k, "Failed to list the replicas"};
-        if (ticks(++placed, gpus.size()) == continuation_t::cancel_k)
-            return {uform_status_cancelled_k, "The caller's handler stopped the load"};
-    }
-    return {};
-}
-
-/** Packs a VRAM model from @p loaded on every device of @p executor that @p options names, all
- *  of them when it names none, under @p gpu_class_ceiling , and publishes it into @p output .
- *  Without @p executor it runs on the null stream of each of those devices. */
-static failure_t load_vram(uform_model_t* output, uform_executor_t executor, uform_vram_options_t const& options,
-                           uform_gpu_class_t const& gpu_class_ceiling, expected<checkpoint_to_load_t> loaded,
-                           uform_scalar_t quantization, uform_progress_t progress) noexcept {
-    if (options.devices_count && !options.devices)
-        return {uform_status_invalid_argument_k, "The devices must not be null"};
-    if (stored_enum_value(gpu_class_ceiling) != uform_gpu_class_unknown_k &&
-        !listed_in(gpu_classes_k, gpu_class_ceiling))
-        return {uform_status_invalid_argument_k, "No GPU class has that value"};
-    uform_executor_handle_t own; // the null streams of a load without an executor
-    if (!executor) {
-        if (failure_t const refused = on_default_streams(options, gpu_class_ceiling, own); refused.message)
-            return refused;
-        executor = &own;
-    }
-    if (std::holds_alternative<std::monostate>(executor->device))
-        return {uform_status_device_k, "A VRAM load needs a VRAM executor or none"};
-    std::size_t streams = 0;
-    bool const named = std::visit(
-        [&]<typename executor_type_>(executor_type_ const& gpus) noexcept {
-            if constexpr (std::is_same_v<executor_type_, std::monostate>) return false;
-            else {
-                streams = gpus.size();
-                for (std::size_t listed = 0; listed != options.devices_count; ++listed) {
-                    std::size_t matches = 0;
-                    for (std::size_t index = 0; index != gpus.size(); ++index)
-                        matches += listed_ordinal_of<executor_type_>(gpus.stream(index)) == options.devices[listed];
-                    if (!matches) return false;
-                }
-                return true;
-            }
-        },
-        executor->device);
-    if (!named) return {uform_status_device_k, "A device the load names is not the executor's"};
-    allocated_pointer<uform_model_handle_t, st::default_allocator_t> model;
-    if (failure_t const refused = start_model(loaded, quantization, model); refused.message) return refused;
-    progress_ticks_t ticks {progress, streams};
-    failure_t failed {uform_status_device_k, "The executor drives another vendor"};
-    visit_vram_residency(numkong_capabilities_of(executor->gpu_class),
-                         [&]<vendored_residency_t residency_, typename ladder_type_>() noexcept {
-                             auto* const gpus = std::get_if<executor_of<residency_>>(&executor->device);
-                             if (gpus)
-                                 failed = load_replicas<residency_, ladder_type_>(
-                                     *model, *loaded, *gpus, executor->gpu_class, options, gpu_class_ceiling, ticks);
-                             return gpus != nullptr;
-                         });
-    if (failed.message) return failed;
-    *output = model.release();
-    return {};
-}
-
 /** Maps the checkpoint file @p path , which the load closes before completing. */
 static expected<checkpoint_to_load_t> map_checkpoint(uform_bytes_view_t path) noexcept {
     return checkpoint_to_load_t::make(text_of(path));
-}
-
-/** Views the checkpoint image @p buffer , which must stay allocated until the towers are packed. */
-static expected<checkpoint_to_load_t> view_checkpoint(uform_bytes_view_t buffer) noexcept {
-    return checkpoint_to_load_t::view(std::as_bytes(std::span<u8_t const> {buffer.data, buffer.length}));
 }
 
 /** A load naming its checkpoint by path, which a C string ends at its first NUL. */
@@ -279,7 +172,7 @@ concept a_path_naming_load = requires(arguments_type_ const& arguments) { argume
 template <typename arguments_type_>
 concept a_load_call = requires(arguments_type_ const& arguments) {
     { *arguments.model } -> std::same_as<uform_model_t&>;
-    { arguments.quantization } -> std::convertible_to<uform_scalar_t>;
+    { arguments.quantization } -> std::convertible_to<uform_dtype_t>;
 };
 
 /** The refusals every load shares. */
@@ -291,7 +184,7 @@ static failure_t validate_load(arguments_type_ const& arguments, uform_bytes_vie
         if (std::memchr(source.data, 0, source.length))
             return {uform_status_invalid_argument_k, "The checkpoint path holds a NUL byte"};
     // A value the enum never names is malformed; a named one blocks never run in is unsupported
-    if (!listed_in(scalars_k, arguments.quantization))
+    if (!listed_in(dtypes_k, arguments.quantization))
         return {uform_status_invalid_argument_k, "The quantization names no value"};
     return validate_quantization(arguments.quantization);
 }
@@ -302,10 +195,105 @@ static prepared_call_t serve_model_load_ram(uform_model_load_ram_t& arguments) n
                      map_checkpoint(arguments.path), arguments.quantization, arguments.progress)};
 }
 
+/** Views the checkpoint image @p buffer , which must stay allocated until the towers are packed. */
+static expected<checkpoint_to_load_t> view_checkpoint(uform_bytes_view_t buffer) noexcept {
+    return checkpoint_to_load_t::view(std::as_bytes(std::span<u8_t const> {buffer.data, buffer.length}));
+}
+
 static prepared_call_t serve_model_load_ram_buffer(uform_model_load_ram_buffer_t& arguments) noexcept {
     if (failure_t const refused = validate_load(arguments, arguments.buffer); refused.message) return {refused};
     return {load_ram(arguments.model, arguments.executor, arguments.ram, arguments.cpu_class_ceiling,
                      view_checkpoint(arguments.buffer), arguments.quantization, arguments.progress)};
+}
+
+/** Packs one replica per stream of @p gpus @p selected names, through the newest class of
+ *  @p ladder_type_ under @p gpu_class_ceiling every one of their devices loads, waiting on each
+ *  stream until its weights landed. */
+template <vendored_residency_t residency_, a_gpu_ladder ladder_type_>
+static failure_t load_replicas(uform_model_handle_t& model, checkpoint_to_load_t const& checkpoint,
+                               executor_of<residency_>& gpus, std::span<std::size_t const> selected,
+                               uform_gpu_class_t gpu_class_ceiling, uform_progress_t progress) noexcept {
+    [[maybe_unused]] auto const caller = caller_of<executor_of<residency_>>();
+    gpu_class_mask_t shared = ~gpu_class_mask_t {0};
+    for (std::size_t const index : selected)
+        shared &= gpu_classes_loaded(
+            static_cast<std::size_t>(listed_ordinal_of<executor_of<residency_>>(gpus.stream(index))));
+    gpu_class_t const gpu_class = pick_gpu_class(ladder_type_ {}, shared, gpu_class_ceiling);
+    auto [verbs, status] = pick_gpu_variant<residency_>(ladder_type_ {}, model.quantization, gpu_class_ceiling,
+                                                        numkong_capabilities_of(gpu_class));
+    if (!status) return failure_of(status.status_);
+    if (!verbs) return {uform_status_unsupported_k, "A device runs no compiled class under the ceiling"};
+    model.tables = verbs;
+    progress_ticks_t ticks {progress, selected.size()};
+    std::size_t placed = 0;
+    for (std::size_t const index : selected) {
+        auto& stream = gpus.stream(index);
+        i32_t const ordinal = listed_ordinal_of<executor_of<residency_>>(stream);
+        if (stream.bind().failed()) return {uform_status_device_k, "A device failed to become current"};
+        auto [tower, pack_status] = verbs->create(checkpoint, model.geometry, stream);
+        if (!pack_status) return load_failure(pack_status.status_, load_phase_t::packing_k);
+        model.memory_usage += tower_bytes(model.geometry, model.quantization);
+        if (model.towers.push_back(vram_replica_t {ordinal, tower}) != status_code_t::success_k)
+            return verbs->destroy(tower), failure_t {uform_status_out_of_memory_k, "Failed to list the replicas"};
+        if (ticks(++placed) == continuation_t::cancel_k)
+            return {uform_status_cancelled_k, "The caller's handler stopped the load"};
+    }
+    return {};
+}
+
+/** Packs a VRAM model from @p loaded on every device @p options names, each of them one of
+ *  @p executor , under @p gpu_class_ceiling , and publishes it into @p output . Without
+ *  @p executor it runs on the null stream of each of those devices. */
+static failure_t load_vram(uform_model_t* output, uform_executor_t executor, uform_vram_options_t const& options,
+                           uform_gpu_class_t const& gpu_class_ceiling, expected<checkpoint_to_load_t> loaded,
+                           uform_dtype_t quantization, uform_progress_t progress) noexcept {
+    if (!options.devices || !options.devices_count)
+        return {uform_status_invalid_argument_k, "Name the GPUs to load the model on"};
+    if (stored_enum_value(gpu_class_ceiling) != uform_gpu_class_unknown_k &&
+        !listed_in(gpu_classes_k, gpu_class_ceiling))
+        return {uform_status_invalid_argument_k, "No GPU class has that value"};
+    uform_executor_handle_t own; // the null streams of a load without an executor
+    if (!executor) {
+        if (failure_t const refused = on_default_streams(options, gpu_class_ceiling, own); refused.message)
+            return refused;
+        executor = &own;
+    }
+    if (std::holds_alternative<std::monostate>(executor->device))
+        return {uform_status_device_k, "A VRAM load needs a VRAM executor or none"};
+    per_gpu_array<std::size_t> selected; // the streams of the named devices, once each in the caller's order
+    bool const named = std::visit(
+        [&]<typename executor_type_>(executor_type_ const& gpus) noexcept {
+            if constexpr (std::is_same_v<executor_type_, std::monostate>) return false;
+            else {
+                for (std::size_t listed = 0; listed != options.devices_count; ++listed) {
+                    std::size_t index = 0;
+                    while (index != gpus.size() &&
+                           listed_ordinal_of<executor_type_>(gpus.stream(index)) != options.devices[listed])
+                        ++index;
+                    if (index == gpus.size()) return false;
+                    if (std::find(selected.begin(), selected.end(), index) == selected.end() &&
+                        selected.push_back(index).failed())
+                        return false;
+                }
+                return true;
+            }
+        },
+        executor->device);
+    if (!named) return {uform_status_device_k, "A device the load names is not the executor's"};
+    allocated_pointer<uform_model_handle_t, st::default_allocator_t> model;
+    if (failure_t const refused = start_model(loaded, quantization, model); refused.message) return refused;
+    failure_t failed {uform_status_device_k, "The executor drives another vendor"};
+    visit_vram_residency(numkong_capabilities_of(executor->gpu_class),
+                         [&]<vendored_residency_t residency_, typename ladder_type_>() noexcept {
+                             auto* const gpus = std::get_if<executor_of<residency_>>(&executor->device);
+                             if (gpus)
+                                 failed = load_replicas<residency_, ladder_type_>(
+                                     *model, *loaded, *gpus, selected.view(), gpu_class_ceiling, progress);
+                             return gpus != nullptr;
+                         });
+    if (failed.message) return failed;
+    *output = model.release();
+    return {};
 }
 
 static prepared_call_t serve_model_load_vram(uform_model_load_vram_t& arguments) noexcept {
@@ -344,6 +332,14 @@ static prepared_call_t serve_model_describe(uform_model_describe_t& arguments) n
     return {{uform_status_success_k, nullptr}};
 }
 
+/** Closes @p model , or returns once the close that came first is done; the towers report no
+ *  failure as they free their weights. */
+static void close_model(uform_model_handle_t& model) noexcept {
+    if (!model.lifetime.close<floor_waiter_t, floor_atomic_ref>()) return;
+    model.release();
+    model.lifetime.settle<floor_waiter_t, floor_atomic_ref>();
+}
+
 extern "C" {
 
 UFORM_EXPORT void uform_model_load_ram(uform_model_load_ram_t* arguments) { route<&serve_model_load_ram>(arguments); }
@@ -362,15 +358,14 @@ UFORM_EXPORT void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* a
 
 UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments) { route<&serve_model_describe>(arguments); }
 
-UFORM_EXPORT void uform_model_close(uform_model_t model) {
-    if (!model || !model->lifetime.close<floor_waiter_t, floor_atomic_ref>()) return;
-    model->release();
-    model->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
+UFORM_EXPORT void uform_model_close(uform_model_close_t* arguments) {
+    if (arguments->model) close_model(*arguments->model);
+    propagate_error(uform_status_success_k, arguments->outcome, nullptr);
 }
 
 UFORM_EXPORT void uform_model_free(uform_model_t model) {
     if (!model) return;
-    if (model->lifetime.close<floor_waiter_t, floor_atomic_ref>()) model->release();
+    close_model(*model);
     allocated_pointer<uform_model_handle_t, st::default_allocator_t> {model}.reset();
 }
 

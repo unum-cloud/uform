@@ -63,13 +63,13 @@ html-escape = "0.2"
 libc = "0.2"
 memmap2 = "0.9"
 # Without `parallel`, which pulls in NumKong's own ForkUnion: one build links one `forkunion`.
-numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKong", rev = "adae64091666a108db3bb9bfd8d3261ac06c5b74", features = ["std"] }
+numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKong", rev = "e6042d67aa0b6de9d82e3b99e044278fed089c94", features = ["std"] }
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde-pickle = "1.2"
 serde_json = "1"
-stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "d898e2e4d03bb4cda6eb44f85fdbe2988dd6250d", default-features = false }
+stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "ec4562c452d18945a6fa9f872cb71b4086178907", default-features = false }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

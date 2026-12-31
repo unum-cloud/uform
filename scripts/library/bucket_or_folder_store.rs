@@ -26,7 +26,7 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::reader::{ChunkReader, Length};
-use stringzilla::Sha256;
+use stringzilla::SHA256;
 use tokio::runtime::Runtime;
 
 use crate::library::worker_pools_and_footprint::Footprint;
@@ -124,7 +124,7 @@ pub fn map(path: &Path) -> Result<Bytes> {
 
 /// The SHA-256 of an object written whole, as S3 and the journals give it.
 pub fn checksum_of(bytes: &[u8]) -> String {
-    aws_smithy_types::base64::encode(Sha256::hash(bytes))
+    aws_smithy_types::base64::encode(SHA256::hash(bytes))
 }
 
 /// Writes the file whole or not at all.

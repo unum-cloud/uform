@@ -39,14 +39,14 @@ using namespace unum::uform::utilities;
 using namespace unum::uform::test;
 namespace ut = unum::uform::train;
 
+/** The host-only edge owner the oracle cases relate into. */
+using host_edges_t = contrastive_edges<nk::heap_allocator<b8_t>>;
+
 /** Whether the driver shows at least @p wanted devices. */
 [[nodiscard]] static bool cuda_devices_visible_(int wanted) noexcept {
     int device_count = 0;
     return cuDeviceGetCount(&device_count) == CUDA_SUCCESS && device_count >= wanted;
 }
-
-/** The host-only edge owner the oracle cases relate into. */
-using host_edges_t = contrastive_edges<nk::aligned_allocator<b8_t>>;
 
 /** Deterministic pseudo-random filler in roughly [-0.5, 0.5). */
 static f32_t hash_fill(std::size_t index, std::size_t salt) {
@@ -1803,11 +1803,12 @@ static case_result_t test_pool_parity() {
             std::memcpy(interleaved.data() + row * hidden_k, fused_weights[product].data() + source * hidden_k,
                         hidden_k * sizeof(f64_t));
         }
-        nk_size_t packed_bytes = 0;
+        nk_workspace_t pack {};
         fused_uploaded = fused_uploaded && narrow_e4m3(interleaved, narrow) &&
                          cuMemcpyHtoD(device_address(device_weights), narrow.data(), narrow.size()) == CUDA_SUCCESS &&
-                         e4m3_kernels.pack_size(columns, hidden_k, &packed_bytes) == nk_success_k &&
-                         allocate_uninitialized(fused_packs[product], {static_cast<std::size_t>(packed_bytes)},
+                         e4m3_kernels.pack_size(columns, hidden_k, &pack) == nk_success_k &&
+                         allocate_uninitialized(fused_packs[product],
+                                                {static_cast<std::size_t>(pack.device.fastest_bytes)},
                                                 cuda_arena_allocator<b8_t> {arena}) &&
                          e4m3_kernels.pack(device_weights, columns, hidden_k, hidden_k, fused_packs[product].data(), 0,
                                            columns, numkong_stream(stream)) == nk_success_k;

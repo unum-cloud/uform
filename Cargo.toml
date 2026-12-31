@@ -33,10 +33,10 @@ path = "rust/allocations.rs"
 
 [dependencies]
 # CMake builds each crate's tree in place of downloading the revision the submodule pins.
-forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "cde00da6d51120dabc366f553c3b9a8dad7d1d17", default-features = false }
-numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKong", rev = "622030053005bf11e7cc7f1552cb78cc3a31fd41" }
-smashtable = { version = "1.0.0-rc.1", git = "https://github.com/ashvardanian/SmashTable", rev = "6e956bd68ed64a2cbf7f81e691f068d53b5bbb99" }
-stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "a61ea95b367082782b7965865ad18b2f92e57a56", default-features = false }
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "db31d7dafef7323bc7c23e5fe7a55e95c083e5b4", default-features = false }
+numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKong", rev = "30418355ba791ad9e6fcedf1544267f52dcd268a" }
+smashtable = { version = "1.0.0-rc.1", git = "https://github.com/ashvardanian/SmashTable", rev = "ce3c412932374495f9ba8c0be0d27609e0928836" }
+stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "34f99d2cfed1cd9191b81a7e677b5c3950cd27fa", default-features = false }
 
 # Which implementation of the C interface gets linked. Naming none links the engine for the host
 # alone; the GPU features add residencies to it, and `build.rs` refuses the stub beside either.

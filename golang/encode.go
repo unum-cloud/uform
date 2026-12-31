@@ -117,24 +117,24 @@ type TextChooseConfig struct {
 // region: Verbs
 
 // TextEncode encodes UTF-8 texts through one forward, a token per byte, since models are
-// tokenizer-free, keeping the surfaces outputs names as outputsScalar in arena.
+// tokenizer-free, keeping the surfaces outputs names as outputsDType in arena.
 //
 // Calls uform_text_encode.
-func (on ModelOn) TextEncode(texts TapeView, outputs Outputs, outputsScalar Scalar, arena *Arena,
+func (on ModelOn) TextEncode(texts TapeView, outputs Outputs, outputsDType DType, arena *Arena,
 	config *EncodeConfig) (Encoded, error) {
 	var call callWithResult[Encoded]
-	return block(&call, on.textEncode(&call, C.uform_completion_blocking_k, texts, outputs, outputsScalar, arena, config))
+	return block(&call, on.textEncode(&call, C.uform_completion_blocking_k, texts, outputs, outputsDType, arena, config))
 }
 
 // TextEncode submits ModelOn.TextEncode.
-func (on ModelDeferredOn) TextEncode(texts TapeView, outputs Outputs, outputsScalar Scalar, arena *Arena,
+func (on ModelDeferredOn) TextEncode(texts TapeView, outputs Outputs, outputsDType DType, arena *Arena,
 	config *EncodeConfig) (*Deferred[Encoded], error) {
 	deferred := new(Deferred[Encoded])
-	return submitted(deferred, on.textEncode(&deferred.call, C.uform_completion_deferred_k, texts, outputs, outputsScalar, arena, config))
+	return submitted(deferred, on.textEncode(&deferred.call, C.uform_completion_deferred_k, texts, outputs, outputsDType, arena, config))
 }
 
 // TextChoose scores each item's legal choices, one byte each, after its UTF-8 state in texts,
-// through one forward, answering one ScalarF32 probability per choice in arena, a softmax over the
+// through one forward, answering one DTypeF32 probability per choice in arena, a softmax over the
 // item's choices alone. A model without the byte decoder fails it with StatusUnsupported.
 //
 // Calls uform_text_choose.
@@ -153,17 +153,17 @@ func (on ModelDeferredOn) TextChoose(texts, choices TapeView, arena *Arena, conf
 // StatusMalformed.
 //
 // Calls uform_image_encode.
-func (on ModelOn) ImageEncode(images TapeView, outputs Outputs, outputsScalar Scalar, arena *Arena,
+func (on ModelOn) ImageEncode(images TapeView, outputs Outputs, outputsDType DType, arena *Arena,
 	config *EncodeConfig) (Encoded, error) {
 	var call callWithResult[Encoded]
-	return block(&call, on.imageEncode(&call, C.uform_completion_blocking_k, images, outputs, outputsScalar, arena, config))
+	return block(&call, on.imageEncode(&call, C.uform_completion_blocking_k, images, outputs, outputsDType, arena, config))
 }
 
 // ImageEncode submits ModelOn.ImageEncode.
-func (on ModelDeferredOn) ImageEncode(images TapeView, outputs Outputs, outputsScalar Scalar, arena *Arena,
+func (on ModelDeferredOn) ImageEncode(images TapeView, outputs Outputs, outputsDType DType, arena *Arena,
 	config *EncodeConfig) (*Deferred[Encoded], error) {
 	deferred := new(Deferred[Encoded])
-	return submitted(deferred, on.imageEncode(&deferred.call, C.uform_completion_deferred_k, images, outputs, outputsScalar, arena, config))
+	return submitted(deferred, on.imageEncode(&deferred.call, C.uform_completion_deferred_k, images, outputs, outputsDType, arena, config))
 }
 
 // ImageEncodePixels encodes decoded images of interleaved 8-bit RGB, item i holding heights[i] rows
@@ -171,103 +171,103 @@ func (on ModelDeferredOn) ImageEncode(images TapeView, outputs Outputs, outputsS
 //
 // Calls uform_image_encode_pixels.
 func (on ModelOn) ImageEncodePixels(pixels TapeView, heights, widths []uint32, outputs Outputs,
-	outputsScalar Scalar, arena *Arena, config *EncodeConfig) (Encoded, error) {
+	outputsDType DType, arena *Arena, config *EncodeConfig) (Encoded, error) {
 	var call callWithResult[Encoded]
-	return block(&call, on.imageEncodePixels(&call, C.uform_completion_blocking_k, pixels, heights, widths, outputs, outputsScalar, arena, config))
+	return block(&call, on.imageEncodePixels(&call, C.uform_completion_blocking_k, pixels, heights, widths, outputs, outputsDType, arena, config))
 }
 
 // ImageEncodePixels submits ModelOn.ImageEncodePixels.
 func (on ModelDeferredOn) ImageEncodePixels(pixels TapeView, heights, widths []uint32, outputs Outputs,
-	outputsScalar Scalar, arena *Arena, config *EncodeConfig) (*Deferred[Encoded], error) {
+	outputsDType DType, arena *Arena, config *EncodeConfig) (*Deferred[Encoded], error) {
 	deferred := new(Deferred[Encoded])
-	return submitted(deferred, on.imageEncodePixels(&deferred.call, C.uform_completion_deferred_k, pixels, heights, widths, outputs, outputsScalar, arena, config))
+	return submitted(deferred, on.imageEncodePixels(&deferred.call, C.uform_completion_deferred_k, pixels, heights, widths, outputs, outputsDType, arena, config))
 }
 
 // VideoEncode decodes and encodes MP4 or WebM clips.
 //
 // Calls uform_video_encode.
-func (on ModelOn) VideoEncode(videos TapeView, outputs Outputs, outputsScalar Scalar, arena *Arena,
+func (on ModelOn) VideoEncode(videos TapeView, outputs Outputs, outputsDType DType, arena *Arena,
 	config *EncodeConfig) (Encoded, error) {
 	var call callWithResult[Encoded]
-	return block(&call, on.videoEncode(&call, C.uform_completion_blocking_k, videos, outputs, outputsScalar, arena, config))
+	return block(&call, on.videoEncode(&call, C.uform_completion_blocking_k, videos, outputs, outputsDType, arena, config))
 }
 
 // VideoEncode submits ModelOn.VideoEncode.
-func (on ModelDeferredOn) VideoEncode(videos TapeView, outputs Outputs, outputsScalar Scalar, arena *Arena,
+func (on ModelDeferredOn) VideoEncode(videos TapeView, outputs Outputs, outputsDType DType, arena *Arena,
 	config *EncodeConfig) (*Deferred[Encoded], error) {
 	deferred := new(Deferred[Encoded])
-	return submitted(deferred, on.videoEncode(&deferred.call, C.uform_completion_deferred_k, videos, outputs, outputsScalar, arena, config))
+	return submitted(deferred, on.videoEncode(&deferred.call, C.uform_completion_deferred_k, videos, outputs, outputsDType, arena, config))
 }
 
 // AudioEncode decodes and encodes WAV, FLAC, MP3 or Opus recordings, resampled to mono.
 //
 // Calls uform_audio_encode.
-func (on ModelOn) AudioEncode(recordings TapeView, outputs Outputs, outputsScalar Scalar, arena *Arena,
+func (on ModelOn) AudioEncode(recordings TapeView, outputs Outputs, outputsDType DType, arena *Arena,
 	config *EncodeConfig) (Encoded, error) {
 	var call callWithResult[Encoded]
-	return block(&call, on.audioEncode(&call, C.uform_completion_blocking_k, recordings, outputs, outputsScalar, arena, config))
+	return block(&call, on.audioEncode(&call, C.uform_completion_blocking_k, recordings, outputs, outputsDType, arena, config))
 }
 
 // AudioEncode submits ModelOn.AudioEncode.
-func (on ModelDeferredOn) AudioEncode(recordings TapeView, outputs Outputs, outputsScalar Scalar, arena *Arena,
+func (on ModelDeferredOn) AudioEncode(recordings TapeView, outputs Outputs, outputsDType DType, arena *Arena,
 	config *EncodeConfig) (*Deferred[Encoded], error) {
 	deferred := new(Deferred[Encoded])
-	return submitted(deferred, on.audioEncode(&deferred.call, C.uform_completion_deferred_k, recordings, outputs, outputsScalar, arena, config))
+	return submitted(deferred, on.audioEncode(&deferred.call, C.uform_completion_deferred_k, recordings, outputs, outputsDType, arena, config))
 }
 
-// AudioEncodeSamples encodes decoded mono ScalarF32 recordings sharing one sampleRate, resampled
+// AudioEncodeSamples encodes decoded mono DTypeF32 recordings sharing one sampleRate, resampled
 // to the model's rate where it differs.
 //
 // Calls uform_audio_encode_samples.
-func (on ModelOn) AudioEncodeSamples(samples TapeView, sampleRate uint32, outputs Outputs, outputsScalar Scalar,
+func (on ModelOn) AudioEncodeSamples(samples TapeView, sampleRate uint32, outputs Outputs, outputsDType DType,
 	arena *Arena, config *EncodeConfig) (Encoded, error) {
 	var call callWithResult[Encoded]
-	return block(&call, on.audioEncodeSamples(&call, C.uform_completion_blocking_k, samples, sampleRate, outputs, outputsScalar, arena, config))
+	return block(&call, on.audioEncodeSamples(&call, C.uform_completion_blocking_k, samples, sampleRate, outputs, outputsDType, arena, config))
 }
 
 // AudioEncodeSamples submits ModelOn.AudioEncodeSamples.
 func (on ModelDeferredOn) AudioEncodeSamples(samples TapeView, sampleRate uint32, outputs Outputs,
-	outputsScalar Scalar, arena *Arena, config *EncodeConfig) (*Deferred[Encoded], error) {
+	outputsDType DType, arena *Arena, config *EncodeConfig) (*Deferred[Encoded], error) {
 	deferred := new(Deferred[Encoded])
-	return submitted(deferred, on.audioEncodeSamples(&deferred.call, C.uform_completion_deferred_k, samples, sampleRate, outputs, outputsScalar, arena, config))
+	return submitted(deferred, on.audioEncodeSamples(&deferred.call, C.uform_completion_deferred_k, samples, sampleRate, outputs, outputsDType, arena, config))
 }
 
 // endregion: Verbs
 
 // region: Calls
 
-func (receiver modelReceiver) textEncode(call *callWithResult[Encoded], completion C.uform_completion_t, texts TapeView,
-	outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
+func (receiver modelReceiver) textEncode(request *callWithResult[Encoded], completion C.uform_completion_t, texts TapeView,
+	outputs Outputs, outputsDType DType, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&request.kept, arena)
 	if err != nil {
 		return err
 	}
-	arguments := open[C.uform_text_encode_t](call)
-	embeddings, states, tokenVectors := surfaces(outputs, call.result, texts.Entries(), call.stamp(arena, outputsArena))
+	arguments := open[C.uform_text_encode_t](request)
+	embeddings, states, tokenVectors := surfaces(outputs, request.result, texts.Entries(), request.stamp(arena, outputsArena))
 	*arguments = C.uform_text_encode_t{
-		model:          model,
-		executor:       executor,
-		outcome:        call.outcome(),
-		completion:     completion,
-		count:          C.size_t(texts.Entries()),
-		texts:          texts.lower(&call.call),
-		embeddings:     embeddings,
-		states:         states,
-		token_vectors:  tokenVectors,
-		arena:          outputsArena,
-		outputs_scalar: C.uform_scalar_t(outputsScalar),
-		progress:       call.progress(options.Progress, options.ProgressSteps),
-		stats:          (*C.uform_encode_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
+		model:         model,
+		executor:      executor,
+		outcome:       request.outcome(),
+		completion:    completion,
+		count:         C.size_t(texts.Entries()),
+		texts:         texts.lower(&request.call),
+		embeddings:    embeddings,
+		states:        states,
+		token_vectors: tokenVectors,
+		arena:         outputsArena,
+		outputs_dtype: C.uform_dtype_t(outputsDType),
+		progress:      request.progress(options.Progress, options.ProgressSteps),
+		stats:         (*C.uform_encode_stats_t)(request.optional(unsafe.Pointer(options.Stats))),
 	}
 	C.uform_text_encode(arguments)
 	return nil
 }
 
-func (receiver modelReceiver) textChoose(call *callWithResult[Tape], completion C.uform_completion_t, texts, choices TapeView,
+func (receiver modelReceiver) textChoose(request *callWithResult[Tape], completion C.uform_completion_t, texts, choices TapeView,
 	arena *Arena, config *TextChooseConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&request.kept, arena)
 	if err != nil {
 		return err
 	}
@@ -276,58 +276,58 @@ func (receiver modelReceiver) textChoose(call *callWithResult[Tape], completion 
 		(len(options.TemperatureGroups) != 0 && uint(len(options.TemperatureGroups)) != texts.Entries()) {
 		return fail(StatusShapeMismatch, "every item needs its choices and, if any, one group")
 	}
-	arguments := open[C.uform_text_choose_t](call)
-	call.result.count, call.result.arena = texts.Entries(), call.stamp(arena, outputsArena)
+	arguments := open[C.uform_text_choose_t](request)
+	request.result.count, request.result.arena = texts.Entries(), request.stamp(arena, outputsArena)
 	*arguments = C.uform_text_choose_t{
 		model:              model,
 		executor:           executor,
-		outcome:            call.outcome(),
+		outcome:            request.outcome(),
 		completion:         completion,
 		count:              C.size_t(texts.Entries()),
-		texts:              texts.lower(&call.call),
-		choices:            choices.lower(&call.call),
-		temperature_groups: call.uint32s(options.TemperatureGroups),
-		probabilities:      &call.result.raw,
+		texts:              texts.lower(&request.call),
+		choices:            choices.lower(&request.call),
+		temperature_groups: request.uint32s(options.TemperatureGroups),
+		probabilities:      &request.result.raw,
 		arena:              outputsArena,
-		progress:           call.progress(options.Progress, options.ProgressSteps),
-		stats:              (*C.uform_encode_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
+		progress:           request.progress(options.Progress, options.ProgressSteps),
+		stats:              (*C.uform_encode_stats_t)(request.optional(unsafe.Pointer(options.Stats))),
 	}
 	C.uform_text_choose(arguments)
 	return nil
 }
 
-func (receiver modelReceiver) imageEncode(call *callWithResult[Encoded], completion C.uform_completion_t, images TapeView,
-	outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
+func (receiver modelReceiver) imageEncode(request *callWithResult[Encoded], completion C.uform_completion_t, images TapeView,
+	outputs Outputs, outputsDType DType, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&request.kept, arena)
 	if err != nil {
 		return err
 	}
-	arguments := open[C.uform_image_encode_t](call)
-	embeddings, states, tokenVectors := surfaces(outputs, call.result, images.Entries(), call.stamp(arena, outputsArena))
+	arguments := open[C.uform_image_encode_t](request)
+	embeddings, states, tokenVectors := surfaces(outputs, request.result, images.Entries(), request.stamp(arena, outputsArena))
 	*arguments = C.uform_image_encode_t{
-		model:          model,
-		executor:       executor,
-		outcome:        call.outcome(),
-		completion:     completion,
-		count:          C.size_t(images.Entries()),
-		images:         images.lower(&call.call),
-		embeddings:     embeddings,
-		states:         states,
-		token_vectors:  tokenVectors,
-		arena:          outputsArena,
-		outputs_scalar: C.uform_scalar_t(outputsScalar),
-		progress:       call.progress(options.Progress, options.ProgressSteps),
-		stats:          (*C.uform_encode_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
+		model:         model,
+		executor:      executor,
+		outcome:       request.outcome(),
+		completion:    completion,
+		count:         C.size_t(images.Entries()),
+		images:        images.lower(&request.call),
+		embeddings:    embeddings,
+		states:        states,
+		token_vectors: tokenVectors,
+		arena:         outputsArena,
+		outputs_dtype: C.uform_dtype_t(outputsDType),
+		progress:      request.progress(options.Progress, options.ProgressSteps),
+		stats:         (*C.uform_encode_stats_t)(request.optional(unsafe.Pointer(options.Stats))),
 	}
 	C.uform_image_encode(arguments)
 	return nil
 }
 
-func (receiver modelReceiver) imageEncodePixels(call *callWithResult[Encoded], completion C.uform_completion_t, pixels TapeView,
-	heights, widths []uint32, outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
+func (receiver modelReceiver) imageEncodePixels(request *callWithResult[Encoded], completion C.uform_completion_t, pixels TapeView,
+	heights, widths []uint32, outputs Outputs, outputsDType DType, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&request.kept, arena)
 	if err != nil {
 		return err
 	}
@@ -335,109 +335,109 @@ func (receiver modelReceiver) imageEncodePixels(call *callWithResult[Encoded], c
 	if uint(len(heights)) != pixels.Entries() || uint(len(widths)) != pixels.Entries() {
 		return fail(StatusShapeMismatch, "every item needs one height and one width")
 	}
-	arguments := open[C.uform_image_encode_pixels_t](call)
-	embeddings, states, tokenVectors := surfaces(outputs, call.result, pixels.Entries(), call.stamp(arena, outputsArena))
+	arguments := open[C.uform_image_encode_pixels_t](request)
+	embeddings, states, tokenVectors := surfaces(outputs, request.result, pixels.Entries(), request.stamp(arena, outputsArena))
 	*arguments = C.uform_image_encode_pixels_t{
-		model:          model,
-		executor:       executor,
-		outcome:        call.outcome(),
-		completion:     completion,
-		count:          C.size_t(pixels.Entries()),
-		pixels:         pixels.lower(&call.call),
-		heights:        call.uint32s(heights),
-		widths:         call.uint32s(widths),
-		embeddings:     embeddings,
-		states:         states,
-		token_vectors:  tokenVectors,
-		arena:          outputsArena,
-		outputs_scalar: C.uform_scalar_t(outputsScalar),
-		progress:       call.progress(options.Progress, options.ProgressSteps),
-		stats:          (*C.uform_encode_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
+		model:         model,
+		executor:      executor,
+		outcome:       request.outcome(),
+		completion:    completion,
+		count:         C.size_t(pixels.Entries()),
+		pixels:        pixels.lower(&request.call),
+		heights:       request.uint32s(heights),
+		widths:        request.uint32s(widths),
+		embeddings:    embeddings,
+		states:        states,
+		token_vectors: tokenVectors,
+		arena:         outputsArena,
+		outputs_dtype: C.uform_dtype_t(outputsDType),
+		progress:      request.progress(options.Progress, options.ProgressSteps),
+		stats:         (*C.uform_encode_stats_t)(request.optional(unsafe.Pointer(options.Stats))),
 	}
 	C.uform_image_encode_pixels(arguments)
 	return nil
 }
 
-func (receiver modelReceiver) videoEncode(call *callWithResult[Encoded], completion C.uform_completion_t, videos TapeView,
-	outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
+func (receiver modelReceiver) videoEncode(request *callWithResult[Encoded], completion C.uform_completion_t, videos TapeView,
+	outputs Outputs, outputsDType DType, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&request.kept, arena)
 	if err != nil {
 		return err
 	}
-	arguments := open[C.uform_video_encode_t](call)
-	embeddings, states, tokenVectors := surfaces(outputs, call.result, videos.Entries(), call.stamp(arena, outputsArena))
+	arguments := open[C.uform_video_encode_t](request)
+	embeddings, states, tokenVectors := surfaces(outputs, request.result, videos.Entries(), request.stamp(arena, outputsArena))
 	*arguments = C.uform_video_encode_t{
-		model:          model,
-		executor:       executor,
-		outcome:        call.outcome(),
-		completion:     completion,
-		count:          C.size_t(videos.Entries()),
-		videos:         videos.lower(&call.call),
-		embeddings:     embeddings,
-		states:         states,
-		token_vectors:  tokenVectors,
-		arena:          outputsArena,
-		outputs_scalar: C.uform_scalar_t(outputsScalar),
-		progress:       call.progress(options.Progress, options.ProgressSteps),
-		stats:          (*C.uform_encode_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
+		model:         model,
+		executor:      executor,
+		outcome:       request.outcome(),
+		completion:    completion,
+		count:         C.size_t(videos.Entries()),
+		videos:        videos.lower(&request.call),
+		embeddings:    embeddings,
+		states:        states,
+		token_vectors: tokenVectors,
+		arena:         outputsArena,
+		outputs_dtype: C.uform_dtype_t(outputsDType),
+		progress:      request.progress(options.Progress, options.ProgressSteps),
+		stats:         (*C.uform_encode_stats_t)(request.optional(unsafe.Pointer(options.Stats))),
 	}
 	C.uform_video_encode(arguments)
 	return nil
 }
 
-func (receiver modelReceiver) audioEncode(call *callWithResult[Encoded], completion C.uform_completion_t, recordings TapeView,
-	outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
+func (receiver modelReceiver) audioEncode(request *callWithResult[Encoded], completion C.uform_completion_t, recordings TapeView,
+	outputs Outputs, outputsDType DType, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&request.kept, arena)
 	if err != nil {
 		return err
 	}
-	arguments := open[C.uform_audio_encode_t](call)
-	embeddings, states, tokenVectors := surfaces(outputs, call.result, recordings.Entries(), call.stamp(arena, outputsArena))
+	arguments := open[C.uform_audio_encode_t](request)
+	embeddings, states, tokenVectors := surfaces(outputs, request.result, recordings.Entries(), request.stamp(arena, outputsArena))
 	*arguments = C.uform_audio_encode_t{
-		model:          model,
-		executor:       executor,
-		outcome:        call.outcome(),
-		completion:     completion,
-		count:          C.size_t(recordings.Entries()),
-		recordings:     recordings.lower(&call.call),
-		embeddings:     embeddings,
-		states:         states,
-		token_vectors:  tokenVectors,
-		arena:          outputsArena,
-		outputs_scalar: C.uform_scalar_t(outputsScalar),
-		progress:       call.progress(options.Progress, options.ProgressSteps),
-		stats:          (*C.uform_encode_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
+		model:         model,
+		executor:      executor,
+		outcome:       request.outcome(),
+		completion:    completion,
+		count:         C.size_t(recordings.Entries()),
+		recordings:    recordings.lower(&request.call),
+		embeddings:    embeddings,
+		states:        states,
+		token_vectors: tokenVectors,
+		arena:         outputsArena,
+		outputs_dtype: C.uform_dtype_t(outputsDType),
+		progress:      request.progress(options.Progress, options.ProgressSteps),
+		stats:         (*C.uform_encode_stats_t)(request.optional(unsafe.Pointer(options.Stats))),
 	}
 	C.uform_audio_encode(arguments)
 	return nil
 }
 
-func (receiver modelReceiver) audioEncodeSamples(call *callWithResult[Encoded], completion C.uform_completion_t, samples TapeView,
-	sampleRate uint32, outputs Outputs, outputsScalar Scalar, arena *Arena, config *EncodeConfig) error {
+func (receiver modelReceiver) audioEncodeSamples(request *callWithResult[Encoded], completion C.uform_completion_t, samples TapeView,
+	sampleRate uint32, outputs Outputs, outputsDType DType, arena *Arena, config *EncodeConfig) error {
 	options := configOf(config)
-	model, executor, outputsArena, err := receiver.lowerInto(&call.kept, arena)
+	model, executor, outputsArena, err := receiver.lowerInto(&request.kept, arena)
 	if err != nil {
 		return err
 	}
-	arguments := open[C.uform_audio_encode_samples_t](call)
-	embeddings, states, tokenVectors := surfaces(outputs, call.result, samples.Entries(), call.stamp(arena, outputsArena))
+	arguments := open[C.uform_audio_encode_samples_t](request)
+	embeddings, states, tokenVectors := surfaces(outputs, request.result, samples.Entries(), request.stamp(arena, outputsArena))
 	*arguments = C.uform_audio_encode_samples_t{
-		model:          model,
-		executor:       executor,
-		outcome:        call.outcome(),
-		completion:     completion,
-		count:          C.size_t(samples.Entries()),
-		samples:        samples.lower(&call.call),
-		sample_rate:    C.uint32_t(sampleRate),
-		embeddings:     embeddings,
-		states:         states,
-		token_vectors:  tokenVectors,
-		arena:          outputsArena,
-		outputs_scalar: C.uform_scalar_t(outputsScalar),
-		progress:       call.progress(options.Progress, options.ProgressSteps),
-		stats:          (*C.uform_encode_stats_t)(call.optional(unsafe.Pointer(options.Stats))),
+		model:         model,
+		executor:      executor,
+		outcome:       request.outcome(),
+		completion:    completion,
+		count:         C.size_t(samples.Entries()),
+		samples:       samples.lower(&request.call),
+		sample_rate:   C.uint32_t(sampleRate),
+		embeddings:    embeddings,
+		states:        states,
+		token_vectors: tokenVectors,
+		arena:         outputsArena,
+		outputs_dtype: C.uform_dtype_t(outputsDType),
+		progress:      request.progress(options.Progress, options.ProgressSteps),
+		stats:         (*C.uform_encode_stats_t)(request.optional(unsafe.Pointer(options.Stats))),
 	}
 	C.uform_audio_encode_samples(arguments)
 	return nil

@@ -138,10 +138,10 @@ using namespace unum::uform::utilities;
         if (dtype_chars == nullptr)
             return expected_t::fail(status_code_t::invalid_argument_k, "{} misses its dtype", key_text);
         sz::string_view_t const dtype_text {dtype_chars, yyjson_get_len(dtype)};
-        checkpoint_dtype_t scalar_type = checkpoint_dtype_t::bf16_k;
-        if (dtype_text == "F32") scalar_type = checkpoint_dtype_t::f32_k;
+        checkpoint_dtype_t stored_dtype = checkpoint_dtype_t::bf16_k;
+        if (dtype_text == "F32") stored_dtype = checkpoint_dtype_t::f32_k;
         else if (dtype_text != "BF16") continue;
-        std::size_t const scalar_size = scalar_bytes_(scalar_type);
+        std::size_t const scalar_size = scalar_bytes_(stored_dtype);
 
         yyjson_val* shape = yyjson_obj_get(value, "shape");
         std::size_t const rank = yyjson_arr_size(shape);
@@ -177,7 +177,7 @@ using namespace unum::uform::utilities;
 
         checkpoint_entry_t entry;
         if (expected_t owned = own_text_(entry.name, key_text); !owned) return owned;
-        entry.dtype = scalar_type;
+        entry.dtype = stored_dtype;
         entry.rows = static_cast<std::size_t>(rows);
         entry.cols = static_cast<std::size_t>(cols);
         entry.byte_offset = static_cast<std::size_t>(begin);

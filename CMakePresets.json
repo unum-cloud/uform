@@ -222,13 +222,11 @@
     {
       "name": "swift",
       "inherits": "base",
-      "displayName": "Swift - the XCFramework or artifact bundle SwiftPM links",
-      "description": "The CPU library packed for SwiftPM, or with UFORM_BUILD_STUB the stand-in the Swift suite runs against. An Apple slice names its SDK and architecture, here or with -D, and any other target its Swift triples in UFORM_SWIFT_TRIPLES.",
+      "displayName": "Swift - the artifact bundle SwiftPM links",
+      "description": "The CPU library packed for SwiftPM, or with UFORM_BUILD_STUB the stand-in the Swift suite runs against. Any target but the host names its Swift triples in UFORM_SWIFT_TRIPLES.",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "UFORM_BUILD_SWIFT": "ON",
-        "UFORM_SWIFT_SDK": "macosx",
-        "CMAKE_OSX_ARCHITECTURES": "arm64",
         "CMAKE_OSX_DEPLOYMENT_TARGET": "26.0"
       }
     },

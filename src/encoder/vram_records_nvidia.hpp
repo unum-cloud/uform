@@ -12,7 +12,7 @@
 
 namespace unum::uform::encoder {
 
-/** NumKong's @c nk_cross_tile_arguments_blackwell_t , opaque to the host compiler's units, passed
+/** NumKong's @c nk_dots_tile_arguments_blackwell_t , opaque to the host compiler's units, passed
  *  whole as a kernel's grid constant. */
 struct alignas(128) blackwell_record_t {
     unsigned char bytes[896];

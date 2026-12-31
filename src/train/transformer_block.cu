@@ -507,10 +507,9 @@ expected<transformer_scratch_t> transformer_scratch_t::make(cuda_arena_t& arena,
     }
     ut::precision_numerics<transformer_block_bf16_t::precision_t> const& precision_kernels =
         numerics.of<transformer_block_bf16_t::precision_t>();
-    nk_size_t packed_keys_values_bytes = 0;
+    nk_workspace_t keys_values_pack {};
     if (nk_status_t const status = precision_kernels.attention_pack_size(
-            hidden / transformer_head_dim_k, transformer_head_dim_k, tokens, config.max_segments,
-            &packed_keys_values_bytes);
+            hidden / transformer_head_dim_k, transformer_head_dim_k, tokens, config.max_segments, &keys_values_pack);
         status != nk_success_k)
         return result_t::fail(status_code_t::device_k, "attention pack sizing failed: {}", nk_status_name(status));
     transformer_scratch_t scratch;
@@ -525,8 +524,8 @@ expected<transformer_scratch_t> transformer_scratch_t::make(cuda_arena_t& arena,
         allocate_uninitialized(scratch.transposed_grad, {widest * padded_tokens}, bf16_allocator) &&
         allocate_uninitialized(scratch.packed_qkv, {tokens, 3 * hidden}, bf16_allocator) &&
         allocate_uninitialized(scratch.qkv_grad, {tokens, 3 * hidden}, f32_allocator) &&
-        allocate_uninitialized(scratch.packed_keys_values, {static_cast<std::size_t>(packed_keys_values_bytes)},
-                               b8_allocator) &&
+        allocate_uninitialized(scratch.packed_keys_values,
+                               {static_cast<std::size_t>(keys_values_pack.device.fastest_bytes)}, b8_allocator) &&
         allocate_uninitialized(scratch.weight_grad_products, {fu::max_of(widest, inputs) * hidden}, f32_allocator) &&
         allocate_uninitialized(scratch.packed_input, {packed_bytes}, b8_allocator) &&
         (allocate_uninitialized(scratch.product_workspace, {workspace_bytes}, b8_allocator) || workspace_bytes == 0) &&
@@ -1226,16 +1225,16 @@ expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weights(cu
         return result_t::fail(status_code_t::out_of_memory_k, "stashes allocation failed (arena_used={})",
                               arena.used());
     // FP8 shadows, scales, the packed keys and values, and quantisation scratch.
-    nk_size_t packed_keys_values_bytes = 0;
-    if (nk_status_t const status = precision_kernels.attention_pack_size(
-            heads, transformer_head_dim_k, tokens, config_.max_segments, &packed_keys_values_bytes);
+    nk_workspace_t keys_values_pack {};
+    if (nk_status_t const status = precision_kernels.attention_pack_size(heads, transformer_head_dim_k, tokens,
+                                                                         config_.max_segments, &keys_values_pack);
         status != nk_success_k)
         return result_t::fail(status_code_t::device_k, "E4M3 attention pack sizing failed: {}", nk_status_name(status));
     bool const operands_allocated =
         allocate_uninitialized(block.normalized_e4m3_, {tokens, hidden}, e4m3_allocator) &&
         allocate_uninitialized(block.qkv_e4m3_, {tokens, 3 * hidden}, e4m3_allocator) &&
-        allocate_uninitialized(block.packed_keys_values_, {static_cast<std::size_t>(packed_keys_values_bytes)},
-                               b8_allocator) &&
+        allocate_uninitialized(block.packed_keys_values_,
+                               {static_cast<std::size_t>(keys_values_pack.device.fastest_bytes)}, b8_allocator) &&
         allocate_uninitialized(block.silu_up_e4m3_, {tokens, ffn}, e4m3_allocator) &&
         allocate_uninitialized(block.products_,
                                {tokens, fu::max_of(fused_qkv ? hidden : 3 * hidden, fused_gate_up ? hidden : 2 * ffn)},
@@ -1305,14 +1304,13 @@ expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weights(cu
         if (!launched) return result_t::fail(std::move(launched));
 
         std::size_t const columns = job.shadow->extent(0), depth = job.shadow->extent(1);
-        nk_size_t packed_bytes = 0;
-        if (nk_status_t const status = precision_kernels.pack_size(columns, depth, &packed_bytes);
-            status != nk_success_k)
+        nk_workspace_t pack {};
+        if (nk_status_t const status = precision_kernels.pack_size(columns, depth, &pack); status != nk_success_k)
             return result_t::fail(status_code_t::device_k, "E4M3 pack sizing failed: {}", nk_status_name(status));
         b8r1_tensor_arena_t& packed = block.packed_weights_[job.product];
-        if (!allocate_uninitialized(packed, {static_cast<std::size_t>(packed_bytes)}, b8_allocator))
+        if (!allocate_uninitialized(packed, {static_cast<std::size_t>(pack.device.fastest_bytes)}, b8_allocator))
             return result_t::fail(status_code_t::out_of_memory_k, "packed weight allocation failed ({} bytes)",
-                                  packed_bytes);
+                                  pack.device.fastest_bytes);
         if (nk_status_t const status = precision_kernels.pack(
                 nk::as_values<nk_e4m3_t>(nk::as_bytes(job.shadow->view())).data(), columns, depth,
                 depth * sizeof(e4m3_t), packed.data(), 0, columns, numkong_stream(stream));

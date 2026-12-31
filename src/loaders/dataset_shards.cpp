@@ -44,7 +44,7 @@
 
 #include <forkunion/atomics.hpp>   // `fu::standard_atomic_ref` — the range the readers claim next
 #include <stringzilla/compare.hpp> // `sz::starts_with`, `sz::remove_suffix`
-#include <stringzilla/find.hpp>    // `sz::split_characters`, `sz::find_first_of`, `sz::contains`
+#include <stringzilla/find.hpp>    // `sz::split_byteset`, `sz::find_byteset`, `sz::contains`
 
 #include "uform/utilities/vram_nvidia_memory.hpp" // `device_address` — the tar gather's copy endpoints
 #include "uform/utilities/types.hpp"              // `st::basic_vector` — the owned per-column table
@@ -1248,7 +1248,7 @@ expected<st::basic_vector<sz::string_t>> ul::expand_glob(sz::string_view_t path_
     // A forked branch that lacks a later component simply contributes nothing; only a wholly
     // empty match fails.
     st::basic_vector<sz::string_view_t> components;
-    for (sz::string_view_t component : sz::split_characters(path_or_glob, sz::byteset_t {"/", 1}))
+    for (sz::string_view_t component : sz::split_byteset(path_or_glob, sz::byteset_t {"/", 1}))
         if (!component.empty() && st::failed(components.push_back(std::move(component))))
             return result_t::fail(status_code_t::out_of_memory_k, "No room for the glob component table");
     if (components.size() == 0)
@@ -1268,7 +1268,7 @@ expected<st::basic_vector<sz::string_t>> ul::expand_glob(sz::string_view_t path_
     for (std::size_t level = 0; level != components.size(); ++level) {
         sz::string_view_t const component = components[level];
         bool const last = level + 1 == components.size();
-        bool const patterned = sz::find_first_of(component, wildcards) != sz::string_view_t::npos;
+        bool const patterned = sz::find_byteset(component, wildcards) != sz::string_view_t::npos;
         bool const recursive = component == sz::string_view_t {"**", 2};
         if (recursive && last)
             return result_t::fail(status_code_t::invalid_argument_k, "{} ends in **, not in a file pattern",

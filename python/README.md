@@ -18,7 +18,7 @@ pip install uform
 
 The wheels include the CPU library, with both block-product dtypes, `bf16` and `e4m3`.
 A source build narrows them through `UFORM_ENCODER_DTYPES` in the environment or `-C cmake.define.UFORM_ENCODER_DTYPES=bf16`, and loading a model in a left-out one raises `uform.UnsupportedError`.
-`uform.encoder_dtypes_compiled` answers the kept ones as a mask, bit `n` standing for the `uform.Scalar` valued `n`.
+`uform.encoder_dtypes_compiled` answers the kept ones as a mask, bit `n` standing for the `uform.DType` valued `n`.
 A build from source compiles the C library and the extension through `scikit-build-core`, and the suites run against the stub library alone:
 
 ```sh
@@ -90,7 +90,7 @@ offsets = np.asarray(states.offsets)         # item `i` spans rows `offsets[i]` 
 
 `Outputs.EMBEDDINGS` is the default, and a surface left out answers `None` and costs nothing past the final norm.
 `Outputs.TOKEN_VECTORS` keeps the token head's unit vectors, a `RowsTape` of `(tokens, token_width)` on the states' offsets, for late-interaction reranking; a model whose `describe().token_width` is zero raises `UnsupportedError`.
-`outputs_scalar` picks the scalar every output lands as, `Scalar.F32` by default; `Scalar.BF16` outputs export as raw bytes, a `(count, row_bytes)` run of `'B'`.
+`outputs_dtype` picks the scalar every output lands as, `DType.F32` by default; `DType.BF16` outputs export as raw bytes, a `(count, row_bytes)` run of `'B'`.
 `stats=uform.EncodeStats()` is overwritten with the truncated items and the encoded tokens, and one object serves calls of every modality.
 `progress=handler` is called with `(completed, total)` items, and a handler returning `False` stops the call, which raises `uform.CancelledError`; one that raises is reported through `sys.unraisablehook` and stops the call, which raises `CancelledError` too.
 
@@ -109,14 +109,15 @@ A model without the byte decoder, its `choice_temperature_groups` zero, raises `
 ## Models
 
 `uform.Model.load_ram(path)` and `uform.Model.load_vram(path, devices=[0])` copy a safetensors checkpoint into host memory or onto GPUs, and `load_ram_buffer` and `load_vram_buffer` take the checkpoint's bytes instead.
-Each takes `quantization`, `Scalar.BF16` as stored or `Scalar.E4M3` quantized at load, an optional `executor` the load runs on, and a `progress` handler.
+Each takes `quantization`, `DType.BF16` as stored or `DType.E4M3` quantized at load, an optional `executor` the load runs on, and a `progress` handler.
+A VRAM load names its `devices`, whichever executor it runs on, and an empty list raises `InvalidArgumentError`.
 The RAM loads take a `cpu_class_ceiling` and the VRAM loads a `gpu_class_ceiling`, and devices sharing no class under the ceiling raise `UnsupportedError`.
 `model.describe()` answers a `uform.ModelDescription` of `dimensions`, `context`, `quantization`, `memory_usage`, `cpu_class`, `gpu_class`, `token_width` and `choice_temperature_groups`.
 `model.close()`, or leaving a `with` block, waits out the calls in flight, then releases the model's weights at once.
 Later verbs on the model, and on the `on` and `deferred` receivers made from it, raise `UninitializedError`, and a `Trainer` closes the same way.
 
 ```python
-model = uform.Model.load_ram("model.safetensors", quantization=uform.Scalar.E4M3)  # Float8 blocks, half the bytes
+model = uform.Model.load_ram("model.safetensors", quantization=uform.DType.E4M3)  # Float8 blocks, half the bytes
 described = model.describe()
 print(described.dimensions, described.context, described.cpu_class, described.memory_usage)
 ```
@@ -161,6 +162,7 @@ trainer.save("checkpoint.safetensors")
 Paths, like the mesh's `directory`, cross as `os.fsencode` gives their bytes, while its `job` is a `str` name.
 `trainer.step` answers the pooled embeddings the loss scored when given an `arena`, and `None` otherwise.
 `mesh.describe()` answers a `uform.MeshDescription`, its `multimem_tier` a `uform.MultimemTier` and its `gpu_class` the `uform.GPUClass` every GPU of the run dispatches as.
+`mesh.close()`, or leaving a `with` block, waits out the calls in flight, and later ones raise `UninitializedError`, while a trainer already made over it keeps stepping.
 
 ## Receivers & Deferred Calls
 
@@ -190,16 +192,17 @@ The rules every binding shares, such as contention and when the library reads in
 
 ## Executors
 
-`uform.Executor.for_ram(threads=0, *, scratch_limit=0, memory_domains=None, cpu_class_ceiling=None)` creates an executor of host threads, and `uform.Executor.for_vram(devices=None, *, threads=0, scratch_limit=0, gpu_class_ceiling=None)` opens one stream per device, beside `threads` host decoder threads, the caller included, where zero takes the default for their placement.
+`uform.Executor.for_ram(threads=0, *, memory_domains=None, cpu_class_ceiling=None, scratch_limit=0)` creates an executor of host threads, and `uform.Executor.for_vram(*, devices=None, gpu_class_ceiling=None, memory_domains=None, cpu_class_ceiling=None, threads=0, scratch_limit=0)` opens one stream per device, beside `threads` host decoder threads, the caller included, where zero takes the default for their placement.
 A device is named by its position in `uform.gpu_devices`, which lists every GPU the process can drive as a `uform.GPUDevice`, NVIDIA devices first, then AMD, then Apple, or by its vendor's own number, as `cuda:0`, `rocm:0` or `metal:0`, so PyTorch's `torch.device("cuda:1")` is `devices=["cuda:1"]` here.
 That listing opens every GPU in it, while naming one opens that one alone, and `uform.device_from_name("cuda:1")` answers its position.
 Loads and executors take either form, mixed freely.
-A `uform.CPUClass` or `uform.GPUClass` ceiling dispatches as the best class under it the hardware runs, and `None` sets no ceiling.
+An executor's `cpu_class_ceiling` limits how its threads wait and its `gpu_class_ceiling` what training runs as, while a load's ceiling limits the class its model runs as, and `None` sets no ceiling.
 A contended call raises `ContendedError` once waited for.
 A deferred call on the executor's own threads finishes while Python only awaits it, and its progress callbacks run on those threads, holding the GIL while they do.
 `executor.residency` is `uform.Residency.VRAM` when the executor drives GPUs, else `RAM`.
 `executor.drain(uform.Mood.PARKED)` waits until no call holds the executor and its devices are idle, then applies the mood.
-`executor.close()`, or leaving a `with` block, stops it serving verbs and never raises: later verbs naming it raise `UninitializedError`, and its threads or streams are freed at once, or with the last arena made on it.
+`executor.close()`, or leaving a `with` block, stops it serving verbs: later verbs naming it raise `UninitializedError`, and its threads or streams are freed at once, with arenas made on it open or not.
+It raises `DeviceError`, the executor closed all the same, when a device could not finish its work, as closing a `Trainer` does.
 What an executor owns, and why it runs one call at a time, is in the [C guide](../c/README.md#executors).
 
 ## Arenas

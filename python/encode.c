@@ -218,7 +218,7 @@ typedef struct encode_verb_t {
 
 /** The arguments every encode verb binds, `sample_rate` only for decoded samples. */
 typedef struct encode_arguments_t {
-    PyObject *inputs, *sample_rate, *arena, *outputs, *outputs_scalar, *progress, *progress_steps, *stats;
+    PyObject *inputs, *sample_rate, *arena, *outputs, *outputs_dtype, *progress, *progress_steps, *stats;
 } encode_arguments_t;
 
 /** The fields every encode verb's C structure shares, read once for all six. */
@@ -229,19 +229,19 @@ typedef struct encode_common_t {
     uform_rows_view_t* embeddings;
     uform_rows_tape_view_t *states, *token_vectors;
     uform_arena_t arena;
-    uform_scalar_t outputs_scalar;
+    uform_dtype_t outputs_dtype;
     uform_progress_t progress;
 } encode_common_t;
 
-/** Binds `(inputs, arena, /, *, outputs, outputs_scalar, progress, progress_steps, stats)`; returns
- *  0 or -1. */
+/** Binds <tt>(inputs, arena, /, *, outputs, outputs_dtype, progress, progress_steps, stats)</tt>;
+ *  returns 0 or -1. */
 static int encode_parse(char const* verb, encode_verb_t const* descriptor, PyObject* const* args,
                         Py_ssize_t positional_args_count, PyObject* args_names_tuple, encode_arguments_t* parsed) {
     uform_py_argument_t const arguments[] = {
         {descriptor->input_name, &parsed->inputs},
         {"arena", &parsed->arena},
         {"outputs", &parsed->outputs},
-        {"outputs_scalar", &parsed->outputs_scalar},
+        {"outputs_dtype", &parsed->outputs_dtype},
         {"progress", &parsed->progress},
         {"progress_steps", &parsed->progress_steps},
         {"stats", &parsed->stats},
@@ -260,10 +260,10 @@ static encode_call_t* encode_open(PyObject* self, encode_verb_t const* descripto
                                   uform_py_receiver_t* receiver, encode_common_t* common, encode_call_t* stack) {
     int outputs = 0;
     size_t progress_steps = 0;
-    uform_scalar_t outputs_scalar = uform_scalar_f32_k;
+    uform_dtype_t outputs_dtype = uform_dtype_f32_k;
     if (uform_py_receiver_from_object(self, ModelType, receiver) != 0 ||
         outputs_from_object(parsed->outputs, &outputs) != 0 ||
-        uform_py_scalar_from_object(parsed->outputs_scalar, "outputs_scalar", &outputs_scalar) != 0 ||
+        uform_py_dtype_from_object(parsed->outputs_dtype, "outputs_dtype", &outputs_dtype) != 0 ||
         uform_py_size_from_object(parsed->progress_steps, "progress_steps", &progress_steps) != 0)
         return NULL;
     if (stats_check(parsed->stats) != 0) return NULL;
@@ -288,7 +288,7 @@ static encode_call_t* encode_open(PyObject* self, encode_verb_t const* descripto
         .states = outputs & outputs_states_k ? &call->states : NULL,
         .token_vectors = outputs & outputs_token_vectors_k ? &call->token_vectors : NULL,
         .arena = ((Arena*)call->call.arena)->handle,
-        .outputs_scalar = outputs_scalar,
+        .outputs_dtype = outputs_dtype,
         .progress = uform_py_progress_registered(call->progress, progress_steps),
     };
     return call;
@@ -335,7 +335,7 @@ static encode_verb_t const audio_encode_samples_verb = {
     {sizeof(encode_call_t), audio_encode_samples_submit, encode_answer, encode_release, encode_traverse}};
 
 static char const doc_Model_text_encode[] =                                                             //
-    "text_encode(texts, /, arena=None, *, outputs=Outputs.EMBEDDINGS, outputs_scalar=Scalar.F32, "      //
+    "text_encode(texts, /, arena=None, *, outputs=Outputs.EMBEDDINGS, outputs_dtype=DType.F32, "        //
     "progress=None, progress_steps=0, stats=None) -> Encoded\n"                                         //
     "\n"                                                                                                //
     "Encodes UTF-8 texts through one forward, keeping the surfaces `outputs` names. Models are\n"       //
@@ -351,7 +351,7 @@ static char const doc_Model_text_encode[] =                                     
     "  outputs (Outputs, optional): Any union of `Outputs.EMBEDDINGS`, `Outputs.STATES` and\n"          //
     "    `Outputs.TOKEN_VECTORS`; a model without a token head raises `UnsupportedError` for\n"         //
     "    the last.\n"                                                                                   //
-    "  outputs_scalar (Scalar, optional): The scalar every output lands as.\n"                          //
+    "  outputs_dtype (DType, optional): The dtype every output lands as.\n"                             //
     "  progress (callable, optional): Called with (completed, total) items; returning False\n"          //
     "    stops the call and raises `CancelledError`.\n"                                                 //
     "  progress_steps (int, optional): Reports the call makes at most; 0 derives to ten.\n"             //
@@ -389,7 +389,7 @@ static PyObject* Model_text_encode(PyObject* self, PyObject* const* args, Py_ssi
         .states = common.states,
         .token_vectors = common.token_vectors,
         .arena = common.arena,
-        .outputs_scalar = common.outputs_scalar,
+        .outputs_dtype = common.outputs_dtype,
         .progress = common.progress,
         .stats = call->stats,
     };
@@ -397,7 +397,7 @@ static PyObject* Model_text_encode(PyObject* self, PyObject* const* args, Py_ssi
 }
 
 static char const doc_Model_image_encode[] =                                                        //
-    "image_encode(files, /, arena=None, *, outputs=Outputs.EMBEDDINGS, outputs_scalar=Scalar.F32, " //
+    "image_encode(files, /, arena=None, *, outputs=Outputs.EMBEDDINGS, outputs_dtype=DType.F32, "   //
     "progress=None, progress_steps=0, stats=None) -> Encoded\n"                                     //
     "\n"                                                                                            //
     "Decodes and encodes JPEG, PNG or WebP files; an undecodable one raises `MalformedError`.\n"    //
@@ -407,7 +407,7 @@ static char const doc_Model_image_encode[] =                                    
     "  files (Sequence[bytes-like] | tuple[buffer, buffer]): The encoded files, or a (data,\n"      //
     "    offsets) pair read in place.\n"                                                            //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n" //
-    "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                  //
+    "  outputs, outputs_dtype, progress, progress_steps: As for `text_encode`.\n"                   //
     "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_image_encode(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
@@ -431,7 +431,7 @@ static PyObject* Model_image_encode(PyObject* self, PyObject* const* args, Py_ss
         .states = common.states,
         .token_vectors = common.token_vectors,
         .arena = common.arena,
-        .outputs_scalar = common.outputs_scalar,
+        .outputs_dtype = common.outputs_dtype,
         .progress = common.progress,
         .stats = call->stats,
     };
@@ -440,7 +440,7 @@ static PyObject* Model_image_encode(PyObject* self, PyObject* const* args, Py_ss
 
 static char const doc_Model_image_encode_pixels[] =                                                 //
     "image_encode_pixels(pixels, /, arena=None, *, outputs=Outputs.EMBEDDINGS, "                    //
-    "outputs_scalar=Scalar.F32, progress=None, progress_steps=0, stats=None) -> Encoded\n"          //
+    "outputs_dtype=DType.F32, progress=None, progress_steps=0, stats=None) -> Encoded\n"            //
     "\n"                                                                                            //
     "Encodes decoded images, resizing on the executor's side.\n"                                    //
     "Calls `uform_image_encode_pixels`.\n"                                                          //
@@ -449,7 +449,7 @@ static char const doc_Model_image_encode_pixels[] =                             
     "  pixels (Sequence[buffer]): C-contiguous [height, width, 3] buffers of uint8 RGB, gathered\n" //
     "    into one tape with their heights and widths.\n"                                            //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n" //
-    "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                  //
+    "  outputs, outputs_dtype, progress, progress_steps: As for `text_encode`.\n"                   //
     "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_image_encode_pixels(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
@@ -477,7 +477,7 @@ static PyObject* Model_image_encode_pixels(PyObject* self, PyObject* const* args
         .states = common.states,
         .token_vectors = common.token_vectors,
         .arena = common.arena,
-        .outputs_scalar = common.outputs_scalar,
+        .outputs_dtype = common.outputs_dtype,
         .progress = common.progress,
         .stats = call->stats,
     };
@@ -485,7 +485,7 @@ static PyObject* Model_image_encode_pixels(PyObject* self, PyObject* const* args
 }
 
 static char const doc_Model_video_encode[] =                                                        //
-    "video_encode(files, /, arena=None, *, outputs=Outputs.EMBEDDINGS, outputs_scalar=Scalar.F32, " //
+    "video_encode(files, /, arena=None, *, outputs=Outputs.EMBEDDINGS, outputs_dtype=DType.F32, "   //
     "progress=None, progress_steps=0, stats=None) -> Encoded\n"                                     //
     "\n"                                                                                            //
     "Decodes and encodes MP4 or WebM clips.\n"                                                      //
@@ -495,7 +495,7 @@ static char const doc_Model_video_encode[] =                                    
     "  files (Sequence[bytes-like] | tuple[buffer, buffer]): The encoded clips, or a (data,\n"      //
     "    offsets) pair read in place.\n"                                                            //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n" //
-    "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                  //
+    "  outputs, outputs_dtype, progress, progress_steps: As for `text_encode`.\n"                   //
     "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_video_encode(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
@@ -519,7 +519,7 @@ static PyObject* Model_video_encode(PyObject* self, PyObject* const* args, Py_ss
         .states = common.states,
         .token_vectors = common.token_vectors,
         .arena = common.arena,
-        .outputs_scalar = common.outputs_scalar,
+        .outputs_dtype = common.outputs_dtype,
         .progress = common.progress,
         .stats = call->stats,
     };
@@ -527,7 +527,7 @@ static PyObject* Model_video_encode(PyObject* self, PyObject* const* args, Py_ss
 }
 
 static char const doc_Model_audio_encode[] =                                                        //
-    "audio_encode(files, /, arena=None, *, outputs=Outputs.EMBEDDINGS, outputs_scalar=Scalar.F32, " //
+    "audio_encode(files, /, arena=None, *, outputs=Outputs.EMBEDDINGS, outputs_dtype=DType.F32, "   //
     "progress=None, progress_steps=0, stats=None) -> Encoded\n"                                     //
     "\n"                                                                                            //
     "Decodes, resamples to mono and encodes WAV, FLAC, MP3 or Opus recordings.\n"                   //
@@ -537,7 +537,7 @@ static char const doc_Model_audio_encode[] =                                    
     "  files (Sequence[bytes-like] | tuple[buffer, buffer]): The encoded recordings, or a\n"        //
     "    (data, offsets) pair or Arrow binaries, read in place.\n"                                  //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n" //
-    "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                  //
+    "  outputs, outputs_dtype, progress, progress_steps: As for `text_encode`.\n"                   //
     "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_audio_encode(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
@@ -561,7 +561,7 @@ static PyObject* Model_audio_encode(PyObject* self, PyObject* const* args, Py_ss
         .states = common.states,
         .token_vectors = common.token_vectors,
         .arena = common.arena,
-        .outputs_scalar = common.outputs_scalar,
+        .outputs_dtype = common.outputs_dtype,
         .progress = common.progress,
         .stats = call->stats,
     };
@@ -570,7 +570,7 @@ static PyObject* Model_audio_encode(PyObject* self, PyObject* const* args, Py_ss
 
 static char const doc_Model_audio_encode_samples[] =                                                 //
     "audio_encode_samples(samples, sample_rate, /, arena=None, *, outputs=Outputs.EMBEDDINGS, "      //
-    "outputs_scalar=Scalar.F32, progress=None, progress_steps=0, stats=None) -> Encoded\n"           //
+    "outputs_dtype=DType.F32, progress=None, progress_steps=0, stats=None) -> Encoded\n"             //
     "\n"                                                                                             //
     "Encodes decoded mono recordings, resampled to the model's rate where `sample_rate` differs.\n"  //
     "Calls `uform_audio_encode_samples`.\n"                                                          //
@@ -580,7 +580,7 @@ static char const doc_Model_audio_encode_samples[] =                            
     "    tape, or a (data, offsets) pair counted in samples or Arrow float32 lists, in place.\n"     //
     "  sample_rate (int): Samples per second shared by every recording.\n"                           //
     "  arena (Arena, optional): Where the outputs land, rewound; None makes one the result owns.\n"  //
-    "  outputs, outputs_scalar, progress, progress_steps: As for `text_encode`.\n"                   //
+    "  outputs, outputs_dtype, progress, progress_steps: As for `text_encode`.\n"                    //
     "  stats (EncodeStats, optional): Overwritten with this call's report.";
 
 static PyObject* Model_audio_encode_samples(PyObject* self, PyObject* const* args, Py_ssize_t positional_args_count,
@@ -594,7 +594,7 @@ static PyObject* Model_audio_encode_samples(PyObject* self, PyObject* const* arg
         {"sample_rate", &parsed.sample_rate},
         {"arena", &parsed.arena},
         {"outputs", &parsed.outputs},
-        {"outputs_scalar", &parsed.outputs_scalar},
+        {"outputs_dtype", &parsed.outputs_dtype},
         {"progress", &parsed.progress},
         {"progress_steps", &parsed.progress_steps},
         {"stats", &parsed.stats},
@@ -604,8 +604,7 @@ static PyObject* Model_audio_encode_samples(PyObject* self, PyObject* const* arg
                                  sizeof(arguments) / sizeof(*arguments)) != 0 ||
         uform_py_size_from_object(parsed.sample_rate, "sample_rate", &sample_rate) != 0)
         return NULL;
-    if (sample_rate > UINT32_MAX)
-        return uform_py_raise(uform_status_invalid_argument_k, "the 'sample_rate' option exceeds 32 bits"), NULL;
+    if (sample_rate > UINT32_MAX) return PyErr_Format(PyExc_OverflowError, "the 'sample_rate' option exceeds 32 bits");
     encode_call_t* const call = encode_open(self, &audio_encode_samples_verb, &parsed, &receiver, &common, &stack);
     if (!call) return NULL;
     call->arguments.samples = (uform_audio_encode_samples_t) {
@@ -620,7 +619,7 @@ static PyObject* Model_audio_encode_samples(PyObject* self, PyObject* const* arg
         .states = common.states,
         .token_vectors = common.token_vectors,
         .arena = common.arena,
-        .outputs_scalar = common.outputs_scalar,
+        .outputs_dtype = common.outputs_dtype,
         .progress = common.progress,
         .stats = call->stats,
     };

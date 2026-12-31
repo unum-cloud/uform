@@ -41,10 +41,10 @@
 
 #include <numkong/cast/ada.cuh>          // `nk_f32_to_e4m3_ada_`, for the E4M3 unit
 #include <numkong/cast/ampere.cuh>       // `nk_f32_to_bf16_ampere_`
-#include <numkong/dots/ampere.cuh>       // `nk_cross_tile_mainloop_bf16_ampere_`, the piece walk
-#include <numkong/dots/blackwell.cuh>    // `nk_cross_tile_mainloop_bf16_blackwell_`, its tensor memory
-#include <numkong/dots/blackwellrtx.cuh> // `nk_cross_tile_mainloop_e4m3_blackwellrtx_`, for the E4M3 unit
-#include <numkong/dots/hopper.cuh>       // `nk_cross_tile_mainloop_bf16_hopper_`, for the Hopper tier
+#include <numkong/dots/ampere.cuh>       // `nk_dots_tile_mainloop_bf16_ampere_`, the piece walk
+#include <numkong/dots/blackwell.cuh>    // `nk_dots_tile_mainloop_bf16_blackwell_`, its tensor memory
+#include <numkong/dots/blackwellrtx.cuh> // `nk_dots_tile_mainloop_e4m3_blackwellrtx_`, for the E4M3 unit
+#include <numkong/dots/hopper.cuh>       // `nk_dots_tile_mainloop_bf16_hopper_`, for the Hopper tier
 #include <numkong/each/cuda.cuh>         // `nk_swiglu_scaled_cuda_`, `nk_each_rms_scale_f32_simt_`
 
 #include "encoder/vram_products.cuh" // the product bodies every tier shares
@@ -91,20 +91,20 @@ struct nvidia_scalars_t {
 /** The Ampere-class tier over the mainloop @p mainloop_ of one input scalar. */
 template <auto mainloop_>
 struct ampere_tier {
-    using shared_t = nk_cross_shared_ampere_t;
+    using shared_t = nk_dots_shared_ampere_t;
     using scalars_t = nvidia_scalars_t;
     struct accumulators_t {
         nk_fui32_t sums[4][8][4];
     };
-    static constexpr unsigned tile_k = nk_cross_tile_ampere_k, threads_k = nk_cross_threads_ampere_k;
-    static constexpr unsigned step_bytes_k = nk_cross_slab_bytes_ampere_k;
+    static constexpr unsigned tile_k = nk_dots_tile_ampere_k, threads_k = nk_dots_threads_ampere_k;
+    static constexpr unsigned step_bytes_k = nk_dots_slab_bytes_ampere_k;
 
     [[nodiscard]] static __device__ __forceinline__ bool mainloop(shared_t* shared,
-                                                                  nk_cross_tile_arguments_t const* arguments,
-                                                                  nk_cross_piece_t const& piece,
+                                                                  nk_dots_tile_arguments_t const* arguments,
+                                                                  nk_dots_piece_t const& piece,
                                                                   accumulators_t& accumulators,
-                                                                  nk_cross_tile_position_t* position) noexcept {
-        return mainloop_(shared, nk_cross_metric_dot_k, whole_band_k, arguments, piece, accumulators.sums, position);
+                                                                  nk_dots_tile_position_t* position) noexcept {
+        return mainloop_(shared, nk_dots_metric_dot_k, whole_band_k, arguments, piece, accumulators.sums, position);
     }
 
     template <typename visit_type_>
@@ -123,35 +123,35 @@ struct ampere_tier {
     }
 };
 
-using bf16_ampere_tier_t = ampere_tier<nk_cross_tile_mainloop_bf16_ampere_>;
+using bf16_ampere_tier_t = ampere_tier<nk_dots_tile_mainloop_bf16_ampere_>;
 
 /** __grid_size__ @c [tiles,1,1] of 128 threads, 48 KiB of static shared memory, as every kernel
  *  of this tier. */
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_ampere_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_ampere_k, 1)
     uform_swiglu_product_bf16_ampere_kernel(bf16r2_view_t a, b8r1_view_t packed, bf16r2_span_t silu_up) {
     swiglu_product<bf16_ampere_tier_t>(a, packed, unscaled_t {}, silu_up, no_stash_t {});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_ampere_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_ampere_k, 1)
     uform_swiglu_product_stash_bf16_ampere_kernel(bf16r2_view_t a, b8r1_view_t packed, bf16r2_span_t silu_up,
                                                   f32r2_span_t gate_up) {
     swiglu_product<bf16_ampere_tier_t>(a, packed, unscaled_t {}, silu_up, gate_up);
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_ampere_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_ampere_k, 1)
     uform_residual_product_bf16_ampere_kernel(bf16r2_view_t a, b8r1_view_t packed, f32r2_view_t residual,
                                               f32r2_span_t output) {
     residual_product<bf16_ampere_tier_t>(a, packed, residual, output);
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_ampere_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_ampere_k, 1)
     uform_qk_norm_rope_product_bf16_ampere_kernel(bf16r2_view_t a, b8r1_view_t packed, rope_grids_t angles,
                                                   i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv) {
     qk_norm_rope_product<bf16_ampere_tier_t>(a, packed, unscaled_t {}, angles, coords, epsilon, qkv.extent(1),
                                              no_stash_t {}, bf16_heads_store<nvidia_scalars_t> {qkv});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_ampere_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_ampere_k, 1)
     uform_qk_norm_rope_product_stash_bf16_ampere_kernel(bf16r2_view_t a, b8r1_view_t packed, rope_grids_t angles,
                                                         i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv,
                                                         f32r2_span_t inverse_rms) {
@@ -159,7 +159,7 @@ extern "C" __global__ void __launch_bounds__(nk_cross_threads_ampere_k, 1)
                                              inverse_rms, bf16_heads_store<nvidia_scalars_t> {qkv});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_ampere_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_ampere_k, 1)
     uform_swiglu_backward_product_bf16_ampere_kernel(bf16r2_view_t a, b8r1_view_t packed, f32r2_view_t gate_up,
                                                      bf16r2_span_t gate_up_grad) {
     swiglu_backward_product<bf16_ampere_tier_t>(a, packed, gate_up, gate_up_grad);
@@ -184,21 +184,21 @@ struct hopper_tier {
     /** NumKong's Ampere ring, every stage of which starts on the 1024-byte boundary its swizzle
      *  needs. */
     struct alignas(1024) shared_t {
-        nk_cross_shared_ampere_t mainloop;
+        nk_dots_shared_ampere_t mainloop;
     };
     using scalars_t = nvidia_scalars_t;
     struct accumulators_t {
         nk_fui32_t sums[64];
     };
-    static constexpr unsigned tile_k = nk_cross_tile_hopper_k, threads_k = nk_cross_threads_hopper_k;
-    static constexpr unsigned step_bytes_k = nk_cross_slab_bytes_bf16_hopper_k;
+    static constexpr unsigned tile_k = nk_dots_tile_hopper_k, threads_k = nk_dots_threads_hopper_k;
+    static constexpr unsigned step_bytes_k = nk_dots_slab_bytes_bf16_hopper_k;
 
     [[nodiscard]] static __device__ __forceinline__ bool mainloop(shared_t* shared,
-                                                                  nk_cross_tile_arguments_t const* arguments,
-                                                                  nk_cross_piece_t const& piece,
+                                                                  nk_dots_tile_arguments_t const* arguments,
+                                                                  nk_dots_piece_t const& piece,
                                                                   accumulators_t& accumulators,
-                                                                  nk_cross_tile_position_t* position) noexcept {
-        return mainloop_(&shared->mainloop, nk_cross_metric_dot_k, whole_band_k, arguments, piece, accumulators.sums,
+                                                                  nk_dots_tile_position_t* position) noexcept {
+        return mainloop_(&shared->mainloop, nk_dots_metric_dot_k, whole_band_k, arguments, piece, accumulators.sums,
                          position);
     }
 
@@ -206,7 +206,7 @@ struct hopper_tier {
     static __device__ __forceinline__ void for_each_sum(accumulators_t const& accumulators,
                                                         visit_type_ const& visit) noexcept {
         unsigned const lane = threadIdx.x & 31, warp = (threadIdx.x >> 5) & 3;
-        unsigned const warpgroup_row = (threadIdx.x >> 7) * nk_cross_warpgroup_rows_hopper_k;
+        unsigned const warpgroup_row = (threadIdx.x >> 7) * nk_dots_warpgroup_rows_hopper_k;
         nk::tensor_view<nk_fui32_t, 3> const sums {accumulators.sums, {16, 2, 2}};
 #pragma unroll 16
         for (unsigned column_tile = 0; column_tile != 16; ++column_tile)
@@ -219,35 +219,35 @@ struct hopper_tier {
     }
 };
 
-using bf16_hopper_tier_t = hopper_tier<nk_cross_tile_mainloop_bf16_hopper_>;
+using bf16_hopper_tier_t = hopper_tier<nk_dots_tile_mainloop_bf16_hopper_>;
 
 /** __grid_size__ @c [tiles,1,1] of 256 threads, as every kernel of this tier, which only the
  *  @c 90a code carries. */
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_hopper_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_hopper_k, 1)
     uform_swiglu_product_bf16_hopper_kernel(bf16r2_view_t a, b8r1_view_t packed, bf16r2_span_t silu_up) {
     swiglu_product<bf16_hopper_tier_t>(a, packed, unscaled_t {}, silu_up, no_stash_t {});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_hopper_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_hopper_k, 1)
     uform_swiglu_product_stash_bf16_hopper_kernel(bf16r2_view_t a, b8r1_view_t packed, bf16r2_span_t silu_up,
                                                   f32r2_span_t gate_up) {
     swiglu_product<bf16_hopper_tier_t>(a, packed, unscaled_t {}, silu_up, gate_up);
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_hopper_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_hopper_k, 1)
     uform_residual_product_bf16_hopper_kernel(bf16r2_view_t a, b8r1_view_t packed, f32r2_view_t residual,
                                               f32r2_span_t output) {
     residual_product<bf16_hopper_tier_t>(a, packed, residual, output);
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_hopper_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_hopper_k, 1)
     uform_qk_norm_rope_product_bf16_hopper_kernel(bf16r2_view_t a, b8r1_view_t packed, rope_grids_t angles,
                                                   i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv) {
     qk_norm_rope_product<bf16_hopper_tier_t>(a, packed, unscaled_t {}, angles, coords, epsilon, qkv.extent(1),
                                              no_stash_t {}, bf16_heads_store<nvidia_scalars_t> {qkv});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_hopper_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_hopper_k, 1)
     uform_qk_norm_rope_product_stash_bf16_hopper_kernel(bf16r2_view_t a, b8r1_view_t packed, rope_grids_t angles,
                                                         i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv,
                                                         f32r2_span_t inverse_rms) {
@@ -255,7 +255,7 @@ extern "C" __global__ void __launch_bounds__(nk_cross_threads_hopper_k, 1)
                                              inverse_rms, bf16_heads_store<nvidia_scalars_t> {qkv});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_hopper_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_hopper_k, 1)
     uform_swiglu_backward_product_bf16_hopper_kernel(bf16r2_view_t a, b8r1_view_t packed, f32r2_view_t gate_up,
                                                      bf16r2_span_t gate_up_grad) {
     swiglu_backward_product<bf16_hopper_tier_t>(a, packed, gate_up, gate_up_grad);
@@ -289,37 +289,37 @@ template <auto mainloop_>
 struct blackwell_tier {
     struct shared_t {};
     using scalars_t = nvidia_scalars_t;
-    using record_t = nk_cross_tile_arguments_blackwell_t;
-    static constexpr unsigned tile_k = nk_cross_rows_blackwell_k, threads_k = nk_cross_threads_blackwell_k;
-    static constexpr unsigned step_bytes_k = nk_cross_slab_bytes_blackwell_k;
+    using record_t = nk_dots_tile_arguments_blackwell_t;
+    static constexpr unsigned tile_k = nk_dots_rows_blackwell_k, threads_k = nk_dots_threads_blackwell_k;
+    static constexpr unsigned step_bytes_k = nk_dots_slab_bytes_blackwell_k;
 
     /** One thread's hold on its block: the host's record, NumKong's schedule and shared pointers,
      *  which the first piece opens, and its place in the ring and accumulators. */
     struct accumulators_t {
         record_t const* record = nullptr;
-        nk_cross_shared_blackwell_t shared {};
-        nk_cross_accumulators_blackwell_t sums {};
+        nk_dots_shared_blackwell_t shared {};
+        nk_dots_accumulators_blackwell_t sums {};
 
         __device__ ~accumulators_t() noexcept {
-            if (shared.control) nk_cross_release_blackwell_(&shared);
+            if (shared.control) nk_dots_release_blackwell_(&shared);
         }
 
         [[nodiscard]] __device__ unsigned char* ring() const noexcept { return shared.stages; }
     };
 
-    [[nodiscard]] static __device__ __forceinline__ bool mainloop(shared_t*, nk_cross_tile_arguments_t const*,
-                                                                  nk_cross_piece_t const& piece, accumulators_t& block,
-                                                                  nk_cross_tile_position_t* position) noexcept {
+    [[nodiscard]] static __device__ __forceinline__ bool mainloop(shared_t*, nk_dots_tile_arguments_t const*,
+                                                                  nk_dots_piece_t const& piece, accumulators_t& block,
+                                                                  nk_dots_tile_position_t* position) noexcept {
         if (!block.shared.control) {
-            block.shared.schedule = nk_cross_schedule_blackwell_(&block.record->tile, nk_cross_metric_dot_k,
-                                                                 whole_band_k, nk_cross_staging_none_k, 0, 0, 0, 0, 0,
-                                                                 0, 1.0f, nk_cross_norm_f32_k, 1.0f);
-            nk_cross_initialize_blackwell_(&block.shared);
+            block.shared.schedule = nk_dots_schedule_blackwell_(&block.record->tile, nk_dots_metric_dot_k, whole_band_k,
+                                                                nk_dots_staging_none_k, 0, 0, 0, 0, 0, 0, 1.0f,
+                                                                nk_dots_norm_f32_k, 1.0f);
+            nk_dots_init_blackwell_(&block.shared);
         }
         // The epilogues drained the last tile, so its accumulator goes back to the products
         else if (threadIdx.x >> 5 >= 6)
-            nk_cross_drain_release_blackwell_(&block.shared.schedule, block.shared.control, &block.sums.cursor);
-        bool const walked = mainloop_(&block.shared, nk_cross_metric_dot_k, whole_band_k, block.record, piece,
+            nk_dots_drain_release_blackwell_(&block.shared.schedule, block.shared.control, &block.sums.cursor);
+        bool const walked = mainloop_(&block.shared, nk_dots_metric_dot_k, whole_band_k, block.record, piece,
                                       &block.sums, position);
         // Loads and products stay in flight on the ring until the epilogue warps see the sums land
         __syncthreads();
@@ -331,7 +331,7 @@ struct blackwell_tier {
                                                         visit_type_ const& visit) noexcept {
         // Only the epilogue warps hold sums, a row of the tile each
         if (threadIdx.x >> 5 < 6) return;
-        unsigned const row = nk_cross_drain_row_blackwell_();
+        unsigned const row = nk_dots_drain_row_blackwell_();
         nk_u32_t const lanes = nk_tmem_offset_blackwell_(block.shared.tensor_memory, row / 32 * 32, 0);
         // Rolled, so one load of 32 sums is live in registers at a time, as in NumKong's drain
 #pragma unroll 1
@@ -345,51 +345,51 @@ struct blackwell_tier {
     }
 };
 
-using bf16_blackwell_tier_t = blackwell_tier<nk_cross_tile_mainloop_bf16_blackwell_>;
+using bf16_blackwell_tier_t = blackwell_tier<nk_dots_tile_mainloop_bf16_blackwell_>;
 
-/** __grid_size__ @c [tiles,1,1] of 320 threads and @c nk_cross_shared_bytes_blackwell_k of dynamic
+/** __grid_size__ @c [tiles,1,1] of 320 threads and @c nk_dots_shared_bytes_blackwell_k of dynamic
  *  shared memory, as every kernel of this tier, @p record the host's maps of A and the pack. */
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_blackwell_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_blackwell_k, 1)
     uform_swiglu_product_bf16_blackwell_kernel(bf16r2_view_t a,
-                                               __grid_constant__ nk_cross_tile_arguments_blackwell_t const record,
+                                               __grid_constant__ nk_dots_tile_arguments_blackwell_t const record,
                                                bf16r2_span_t silu_up) {
     swiglu_product<bf16_blackwell_tier_t>(a, &record, unscaled_t {}, silu_up, no_stash_t {});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_blackwell_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_blackwell_k, 1)
     uform_swiglu_product_stash_bf16_blackwell_kernel(bf16r2_view_t a,
-                                                     __grid_constant__ nk_cross_tile_arguments_blackwell_t const record,
+                                                     __grid_constant__ nk_dots_tile_arguments_blackwell_t const record,
                                                      bf16r2_span_t silu_up, f32r2_span_t gate_up) {
     swiglu_product<bf16_blackwell_tier_t>(a, &record, unscaled_t {}, silu_up, gate_up);
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_blackwell_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_blackwell_k, 1)
     uform_residual_product_bf16_blackwell_kernel(bf16r2_view_t a,
-                                                 __grid_constant__ nk_cross_tile_arguments_blackwell_t const record,
+                                                 __grid_constant__ nk_dots_tile_arguments_blackwell_t const record,
                                                  f32r2_view_t residual, f32r2_span_t output) {
     residual_product<bf16_blackwell_tier_t>(a, &record, residual, output);
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_blackwell_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_blackwell_k, 1)
     uform_qk_norm_rope_product_bf16_blackwell_kernel(bf16r2_view_t a,
-                                                     __grid_constant__ nk_cross_tile_arguments_blackwell_t const record,
+                                                     __grid_constant__ nk_dots_tile_arguments_blackwell_t const record,
                                                      rope_grids_t angles, i16r2_view_t coords, f32_t epsilon,
                                                      bf16r2_span_t qkv) {
     qk_norm_rope_product<bf16_blackwell_tier_t>(a, &record, unscaled_t {}, angles, coords, epsilon, qkv.extent(1),
                                                 no_stash_t {}, bf16_heads_store<nvidia_scalars_t> {qkv});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_blackwell_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_blackwell_k, 1)
     uform_qk_norm_rope_product_stash_bf16_blackwell_kernel(
-        bf16r2_view_t a, __grid_constant__ nk_cross_tile_arguments_blackwell_t const record, rope_grids_t angles,
+        bf16r2_view_t a, __grid_constant__ nk_dots_tile_arguments_blackwell_t const record, rope_grids_t angles,
         i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv, f32r2_span_t inverse_rms) {
     qk_norm_rope_product<bf16_blackwell_tier_t>(a, &record, unscaled_t {}, angles, coords, epsilon, qkv.extent(1),
                                                 inverse_rms, bf16_heads_store<nvidia_scalars_t> {qkv});
 }
 
-extern "C" __global__ void __launch_bounds__(nk_cross_threads_blackwell_k, 1)
+extern "C" __global__ void __launch_bounds__(nk_dots_threads_blackwell_k, 1)
     uform_swiglu_backward_product_bf16_blackwell_kernel(
-        bf16r2_view_t a, __grid_constant__ nk_cross_tile_arguments_blackwell_t const record, f32r2_view_t gate_up,
+        bf16r2_view_t a, __grid_constant__ nk_dots_tile_arguments_blackwell_t const record, f32r2_view_t gate_up,
         bf16r2_span_t gate_up_grad) {
     swiglu_backward_product<bf16_blackwell_tier_t>(a, &record, gate_up, gate_up_grad);
 }

@@ -93,8 +93,8 @@ struct trainer_step_config_t {
     /** Where the pooled embeddings the loss scored land; @c nullptr skips the copy. */
     arena_t* arena = nullptr;
 
-    /** The scalar type the embeddings land as. */
-    uform_scalar_t outputs_scalar = uform_scalar_unknown_k;
+    /** The dtype the embeddings land as. */
+    uform_dtype_t outputs_dtype = uform_dtype_f32_k;
 
     /** The report the step overwrites; @c nullptr skips it and the readback of the losses. */
     uform_trainer_step_stats_t* stats = nullptr;
@@ -200,7 +200,7 @@ class trainer {
                     .choices = config.choices.view(),
                     .choice_targets = config.choice_targets.view(),
                     .relations = config.relations,
-                    .outputs_scalar = config.outputs_scalar,
+                    .outputs_dtype = config.outputs_dtype,
                     .stats = config.stats,
                 };
                 if (config.arena) {

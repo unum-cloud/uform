@@ -81,12 +81,12 @@ void kept_surfaces_(arguments_type_& arguments, encode_outputs_t kept, encoded_t
     }
 }
 
-/** The knobs of an encode verb: the scalar every output lands as, which a bare @c uform_scalar_t
+/** The knobs of an encode verb: the dtype every output lands as, which a bare @c uform_dtype_t
  *  converts into, a handler, and a report. */
 struct encode_config_t {
 
-    /** The scalar type every output lands as. */
-    uform_scalar_t outputs_scalar = uform_scalar_unknown_k;
+    /** The dtype every output lands as. */
+    uform_dtype_t outputs_dtype;
 
     /** Hears the items encoded, and may cancel the call. */
     progress_t progress {};
@@ -94,8 +94,9 @@ struct encode_config_t {
     /** The report the call overwrites; @c nullptr skips it. */
     uform_encode_stats_t* stats = nullptr;
 
-    encode_config_t(uform_scalar_t scalar, progress_t handler = {}, uform_encode_stats_t* report = nullptr) noexcept
-        : outputs_scalar(scalar), progress(handler), stats(report) {}
+    encode_config_t(uform_dtype_t dtype = uform_dtype_f32_k, progress_t handler = {},
+                    uform_encode_stats_t* report = nullptr) noexcept
+        : outputs_dtype(dtype), progress(handler), stats(report) {}
 };
 
 /** The knobs of @c text_choose. */

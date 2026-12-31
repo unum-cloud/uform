@@ -83,7 +83,7 @@ static napi_value uform_js_mesh_describe(napi_env env, napi_callback_info info) 
     uform_mesh_describe(&describe);
     if (!uform_js_succeeded(env, &outcome)) return NULL;
     static char const* const names[] = {"gpusPerHostDomain", "gpusPerMultimemDomain", "gpusPerColocatedDomain",
-                                        "hostDomainIndex",   "firstGpuIndex",         "multimemTier",
+                                        "hostDomainIndex",   "firstGPUIndex",         "multimemTier",
                                         "gpuClass"};
     napi_value const values[] = {uform_js_number(env, description.gpus_per_host_domain),
                                  uform_js_number(env, description.gpus_per_multimem_domain),
@@ -95,17 +95,30 @@ static napi_value uform_js_mesh_describe(napi_env env, napi_callback_info info) 
     return uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
 }
 
-/** @c free() - refuses later verbs; the collector frees the mesh after every trainer holding it;
- *  idempotent. */
+/** @c close() - waits for the calls naming the mesh, while later ones refuse; idempotent. */
+static napi_value uform_js_mesh_close(napi_env env, napi_callback_info info) {
+    uform_js_mesh_t* const mesh = (uform_js_mesh_t*)uform_js_self(env, info, 0, NULL, NULL);
+    if (!mesh) return NULL;
+    uform_outcome_t outcome = {uform_status_success_k, NULL};
+    uform_mesh_close(&(uform_mesh_close_t) {.mesh = mesh->owned, .outcome = &outcome});
+    if (!uform_js_succeeded(env, &outcome)) return NULL;
+    return uform_js_undefined(env);
+}
+
+/** @c free() - closes the mesh and lets go of the wrapper's handle; the collector frees the shell
+ *  after every trainer holding it; idempotent. */
 static napi_value uform_js_mesh_release(napi_env env, napi_callback_info info) {
     uform_js_mesh_t* const mesh = (uform_js_mesh_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!mesh) return NULL;
+    uform_outcome_t unreported;
+    uform_mesh_close(&(uform_mesh_close_t) {.mesh = mesh->owned, .outcome = &unreported});
     mesh->handle = NULL;
     return uform_js_undefined(env);
 }
 
 napi_value uform_js_mesh_define(napi_env env) {
     static napi_property_descriptor const properties[] = {
+        {"close", NULL, uform_js_mesh_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_mesh_release, NULL, NULL, NULL, napi_default_method, NULL},
         {"describe", NULL, uform_js_mesh_describe, NULL, NULL, NULL, napi_default_method, NULL},
         {"bootstrap", NULL, uform_js_mesh_bootstrap, NULL, NULL, NULL, napi_static, NULL},
@@ -282,8 +295,8 @@ static bool uform_js_late_interaction_from_value(napi_env env, napi_value value,
            uform_js_pair_loss_field(env, value, &late_interaction->pair_loss);
 }
 
-/** @c initVram(executor, mesh, {resume, depth, hidden, batch, objective, masking, contrastive,
- *  lateInteraction, choices, schedule, seed}) → a trainer, its creation blocking on @p executor. */
+/** <tt>initVRAM(executor, mesh, {resume, depth, hidden, batch, objective, masking, contrastive,
+ *  lateInteraction, choices, schedule, seed})</tt> → a trainer, created on @p executor. */
 static napi_value uform_js_trainer_init_vram(napi_env env, napi_callback_info info) {
     napi_value arguments[3];
     uform_outcome_t outcome = {uform_status_success_k, NULL};
@@ -468,7 +481,7 @@ static bool uform_js_choices_from_value(napi_env env, napi_value const* argument
 /** <tt>step(executor, completion, modalities, contents, offsets, cliques, temperatureGroups, sides,
  *  choices, choiceOffsets, choiceTargets, choiceTargetOffsets, attractOffsets, attractIds,
  *  attractWeights, repelOffsets, repelIds, repelWeights, ignoreOffsets, ignoreIds, arena,
- *  outputsScalar, stats)</tt> → @c {stats, embeddings}, the report present when @c stats was given,
+ *  outputsDType, stats)</tt> → @c {stats, embeddings}, the report present when @c stats was given,
  *  and the embeddings when an arena was. */
 static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
     napi_value arguments[23], self = NULL, deferred = NULL;
@@ -503,7 +516,7 @@ static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
         uform_js_edges_from_value(env, arguments + 15, &call->header, &step.relations.repel) &&
         uform_js_edges_from_value(env, ignore, &call->header, &step.relations.ignore);
     if (parsed && with_arena)
-        parsed = uform_js_scalar_from_value(env, arguments[21], "outputsScalar", &step.outputs_scalar) &&
+        parsed = uform_js_dtype_from_value(env, arguments[21], "outputsDType", &step.outputs_dtype) &&
                  uform_js_arena_from_value(env, arguments[20], &call->header, &step.arena);
     if (!parsed) {
         uform_js_call_abandon(&call->header, &local.header);
@@ -566,11 +579,14 @@ static napi_value uform_js_trainer_save(napi_env env, napi_callback_info info) {
 }
 
 /** @c close() - waits for the calls naming the trainer, then releases its run, while later steps
- *  and saves refuse; @c free or the collector frees what remains; idempotent and never throws. */
+ *  and saves refuse; @c free or the collector frees what remains; idempotent. Throws once closed
+ *  when a GPU could not finish its work. */
 static napi_value uform_js_trainer_close(napi_env env, napi_callback_info info) {
     uform_js_trainer_t* const trainer = (uform_js_trainer_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!trainer) return NULL;
-    uform_trainer_close(trainer->handle);
+    uform_outcome_t outcome = {uform_status_success_k, NULL};
+    uform_trainer_close(&(uform_trainer_close_t) {.trainer = trainer->handle, .outcome = &outcome});
+    if (!uform_js_succeeded(env, &outcome)) return NULL;
     return uform_js_undefined(env);
 }
 
@@ -593,7 +609,7 @@ napi_value uform_js_trainer_define(napi_env env) {
         {"free", NULL, uform_js_trainer_release, NULL, NULL, NULL, napi_default_method, NULL},
         {"step", NULL, uform_js_trainer_step, NULL, NULL, NULL, napi_default_method, NULL},
         {"save", NULL, uform_js_trainer_save, NULL, NULL, NULL, napi_default_method, NULL},
-        {"initVram", NULL, uform_js_trainer_init_vram, NULL, NULL, NULL, napi_static, NULL},
+        {"initVRAM", NULL, uform_js_trainer_init_vram, NULL, NULL, NULL, napi_static, NULL},
     };
     return uform_js_class_define(env, "CompiledTrainer", sizeof(properties) / sizeof(properties[0]), properties);
 }
