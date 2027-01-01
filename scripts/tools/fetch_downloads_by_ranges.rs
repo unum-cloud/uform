@@ -5,19 +5,23 @@
 //! Author: Ash Vardanian
 //! Date: July 5, 2026
 
-use std::collections::BinaryHeap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, Int64Builder, RecordBatch, StringBuilder};
 use arrow::compute::cast;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, Schema};
 use clap::{Args, Parser, Subcommand};
 use corpus_tools::library::downloads_and_row_readers::repository_folder;
 use corpus_tools::library::parquet_and_tar_shards;
@@ -29,7 +33,10 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use stringzilla as sz;
 
 use corpus_tools::datasets::find_dataset;
-use corpus_tools::library::downloads_and_row_readers::{Reader, Source};
+use corpus_tools::library::downloads_and_row_readers::{
+    AddressedFile, AddressedFiles, JpegFrame, JpegHeader, MediaKind, PictureShrinker, Reader, Source, WantedDetail,
+};
+use corpus_tools::library::parquet_and_tar_shards::TAR_BLOCK;
 
 const HUB: &str = "https://huggingface.co";
 /// Bytes one task fetches, and so the most a rerun fetches again of what a run left unfinished.
@@ -40,6 +47,8 @@ const BUFFER: usize = 8 << 20;
 const ATTEMPTS: u32 = 8;
 const FIRST_WAIT: Duration = Duration::from_millis(500);
 const LAST_WAIT: Duration = Duration::from_secs(60);
+/// How long a host may take to accept a connection: a dead one costs every address this much.
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(about = "Fetches source files by ranges a rerun resumes, and names each only once its SHA-256 is right")]
@@ -75,6 +84,21 @@ struct Named {
     /// Takes only the first this many of the matching files, in the order of their paths
     #[arg(long)]
     files: Option<usize>,
+    /// Takes only about this many of the addresses a dataset lists, spread evenly over the list
+    #[arg(long)]
+    addresses: Option<NonZeroUsize>,
+    /// Stops an address list once this run has fetched about this many bytes, as `80G`; a rerun
+    /// goes on from there
+    #[arg(long, value_parser = parse_rate)]
+    bytes: Option<u64>,
+    /// Connections an address list is read on at once, each a thread that sleeps on its socket;
+    /// `--threads` stays the workers that hash and write the files of the other sources
+    #[arg(long, default_value = "256")]
+    connections: NonZeroUsize,
+    /// Asks again for the addresses of an address list that failed in an earlier run; few of
+    /// them answer later, so a rerun leaves them out by default
+    #[arg(long)]
+    failed_again: bool,
 }
 
 #[derive(Args)]
@@ -181,6 +205,8 @@ impl Pace {
 /// What every fetch shares: the connections, and the rate that its workers split.
 struct Fetcher {
     agent: ureq::Agent,
+    /// Asks Wikimedia's host alone, with the contact that host asks for.
+    wikimedia_agent: Option<ureq::Agent>,
     hub: String,
     /// The `Authorization` sent to the hub, from `HF_TOKEN`.
     token: Option<String>,
@@ -296,6 +322,11 @@ fn next_page(link: &str) -> Option<String> {
 fn is_refusal(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::StatusCode(status))
         if (400..500).contains(status) && *status != 408 && *status != 429)
+}
+
+/// Whether the server says it is busy, so that asking again later can help.
+fn is_busy(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::StatusCode(408 | 429 | 503)))
 }
 
 /// Reads until `buffer` is full or the reader ends, and answers what it read before any failure.
@@ -445,16 +476,34 @@ impl FetchWorker {
 }
 
 impl Fetcher {
-    fn new(hub: &str, rate: Option<u64>) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            .timeout_recv_body(Some(Duration::from_secs(600)))
-            .user_agent("corpus-tools-fetch")
-            .build()
-            .new_agent();
+    fn new(hub: &str, rate: Option<u64>, workers: usize) -> Self {
+        let configured = |name: &str, redirects: u32| {
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(CONNECT_WAIT))
+                .timeout_recv_response(Some(Duration::from_secs(60)))
+                .timeout_recv_body(Some(Duration::from_secs(600)))
+                .max_idle_connections(workers)
+                .max_idle_connections_per_host(workers)
+                .max_redirects(redirects)
+                .user_agent(name)
+                .build()
+                .new_agent()
+        };
+        let agent = configured("corpus-tools-fetch", 10);
+        // It follows no redirect, so the contact reaches no host but the one asked.
+        let contact = std::env::var(WIKIMEDIA_CONTACT).ok();
+        let wikimedia_agent = contact.map(|contact| configured(&format!("corpus-tools-fetch ({contact})"), 0));
         let token = std::env::var("HF_TOKEN").ok().map(|token| format!("Bearer {token}"));
-        Self { agent, hub: hub.to_string(), token, rate, range: RANGE }
+        Self { agent, wikimedia_agent, hub: hub.to_string(), token, rate, range: RANGE }
+    }
+
+    /// The agent that asks a host: the one with the contact for Wikimedia's, and the plain one
+    /// else.
+    fn agent_of(&self, host: &str) -> &ureq::Agent {
+        match &self.wikimedia_agent {
+            Some(agent) if host.eq_ignore_ascii_case(WIKIMEDIA_HOST) => agent,
+            _ => &self.agent,
+        }
     }
 
     fn get(&self, address: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
@@ -693,6 +742,627 @@ impl Fetcher {
     }
 }
 
+/// The variable that holds the contact Wikimedia asks of those who fetch from it.
+const WIKIMEDIA_CONTACT: &str = "WIKIMEDIA_CONTACT";
+/// The one host that the contact is sent to, and that renders.
+const WIKIMEDIA_HOST: &str = "upload.wikimedia.org";
+/// What is read first of every file: enough for the header of nearly any picture.
+const FIRST_READ_BYTES: usize = 64 << 10;
+/// The bytes after which a worker finishes its archive and opens the next.
+const ARCHIVE_BYTES: usize = 64 << 20;
+/// Failures one after another after which a lane leaves its host for a rerun.
+const FAILURES_THAT_END_A_LANE: usize = 3;
+/// The rows of a table of fetched files in one group.
+const FETCHED_IN_GROUP: usize = 8192;
+
+/// Why a file is left out for good, which asking again would not change.
+#[derive(Debug)]
+struct Refusal(String);
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// How far into a file its wanted detail reaches, as far as the bytes read so far tell.
+enum DetailReach {
+    /// The first bytes up to here hold all that is wanted.
+    Enough(usize),
+    /// The reach is known only once the file is read up to here.
+    Until(usize),
+    /// No part of the file decodes by itself.
+    Whole,
+}
+
+/// What a file holds, and whether its end came or it was left at its reach.
+struct Fetched {
+    kind: MediaKind,
+    is_whole: bool,
+}
+
+/// A host that renders a file at the size its address asks for.
+struct HostRenderer {
+    host: &'static str,
+    /// Writes the address of a rendering into `rendered`, and answers whether it wrote one: the
+    /// largest under the wanted detail at step 0, and the next smaller at each step after.
+    render: fn(address: &str, detail: &WantedDetail, step: usize, rendered: &mut String) -> bool,
+}
+
+const HOST_RENDERERS: &[HostRenderer] = &[HostRenderer { host: WIKIMEDIA_HOST, render: render_wikimedia }];
+
+/// The widths Wikimedia renders a picture at, and the lines it renders a film at, largest first.
+const WIKIMEDIA_WIDTHS: [usize; 5] = [1920, 1280, 960, 500, 330];
+const WIKIMEDIA_LINES: [usize; 5] = [1080, 720, 480, 360, 240];
+const PICTURE_ENDINGS: [&str; 2] = [".jpg", ".jpeg"];
+const FILM_ENDINGS: [&str; 4] = [".webm", ".ogv", ".mp4", ".mov"];
+
+/// The address of Wikimedia's rendering of a file under the wanted pixels: of a picture at one of
+/// its widths, taken as four to three, and of a film at one of its heights, taken as sixteen to
+/// nine.
+fn render_wikimedia(address: &str, detail: &WantedDetail, step: usize, rendered: &mut String) -> bool {
+    let Some((folders, name)) = address.rsplit_once('/') else { return false };
+    let Some((root, hashed)) = folders.split_once("/commons/") else { return false };
+    if hashed.starts_with("thumb/") || hashed.starts_with("transcoded/") {
+        return false;
+    }
+    let ends_with = |ending: &&str| {
+        name.len() > ending.len()
+            && name.as_bytes()[name.len() - ending.len()..].eq_ignore_ascii_case(ending.as_bytes())
+    };
+    if PICTURE_ENDINGS.iter().any(ends_with) {
+        let fits = |width: &usize| width * width * 3 / 4 <= detail.pixels;
+        let Some(width) = WIKIMEDIA_WIDTHS.into_iter().filter(fits).nth(step) else { return false };
+        write!(rendered, "{root}/commons/thumb/{hashed}/{name}/{width}px-{name}").is_ok()
+    } else if FILM_ENDINGS.iter().any(ends_with) {
+        let fits = |lines: &usize| lines * lines * 16 / 9 <= detail.pixels;
+        let Some(lines) = WIKIMEDIA_LINES.into_iter().filter(fits).nth(step) else { return false };
+        write!(rendered, "{root}/commons/transcoded/{hashed}/{name}/{name}.{lines}p.vp9.webm").is_ok()
+    } else {
+        false
+    }
+}
+
+/// The host an address names, as a slice of the address, or nothing where it names none: what
+/// stands after the scheme and any user, before a port, a path, a query or a fragment.
+fn host_name(address: &str) -> &str {
+    let Some((_, rest)) = address.split_once("://") else { return "" };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    host.split_once(':').map_or(host, |(host, _)| host)
+}
+
+/// Orders hosts without regard to the case of their letters, which a name does not tell apart.
+fn compare_hosts(left: &str, right: &str) -> Ordering {
+    let folded = |byte: u8| byte.to_ascii_lowercase();
+    left.bytes().map(folded).cmp(right.bytes().map(folded))
+}
+
+/// Places of the list sorted by host that hold addresses of one host, read in turn by one worker.
+struct HostLane {
+    places: Range<usize>,
+}
+
+/// Cuts a list sorted by host into at most `connections` lanes for each host.
+fn lanes_by_host(sorted: &[(&str, &AddressedFile)], connections: NonZeroUsize) -> Vec<HostLane> {
+    let mut lanes = Vec::new();
+    let mut start = 0;
+    for run in sorted.chunk_by(|left, right| left.0.eq_ignore_ascii_case(right.0)) {
+        let (end, length) = (start + run.len(), run.len().div_ceil(connections.get()));
+        lanes.extend((start..end).step_by(length).map(|first| HostLane { places: first..(first + length).min(end) }));
+        start = end;
+    }
+    lanes
+}
+
+fn detail_reach(
+    kind: MediaKind,
+    head: &[u8],
+    size: Option<u64>,
+    detail: &WantedDetail,
+    probed: &Path,
+) -> Result<DetailReach> {
+    match kind {
+        MediaKind::Picture => Ok(picture_reach(head)),
+        MediaKind::Film | MediaKind::Recording => seconds_reach(head, size, detail.seconds, probed),
+    }
+}
+
+/// How far a picture is wanted: whole. The first scans of a progressive JPEG decode by themselves,
+/// but shrunk to the pixels wanted they fall under 40 dB of the whole file for seven in ten.
+fn picture_reach(head: &[u8]) -> DetailReach {
+    match JpegFrame::read(head) {
+        JpegHeader::Unfinished => DetailReach::Until(2 * head.len()),
+        JpegHeader::Frame(_) | JpegHeader::NoJpeg => DetailReach::Whole,
+    }
+}
+
+/// What the first bytes of a film or a recording say of its length: its seconds where its
+/// container states them, and else the bits a second that its streams state.
+enum StatedLength {
+    Seconds(f64),
+    BitsPerSecond(f64),
+    Unknown,
+}
+
+/// Reads the stated length with ffprobe, from `probed`, a file of the worker's own.
+fn probe_length(head: &[u8], probed: &Path) -> Result<StatedLength> {
+    fs::write(probed, head)?;
+    let mut command = Command::new("ffprobe");
+    command.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=bit_rate",
+        "-of",
+        "default=noprint_wrappers=1",
+    ]);
+    let report = command.arg(probed).output().context("ffprobe did not start")?;
+    let (mut seconds, mut bits) = (None, 0.0);
+    let stated = |value: &str| value.trim().parse::<f64>().ok().filter(|value| value.is_finite() && *value > 0.0);
+    for line in str::from_utf8(&report.stdout).unwrap_or_default().lines() {
+        match line.split_once('=') {
+            Some(("duration", value)) => seconds = stated(value),
+            Some(("bit_rate", value)) => bits += stated(value).unwrap_or(0.0),
+            _ => {}
+        }
+    }
+    Ok(match (seconds, bits > 0.0) {
+        (Some(seconds), _) => StatedLength::Seconds(seconds),
+        (None, true) => StatedLength::BitsPerSecond(bits),
+        (None, false) => StatedLength::Unknown,
+    })
+}
+
+/// How far a film or a recording is wanted: the share of its bytes that the wanted seconds are of
+/// its length, or the bytes of those seconds at its stated rate, and a quarter more either way,
+/// since the rate of a file varies.
+fn seconds_reach(head: &[u8], size: Option<u64>, seconds: f64, probed: &Path) -> Result<DetailReach> {
+    if seconds.is_infinite() {
+        return Ok(DetailReach::Whole);
+    }
+    let reach = match (probe_length(head, probed)?, size) {
+        (StatedLength::Seconds(length), _) if length <= seconds => return Ok(DetailReach::Whole),
+        (StatedLength::Seconds(length), Some(size)) => size as f64 * seconds / length,
+        (StatedLength::Seconds(_), None) => return Ok(DetailReach::Whole),
+        (StatedLength::BitsPerSecond(bits), _) => bits / 8.0 * seconds,
+        // A header that is not whole yet is read further, and one that is says nothing.
+        (StatedLength::Unknown, _) if head.len() < 16 * FIRST_READ_BYTES => {
+            return Ok(DetailReach::Until(4 * head.len()));
+        }
+        (StatedLength::Unknown, _) => return Ok(DetailReach::Whole),
+    };
+    let reach = (reach * 1.25) as usize;
+    Ok(if head.len() >= reach { DetailReach::Enough(head.len()) } else { DetailReach::Until(reach) })
+}
+
+/// The names that the tables of a folder settle, which a rerun does not ask for again, and the
+/// number its first new archive takes.
+struct SettledNames {
+    names: HashSet<String>,
+    next_archive: usize,
+}
+
+impl SettledNames {
+    fn read(folder: &Path, failed_again: bool) -> Result<Self> {
+        fs::create_dir_all(folder)?;
+        let mut settled = Self { names: HashSet::new(), next_archive: 0 };
+        let pattern = folder.join("fetched-*.parquet");
+        for table in glob::glob(pattern.to_str().context("the glob is not UTF-8")?)? {
+            let table = table?;
+            let number =
+                table.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.strip_prefix("fetched-"));
+            let number: usize = number.and_then(|number| number.parse().ok()).context("a table with no number")?;
+            settled.next_archive = settled.next_archive.max(number + 1);
+            let mut read = 0;
+            read_columns(&table, &["name", "outcome", "tar_byte_offset"], &mut read, |batch| {
+                let (names, outcomes) = (text_values(batch, "name")?, text_values(batch, "outcome")?);
+                let offsets = batch.column_by_name("tar_byte_offset").context("a table with no offsets")?;
+                for row in 0..batch.num_rows() {
+                    // A table rebuilt from its archive has the bytes of a file and no outcome.
+                    let is_settled = match text_at(&outcomes, row) {
+                        Some(outcome) => outcome != "failed" || !failed_again,
+                        None => offsets.is_valid(row),
+                    };
+                    if let (Some(name), true) = (text_at(&names, row), is_settled) {
+                        settled.names.insert(name.to_string());
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(settled)
+    }
+}
+
+/// What one worker owns while it reads addressed files: its buffers, its archive, the rows of
+/// its table, its pace and its counts.
+struct AddressWorker {
+    /// The file being read.
+    head: Vec<u8>,
+    /// The address of a rendering, written by a renderer.
+    rendered: String,
+    /// The size the host named of the file being read.
+    whole_bytes: Option<u64>,
+    /// Shrinks a picture that holds more pixels than are wanted, before it is kept.
+    shrinker: PictureShrinker,
+    /// A file ffprobe reads a head from.
+    probed: PathBuf,
+    folder: PathBuf,
+    /// The number of the open archive, and how far apart this worker's numbers lie.
+    number: usize,
+    step: usize,
+    table: PathBuf,
+    archive: tar::Builder<BufWriter<File>>,
+    archive_end: usize,
+    names: StringBuilder,
+    addresses: StringBuilder,
+    asked: StringBuilder,
+    media: StringBuilder,
+    outcomes: StringBuilder,
+    whole: Int64Builder,
+    offsets: Int64Builder,
+    lengths: Int64Builder,
+    /// The bytes this worker may write before it stops, and has written.
+    share: Option<u64>,
+    written: u64,
+    pace: Pace,
+    /// How long it waits before it asks a busy host again, doubling while the host stays busy.
+    wait: Duration,
+    /// Files of the current lane that failed one after another.
+    failed_in_a_row: usize,
+    read: u64,
+    outcome_counts: [usize; 6],
+    failure: Option<anyhow::Error>,
+}
+
+const OUTCOMES: [&str; 6] = ["whole", "head", "gone", "refused", "failed", "shrunk"];
+
+impl AddressWorker {
+    /// The worker whose archives take `number` and every `step`-th number after it.
+    fn new(folder: &Path, number: usize, step: usize, share: Option<u64>, rate: Option<u64>) -> Result<Self> {
+        let table = folder.join(format!("fetched-{number:06}.parquet"));
+        let archive = tar::Builder::new(BufWriter::new(File::create_new(table.with_extension("tar"))?));
+        Ok(Self {
+            folder: folder.to_path_buf(),
+            number,
+            step,
+            head: Vec::new(),
+            rendered: String::new(),
+            whole_bytes: None,
+            shrinker: PictureShrinker::new()?,
+            probed: folder.join(format!("probed-{number:06}")),
+            table,
+            archive,
+            archive_end: 0,
+            names: StringBuilder::new(),
+            addresses: StringBuilder::new(),
+            asked: StringBuilder::new(),
+            media: StringBuilder::new(),
+            outcomes: StringBuilder::new(),
+            whole: Int64Builder::new(),
+            offsets: Int64Builder::new(),
+            lengths: Int64Builder::new(),
+            share,
+            written: 0,
+            pace: Pace { share: rate, due: Instant::now() },
+            wait: FIRST_WAIT,
+            failed_in_a_row: 0,
+            read: 0,
+            outcome_counts: [0; 6],
+            failure: None,
+        })
+    }
+
+    fn has_its_share(&self) -> bool {
+        self.share.is_some_and(|share| self.written >= share) || self.failure.is_some()
+    }
+
+    /// Appends the file just read to the archive and its row to the table, or the row alone of a
+    /// file that did not come; after a busy host it waits before the lane goes on.
+    fn record(&mut self, name: &str, address: &str, pixels: usize, fetched: Result<Fetched>) {
+        // A whole picture above the pixels wanted is shrunk to them, and only that is kept.
+        let shrunk = match &fetched {
+            Ok(Fetched { kind: MediaKind::Picture, is_whole: true }) => self.shrinker.shrink(&self.head, pixels),
+            _ => None,
+        };
+        let is_shrunk = shrunk.is_some();
+        if let Some(shrunk) = shrunk {
+            self.head = shrunk;
+        }
+        let outcome = match &fetched {
+            Ok(Fetched { is_whole: true, .. }) if is_shrunk => 5,
+            Ok(Fetched { is_whole: true, .. }) => 0,
+            Ok(Fetched { is_whole: false, .. }) => 1,
+            Err(error) => match error.downcast_ref::<ureq::Error>() {
+                Some(ureq::Error::StatusCode(404 | 410)) => 2,
+                Some(ureq::Error::StatusCode(status))
+                    if (400..500).contains(status) && ![408, 429].contains(status) =>
+                {
+                    3
+                }
+                Some(_) => 4,
+                None if error.downcast_ref::<std::io::Error>().is_some() => 4,
+                None => 3,
+            },
+        };
+        self.outcome_counts[outcome] += 1;
+        self.names.append_value(name);
+        self.addresses.append_value(address);
+        self.asked.append_value(if self.rendered.is_empty() { address } else { &self.rendered });
+        self.outcomes.append_value(OUTCOMES[outcome]);
+        self.whole.append_option(self.whole_bytes.and_then(|size| i64::try_from(size).ok()));
+        self.whole_bytes = None;
+        match fetched {
+            Ok(fetched) => {
+                self.media.append_value(fetched.kind.name());
+                if let Err(error) = self.append_member(name) {
+                    self.failure = Some(error);
+                }
+                (self.wait, self.failed_in_a_row) = (FIRST_WAIT, 0);
+            }
+            Err(error) => {
+                self.media.append_null();
+                self.offsets.append_null();
+                self.lengths.append_null();
+                self.failed_in_a_row = if outcome == 4 { self.failed_in_a_row + 1 } else { 0 };
+                if self.failed_in_a_row == FAILURES_THAT_END_A_LANE {
+                    eprintln!("{} is left for a rerun after {address}: {error:#}", host_name(address));
+                }
+            }
+        }
+    }
+
+    fn append_member(&mut self, name: &str) -> Result<()> {
+        // A longer name takes a block of its own before the member's header, which would move it.
+        ensure!(name.len() < 100, "{name:?} is too long a name for a member");
+        let mut header = tar::Header::new_gnu();
+        header.set_size(self.head.len() as u64);
+        header.set_mode(0o644);
+        self.archive.append_data(&mut header, name, self.head.as_slice())?;
+        self.offsets.append_value(i64::try_from(self.archive_end + TAR_BLOCK)?);
+        self.lengths.append_value(i64::try_from(self.head.len())?);
+        self.archive_end += TAR_BLOCK + self.head.len().next_multiple_of(TAR_BLOCK);
+        self.written += self.head.len() as u64;
+        // A full archive is finished with its table and the next one opened, so that finished
+        // parts appear while the run goes on.
+        if self.archive_end >= ARCHIVE_BYTES {
+            self.finish_part()?;
+            self.number += self.step;
+            self.table = self.folder.join(format!("fetched-{:06}.parquet", self.number));
+            let archive = File::create_new(self.table.with_extension("tar"))?;
+            (self.archive, self.archive_end) = (tar::Builder::new(BufWriter::new(archive)), 0);
+        }
+        Ok(())
+    }
+
+    /// Ends the last archive with its table, and adds what the worker read and wrote.
+    fn close(&mut self, footprint: &mut Footprint) -> Result<()> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        self.finish_part()?;
+        _ = fs::remove_file(&self.probed);
+        footprint.read += self.read;
+        footprint.written += self.written;
+        Ok(())
+    }
+
+    /// Ends the open archive and writes the table beside it, which marks the pair as finished.
+    fn finish_part(&mut self) -> Result<()> {
+        self.archive.get_mut().flush()?;
+        self.archive.finish()?;
+        let text = |name: &str| Field::new(name, DataType::Utf8, true);
+        let number = |name: &str| Field::new(name, DataType::Int64, true);
+        let schema = Arc::new(Schema::new(vec![
+            text("name"),
+            text("address"),
+            text("asked"),
+            text("media"),
+            text("outcome"),
+            number("whole_bytes"),
+            number("tar_byte_offset"),
+            number("tar_byte_length"),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(self.names.finish()),
+            Arc::new(self.addresses.finish()),
+            Arc::new(self.asked.finish()),
+            Arc::new(self.media.finish()),
+            Arc::new(self.outcomes.finish()),
+            Arc::new(self.whole.finish()),
+            Arc::new(self.offsets.finish()),
+            Arc::new(self.lengths.finish()),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), columns)?;
+        let mut writer = parquet_and_tar_shards::writer(File::create_new(&self.table)?, schema, FETCHED_IN_GROUP)?;
+        writer.write(&batch)?;
+        writer.close()?;
+        Ok(())
+    }
+}
+
+impl Fetcher {
+    /// Reads every listed file that the tables of `folder` have not settled, lane by lane, into an
+    /// archive and a table of each worker's own.
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_addressed(
+        &self,
+        files: &AddressedFiles,
+        detail: &WantedDetail,
+        connections_per_host: NonZeroUsize,
+        folder: &Path,
+        bytes: Option<u64>,
+        threads: usize,
+        failed_again: bool,
+        footprint: &mut Footprint,
+    ) -> Result<()> {
+        let settled = SettledNames::read(folder, failed_again)?;
+        let is_open = |file: &&AddressedFile| !settled.names.contains(files.text(&file.name));
+        // Each host is a slice of its address in the arena, so the list holds no text of its own.
+        let mut open: Vec<(&str, &AddressedFile)> =
+            files.listed.iter().filter(is_open).map(|file| (host_name(files.text(&file.address)), file)).collect();
+        open.sort_by(|left, right| compare_hosts(left.0, right.0));
+        let needs_contact = open.iter().any(|(host, _)| host.eq_ignore_ascii_case(WIKIMEDIA_HOST));
+        ensure!(
+            self.wikimedia_agent.is_some() || !needs_contact,
+            "set {WIKIMEDIA_CONTACT} to fetch from {WIKIMEDIA_HOST}"
+        );
+        let mut lanes = lanes_by_host(&open, connections_per_host);
+        // Longest first, so that dealing them out in turn gives every worker about as much.
+        lanes.sort_by_key(|lane| std::cmp::Reverse(lane.places.len()));
+        let active = lanes.len().clamp(1, threads);
+        let share = bytes.map(|bytes| bytes / active as u64);
+        let rate = self.rate.map(|rate| (rate / active as u64).max(1));
+        let mut workers = (0..active)
+            .map(|worker| AddressWorker::new(folder, settled.next_archive + worker, active, share, rate))
+            .collect::<Result<Vec<_>>>()?;
+        // A worker waits on a socket nearly all its time, so each is a plain thread that sleeps
+        // there and ends with its last lane; a pool whose idle workers spin would burn every core.
+        std::thread::scope(|scope| {
+            for (place, worker) in workers.iter_mut().enumerate() {
+                let (lanes, open) = (&lanes, &open);
+                scope.spawn(move || {
+                    for lane in lanes.iter().skip(place).step_by(active) {
+                        // A lane is of one host, so its agent and its renderer are found once.
+                        let host = open[lane.places.start].0;
+                        let agent = self.agent_of(host);
+                        let renderer = HOST_RENDERERS.iter().find(|renderer| renderer.host.eq_ignore_ascii_case(host));
+                        let needs_https = host.eq_ignore_ascii_case(WIKIMEDIA_HOST);
+                        (worker.failed_in_a_row, worker.wait) = (0, FIRST_WAIT);
+                        for (_, file) in &open[lane.places.clone()] {
+                            if worker.has_its_share() {
+                                return;
+                            }
+                            // A host that stopped answering is left; a rerun asks for the rest.
+                            if worker.failed_in_a_row == FAILURES_THAT_END_A_LANE {
+                                break;
+                            }
+                            let address = files.text(&file.address);
+                            let mut attempts = 0;
+                            let fetched = loop {
+                                worker.rendered.clear();
+                                let fetched = match !needs_https || address.starts_with("https://") {
+                                    true => self.fetch_rendered(agent, renderer, address, detail, worker),
+                                    false => Err(Refusal("the contact goes over HTTPS alone".into()).into()),
+                                };
+                                attempts += 1;
+                                // A host that says it is busy is asked again for the same file,
+                                // later.
+                                if !fetched.as_ref().is_err_and(is_busy) || attempts == ATTEMPTS {
+                                    break fetched;
+                                }
+                                std::thread::sleep(worker.wait);
+                                worker.wait = (worker.wait * 2).min(LAST_WAIT);
+                            };
+                            worker.record(files.text(&file.name), address, detail.pixels, fetched);
+                        }
+                    }
+                });
+            }
+        });
+        let mut counts = [0; 6];
+        for worker in &mut workers {
+            worker.close(footprint)?;
+            counts.iter_mut().zip(worker.outcome_counts).for_each(|(count, of_worker)| *count += of_worker);
+        }
+        let left = open.len() - counts.iter().sum::<usize>();
+        println!(
+            "{} addresses open: {} whole, {} shrunk, {} heads, {} gone, {} refused, {} failed, {left} left for a rerun",
+            open.len(),
+            counts[0],
+            counts[5],
+            counts[1],
+            counts[2],
+            counts[3],
+            counts[4]
+        );
+        Ok(())
+    }
+
+    /// Reads the host's rendering of a file where the host renders one, and the file as listed
+    /// where it renders none or refuses the rendering.
+    fn fetch_rendered(
+        &self,
+        agent: &ureq::Agent,
+        renderer: Option<&HostRenderer>,
+        address: &str,
+        detail: &WantedDetail,
+        worker: &mut AddressWorker,
+    ) -> Result<Fetched> {
+        let mut rendered = std::mem::take(&mut worker.rendered);
+        let mut fetched = None;
+        // A host renders no larger than the file is, so a rendering it refuses is asked for
+        // smaller; a busy host is left to the caller, which asks again later.
+        for step in 0.. {
+            rendered.clear();
+            if !renderer.is_some_and(|renderer| (renderer.render)(address, detail, step, &mut rendered)) {
+                break;
+            }
+            match self.fetch_head(agent, &rendered, detail, worker) {
+                Err(error) if is_refusal(&error) => {}
+                outcome => {
+                    fetched = Some(outcome);
+                    break;
+                }
+            }
+        }
+        let fetched = fetched.unwrap_or_else(|| {
+            rendered.clear();
+            self.fetch_head(agent, address, detail, worker)
+        });
+        worker.rendered = rendered;
+        fetched
+    }
+
+    /// Reads the file at an address into the worker's buffer as far as the detail reaches.
+    fn fetch_head(
+        &self,
+        agent: &ureq::Agent,
+        address: &str,
+        detail: &WantedDetail,
+        worker: &mut AddressWorker,
+    ) -> Result<Fetched> {
+        worker.head.clear();
+        let mut reply = agent.get(address).header("Accept-Encoding", "identity").call()?;
+        // An agent that follows no redirect answers with the redirect itself.
+        let status = reply.status();
+        if !status.is_success() {
+            return Err(Refusal(format!("a reply of status {status}")).into());
+        }
+        let size = reply.body().content_length();
+        worker.whole_bytes = size;
+        let mut body = reply.body_mut().as_reader();
+        let mut wanted = FIRST_READ_BYTES.min(detail.bytes);
+        loop {
+            let read = body.by_ref().take((wanted - worker.head.len()) as u64).read_to_end(&mut worker.head)?;
+            worker.read += read as u64;
+            worker.pace.wait(read);
+            let Some(kind) = MediaKind::of(&worker.head) else {
+                return Err(Refusal("neither a picture, a film nor a recording".into()).into());
+            };
+            if worker.head.len() < wanted {
+                return Ok(Fetched { kind, is_whole: true });
+            }
+            // One byte past the ceiling tells a file of exactly that size from a larger one.
+            if wanted > detail.bytes {
+                return Err(Refusal(format!("more than {} bytes are wanted of it", detail.bytes)).into());
+            }
+            let next = match detail_reach(kind, &worker.head, size, detail, &worker.probed)? {
+                DetailReach::Enough(end) => {
+                    worker.head.truncate(end);
+                    return Ok(Fetched { kind, is_whole: false });
+                }
+                DetailReach::Until(end) => end.min(detail.bytes),
+                DetailReach::Whole => detail.bytes,
+            };
+            wanted = if next > wanted { next } else { detail.bytes + 1 };
+        }
+    }
+}
+
 fn fetch_source(fetcher: &Fetcher, named: &Named, pool: &mut fu::ThreadPool, footprint: &mut Footprint) -> Result<()> {
     let dataset = find_dataset(&named.name)?;
     ensure!(!dataset.sources.is_empty(), "{} has no source to fetch here; its file says where it lives", dataset.name);
@@ -704,6 +1374,31 @@ fn fetch_source(fetcher: &Fetcher, named: &Named, pool: &mut fu::ThreadPool, foo
             Source::Address { address, folder, size, sha256 } => {
                 let sha256 = sha256.map(parse_sha256).transpose()?;
                 vec![fetcher.url_file(address, &named.output.join(folder), size, sha256)?]
+            }
+            Source::AddressList { list, detail, connections_per_host } => {
+                let download = dataset.download_folder(&named.output);
+                let mut files = AddressedFiles::default();
+                list(&download, &mut files)?;
+                if let Some(addresses) = named.addresses {
+                    let every = files.listed.len().div_ceil(addresses.get()).max(1);
+                    let mut places = 0..files.listed.len();
+                    files.listed.retain(|_| places.next().is_some_and(|place| place.is_multiple_of(every)));
+                }
+                let fetched = download.join("fetched");
+                // The pool has no work while an address list is read, so its workers sleep.
+                pool.sleep(10_000);
+                let threads = named.connections.get();
+                fetcher.fetch_addressed(
+                    &files,
+                    &detail,
+                    connections_per_host,
+                    &fetched,
+                    named.bytes,
+                    threads,
+                    named.failed_again,
+                    footprint,
+                )?;
+                continue;
             }
         };
         fetcher.fetch_all(&wanted, pool, footprint)?;
@@ -840,7 +1535,7 @@ fn keep_ranked(
     let (joins, texts) = (text_values(batch, join)?, text_values(batch, compare)?);
     for row in 0..batch.num_rows() {
         let (Some(value), Some(text)) = (text_at(&joins, row), text_at(&texts, row)) else { continue };
-        let rank = sz::hash(value);
+        let rank = sz::hash(value, 0);
         if rank <= threshold {
             keep(kept, rank, value, text);
         }
@@ -930,7 +1625,7 @@ fn sample(arguments: &Sample, table: &FoldTable, footprint: &mut Footprint, pool
         read_columns(path, &[join], &mut worker.read, |batch| {
             let joins = text_values(batch, join)?;
             for value in (0..batch.num_rows()).filter_map(|row| text_at(&joins, row)) {
-                keep_lowest(&mut worker.lowest, sz::hash(value), limit);
+                keep_lowest(&mut worker.lowest, sz::hash(value, 0), limit);
             }
             Ok(())
         })
@@ -1004,7 +1699,11 @@ fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let mut footprint = Footprint::start();
     let mut pool = worker_pools_and_footprint::spawn(arguments.threads)?;
-    let fetcher = Fetcher::new(HUB, arguments.rate);
+    let connections = match &arguments.verb {
+        Verb::Source(named) => named.connections.get(),
+        _ => pool.threads_count(),
+    };
+    let fetcher = Fetcher::new(HUB, arguments.rate, connections);
     let outcome = match &arguments.verb {
         Verb::Source(named) => fetch_source(&fetcher, named, &mut pool, &mut footprint),
         Verb::Hub(hub) => fetcher
@@ -1109,11 +1808,105 @@ mod tests {
     }
 
     fn fetcher(hub: &str) -> Fetcher {
-        Fetcher { token: None, range: 4096, ..Fetcher::new(hub, None) }
+        Fetcher { token: None, wikimedia_agent: None, range: 4096, ..Fetcher::new(hub, None, 4) }
     }
 
     fn pool(threads: usize) -> fu::ThreadPool {
         worker_pools_and_footprint::spawn(NonZeroUsize::new(threads)).unwrap()
+    }
+
+    /// A progressive JPEG of the given sides, whose pixels do not compress to nothing.
+    fn progressive_picture(width: usize, height: usize) -> Vec<u8> {
+        let pixels: Vec<u8> = (0..3 * width * height).map(|at| (at * at / 7) as u8).collect();
+        let mut encoder = turbojpeg::Compressor::new().unwrap();
+        encoder.set_quality(90).unwrap();
+        encoder.set_progressive(true).unwrap();
+        let image = turbojpeg::Image {
+            pixels: pixels.as_slice(),
+            width,
+            pitch: 3 * width,
+            height,
+            format: turbojpeg::PixelFormat::RGB,
+        };
+        encoder.compress_to_vec(image).unwrap()
+    }
+
+    #[test]
+    fn a_picture_is_read_whole_unless_it_is_longer_than_the_bytes_wanted() {
+        let picture = progressive_picture(1200, 900);
+        let (address, _) =
+            serve(|_| vec![("/picture.jpg".into(), picture.clone(), String::new())], Behaviour::default());
+        let folder = tempfile::tempdir().unwrap();
+        let fetcher = fetcher(&address);
+        let mut worker = AddressWorker::new(folder.path(), 0, 1, None, None).unwrap();
+        let wanted = |bytes: usize| WantedDetail { pixels: 500_000, seconds: f64::INFINITY, bytes };
+        let address = format!("{address}/picture.jpg");
+        // A progressive picture above the wanted pixels still comes whole: its first scans alone
+        // are too coarse.
+        let fetched = fetcher.fetch_head(&fetcher.agent, &address, &wanted(64 << 20), &mut worker).unwrap();
+        assert!(fetched.is_whole && worker.head == picture);
+        assert!(fetcher.fetch_head(&fetcher.agent, &address, &wanted(picture.len() - 1), &mut worker).is_err());
+        assert!(fetcher.fetch_head(&fetcher.agent, &address, &wanted(picture.len()), &mut worker).unwrap().is_whole);
+    }
+
+    #[test]
+    fn a_host_gets_no_more_lanes_than_its_connections_and_every_address_one() {
+        let mut files = AddressedFiles::default();
+        for at in 0..10 {
+            files.push(&format!("https://Many.example/{at}.jpg"), "many");
+        }
+        files.push("https://few.example/0.jpg", "few");
+        files.push("https://user@many.example:8080/last.jpg#few.example", "many");
+        let mut open: Vec<(&str, &AddressedFile)> =
+            files.listed.iter().map(|file| (host_name(files.text(&file.address)), file)).collect();
+        open.sort_by(|left, right| compare_hosts(left.0, right.0));
+        let lanes = lanes_by_host(&open, NonZeroUsize::new(4).unwrap());
+        let lanes_of =
+            |host: &str| lanes.iter().filter(|lane| open[lane.places.start].0.eq_ignore_ascii_case(host)).count();
+        assert_eq!((lanes_of("many.example"), lanes_of("few.example")), (4, 1));
+        assert_eq!(lanes.iter().map(|lane| lane.places.len()).sum::<usize>(), 12);
+    }
+
+    #[test]
+    fn the_contact_goes_to_the_one_host_and_to_no_name_that_resembles_it() {
+        let with_contact =
+            Fetcher { wikimedia_agent: Some(ureq::Agent::new_with_defaults()), ..fetcher("http://hub.example") };
+        let gets_contact = |address: &str| {
+            std::ptr::eq(with_contact.agent_of(host_name(address)), with_contact.wikimedia_agent.as_ref().unwrap())
+        };
+        assert!(gets_contact("https://upload.wikimedia.org/wikipedia/commons/a/ab/File.jpg"));
+        assert!(gets_contact("https://UPLOAD.Wikimedia.org:443/wikipedia/commons/a/ab/File.jpg"));
+        for other in [
+            "https://notupload.wikimedia.org/file.jpg",
+            "https://commons.wikimedia.org/file.jpg",
+            "https://upload.wikimedia.org.example/file.jpg",
+            "https://example.org/#upload.wikimedia.org",
+            "https://upload.wikimedia.org@example.org/file.jpg",
+            "https://example.org/?host=upload.wikimedia.org",
+        ] {
+            assert!(!gets_contact(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_rendering_is_asked_under_the_wanted_pixels() {
+        let wanted = WantedDetail { pixels: 2_000_000, seconds: 30.0, bytes: 64 << 20 };
+        let root = "https://upload.wikimedia.org/wikipedia/commons";
+        let mut rendered = String::new();
+        assert!(render_wikimedia(&format!("{root}/a/ab/Bridge.JPG"), &wanted, 0, &mut rendered));
+        assert_eq!(rendered, format!("{root}/thumb/a/ab/Bridge.JPG/1280px-Bridge.JPG"));
+        rendered.clear();
+        assert!(render_wikimedia(&format!("{root}/c/cd/Walk.webm"), &wanted, 1, &mut rendered));
+        assert_eq!(rendered, format!("{root}/transcoded/c/cd/Walk.webm/Walk.webm.480p.vp9.webm"));
+        assert!(!render_wikimedia(&format!("{root}/c/cd/Walk.webm"), &wanted, 4, &mut rendered));
+        rendered.clear();
+        assert!(!render_wikimedia(
+            &format!("{root}/thumb/a/ab/Bridge.JPG/330px-Bridge.JPG"),
+            &wanted,
+            0,
+            &mut rendered
+        ));
+        assert!(!render_wikimedia(&format!("{root}/e/ef/Song.ogg"), &wanted, 0, &mut rendered));
     }
 
     #[test]

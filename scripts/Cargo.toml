@@ -19,12 +19,20 @@ name = "annotate_spatial_captions"
 path = "tools/annotate_spatial_captions.rs"
 
 [[bin]]
+name = "caption_media_and_check_negatives"
+path = "tools/caption_media_and_check_negatives.rs"
+
+[[bin]]
 name = "check_shards_against_tests"
 path = "tools/check_shards_against_tests.rs"
 
 [[bin]]
 name = "fetch_downloads_by_ranges"
 path = "tools/fetch_downloads_by_ranges.rs"
+
+[[bin]]
+name = "mine_core_rows"
+path = "tools/mine_core_rows.rs"
 
 [[bin]]
 name = "pack_downloads_into_shards"
@@ -49,6 +57,8 @@ aws-config = "1"
 aws-sdk-s3 = "1"
 # The S3 client's own, for the checksums it is sent.
 aws-smithy-types = "1"
+# The pictures of the page that `mine_core_rows show` writes, inside its one file.
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 # The checksum of a whole object that S3 checks an upload in parts against.
@@ -56,20 +66,20 @@ crc-fast = "1"
 csv = "1"
 fast_image_resize = { version = "5", default-features = false }
 flate2 = "1"
-forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "85d1f08b8345d6bbfc374c7d688cc3896a71acf2" }
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "db31d7dafef7323bc7c23e5fe7a55e95c083e5b4" }
 futures = "0.3"
 glob = "0.3"
 html-escape = "0.2"
 libc = "0.2"
 memmap2 = "0.9"
 # Without `parallel`, which pulls in NumKong's own ForkUnion: one build links one `forkunion`.
-numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKong", rev = "e6042d67aa0b6de9d82e3b99e044278fed089c94", features = ["std"] }
+numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKong", rev = "30418355ba791ad9e6fcedf1544267f52dcd268a", features = ["std"] }
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde-pickle = "1.2"
 serde_json = "1"
-stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "ec4562c452d18945a6fa9f872cb71b4086178907", default-features = false }
+stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "34f99d2cfed1cd9191b81a7e677b5c3950cd27fa", default-features = false }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

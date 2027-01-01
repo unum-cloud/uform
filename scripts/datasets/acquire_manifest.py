@@ -328,11 +328,9 @@ STAGING_ROWS: list[StagingRow] = [
         estimated_full_gigabytes=16.0,  # skipped in bulk; ~16 GB partial already on disk.
         estimated_download_gigabytes=0.0,
         fraction_mechanism="fraction",
-        # Skipped in bulk staging: img2dataset URL-crawl hangs on dead links and blocks every
-        # worker; stage datacomp_small on its own with tuned img2dataset timeouts/retries, then
-        # restore the _uv(...) command.
+        # Fetched by address in Rust, outside this staging.
         download_command=None,
-        flag="url_crawl via acquire (img2dataset); skipped in bulk run — stage separately (dead-link crawl too slow).",
+        flag="fetched by `fetch_downloads_by_ranges source datacomp-small`, not staged here.",
     ),
     StagingRow(
         dataset="cc12m",

@@ -64,6 +64,19 @@ cargo run --release --bin fetch_downloads_by_ranges -- url https://example.org/a
 cargo run --release --bin fetch_downloads_by_ranges -- sample --shaped 'shaped/*.parquet' --source 'source/*.parquet' --join url --compare text
 ```
 
+__Address lists.__
+A dataset may name a list of addresses, which its file reads out of its download.
+`source <name>` reads each address in one reply, as far as the dataset's wanted detail reaches, and closes it there.
+A picture is read whole, since the first scans of a progressive JPEG alone are too coarse, and a file above the dataset's bytes is refused.
+A film or a recording is read to the share of its bytes that the wanted seconds are of its length, and a quarter more.
+A host is asked on at most the connections the dataset allows it, and a host that renders at a size is asked for the size wanted.
+The files land in `<download>/fetched/`, in a `.tar` beside a table of every address tried and what came of it, and a rerun asks only for what was never asked.
+`--failed-again` asks for the failed ones too.
+`--connections N` is how many addresses are read at once, each on a thread that sleeps on its socket, apart from the `--threads` that hash and write the other sources.
+`--addresses N` takes about N of the list, spread evenly over it, and `--bytes 80G` ends a run once it has fetched that much.
+A host that fails three times in a row is left for the next run.
+`WIKIMEDIA_CONTACT`, when set, is sent to `upload.wikimedia.org` alone and over HTTPS, and addresses of that host are refused without it.
+
 __Where files land.__
 A hub dataset lands in `<output>/<owner>--<name>`, the folder that `pairs` and `pictures` read as `--sources`, and a file at an address lands in the folder that its dataset's file or `--output` names.
 The revision is resolved to a commit first, and every file is listed and fetched at that commit, which the run prints.
@@ -143,6 +156,7 @@ A name is a UUID of version 8, made from the first 16 bytes of the SHA-256 of a 
 A hash is the SHA-256 of the original file, its 32 bytes before any re-encoding.
 A shard whose pictures lie in a `.tar`, or whose clips were cut from a film that `key` names, gets its names when it is packed, and `rewrite_bucket_shards write` refuses one that has none.
 A row that has names keeps them, and they are never computed again.
+A picture fetched by its address is named by the SHA-256 its source publishes of the file, and by that of the bytes fetched where the source publishes none.
 A start is in whole milliseconds, rounded to the nearest with halves up, printed in decimal after a zero byte.
 The columns of a shard decide its form, never its path, so a shard that a builder has just written and its copy in a bucket give a row the same names.
 
@@ -263,7 +277,10 @@ A list names each row by `shard`, `row` and `key`; `first_step` puts the rows th
 A key may be the 32 bytes of a SHA-256 or the older text, and a listed row whose shard holds another key at its place is counted and gets no request.
 A table holds the shard in `name` and its count of rows in `rows`, then the `row`, its 32-byte `key`, the `language` and the `text`, so the translator joins its texts back by shard, row and language.
 A row of a shard whose keys are not yet 32 bytes is refused.
-A row asks again for each language that only an older translator wrote, and for new languages until it has two, drawn from its key.
+A row without `key` is named by its `item`, as a recording is.
+Each language names the translator that writes it, an optional second one and whether it may reason, and a request carries these and the start of the row's long description.
+A row asks again for each language that only another translator wrote, and for new languages until it has two, drawn from its key.
+`--languages` asks for the same languages in every listed row.
 A picture gives its short English originals, or else the first sentence of its description.
 A clip gives its short English captions, or else the first sentence of a long one.
 A row without a usable English caption gets no translation, and the run counts such rows by dataset and reason.
@@ -275,9 +292,13 @@ Each text is held against its row in the shard under `--root`, and takes that ro
 It writes the texts for `--new-captions` to `new-captions-<part>.parquet`, and the captions for `--captions` to `remove-<part>.tsv`.
 A caption of a `--remove` list goes into the second only if its `part` is one that `--stored` names and its row holds it, under the model whose columns hold it.
 A `--leave-out` list leaves texts out of the write by shard, row and language, and a text that a `--skipped` list names stops the run before anything is written.
-A text of any translator but TranslateGemma 27B, or a row with two texts in one language, stops the run as well.
+A text of a translator that is not its language's, or a row with two texts in one language, stops the run as well.
 A text whose row has another key or whose shard has another count of rows is refused, and so is a caption to remove that its row does not hold.
 Each refused line goes to the `.refused.tsv` beside its list, and the run prints a line for each table and each list with what it read, left out, listed, removed and refused.
+
+Its verb `send` posts the requests of one translator to a host, a caption a call, and writes the finished tables.
+The address and the key come from `TRANSLATION_HOST_ADDRESS` and `TRANSLATION_HOST_KEY`.
+No call is made that could pass `--most-dollars`, and a stopped run goes on by the same command without paying for an answer twice.
 
 | Before                   | After                                    |
 | ------------------------ | ---------------------------------------- |
@@ -289,6 +310,15 @@ The new forms in full:
 cargo run --release --bin translate_captions_and_texts -- request rows.parquet --root corpus --output requests
 cargo run --release --bin translate_captions_and_texts -- write-back --tables 'ready/third/*/*.parquet' --root bucket --leave-out article-zh.parquet --skipped captions-skipped-zh-clips.parquet --remove article-zh.parquet --stored first second --output lists
 ```
+
+`caption_media_and_check_negatives` asks a model that describes media about listed rows, and turns its answers into lists that `rewrite_bucket_shards write` appends.
+`request-captions` writes the media and a batch file that asks for a description, a caption and altered captions of each row.
+`request-checks` writes the batch of a second call, which judges candidate wrong captions, and `write-back` turns its answers into columns.
+`write-captions` makes them from the first call alone.
+Only sets that the tool names are sent to an outside service, and a batch that could cost more than `--dollars-left` is refused.
+
+`mine_core_rows` lists the pictures that public models place differently and that hold the most to see.
+`sample` draws the rows, `select` scores them and refuses those near a test, repeated, too small or misshapen, and `show` writes a page of them.
 
 `annotate_spatial_captions` derives columns of training shards from outside labels, as lists that `rewrite_bucket_shards write` appends.
 Its verb `spatial-captions` gives each clip of Charades up to four sentences of where Action Genome's labels put two objects around the person, each with a twin that exchanges their places.
@@ -305,6 +335,7 @@ cargo run --release --bin annotate_spatial_captions -- spatial-captions --labels
 - `pack_downloads_into_shards pictures <sets>` packs the pictures of a set into `.tar` files with a row for each picture beside them.
 - `pack_downloads_into_shards clips plan|write <dataset>` cuts the films of a dataset into keyframe-aligned clips.
 - `pack_downloads_into_shards merge <prefix>` rewrites the small shards of one subset into few.
+- `pack_downloads_into_shards extents <prefix>` lists the stored extent of clips and recordings.
 - `pack_downloads_into_shards pairs <sets>` shapes downloaded text pairs into sets.
 - `pack_downloads_into_shards wikipedia hold-out|export` makes retrieval pairs from the articles of USearchWiki.
 
@@ -319,12 +350,15 @@ Each verb runs on one ForkUnion pool whose workers keep what they read, made and
 | `wikipedia-pairs export ...`   | `pack_downloads_into_shards wikipedia export ...`    |
 
 __Pictures.__
-`pack_downloads_into_shards pictures` packs two downloaded sets, `seraphim-drones` and `fireviewer`.
-A picture is stored as a JPEG of at most 1,024 pixels on its longer side, and one that does not decode is counted and left out.
+`pack_downloads_into_shards pictures` packs three downloaded sets, `seraphim-drones`, `fireviewer` and `datacomp-small`.
+A JPEG of one sequential scan within the set's pixels is stored in the bytes it arrived in, and any other within them in the same coefficients as one sequential scan.
+A larger one is shrunk to the set's pixels and encoded once, and one in a layout the loader does not decode on the GPU is encoded at its own size.
+A picture that does not decode, or is no JPEG, is counted and left out.
+A set fetched by address gets each picture's `address` and its source's text as `original_caption_english`, and a picture whose shape is no longer the one its source names is counted and left out.
 `collection` names the gathered set that a picture is from, where the source says.
 `other_class_grounding` names only classes that the same collection marks, since a class that it never marks may be in the picture.
 The source's own test split goes to `test/`, and a file that the source holds twice is kept once.
-It names each picture's `item` and `source` from the file as the source holds it, and adds no captions.
+It names each picture's `item` and `source` from the file as the source holds it, and writes no caption of its own.
 
 __Clips.__
 `pack_downloads_into_shards clips` stream-copies each clip, or first transcodes it to 8-bit 4:2:0 H.264 with libx264, in the range it had, when the codec is outside `video_codec_t` or its pixels are other than the 8-bit 4:2:0 that NVDEC decodes.
@@ -337,6 +371,11 @@ With `--bucket`, each complete shard is put into the bucket as a new object and 
 Films of one size go to one worker in the order listed, so the first of two films with the same bytes is the one packed.
 Each worker numbers its shards of a subset from its own place after those held, every `--threads`-th number, so a pass may leave gaps.
 Each worker completes a subset's shard only when it is full or the pass ends, and `pack_downloads_into_shards merge <prefix>` rewrites the small shards of one subset into as few shards of up to 1 GiB as their bytes allow, deleting the old ones only after the new ones are read back.
+
+__Extents.__
+A clip that `clips` cuts has `stored_width`, `stored_height`, `stored_frames` and `stored_seconds` in its row, with `film_has_sound`, which says whether its film had a sound track before the clip was cut without it.
+`pack_downloads_into_shards extents <prefix>` lists the first four of every clip or recording under a prefix, for `rewrite_bucket_shards write --new-columns`.
+Frames are the packets of the first video stream, counted, and a recording has only its seconds.
 
 __Pairs.__
 `pack_downloads_into_shards pairs` makes eleven sets: `stackexchange`, `stackoverflow`, `hackernews`, `s2orc`, `c4-200m`, `google-text-norm`, `github-typo`, `msmarco`, `webfaq`, `webfaq-aligned` and `webfaq-negatives`.
@@ -642,7 +681,7 @@ Captioned images train the image-text contrastive objective.
 | ✔ [COCO Captions][coco]         | image-text | parquet              |      3 |
 | ✔ [Conceptual 12M][cc12m]       | image-text | WebDataset → parquet |      1 |
 | ✔ [LAION-CC3M][cc3m]            | image-text | WebDataset → parquet |      1 |
-| 🔜 [DataComp-small][datacomp]   | image-text | WebDataset → parquet |      1 |
+| ✔ [DataComp-small][datacomp]    | image-text | addresses → parquet  |      1 |
 | 🔜 [BLIP3-KALE][kale]           | image-text | parquet (URLs)       |      — |
 | 🔜 [LAION-Aesthetics][laionaes] | image-text | parquet (URLs)       |      — |
 | 🔜 [ImageNet][imagenet]         | image      | JPEG                 |      — |
@@ -665,7 +704,7 @@ Captioned images train the image-text contrastive objective.
 
 > ¹ Hard negatives are mined offline by `mine_hard_negatives.py` (eight per row) and the first non-empty caption is the positive.
 > ² Repacked from WebDataset tars to parquet by the `webdataset` source kind and read zero-copy through `paired_loader_parquet_t`.
-> ³ URL-only metadata (CLIP scores but no decoded bytes), so each needs an `img2dataset`-style fetch into parquet before a loader can read it.
+> ³ URL-only metadata (CLIP scores but no decoded bytes), so each is fetched by `fetch_downloads_by_ranges source <name>` before a loader can read it.
 > ⁴ Single-file pull + repack (image struct + a `captions` list<string>).
 
 All ship decoded bytes (no URL fetch): DOCCI's dense human description, XM3600's 36-language human captions (cross-lingual multi-positive), RSICD's 5 captions, and DocLayNet's layout class names (a WEAK signal — its bbox/mask head is out of scope).
@@ -714,6 +753,20 @@ The `royokong/fashioniq_val` mirror ships both images' bytes, but it is staged h
 [flickr30k]: https://huggingface.co/datasets/nlphuji/flickr30k
 [finehard]: https://huggingface.co/datasets/qihoo360/FineHARD
 [strap]: https://huggingface.co/datasets/vrg-prague/STRAP
+
+### Label Sets
+
+Sets packed by `pack_downloads_into_shards pictures`, whose pictures carry the classes their source marks and no caption.
+Neither is named by a mixture yet.
+
+| Set                 | Shows                        | Training rows | Test rows | Withheld | Licence                      |
+| ------------------- | ---------------------------- | ------------: | --------: | -------: | ---------------------------- |
+| `seraphim-drones` ¹ | drones, and pictures without |        73,712 |     8,349 |    1,422 | CC BY 4.0                    |
+| `fireviewer` ²      | fire and smoke from above    |         8,779 |     8,584 |   24,751 | CC BY-SA 4.0 or Apache 2.0 ³ |
+
+> ¹ Withheld are 18 rows a frozen test holds, 1,213 that `military-objects` holds, and 191 that its own test part holds.
+> ² From lookouts, drones and satellites; withheld are 527 rows that `wildfire-smoke` holds, and all but one picture of each camera view and label set.
+> ³ By row.
 
 ### VLM Instructions
 

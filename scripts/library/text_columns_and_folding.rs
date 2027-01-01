@@ -20,6 +20,22 @@ use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
+/// Every translator whose columns a shard may hold: its name in the tables, and the start of the
+/// names of its columns.
+pub const TRANSLATORS: [(&str, &str); 6] = [
+    ("translategemma-27b", "translategemma27b"),
+    ("hy-mt3-7b", "hymt3_7b"),
+    ("deepseek-v4.1-flash", "deepseekv41flash"),
+    ("inkling-2-small", "inkling2small"),
+    ("translategemma-12b", "translategemma12b"),
+    ("nllb-200-3.3b", "nllb3b"),
+];
+/// The places of the translators that still write.
+pub const TRANSLATEGEMMA_27B: usize = 0;
+pub const HY_MT3_7B: usize = 1;
+pub const DEEPSEEK_V41_FLASH: usize = 2;
+pub const INKLING_2_SMALL: usize = 3;
+
 /// The texts of a column as Arrow stores them, borrowed. A dictionary is cast once per batch by
 /// the caller.
 pub enum TextColumn<'batch> {
@@ -160,7 +176,7 @@ fn decode_found_html_entities_into(text: &str, out: &mut String) -> bool {
 
 /// Writes the text into `out` with its references read, and those that were escaped once more read
 /// again through `once`; says whether the text had any.
-fn decode_nested_html_entities_into(text: &str, out: &mut String, once: &mut String) -> bool {
+pub fn decode_nested_html_entities_into(text: &str, out: &mut String, once: &mut String) -> bool {
     out.clear();
     if !decode_found_html_entities_into(text, out) {
         return false;

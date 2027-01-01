@@ -499,7 +499,7 @@ fn section_rows(title: &str, sections: &[Section], proses: &[Option<String>], se
     let mut others: Vec<usize> = (0..sections.len())
         .filter(|&at| proses[at].is_some() && sections[at].level > 0 && !sections[at].heading.is_empty())
         .collect();
-    others.sort_by_key(|&at| sz::hash_with_seed((at as u64).to_le_bytes(), seed));
+    others.sort_by_key(|&at| sz::hash((at as u64).to_le_bytes(), seed));
     let text = |at: usize| proses[at].as_deref().unwrap_or_default();
     let mut rows = Vec::new();
     if sections.first().is_some_and(|lead| lead.level == 0) && !text(0).is_empty() {
@@ -680,7 +680,7 @@ const LANGUAGES_TOGETHER: usize = 8;
 type Place = (u16, u32);
 
 fn draw(item: u32, salt: u64) -> u64 {
-    sz::hash_with_seed(item.to_le_bytes(), salt)
+    sz::hash(item.to_le_bytes(), salt)
 }
 
 /// Up to `rows` leads, from the subjects most editions cover, in groups of up to eight languages.
@@ -810,7 +810,7 @@ fn queries(
     let words_at = |at: usize| &spilled[at + 5..at + 5 + spilled[at + 4] as usize];
     while at < spilled.len() {
         let words = words_at(at);
-        links.push((sz::hash(words), u32::from_le_bytes(spilled[at..at + 4].try_into()?), at));
+        links.push((sz::hash(words, 0), u32::from_le_bytes(spilled[at..at + 4].try_into()?), at));
         at += 5 + words.len();
     }
     links.sort_unstable();
@@ -859,7 +859,7 @@ fn queries(
         };
         queries.into_iter().filter(is_kept).collect()
     };
-    queries.sort_by_cached_key(|query| sz::hash(query.words.as_bytes()));
+    queries.sort_by_cached_key(|query| sz::hash(query.words.as_bytes(), 0));
     let told = queries.iter().filter(|query| query.likeness != Likeness::Same).count();
     let (mut titles, most) = (0, (told as f64 * title_share / (1.0 - title_share)) as usize);
     queries.retain(|query| {
@@ -1061,7 +1061,7 @@ impl Edition {
         self.links.write_all(&harvest.links)?;
         for Found { key, title, item, is_held_out, rows } in harvest.found {
             for row in rows {
-                if !self.seen.insert(sz::hash(&row.passage)) {
+                if !self.seen.insert(sz::hash(&row.passage, 0)) {
                     self.repeated += 1;
                     continue;
                 }
@@ -1090,7 +1090,7 @@ impl Edition {
     /// Shuffles the rows at hand, which keeps the sections of one article apart, and writes them.
     fn write_shard(&mut self, set: &Set) -> Result<()> {
         let mut rows = std::mem::take(&mut self.rows);
-        rows.sort_by_cached_key(|row| sz::hash(row.item.to_be_bytes()));
+        rows.sort_by_cached_key(|row| sz::hash(row.item.to_be_bytes(), 0));
         self.sections += write_pair_shard(set, &self.name, self.sections.shards, &rows.iter().collect::<Vec<_>>())?;
         Ok(())
     }
@@ -1317,7 +1317,7 @@ pub fn export(arguments: &Export, pool: &mut fu::ThreadPool) -> Result<()> {
         let (title, text) = leads.texts(at);
         let lead = leads.by_page[at as usize];
         // Half the subjects that links name keep their title.
-        let words = named[wiki as usize].get(&at).filter(|_| sz::hash(lead.key.to_le_bytes()).is_multiple_of(2));
+        let words = named[wiki as usize].get(&at).filter(|_| sz::hash(lead.key.to_le_bytes(), 0).is_multiple_of(2));
         PairRow {
             query: words.map_or(title, |words| words).into(),
             passage: text.into(),

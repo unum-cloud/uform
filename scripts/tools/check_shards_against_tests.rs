@@ -2468,7 +2468,7 @@ impl Profile {
         for at in (0..texts.len()).filter(|&at| texts.is_valid(at)) {
             let text = column.bytes(at);
             lengths.push(u32::try_from(text.len())?);
-            self.distinct.insert(sz::hash_with_seed(text, SEED), text)?;
+            self.distinct.insert(sz::hash(text, SEED), text)?;
             for &byte in text {
                 self.byte_counts[usize::from(byte)] += 1;
             }
@@ -2478,10 +2478,10 @@ impl Profile {
             return Ok(());
         }
         self.texts += lengths.len() as u64;
-        let (sum, sum_of_squares) = <u32 as nk::ReduceMoments>::reduce_moments(lengths, size_of::<u32>())?;
+        let (sum, sum_of_squares) = <u32 as nk::Moments>::moments(lengths, size_of::<u32>())?;
         self.sum += sum as u128;
         self.sum_of_squares += sum_of_squares as u128;
-        if let Some(extremes) = <u32 as nk::ReduceMinMax>::reduce_minmax(lengths, size_of::<u32>())? {
+        if let Some(extremes) = <u32 as nk::MinMax>::minmax(lengths, size_of::<u32>())? {
             self.shortest = self.shortest.min(extremes.min_value);
             self.longest = self.longest.max(extremes.max_value);
         }
@@ -2885,8 +2885,7 @@ mod tests {
 
     #[test]
     fn packed_coarse_distances_count_the_bits_that_differ() {
-        let words =
-            |at: usize, seed: u64| [1, 2].map(|word| sz::hash_with_seed((at as u64).to_le_bytes(), seed + word));
+        let words = |at: usize, seed: u64| [1, 2].map(|word| sz::hash((at as u64).to_le_bytes(), seed + word));
         // The old words' bytes, as `differences` lays the same bits out.
         let bits =
             |words: [u64; 2]| -> Coarse { std::array::from_fn(|at| nk::u1x8(words[at / 8].to_le_bytes()[at % 8])) };

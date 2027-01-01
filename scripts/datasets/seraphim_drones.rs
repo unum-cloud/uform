@@ -74,7 +74,7 @@ fn read(download: &Path, workers: &mut [PictureWorker], pool: &mut fu::ThreadPoo
     for split in ["train", "test"] {
         let mut found: Vec<Vec<(u64, String, bool)>> = (0..pool.threads_count()).map(|_| Vec::new()).collect();
         for_each_file(&download.join(split).join("labels/batch_001.zip"), &mut found, pool, |found, name, boxes| {
-            found.push((sz::hash(name), name.to_string(), !boxes.trim_ascii().is_empty()));
+            found.push((sz::hash(name, 0), name.to_string(), !boxes.trim_ascii().is_empty()));
             Ok(())
         })?;
         let mut marked = HashMap::new();
@@ -83,9 +83,18 @@ fn read(download: &Path, workers: &mut [PictureWorker], pool: &mut fu::ThreadPoo
         }
         for path in glob_paths(&download.join(split), "images/*.zip")? {
             for_each_file(&path, workers, pool, |worker, name, file| {
-                let is_marked = marked.get(&sz::hash(name)).with_context(|| format!("no labels of {name}"))?;
+                let is_marked = marked.get(&sz::hash(name, 0)).with_context(|| format!("no labels of {name}"))?;
                 let labels = is_marked.then_some(("drone", "drone")).into_iter().collect();
-                worker.offer(file, PictureMetadata { split, collection: None, license: "CC-BY-4.0", labels })
+                let facts = PictureMetadata {
+                    split,
+                    collection: None,
+                    license: "CC-BY-4.0",
+                    labels,
+                    address: None,
+                    caption: None,
+                    published_sha256: None,
+                };
+                worker.offer(file, 2_000_000, facts)
             })?;
         }
     }

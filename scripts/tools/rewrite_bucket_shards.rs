@@ -45,7 +45,7 @@ use corpus_tools::library::parquet_and_tar_shards::LISTED_COLUMNS;
 use corpus_tools::library::row_keys_and_fingerprints::{
     self, NAME_COLUMNS, Names, ORIGINAL, RowKind, Uuid, fingerprint_rows_of, name_texts, printed_columns, read_hex,
 };
-use corpus_tools::library::text_columns_and_folding;
+use corpus_tools::library::text_columns_and_folding::{self, TRANSLATORS};
 use corpus_tools::library::worker_pools_and_footprint::{self, Footprint};
 use forkunion as fu;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
@@ -65,8 +65,6 @@ const WHOLE: u64 = 16 << 20;
 /// The lines of the journal of `write`: 15 fields before lists of new columns, 16 since.
 const WRITTEN: Journal = Journal { verb: "write", fields: 15..=16, etag: 8 };
 
-/// The translator whose texts are added, then those whose texts they replace besides its own.
-const TRANSLATORS: [&str; 3] = ["translategemma27b", "translategemma12b", "nllb3b"];
 /// The name of a corpus stood under `source` before the UUIDs did.
 const RENAMED: (&str, &str) = ("source", "corpus");
 /// The columns that name a listed row, which every list of new columns has besides those to add.
@@ -222,7 +220,7 @@ impl AddAssign for Total {
 /// Frozen tests are compared by checksum, and nothing reads the rows withheld earlier.
 fn can_enter_a_batch(key: &str) -> bool {
     let mut parts = key.split('/');
-    let (Some(_), Some(_), Some("train" | "test"), Some(file), None) =
+    let (Some(_), Some(_), Some("train" | "test" | "core"), Some(file), None) =
         (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return false;
@@ -376,25 +374,26 @@ impl Pass {
         pieces: Pieces,
         old: &ArrowReaderMetadata,
         added: &BTreeMap<usize, Added>,
-        gains: bool,
+        gains: [bool; TRANSLATORS.len()],
         edits: &mut Edits,
         footprint: &mut Footprint,
     ) -> Result<Counts> {
         let rows = added.iter().map(|(&row, added)| (row, (Some(added.key.as_str()), added.fingerprint.as_str())));
         let mut batches = self.read_listed(object, pieces, old, &rows.collect(), footprint)?;
-        let mut counts = Counts { gained: usize::from(gains), ..Default::default() };
+        let gains_any = gains.contains(&true);
+        let mut counts = Counts { gained: usize::from(gains_any), ..Default::default() };
         for (group, rows) in groups(old.metadata())?.into_iter().enumerate() {
             let batch = match (batches.remove(&group), edits.get(&group)) {
                 (Some(batch), Some(changed)) => replace_columns(&batch, changed)?,
                 (Some(batch), None) => batch,
-                (None, _) if gains => RecordBatch::try_new_with_options(
+                (None, _) if gains_any => RecordBatch::try_new_with_options(
                     Arc::new(Schema::empty()),
                     Vec::new(),
                     &RecordBatchOptions::new().with_row_count(Some(rows.len())),
                 )?,
                 (None, _) => continue,
             };
-            let (mut changed, more) = add_translations(&batch, rows.start, added)?;
+            let (mut changed, more) = add_translations(&batch, rows.start, added, gains)?;
             counts += more;
             if let Some(removed) = edits.get(&group) {
                 changed = merge_columns(removed, &changed)?;
@@ -562,11 +561,15 @@ impl Pass {
         let mut gained = Vec::new();
         if let Some(added) = added {
             ensure!(!target.adds, "its rows have no names yet");
-            let columns = translator_columns(TRANSLATORS[0]);
-            let gains = columns.iter().all(|name| old.schema().column_with_name(name).is_none());
+            // A shard gains the columns of each translator that a text names and it lacks.
+            let mut gains = [false; TRANSLATORS.len()];
+            for &(translator, _) in added.values().flat_map(|added| added.texts.values()) {
+                let has = |name: &String| old.schema().column_with_name(name).is_some();
+                gains[translator] = !translator_columns(translator).iter().any(has);
+            }
             total.added = self.add_captions(object, pieces.clone(), &old, added, gains, &mut edits, footprint)?;
-            if gains {
-                gained.extend(columns.iter().map(|name| list_field(name)));
+            for translator in (0..TRANSLATORS.len()).filter(|&translator| gains[translator]) {
+                gained.extend(translator_columns(translator).iter().map(|name| list_field(name)));
             }
         }
         if given {
@@ -732,14 +735,13 @@ fn print_additions(table: &BTreeMap<(String, String), Total>, refused: &[Refused
     }
     println!(
         "set\trows touched\tcaptions added\tof them in a new language\t{} replaced\tshards that gain columns\trefused by script\trefused by reference",
-        TRANSLATORS.join(" replaced\t")
+        TRANSLATORS.map(|(_, columns)| columns).join(" replaced\t")
     );
     let mut all = (Counts::default(), [0; 2]);
     let line = |set: &str, (counts, [script, reference]): &(Counts, [usize; 2])| {
-        let Counts { rows, texts, new_languages, replaced: [first, second, third], gained } = counts;
-        println!(
-            "{set}\t{rows}\t{texts}\t{new_languages}\t{first}\t{second}\t{third}\t{gained}\t{script}\t{reference}"
-        );
+        let Counts { rows, texts, new_languages, replaced, gained } = counts;
+        let replaced = replaced.map(|count| count.to_string()).join("\t");
+        println!("{set}\t{rows}\t{texts}\t{new_languages}\t{replaced}\t{gained}\t{script}\t{reference}");
     };
     for (set, counts) in &sets {
         line(set, counts);
@@ -915,12 +917,13 @@ fn run(mode: Mode, request: Request, threads: Option<NonZeroUsize>, footprint: &
     Ok(())
 }
 
-/// The new texts of one row, by their languages.
+/// The new texts of one row, by their languages, each with the place in `TRANSLATORS` of the
+/// translator that wrote it.
 #[derive(Default)]
 struct Added {
     key: String,
     fingerprint: String,
-    texts: BTreeMap<String, String>,
+    texts: BTreeMap<String, (usize, String)>,
 }
 
 /// The texts to add to each shard, by their rows.
@@ -942,7 +945,7 @@ struct Counts {
     /// Texts in a language that their row lacked.
     new_languages: usize,
     /// Captions that made way, by `TRANSLATORS`.
-    replaced: [usize; 3],
+    replaced: [usize; TRANSLATORS.len()],
     /// Shards that had no columns of the translator.
     gained: usize,
 }
@@ -957,8 +960,9 @@ impl AddAssign for Counts {
     }
 }
 
-fn translator_columns(translator: &str) -> [String; 2] {
-    ["captions", "languages"].map(|kind| format!("{translator}_{kind}"))
+/// The two columns of the translator at a place in `TRANSLATORS`: its texts and their languages.
+fn translator_columns(translator: usize) -> [String; 2] {
+    ["captions", "languages"].map(|kind| format!("{}_{kind}", TRANSLATORS[translator].1))
 }
 
 /// A list of texts, as every shard with translations has it.
@@ -983,7 +987,8 @@ fn read_additions(lists: &[PathBuf]) -> Result<Additions> {
             for (at, &row) in rows.as_primitive::<Int64Type>().values().iter().enumerate() {
                 let [shard, key, fingerprint, model, language, text] =
                     std::array::from_fn(|column| texts[column].as_string::<i32>().value(at));
-                ensure!(model == TRANSLATORS[0], "{} adds texts of {model}, not {}", list.display(), TRANSLATORS[0]);
+                let translator = TRANSLATORS.iter().position(|(_, columns)| *columns == model);
+                let translator = translator.with_context(|| format!("{} adds texts of {model}", list.display()))?;
                 let row = usize::try_from(row).with_context(|| format!("{}: row {row}", list.display()))?;
                 if !additions.contains_key(shard) {
                     additions.insert(shard.into(), BTreeMap::new());
@@ -994,7 +999,7 @@ fn read_additions(lists: &[PathBuf]) -> Result<Additions> {
                 }
                 let is_same = added.key == key && added.fingerprint == fingerprint;
                 ensure!(is_same, "row {row} of {shard} has two keys or fingerprints");
-                let old = added.texts.insert(language.into(), text.into());
+                let old = added.texts.insert(language.into(), (translator, text.into()));
                 ensure!(old.is_none(), "row {row} of {shard} has two texts in {language}");
             }
         }
@@ -1012,13 +1017,15 @@ struct Scripts {
 impl Scripts {
     fn new() -> Self {
         let scripts = [
-            ("ru uk", r"\p{Cyrillic}"),
+            ("kk ru uk", r"\p{Cyrillic}"),
             ("ar fa", r"\p{Arabic}\u{640}"),
             ("bn", r"\p{Bengali}"),
             ("el", r"\p{Greek}"),
             ("he", r"\p{Hebrew}"),
             ("hi", r"\p{Devanagari}"),
+            ("hy", r"\p{Armenian}"),
             ("ja", r"\p{Han}\p{Hiragana}\p{Katakana}ー"),
+            ("ka", r"\p{Georgian}"),
             ("ko", r"\p{Hangul}"),
             ("te", r"\p{Telugu}"),
             ("th", r"\p{Thai}"),
@@ -1050,6 +1057,10 @@ fn is_in_script(text: &str, language: &str, scripts: &Scripts) -> bool {
     if letters == 0 || text.contains(|letter| neighbours.contains(letter)) {
         return false;
     }
+    let kazakh = |letter| "әғқңөұүһіӘҒҚҢӨҰҮҺІ".contains(letter);
+    if language == "kk" && letters >= 20 && !text.contains(kazakh) {
+        return false;
+    }
     let kana = scripts.kana.is_match(text);
     if language == "zh" && kana || language == "ja" && letters >= 12 && !kana {
         return false;
@@ -1077,7 +1088,7 @@ fn refuse(additions: &mut Additions, pool: &mut fu::ThreadPool) -> Result<Vec<Re
     fu::fold_with_scratch(pool, range, fu::DynamicScheduler, &mut found, |refused, at, _, _| {
         let (shard, rows) = shards[at];
         for (&row, added) in rows {
-            for (language, text) in &added.texts {
+            for (language, (_, text)) in &added.texts {
                 let Some(reason) = fault(text, language, &scripts) else { continue };
                 let (shard, language, text) = (shard.clone(), language.clone(), text.clone());
                 refused.push(Refused { shard, row, language, reason, text });
@@ -1106,12 +1117,15 @@ fn write_refused(refused: &[Refused], path: &Path) -> Result<()> {
 
 /// The changed columns of the batch, whose first row is the shard's row `first`.
 ///
-/// A batch without the translator's columns gets them, with an empty list in each row that gets no
-/// text.
+/// A new text goes into the columns of the translator that wrote it, and takes the place of every
+/// translated text that its row has in its language, whichever translator wrote that. A batch
+/// without the columns of a translator in `gains` gets them, with an empty list in each row that
+/// gets no text. No other column is read or changed.
 fn add_translations(
     batch: &RecordBatch,
     first: usize,
     added: &BTreeMap<usize, Added>,
+    gains: [bool; TRANSLATORS.len()],
 ) -> Result<(RecordBatch, Counts)> {
     let mut counts = Counts::default();
     let wanted = |row: usize| added.get(&(first + row)).map(|added| &added.texts);
@@ -1123,11 +1137,11 @@ fn add_translations(
     // Languages that a row had, however many translators and captions it had them from
     let mut had = vec![Vec::new(); batch.num_rows()];
     let mut changed = Vec::new();
-    for (order, translator) in TRANSLATORS.into_iter().enumerate() {
-        let names = translator_columns(translator);
+    for (order, (_, translator)) in TRANSLATORS.into_iter().enumerate() {
+        let names = translator_columns(order);
         let lists: Vec<_> = names.iter().filter_map(|name| batch.column_by_name(name)).collect();
         ensure!(lists.len() != 1, "it has one of the columns {} and {}", names[0], names[1]);
-        if lists.is_empty() && order > 0 {
+        if lists.is_empty() && !gains[order] {
             continue;
         }
         let lists = lists.into_iter().zip(&names).map(|(list, name)| {
@@ -1142,7 +1156,7 @@ fn add_translations(
             let DataType::List(element) = field.data_type() else { unreachable!("checked above") };
             ListBuilder::new(StringBuilder::new()).with_field(element.clone())
         });
-        let mut replaced = 0;
+        let (mut replaced, mut written) = (0, 0);
         for (row, had) in had.iter_mut().enumerate() {
             let wanted = wanted(row);
             let values: Vec<ArrayRef> = lists.iter().map(|list| list.value(row)).collect();
@@ -1165,17 +1179,18 @@ fn add_translations(
                     new[1].values().append_option(language);
                 }
             }
-            let gains = wanted.filter(|_| order == 0);
-            for (language, text) in gains.into_iter().flatten() {
+            let written_before = written;
+            for (language, (_, text)) in wanted.into_iter().flatten().filter(|(_, (writer, _))| *writer == order) {
                 new[0].values().append_value(text);
                 new[1].values().append_value(language);
+                written += 1;
             }
             for (at, new) in new.iter_mut().enumerate() {
-                new.append(gains.is_some() || lists.get(at).is_none_or(|list| list.is_valid(row)));
+                new.append(written != written_before || lists.get(at).is_none_or(|list| list.is_valid(row)));
             }
         }
         counts.replaced[order] = replaced;
-        if replaced == 0 && order > 0 {
+        if replaced == 0 && written == 0 && !gains[order] {
             continue;
         }
         for (field, mut new) in fields.into_iter().zip(new) {
@@ -2322,6 +2337,15 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn core_shards_enter_a_batch_and_frozen_ones_do_not() {
+        assert!(can_enter_a_batch("coco-captions/v4/core/all-00000.parquet"));
+        assert!(can_enter_a_batch("coco-captions/v4/train/all-00000.parquet"));
+        assert!(!can_enter_a_batch("coco-captions/v4/core/all-00000.tar"));
+        assert!(!can_enter_a_batch("coco-captions/v4/test/frozen-00000.parquet"));
+        assert!(!can_enter_a_batch("coco-captions/v4/source/all-00000.parquet"));
+    }
+
     const SHARD: &str = "set/v4/train/all-00000.parquet";
     /// The rows of a captioned shard, in which each letter is a language with a caption.
     const ROWS: [&str; 4] = ["ab", "c", "abc", "ab"];
@@ -2404,17 +2428,22 @@ mod tests {
         Arc::new(lists.finish())
     }
 
+    /// The places in `TRANSLATORS` of the three translators whose texts the shards hold today.
+    const LARGE: usize = text_columns_and_folding::TRANSLATEGEMMA_27B;
+    const MEDIUM: usize = 4;
+    const SMALL: usize = 5;
+
     /// Row groups of two rows and of one, with the languages of each row by each translator.
-    fn write_translated_shard(folder: &Path, translators: &[(&str, [&str; 3])]) -> RecordBatch {
+    fn write_translated_shard(folder: &Path, translators: &[(usize, [&str; 3])]) -> RecordBatch {
         let uuids = |rows: [[u8; 16]; 3]| Arc::new(FixedSizeBinaryArray::try_from_iter(rows.iter()).unwrap());
         let mut columns: Vec<(String, ArrayRef)> = vec![
             ("key".into(), Arc::new(StringArray::from(vec!["a", "b", "c"]))),
             ("item".into(), uuids([[1; 16], [2; 16], [3; 16]])),
             ("source".into(), uuids([[4; 16], [5; 16], [6; 16]])),
         ];
-        for (translator, rows) in translators {
+        for &(translator, rows) in translators {
             let [captions, languages] = translator_columns(translator);
-            columns.extend([(captions, language_lists(*rows, "old ")), (languages, language_lists(*rows, ""))]);
+            columns.extend([(captions, language_lists(rows, "old ")), (languages, language_lists(rows, ""))]);
         }
         let batch = RecordBatch::try_from_iter(columns).unwrap();
         write_in_pairs(&folder.join("in").join(SHARD), &batch);
@@ -2422,12 +2451,16 @@ mod tests {
     }
 
     fn additions_list(folder: &Path, texts: &[(usize, &str, &str)]) -> Additions {
+        additions_by(folder, LARGE, texts)
+    }
+
+    fn additions_by(folder: &Path, translator: usize, texts: &[(usize, &str, &str)]) -> Additions {
         let names = fingerprint_rows(&folder.join("in").join(SHARD), &[0, 1, 2]).unwrap();
         let mut rows = BTreeMap::<usize, Added>::new();
         for &(row, language, text) in texts {
             let added = rows.entry(row).or_default();
             (added.key, added.fingerprint) = (names[&row].key.clone(), names[&row].fingerprint.clone());
-            added.texts.insert(language.into(), text.into());
+            added.texts.insert(language.into(), (translator, text.into()));
         }
         HashMap::from([(SHARD.into(), rows)])
     }
@@ -2447,10 +2480,11 @@ mod tests {
     #[test]
     fn a_new_text_replaces_its_language_from_every_translator() {
         let folder = tempfile::tempdir().unwrap();
-        let [large, medium, small] = TRANSLATORS;
+        let medium = TRANSLATORS[MEDIUM].1;
+        assert_eq!([medium, TRANSLATORS[SMALL].1], ["translategemma12b", "nllb3b"], "the table changed its order");
         let old = write_translated_shard(
             folder.path(),
-            &[(large, ["fr", "de", "fr"]), (medium, ["de es", "de", "de"]), (small, ["de mi", "", "de"])],
+            &[(LARGE, ["fr", "de", "fr"]), (MEDIUM, ["de es", "de", "de"]), (SMALL, ["de mi", "", "de"])],
         );
         let additions = additions_list(folder.path(), &[(0, "de", "neu"), (0, "hi", "नया")]);
         // The same write removes a caption of the row that gets others
@@ -2460,7 +2494,8 @@ mod tests {
         let captions = HashMap::from([(SHARD.into(), BTreeMap::from([(0, removed)]))]);
         let (new, counts) = run_additions(folder.path(), captions, additions).unwrap();
 
-        assert_eq!((counts.rows, counts.texts, counts.new_languages, counts.replaced), (1, 2, 1, [0, 1, 1]));
+        assert_eq!((counts.rows, counts.texts, counts.new_languages), (1, 2, 1));
+        assert_eq!([LARGE, MEDIUM, SMALL].map(|translator| counts.replaced[translator]), [0, 1, 1]);
         assert_eq!(&new["translategemma27b_languages"], &language_lists(["fr de hi", "de", "fr"], ""));
         assert_eq!(new["translategemma27b_captions"].as_list::<i32>().value(0).as_string::<i32>().value(1), "neu");
         assert_eq!(&new["translategemma12b_languages"], &language_lists(["", "de", "de"], ""));
@@ -2474,12 +2509,12 @@ mod tests {
     #[test]
     fn a_shard_without_the_translator_gains_its_columns() {
         let folder = tempfile::tempdir().unwrap();
-        let old = write_translated_shard(folder.path(), &[(TRANSLATORS[2], ["de", "", "mi"])]);
+        let old = write_translated_shard(folder.path(), &[(SMALL, ["de", "", "mi"])]);
         let additions = additions_list(folder.path(), &[(0, "de", "de")]);
         let (new, counts) = run_additions(folder.path(), HashMap::new(), additions).unwrap();
-        assert_eq!((counts.gained, counts.replaced), (1, [0, 0, 1]));
+        assert_eq!((counts.gained, counts.replaced[SMALL], counts.replaced.iter().sum::<usize>()), (1, 1, 1));
         assert_eq!(new.num_columns(), old.num_columns() + 2);
-        for name in translator_columns(TRANSLATORS[0]) {
+        for name in translator_columns(LARGE) {
             assert_eq!(&new[name.as_str()], &language_lists(["de", "", ""], ""));
             assert_eq!(new[name.as_str()].null_count(), 0);
         }
@@ -2488,9 +2523,30 @@ mod tests {
     }
 
     #[test]
+    fn a_text_goes_into_the_columns_of_the_translator_it_names() {
+        let folder = tempfile::tempdir().unwrap();
+        let other = text_columns_and_folding::HY_MT3_7B;
+        let old = write_translated_shard(folder.path(), &[(LARGE, ["fr de", "de", ""]), (SMALL, ["de", "", "mi"])]);
+        let additions = additions_by(folder.path(), other, &[(0, "de", "neu"), (2, "hy", "նոր")]);
+        let (new, counts) = run_additions(folder.path(), HashMap::new(), additions).unwrap();
+
+        assert_eq!((counts.rows, counts.texts, counts.new_languages, counts.gained), (2, 2, 1, 1));
+        assert_eq!([LARGE, SMALL, other].map(|translator| counts.replaced[translator]), [1, 1, 0]);
+        assert_eq!(new.num_columns(), old.num_columns() + 2);
+        let [captions, languages] = translator_columns(other);
+        assert_eq!(&new[languages.as_str()], &language_lists(["de", "", "hy"], ""));
+        assert_eq!(new[captions.as_str()].as_list::<i32>().value(0).as_string::<i32>().value(0), "neu");
+        assert_eq!(new[captions.as_str()].null_count(), 0);
+        // The row that got no text in German keeps the one it had, as does every other language.
+        assert_eq!(&new["translategemma27b_languages"], &language_lists(["fr", "de", ""], ""));
+        assert_eq!(&new["nllb3b_languages"], &language_lists(["", "", "mi"], ""));
+        assert_eq!(&new["key"], &old["key"]);
+    }
+
+    #[test]
     fn a_shard_with_another_key_or_fingerprint_is_left_alone() {
         let folder = tempfile::tempdir().unwrap();
-        write_translated_shard(folder.path(), &[(TRANSLATORS[0], ["fr", "", ""])]);
+        write_translated_shard(folder.path(), &[(LARGE, ["fr", "", ""])]);
         for change in [|added: &mut Added| added.key = "z".into(), |added: &mut Added| added.fingerprint = "0".into()] {
             let mut additions = additions_list(folder.path(), &[(2, "de", "neu")]);
             change(additions.get_mut(SHARD).unwrap().get_mut(&2).unwrap());
@@ -2503,13 +2559,19 @@ mod tests {
     #[test]
     fn a_text_in_another_script_or_with_a_reference_is_refused() {
         let folder = tempfile::tempdir().unwrap();
-        write_translated_shard(folder.path(), &[(TRANSLATORS[0], ["", "", ""])]);
+        write_translated_shard(folder.path(), &[(LARGE, ["", "", ""])]);
         let texts = [
             (0, "ru", "Кот и пёс"),
             (0, "uk", "Кот и пёс"),
             (0, "ja", "データ"),
             (0, "fr", "L&#39;eau"),
             (0, "hi", "A cat"),
+            (0, "hy", "Կատու և շուն։"),
+            (0, "ka", "კატა და ძაღლი."),
+            (0, "kk", "Қызыл көйлек киген әйел."),
+            (1, "hy", "A cat"),
+            (1, "ka", "Կատու"),
+            (1, "kk", "Женщина в красном платье."),
             (1, "zh", "ひらがな"),
             (1, "sw", "1984"),
         ];
@@ -2519,9 +2581,18 @@ mod tests {
         let script = "script";
         assert_eq!(
             reasons,
-            [(0, "fr", "reference"), (0, "hi", script), (0, "uk", script), (1, "sw", script), (1, "zh", script)]
+            [
+                (0, "fr", "reference"),
+                (0, "hi", script),
+                (0, "uk", script),
+                (1, "hy", script),
+                (1, "ka", script),
+                (1, "kk", script),
+                (1, "sw", script),
+                (1, "zh", script)
+            ]
         );
-        assert!(additions[SHARD][&0].texts.keys().eq(["ja", "ru"]));
+        assert!(additions[SHARD][&0].texts.keys().eq(["hy", "ja", "ka", "kk", "ru"]));
         assert!(!additions[SHARD].contains_key(&1));
     }
 
@@ -2532,7 +2603,7 @@ mod tests {
         let same = |text: &str| Arc::new(StringArray::from(vec![text; 2])) as ArrayRef;
         let mut columns = vec![("row", Arc::new(Int64Array::from(vec![7, 7])) as ArrayRef)];
         columns.extend([("shard", same(SHARD)), ("key", same("a")), ("row_sha256", same("0"))]);
-        columns.extend([("model", same(TRANSLATORS[0])), ("language", same("de"))]);
+        columns.extend([("model", same(TRANSLATORS[LARGE].1)), ("language", same("de"))]);
         columns.push(("text", texts(&["eins", "zwei"])));
         write_in_pairs(&path, &RecordBatch::try_from_iter(columns).unwrap());
         let error = read_additions(&[path]).err().unwrap().to_string();

@@ -39,6 +39,9 @@ pub const DATASET: Dataset = Dataset {
     sets: &[Set { name: "fireviewer", folder: "fireviewer", reader: Reader::Pictures { domain: "hazard", read } }],
 };
 
+/// The most pixels a picture is stored in.
+const STORED_PIXELS: usize = 2_000_000;
+
 /// The one of the known values that a source has here.
 fn known<Value: Copy>(values: &[(&str, Value)], value: &str) -> Result<Value> {
     let found = values.iter().find(|(name, _)| *name == value);
@@ -49,7 +52,8 @@ const FIREVIEWER_SPLITS: [(&str, &str); 3] = [("train", "train"), ("validation",
 const FIREVIEWER_LICENSES: [(&str, &str); 2] = [("CC-BY-SA-4.0", "CC-BY-SA-4.0"), ("Apache-2.0", "Apache-2.0")];
 const FIREVIEWER_CLASSES: [(&str, (&str, &str)); 2] =
     [("flame_visible", ("flame_visible", "flame")), ("smoke_visible", ("smoke_visible", "smoke"))];
-/// The collections that are not packed, left out on the training session's word.
+/// The collections that are not packed: FASDD's pictures from ordinary cameras carry the watermarks
+/// of stock agencies, so their claim of CC BY-SA 4.0 is not credible.
 const FIREVIEWER_LEFT_OUT: [&str; 1] = ["fasdd-cv"];
 
 #[derive(serde::Deserialize)]
@@ -118,8 +122,11 @@ fn read(download: &Path, workers: &mut [PictureWorker], pool: &mut fu::ThreadPoo
                     collection: Some(collection),
                     license: known(&FIREVIEWER_LICENSES, licenses.value(row))?,
                     labels,
+                    address: None,
+                    caption: None,
+                    published_sha256: None,
                 };
-                worker.offer(if images.is_valid(row) { images.value(row) } else { &[] }, facts)?;
+                worker.offer(if images.is_valid(row) { images.value(row) } else { &[] }, STORED_PIXELS, facts)?;
             }
         }
         Ok(())

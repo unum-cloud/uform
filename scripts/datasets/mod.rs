@@ -8,27 +8,35 @@ pub mod aeslc;
 pub mod audiocaps;
 pub mod audioset;
 pub mod c4_200m;
+pub mod cc12m;
 pub mod charades;
 pub mod code_contests;
 pub mod code_search_net;
 pub mod compile_ir;
+pub mod datacomp_small;
 pub mod fineweb_2;
 pub mod fineweb_en;
 pub mod finewiki;
 pub mod fireviewer;
+pub mod freesound;
 pub mod funsd;
 pub mod github_typo;
 pub mod google_text_norm;
 pub mod hackernews;
 pub mod hmdb51;
+pub mod inaturalist;
 pub mod laion_aesthetics;
+pub mod laion_cc3m;
 pub mod m4_instruct;
 pub mod mevid;
 pub mod mrvs;
 pub mod msmarco;
 pub mod nexar;
+pub mod openfoodfacts;
+pub mod opensurfaces;
 pub mod pe_video;
 pub mod poj_104;
+pub mod pop_memoire;
 pub mod post_ocr;
 pub mod rsicd;
 pub mod s2orc;
@@ -41,6 +49,7 @@ pub mod vggsound;
 pub mod webfaq;
 pub mod webvid_10m;
 pub mod wikipedia;
+pub mod wit;
 pub mod xd_violence;
 pub mod xlcost;
 
@@ -54,27 +63,35 @@ pub const DATASETS: &[&Dataset] = &[
     &audiocaps::DATASET,
     &audioset::DATASET,
     &c4_200m::DATASET,
+    &cc12m::DATASET,
     &charades::DATASET,
     &code_contests::DATASET,
     &code_search_net::DATASET,
     &compile_ir::DATASET,
+    &datacomp_small::DATASET,
     &fineweb_2::DATASET,
     &fineweb_en::DATASET,
     &finewiki::DATASET,
     &fireviewer::DATASET,
+    &freesound::DATASET,
     &funsd::DATASET,
     &github_typo::DATASET,
     &google_text_norm::DATASET,
     &hackernews::DATASET,
     &hmdb51::DATASET,
+    &inaturalist::DATASET,
     &laion_aesthetics::DATASET,
+    &laion_cc3m::DATASET,
     &m4_instruct::DATASET,
     &mevid::DATASET,
     &mrvs::DATASET,
     &msmarco::DATASET,
     &nexar::DATASET,
+    &openfoodfacts::DATASET,
+    &opensurfaces::DATASET,
     &pe_video::DATASET,
     &poj_104::DATASET,
+    &pop_memoire::DATASET,
     &post_ocr::DATASET,
     &rsicd::DATASET,
     &s2orc::DATASET,
@@ -87,6 +104,7 @@ pub const DATASETS: &[&Dataset] = &[
     &webfaq::DATASET,
     &webvid_10m::DATASET,
     &wikipedia::DATASET,
+    &wit::DATASET,
     &xd_violence::DATASET,
     &xlcost::DATASET,
 ];
