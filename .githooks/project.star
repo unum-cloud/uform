@@ -1050,6 +1050,20 @@ example(rejects = "range_reconstruction", path = "tools/probe.hpp", text = sourc
 example(accepts = "range_reconstruction", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline void probe(span_t values) { consume(values); }
 """))
 
+check("based_pointers", paths = CPP_FAMILY, view = "code", patterns = {"base": r"\*( const)? [a-z_]+_base = [A-Za-z_][A-Za-z0-9_.]*\.data\(\);"},
+      message = "{path} walks a container through a raw base pointer - index the container, its span or a `tape_view`:")
+example(rejects = "based_pointers", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline void probe(span_t values) { int const* const value_base = values.data(); consume(value_base[1]); }
+"""))
+example(accepts = "based_pointers", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline void probe(span_t values) { consume(values[1]); }
+"""))
+
+check("raw_stderr_writes", paths = CPP_FAMILY, view = "code", patterns = {"write": r"::write\(STDERR_FILENO"},
+      message = "{path} writes to standard error by hand - call `print_diagnostic` of `types.hpp`:")
+example(rejects = "raw_stderr_writes", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline void probe(text_t line) { ::write(STDERR_FILENO, line.data(), line.size()); }
+"""))
+example(accepts = "raw_stderr_writes", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline void probe(int row) { print_diagnostic("uform: row {} dropped\n", row); }
+"""))
+
 check("data_null_probe", paths = CPP_FAMILY, view = "raw", patterns = {"probe": r"![A-Za-z_][A-Za-z0-9_.]*\.data\(\)|\.data\(\) *== *nullptr"},
       message = "{path} probes emptiness through .data() - write `if (values.empty())`:")
 example(rejects = "data_null_probe", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline bool probe(span_t values) { return !values.data(); }
@@ -1595,7 +1609,7 @@ status_t probe() noexcept;
 """))
 
 check("fprintf_absent", paths = within(PROJECT_TREES, [".c", ".h"]), view = "raw", patterns = {"call": "(?i)fprintf"},
-      message = "{path} adds fprintf; host diagnostics are format_into and ::write(STDERR_FILENO, ...):")
+      message = "{path} adds fprintf; host diagnostics are `print_diagnostic` of `types.hpp`:")
 example(rejects = "fprintf_absent", path = "src/probe.c", text = source_file("src/probe.c", r"""void probe(void) { fprintf(stderr, "probe"); }
 """))
 example(accepts = "fprintf_absent", path = "src/probe.c", text = source_file("src/probe.c", r"""void probe(void) { write(2, "probe", 5); }

@@ -21,7 +21,7 @@
  *  one thread of the caller's without an executor.
  */
 #include "uform/media/audio.hpp"    // `resample_mono`
-#include "uform/media/planning.hpp" // `image_patch_grid`
+#include "uform/media/planning.hpp" // `image_native_grid`
 
 #include "encode.hpp"
 
@@ -93,6 +93,17 @@ struct pixels_packer_t {
 
     std::size_t cell_bytes(ue::geometry_t const& geometry) const noexcept { return geometry.image_scalars(); }
 
+    /** The cells of the largest grid among the first @p count items, at least one. */
+    std::size_t widest_cells(std::size_t count, ue::geometry_t const& geometry) const noexcept {
+        std::size_t widest = 1;
+        for (std::size_t item = 0; item != count; ++item) {
+            um::patch_grid_t const grid = um::image_native_grid({widths[item], heights[item]},
+                                                                geometry.image_patch_side, geometry.columns);
+            widest = fu::max_of(widest, std::size_t {grid.rows} * grid.columns);
+        }
+        return widest;
+    }
+
     failure_t validate(ue::geometry_t const& geometry) const noexcept {
         if (failure_t const refused = validate_images(geometry); refused.message) return refused;
         std::size_t const count = tape.size();
@@ -127,8 +138,7 @@ struct pixels_packer_t {
                              std::size_t thread) const noexcept {
         um::image_extent_t const native {widths[item], heights[item]};
         if (!native.width || !native.height) return {};
-        um::patch_grid_t const grid = um::image_patch_grid(ue::media_cells(ue::modality_t::image_k, geometry.columns),
-                                                           native);
+        um::patch_grid_t const grid = um::image_native_grid(native, geometry.image_patch_side, geometry.columns);
         plan.tokens = static_cast<u32_t>(grid.rows) * grid.columns;
         plan.spanned = native_patches(native, geometry.image_patch_side);
         plan.shape[0] = grid.rows, plan.shape[1] = grid.columns;
@@ -176,6 +186,14 @@ struct samples_packer_t {
         return {};
     }
 
+    /** The frames of the longest among the first @p count items, at least one and at most a row. */
+    std::size_t widest_cells(std::size_t count, ue::geometry_t const& geometry) const noexcept {
+        std::size_t widest = 1;
+        for (std::size_t item = 0; item != count; ++item)
+            widest = fu::max_of(widest, divide_round_up(resampled(item, geometry), geometry.audio_chunk_samples));
+        return fu::min_of(widest, std::size_t {geometry.columns});
+    }
+
     /** Samples item @p item spans at the model's rate of @p geometry . */
     std::size_t resampled(std::size_t item, ue::geometry_t const& geometry) const noexcept {
         std::size_t const samples = tape[item].size();
@@ -186,7 +204,7 @@ struct samples_packer_t {
     failure_t plan_and_stage(std::size_t item, item_plan_t& plan, bytes_span_t cells, ue::geometry_t const& geometry,
                              std::size_t) const noexcept {
         plan.spanned = divide_round_up(resampled(item, geometry), geometry.audio_chunk_samples);
-        u32_t const most = ue::media_cells(ue::modality_t::audio_k, geometry.columns);
+        u32_t const most = geometry.columns;
         plan.tokens = static_cast<u32_t>(plan.spanned < most ? plan.spanned : most);
         f32_t* const frames = nk::as_writable_values<f32_t>(cells).data();
         std::size_t const capacity = std::size_t {plan.tokens} * geometry.audio_chunk_samples;

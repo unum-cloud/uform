@@ -8,8 +8,6 @@
  */
 #include <cmath> // `std::sqrt` — a sample window's L2
 
-#include <unistd.h> // `::write`, `STDERR_FILENO` — the host diagnostic channel
-
 #include <cuda.h> // `cuMemsetD8`, `cuMemcpyDtoH`, `cuStreamSynchronize`
 
 #include "uform/train/introspect.cuh"
@@ -188,16 +186,11 @@ expected_t telemetry_ledger_t::report(executor_stream_t& stream) noexcept {
     for (u32_t index = 1; index <= registered_; ++index) {
         telemetry_row_t const& state = states[index];
         telemetry_loss_stats_t const& stats = loss_stats_[index];
-        sz::string_t line;
-        if (!format_into(line,
-                         "uform-telemetry: {} — updates={} zeros={} nonfinite={} violations={} last={} | " //
+        print_diagnostic("uform-telemetry: {} — updates={} zeros={} nonfinite={} violations={} last={} | " //
                          "scored={} mean={} first={} last_mean={}\n",
                          names_[index].view(), state.updates, state.zero_observations, state.nonfinite_observations,
                          state.violations, state.last_scalar, stats.scored_steps, stats.mean(), stats.first_mean,
-                         stats.last_mean))
-            return expected_t::fail(status_code_t::out_of_memory_k, "Ledger report line formatting failed");
-        ssize_t const written = ::write(STDERR_FILENO, line.view().data(), line.view().size());
-        (void)written;
+                         stats.last_mean);
     }
     return {};
 }

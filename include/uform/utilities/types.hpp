@@ -15,6 +15,7 @@
 #include <cassert> // `assert`
 #include <cstddef> // `std::ptrdiff_t`
 #include <cstdint> // `std::int32_t`, `std::uint32_t`
+#include <cstdio>  // `std::fwrite`, `stderr`
 
 #include <bit>             // `std::bit_cast`
 #include <concepts>        // `std::unsigned_integral`
@@ -536,6 +537,14 @@ template <typename... arg_types_>
     bool failed = false;
     std::vformat_to(format_into_t {&text, &failed}, format_string.get(), std::make_format_args(args...));
     return !failed;
+}
+
+/** Print one formatted line to standard error in a single write; a failed allocation drops it. */
+template <typename... arg_types_>
+inline void print_diagnostic(std::format_string<arg_types_...> format_string, arg_types_&&... args) noexcept {
+    sz::string_t line;
+    if (format_into(line, format_string, std::forward<arg_types_>(args)...))
+        std::fwrite(line.data(), 1, line.size(), stderr);
 }
 
 /** Allocate @p tensor as @c tensor_type_::uninitialized builds it from @p extents and

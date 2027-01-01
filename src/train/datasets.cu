@@ -621,7 +621,7 @@ std::size_t mixture_loaders_t::clique_segments() const noexcept {
 f64_t mixture_loaders_t::segments_per_row(u32_t columns) const noexcept {
     // An entry's widest row group bounds its items' bytes, a byte of text is a cell, and the
     // densest entry sizes the segment budget: a text entry packs a row with documents, a text
-    // pair with its roles' texts, and a media pair as many to a row as `media_cells` places.
+    // pair with its roles' texts, and a media pair as many to a row as their own sizes allow.
     f64_t densest = 1.0;
     for (loader_t const& loader : loaders) {
         std::size_t const item_cells = std::visit(

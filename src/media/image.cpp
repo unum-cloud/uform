@@ -202,7 +202,7 @@ expected<image_plan_t> um::plan_image(bytes_view_t encoded, u32_t patch_side, u3
     image_plan_t plan;
     plan.format = probe.format;
     plan.native = probe.extent;
-    plan.grid = image_patch_grid(ue::media_cells(ue::modality_t::image_k, columns), plan.native);
+    plan.grid = image_native_grid(plan.native, patch_side, columns);
     image_extent_t const target {u32_t(plan.grid.columns) * patch_side, u32_t(plan.grid.rows) * patch_side};
     plan.scale = plan.format == format_jpeg_k ? image_decode_scale(plan.native, target) : 0u;
     plan.decoded = image_decoded_extent(plan.native, plan.scale);

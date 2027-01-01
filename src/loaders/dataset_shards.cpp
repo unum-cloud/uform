@@ -33,6 +33,7 @@
 #include <cudf/io/parquet_metadata.hpp> // `read_parquet_metadata`, `read_parquet_footers`
 #include <cudf/io/types.hpp>            // `cudf::io::source_info`
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/replace.hpp>       // `cudf::replace_nulls` — a number column's nulls as zero
 #include <cudf/scalar/scalar.hpp> // `cudf::numeric_scalar`, the zero of an absent column's offsets
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
@@ -65,6 +66,9 @@ struct column_span_t {
 
     /** cuDF's widened group-offset column, owned; non-null only for a nested @c list<string> . */
     std::unique_ptr<cudf::column> widened_groups;
+
+    /** A number column's values with zero in place of every null, owned; null for any other. */
+    std::unique_ptr<cudf::column> filled_numbers;
 
     /** The column's leaf bytes, back to back, a view into the owning table / column, valid while it
      *  lives. */
@@ -121,6 +125,10 @@ struct flat_column_t {
     /** The outer row → element offsets child for a nested column; a default (empty-type)
      *  column_view for a flat one. */
     cudf::column_view groups;
+
+    /** A column of one @c int32 or @c float64 a row, which has neither payload nor offsets until
+     *  its nulls are filled; a default (empty-type) column_view for any other. */
+    cudf::column_view numbers;
 };
 
 /** The character bytes of the cuDF strings column @p strings — where cuDF's @c char
@@ -132,8 +140,8 @@ struct flat_column_t {
 }
 
 /** Flatten the @p name column @p decoded to its payload and offset levels, or a
- *  @c unsupported_k failure naming it when it is not one of @c string , @c list<uint8> , or
- *  @c list<string> . */
+ *  @c unsupported_k failure naming it when it is not one of @c string , @c list<uint8> ,
+ *  @c list<int32> , @c list<string> , or one of the @ref size_columns_k as a number. */
 [[nodiscard]] static expected<flat_column_t> flatten_column_(cudf::column_view const& decoded, sz::string_view_t name,
                                                              cuda::stream_ref stream) noexcept {
     using result_t = expected<flat_column_t>;
@@ -141,6 +149,9 @@ struct flat_column_t {
         cudf::strings_column_view const strings {decoded};
         return result_t {flat_column_t {chars_of_(strings, stream), strings.offsets(), {}}};
     }
+    bool const number = decoded.type().id() == cudf::type_id::INT32 || decoded.type().id() == cudf::type_id::FLOAT64;
+    if (number && std::find(std::begin(size_columns_k), std::end(size_columns_k), name) != std::end(size_columns_k))
+        return result_t {flat_column_t {{}, {}, {}, decoded}};
     if (decoded.type().id() == cudf::type_id::LIST) {
         cudf::lists_column_view const list {decoded};
         cudf::column_view const child = list.child();
@@ -176,7 +187,7 @@ struct flat_column_t {
     if (decoded.type().id() == cudf::type_id::STRUCT && decoded.num_children() == 1)
         return flatten_column_(decoded.child(0), name, stream);
     return result_t::fail(status_code_t::unsupported_k,
-                          "column {} is not string, list<uint8>, list<int32>, or list<string>", name);
+                          "column {} is not string, list<uint8>, list<int32>, list<string> or a stored size", name);
 }
 
 /** The failure @p error stands for over the shards at @p paths : a missing file or a refused
@@ -259,6 +270,18 @@ static void widen_offsets_(cudf::column_view const& offsets, cuda::stream_ref st
     expected<flat_column_t> flat, cuda::stream_ref stream) { // vendor-boundary: cuDF throws into the caller's try
     if (!flat) return expected<column_span_t>::fail(std::move(flat));
     column_span_t column;
+    if (flat->numbers.type().id() != cudf::type_id::EMPTY) {
+        // A null holds no defined value, and a reader takes zero as a row that was not measured.
+        bool const whole = flat->numbers.type().id() == cudf::type_id::INT32;
+        cudf::numeric_scalar<i32_t> const whole_zero {0, true, stream};
+        cudf::numeric_scalar<f64_t> const real_zero {0.0, true, stream};
+        cudf::scalar const& zero = whole ? static_cast<cudf::scalar const&>(whole_zero) : real_zero;
+        column.filled_numbers = cudf::replace_nulls(flat->numbers, zero, stream);
+        cudf::column_view const filled = column.filled_numbers->view();
+        column.payload = {static_cast<b8_t const*>(filled.head()),
+                          static_cast<std::size_t>(filled.size()) * (whole ? sizeof(i32_t) : sizeof(f64_t))};
+        return expected<column_span_t> {std::move(column)};
+    }
     column.payload = flat->payload;
     widen_offsets_(flat->offsets, stream, column.offsets, column.widened_offsets);
     if (flat->groups.type().id() != cudf::type_id::EMPTY)

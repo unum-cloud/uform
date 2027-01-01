@@ -187,7 +187,7 @@ On datacenter GPUs, a wider model can use more of the Tensor Cores and finish in
 [Comparing tiers](include/uform/train/README.md#comparing-tiers) describes how to test that tradeoff.
 
 The pooled embedding trains the nested prefixes of 64, 128, 256, 512 and 1024 dimensions that fit the tier, plus its full width.
-Every tier takes 4,096-token rows, each holding text of up to 4,096 bytes, 8 images or 10.24 s audio clips, or 1 video clip.
+Every tier packs text, images, audio and video clips of different sizes into rows of the same length.
 Parameters count the blocks, the byte embedding and the pooled-embedding head, without the frontends and reconstruction heads a mixture attaches, and `--learning-rate` overrides the tier's peak.
 Every modality reaches the same backbone through a thin frontend, as the [Omni Model](https://github.com/unum-cloud/UForm/blob/main/include/uform/encoder/README.md#omni-model) section shows.
 

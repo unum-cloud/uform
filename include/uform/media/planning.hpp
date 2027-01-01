@@ -74,10 +74,14 @@ struct video_grid_t {
     u16_t patch_columns = 1;
 };
 
-/** The largest patch grid within one @p columns row that keeps @p native 's aspect, so every image
- *  fills its row whatever its resolution: a small image is upscaled and a large one shrunk to the
- *  same patch count. */
+/** The largest patch grid within @p columns cells that keeps @p native 's aspect, so an image
+ *  fills the cells it is given whatever its resolution: a small image is upscaled and a large one
+ *  shrunk to the same patch count. */
 [[nodiscard]] patch_grid_t image_patch_grid(u32_t columns, image_extent_t native) noexcept;
+
+/** The grid of @p native 's own patches of @p patch_side , or where they pass @p cells the largest
+ *  grid of its aspect within them: an image is shrunk to fit and never grown. */
+[[nodiscard]] patch_grid_t image_native_grid(image_extent_t native, u32_t patch_side, u32_t cells) noexcept;
 
 /** The centered crop of @p source matching @p target 's aspect — the largest rectangle of that aspect that fits,
  *  so the resize that follows never stretches. */
@@ -111,6 +115,11 @@ struct video_grid_t {
 [[nodiscard]] video_grid_t video_tube_grid(u32_t frames, image_extent_t native, video_batch_shape_t const& shape,
                                            u32_t cells) noexcept;
 
+/** The tubes of a clip of @p frames frames of @p native pixels at its own size, or where they pass
+ *  @p cells the grid that @ref video_tube_grid fits into them: a clip is shrunk and never grown. */
+[[nodiscard]] video_grid_t video_native_grid(u32_t frames, image_extent_t native, video_batch_shape_t const& shape,
+                                             u32_t cells) noexcept;
+
 /**
  *  @brief The source frame that compact frame @p index of a segment samples, so the GPU and host
  *      decoders keep the same frames.
@@ -130,5 +139,9 @@ struct video_grid_t {
 /** Whether @ref video_sampled_frame picks source frame @p frame for any compact frame below
  *  @p sampled — what lets a decoder skip a picture nothing else needs. */
 [[nodiscard]] bool video_frame_sampled(u32_t frame, u32_t sampled, u32_t frames, u32_t frame_stride) noexcept;
+
+/** The cells of @p chunk_samples that @p samples fill up to their last nonzero one, as a decoder
+ *  pads a short recording with exact silence. */
+[[nodiscard]] u32_t audio_heard_cells(f32r1_view_t samples, u32_t chunk_samples) noexcept;
 
 } // namespace unum::uform::media

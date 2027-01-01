@@ -92,12 +92,12 @@ struct image_plan_t {
 [[nodiscard]] expected<image_probe_t> probe_image(bytes_view_t encoded, std::size_t window_offset = 0) noexcept;
 
 /**
- *  @brief Plan one image the way the NVIDIA loader plans it: probe, the row-filling grid, and the
+ *  @brief Plan one image the way the NVIDIA loader plans it: probe, its own patch grid, and the
  *      DCT scale toward the target a hardware JPEG decode would take.
  *
  *  @param[in] encoded The compressed blob, or at least its header prefix.
  *  @param[in] patch_side The square patch side in pixels.
- *  @param[in] columns The batch row width in patches, which every image fills.
+ *  @param[in] columns The batch row width in patches, above which an image is shrunk.
  */
 [[nodiscard]] expected<image_plan_t> plan_image(bytes_view_t encoded, u32_t patch_side, u32_t columns) noexcept;
 

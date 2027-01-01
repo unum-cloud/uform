@@ -118,11 +118,9 @@ struct recordings_packer_t {
         auto const samples = nk::as_writable_values<f32_t>(cells);
         expected_t const decoded = um::decode_audio(tape[item], geometry.audio_sample_rate, samples);
         if (!decoded) return media_failure(decoded.status_, "A recording could not be decoded");
-        std::size_t heard = samples.extent(0);
-        while (heard && samples[heard - 1] == 0.0f) --heard;
-        std::size_t const frames = divide_round_up(heard, geometry.audio_chunk_samples);
+        std::size_t const frames = um::audio_heard_cells(samples, geometry.audio_chunk_samples);
         plan.tokens = static_cast<u32_t>(frames ? frames : 1);
-        plan.spanned = frames == ue::media_cells(ue::modality_t::audio_k, geometry.columns) ? frames + 1 : plan.tokens;
+        plan.spanned = frames == geometry.columns ? frames + 1 : plan.tokens;
         return {};
     }
 };

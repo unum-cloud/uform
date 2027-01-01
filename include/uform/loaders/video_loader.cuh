@@ -144,7 +144,8 @@ struct nvdec_session_t {
                                          std::span<video_batch_shape_t const> representations,
                                          pixel_tubes_span_t videos, video_shape_span_t video_shapes,
                                          u32r1_span_t segment_offsets, u32r1_span_t segment_lengths,
-                                         modality_span_t segment_modality, executor_stream_t& stream) noexcept;
+                                         modality_span_t segment_modality, executor_stream_t& stream,
+                                         u32r1_view_t placed_offsets = {}, u32r1_view_t placed_cells = {}) noexcept;
 
   private:
     explicit nvdec_session_t(allocated_pointer<nvdec_state_t, st::default_allocator_t> state) noexcept;
@@ -171,12 +172,16 @@ struct nvdec_session_t {
  *  @param[out] segment_offsets / @param[out] segment_lengths / @param[out] segment_modality The batch's token
  *      cursor this fill writes for its video segments.
  *  @param[in,out] stream The stream the staging and tiling enqueue on.
+ *  @param[in] placed_offsets @b [segments] where each segment starts in @p videos , and
+ *  @param[in] placed_cells @b [segments] the cells its clip fills there; both empty for clips laid
+ *      in drawn order on the cells of their modality.
  */
 [[nodiscard]] expected_t decode_videos(nvdec_session_t& nvdec, fu_pool_t pool, column_view_t tape,
                                        u64r1_view_t drawn_rows, std::span<video_batch_shape_t const> representations,
                                        pixel_tubes_span_t videos, video_shape_span_t video_shapes,
                                        u32r1_span_t segment_offsets, u32r1_span_t segment_lengths,
-                                       modality_span_t segment_modality, executor_stream_t& stream) noexcept;
+                                       modality_span_t segment_modality, executor_stream_t& stream,
+                                       u32r1_view_t placed_offsets = {}, u32r1_view_t placed_cells = {}) noexcept;
 
 /** The Parquet video loader's baked knob — just which column; the video geometry travels on the
  *  loader's @c video_batch_shape_t (fixed at @ref video_loader_parquet_t::make ), not here, so the

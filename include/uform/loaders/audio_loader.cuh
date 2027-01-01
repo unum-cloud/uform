@@ -77,19 +77,23 @@ using namespace unum::uform::encoder;
  *      clip's waveform into.
  *  @param[out] segment_offsets The @b [max_segments+1] segment START positions (serial
  *      cursor, terminal entry).
- *  @param[out] segment_lengths The @b [max_segments] live frame counts (one clip fills @c columns
- *      ; PAD 0).
+ *  @param[out] segment_lengths The @b [max_segments] live frame counts: the frames a clip was heard
+ *      to fill, and 0 for PAD or a clip that did not decode.
  *  @param[out] segment_modality The @b [max_segments] per-segment tag — @c audio_k live,
  *      @c text_k on PAD.
  *  @param[in,out] dropped @b [1] the batch's drop count, which every clip overflowing
  *      @p audio_samples adds one to.
  *  @param[in,out] stream The stream the staging, the copy, and every kernel enqueue on.
+ *  @param[in] placed_offsets @b [segments] where each segment starts in @p audio_samples , and
+ *  @param[in] placed_cells @b [segments] the most frames it holds there; both empty for clips laid
+ *      in drawn order on the cells of their modality.
  */
 [[nodiscard]] expected_t decode_audios(fu_pool_t pool, column_view_t tape, u64r1_view_t drawn_rows,
                                        std::span<audio_batch_shape_t const> representations,
                                        audio_samples_span_t audio_samples, u32r1_span_t segment_offsets,
                                        u32r1_span_t segment_lengths, modality_span_t segment_modality,
-                                       u32r1_span_t dropped, executor_stream_t& stream) noexcept;
+                                       u32r1_span_t dropped, executor_stream_t& stream,
+                                       u32r1_view_t placed_offsets = {}, u32r1_view_t placed_cells = {}) noexcept;
 
 /** The Parquet audio loader's baked knob — just which column; the audio geometry travels on the
  *  loader's @c audio_batch_shape_t (fixed at @ref audio_loader_parquet_t::make ), not here. */

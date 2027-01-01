@@ -17,8 +17,6 @@
  */
 #include <cmath> // `std::fmin`, `std::fmax` — the RGB channels clamped to a byte
 
-#include <unistd.h> // `::write`, `STDERR_FILENO`
-
 #include <algorithm> // `std::upper_bound` — the next packet boundary
 
 #include <cuda.h> // vendor-boundary: the Driver API types (`CUstream`, `CUresult`) the NVDEC headers build on
@@ -810,6 +808,7 @@ struct cursor_plan_t {
 [[nodiscard]] static expected<cursor_plan_t> build_token_cursor_(video_grid_geometry_t const& geometry,
                                                                  std::span<video_batch_shape_t const> representations,
                                                                  std::span<demuxed_t const> demuxed,
+                                                                 u32r1_view_t placed_offsets, u32r1_view_t placed_cells,
                                                                  std::size_t max_segments) noexcept {
     using result_t = expected<cursor_plan_t>;
     u32_t const reps_count = static_cast<u32_t>(representations.size());
@@ -823,7 +822,7 @@ struct cursor_plan_t {
                               max_segments);
     nk::tensor_span<u16_t, 2> const shapes {plan.shapes.data(), job_count, 3};
 
-    u32_t const columns = geometry.columns, clip_cells = media_cells(modality_t::video_k, columns);
+    u32_t const columns = geometry.columns;
     u32_t const capacity = geometry.rows * geometry.columns;
     u32_t const patch_size = geometry.patch_size;
     u32_t const tube_frames = geometry.tube_frames;
@@ -833,7 +832,7 @@ struct cursor_plan_t {
     // Pass 1: place each segment on the grid, record its tile job, and bind a live job to its
     // clip's decode group.
     for (std::size_t segment = 0; segment != max_segments; ++segment) {
-        u32_t length = 0;
+        u32_t length = 0, start = cursor;
         modality_t modality = modality_t::text_k;
         if (segment < job_count) {
             // A segment/job is (clip, rep): clip = segment / reps_count, rep =
@@ -841,30 +840,35 @@ struct cursor_plan_t {
             std::size_t const clip = segment / reps_count;
             video_batch_shape_t const& rep = representations[segment % reps_count];
             demuxed_t const& decoded = demuxed[clip];
-            video_grid_t const grid = um::video_tube_grid(decoded.frames, decoded.extent, rep, clip_cells);
+            // A clip that no caller placed takes the cells of its modality.
+            u32_t const clip_cells = placed_cells.empty() ? media_cells(modality_t::video_k, columns)
+                                                          : placed_cells[segment];
+            // A clip given the cells of its own tubes keeps them; any other fills what it is given.
+            video_grid_t const own = um::video_native_grid(decoded.frames, decoded.extent, rep, columns);
+            video_grid_t const grid = u32_t {own.temporal_groups} * own.patch_rows * own.patch_columns == clip_cells
+                                          ? own
+                                          : um::video_tube_grid(decoded.frames, decoded.extent, rep, clip_cells);
             length = decoded.annex_b.empty()
                          ? 0u
                          : static_cast<u32_t>(grid.temporal_groups) * grid.patch_rows * grid.patch_columns;
             modality = modality_t::video_k;
-            // Every clip owns one span from its start. `video_tube_grid` already clamped `length`
-            // to it, so a drop here means the grid ran out of rows, not an oversized clip.
-            cursor = round_up_to_multiple(cursor, clip_cells);
-            if (cursor + length > capacity) {
-                sz::string_t line;
-                if (format_into(line, "uform: loaded video batch full at segment {} — dropped\n", segment)) {
-                    ssize_t const written = ::write(STDERR_FILENO, line.data(), line.size());
-                    (void)written;
-                }
+            // Every clip owns its cells from its start. `video_tube_grid` already clamped `length`
+            // to them, so a drop here means the grid ran out of rows, not an oversized clip.
+            u32_t const placed = placed_offsets.empty() ? round_up_to_multiple(cursor, clip_cells)
+                                                        : placed_offsets[segment];
+            if (length != 0u && placed + length > capacity) {
+                print_diagnostic("uform: loaded video batch full at segment {} — dropped\n", segment);
                 length = 0;
             }
+            if (length != 0u) start = placed;
             shapes[segment, 0] = grid.temporal_groups;
             shapes[segment, 1] = grid.patch_rows;
             shapes[segment, 2] = grid.patch_columns;
             tile_job_t job;
             job.frames_offset = 0; // resolved in pass 3, once the group buffers have addresses
             job.length = length;
-            job.dest_row = cursor / columns;
-            job.dest_column_begin = cursor % columns;
+            job.dest_row = start / columns;
+            job.dest_column_begin = start % columns;
             job.patch_rows = grid.patch_rows;
             job.patch_cols = grid.patch_columns;
             plan.jobs[segment] = job;
@@ -877,10 +881,10 @@ struct cursor_plan_t {
             if (!bind_status) return result_t::fail(std::move(bind_status));
             plan.job_groups[segment] = group_index;
         }
-        plan.offsets[segment] = cursor;
+        plan.offsets[segment] = length != 0u ? start : cursor;
         plan.lengths[segment] = length;
         plan.modality[segment] = modality;
-        cursor += length;
+        if (length != 0u) cursor = fu::max_of(cursor, start + length);
     }
     plan.offsets[max_segments] = cursor;
     plan.prefix[job_count] = output_elements;
@@ -910,9 +914,7 @@ struct cursor_plan_t {
 
 /** Report the batch's @p clip dropped at @p stage for @p reason , on one line of standard error. */
 static void warn_dropped_clip_(std::size_t clip, sz::string_view_t stage, sz::string_view_t reason) noexcept {
-    sz::string_t warning;
-    if (!format_into(warning, "uform: video clip {} dropped at {}: {}\n", clip, stage, reason)) return;
-    [[maybe_unused]] ssize_t const written = ::write(STDERR_FILENO, warning.data(), warning.size());
+    print_diagnostic("uform: video clip {} dropped at {}: {}\n", clip, stage, reason);
 }
 
 /** Zero the length of every segment whose clip decoded no frame, like the 10-bit ones the sequence
@@ -1199,7 +1201,8 @@ expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clips,
                                         std::span<video_batch_shape_t const> representations, pixel_tubes_span_t videos,
                                         video_shape_span_t video_shapes, u32r1_span_t segment_offsets,
                                         u32r1_span_t segment_lengths, modality_span_t segment_modality,
-                                        executor_stream_t& stream) noexcept {
+                                        executor_stream_t& stream, u32r1_view_t placed_offsets,
+                                        u32r1_view_t placed_cells) noexcept {
     if (state_ == nullptr) return expected_t::fail(status_code_t::invalid_argument_k, "Moved-from NVDEC session");
     std::size_t const clip_count = clips.size();
     if (clip_count == 0) return {};
@@ -1263,7 +1266,14 @@ expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clips,
 
     // Stage 2: the token cursor — the serial repack scan writing the segment geometry plus the
     // per-job tile placement and decode parameters.
-    auto [plan, build_status] = build_token_cursor_(geometry, representations, demuxed_view, max_segments);
+    if (placed_offsets.extent(0) != placed_cells.extent(0) ||
+        (!placed_cells.empty() && (placed_cells.extent(0) != job_count ||
+                                   !placed_in_rows(placed_offsets, placed_cells, geometry.rows, geometry.columns))))
+        return expected_t::fail(status_code_t::invalid_argument_k,
+                                "the {} offsets and {} cells placed for {} segments leave their rows",
+                                placed_offsets.extent(0), placed_cells.extent(0), job_count);
+    auto [plan, build_status] = build_token_cursor_(geometry, representations, demuxed_view, placed_offsets,
+                                                    placed_cells, max_segments);
     if (!build_status) return expected_t::fail(std::move(build_status));
 
     [[maybe_unused]] status_t const gpu_scope = (stream).bind();
@@ -1313,8 +1323,8 @@ expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clips,
 expected_t ul::decode_videos(nvdec_session_t& nvdec, fu_pool_t pool, column_view_t tape, u64r1_view_t drawn_rows,
                              std::span<video_batch_shape_t const> representations, pixel_tubes_span_t videos,
                              video_shape_span_t video_shapes, u32r1_span_t segment_offsets,
-                             u32r1_span_t segment_lengths, modality_span_t segment_modality,
-                             executor_stream_t& stream) noexcept {
+                             u32r1_span_t segment_lengths, modality_span_t segment_modality, executor_stream_t& stream,
+                             u32r1_view_t placed_offsets, u32r1_view_t placed_cells) noexcept {
     std::size_t const clips = drawn_rows.size();
     if (clips == 0) return {};
 
@@ -1345,7 +1355,7 @@ expected_t ul::decode_videos(nvdec_session_t& nvdec, fu_pool_t pool, column_view
 
     column_view_t const pinned {bytes_view_t {encoded}, std::span<u64_t const> {offsets}};
     return nvdec.decode_into(pool, pinned, representations, videos, video_shapes, segment_offsets, segment_lengths,
-                             segment_modality, stream);
+                             segment_modality, stream, placed_offsets, placed_cells);
 }
 
 expected<video_loader_parquet_t> video_loader_parquet_t::make(gpu_direct_storage_session_t& session,

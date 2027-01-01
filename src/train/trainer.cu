@@ -151,12 +151,11 @@ ut::gpu_numerics_t ut::gpu_numerics_of(nk_capability_t capabilities) noexcept {
 /** A vertex, item or segment index that names nothing. */
 static constexpr u32_t absent_k = (std::numeric_limits<u32_t>::max)();
 
-/** Where an item of @p kept cells and @p modality starts from @p cursor : media on a multiple of
- *  their own cells, text at the cursor unless it would cross a row. */
-[[nodiscard]] static u32_t placed_cursor_(u32_t cursor, u32_t kept, modality_t modality, u32_t columns) noexcept {
-    if (u32_t const cells = media_cells(modality, columns); cells != 0u) return round_up_to_multiple(cursor, cells);
-    u32_t const room = columns - cursor % columns;
-    return kept > room ? cursor + room : cursor;
+/** Where an item of @p kept cells starts from @p cursor : at the cursor, unless it would cross a
+ *  row, whatever its modality. */
+[[nodiscard]] static u32_t placed_cursor_(u32_t cursor, u32_t kept, u32_t columns) noexcept {
+    u32_t const remaining_row_cells = columns - cursor % columns;
+    return kept > remaining_row_cells ? cursor + remaining_row_cells : cursor;
 }
 
 #pragma region Mesh
@@ -1344,8 +1343,7 @@ expected_t synthetic_source_t::relate(trainer_t& trainer, u32_t segments) noexce
     case modality_t::video_k: {
         auto [clip, status] = um::demux_video(bytes);
         if (!status) return expected_t::fail(std::move(status));
-        um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video,
-                                                          media_cells(modality, columns));
+        um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video, columns);
         std::size_t const side = video.patch_side;
         staged.video_shapes[segment, 0] = grid.temporal_groups;
         staged.video_shapes[segment, 1] = grid.patch_rows;
@@ -1416,9 +1414,8 @@ expected_t items_source_t::attach(trainer_t& trainer) noexcept {
                      !st::failed(order_.resize(total_segments));
     allocated = allocated && allocate_uninitialized(packed_items_, {gpus, segments}, cuda_pinned_allocator<u32_t> {});
     if (shape.contains(modality_t::audio_k))
-        allocated = allocated && !st::failed(window_.resize(
-                                     std::size_t {media_cells(modality_t::audio_k, shape.max_columns_per_row)} *
-                                     shape.audio.chunk_samples));
+        allocated = allocated &&
+                    !st::failed(window_.resize(std::size_t {shape.max_columns_per_row} * shape.audio.chunk_samples));
     if (config.contrasts()) {
         auto [edge_sets, make_edge_sets_status] = contrastive_edges_pinned_t::make(static_cast<u32_t>(segments),
                                                                                    static_cast<u32_t>(edges));
@@ -1488,8 +1485,7 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
         case modality_t::video_k: {
             auto [clip, status] = um::demux_video(bytes);
             if (!status) return expected_t::fail(std::move(status));
-            um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video,
-                                                              media_cells(modality, columns));
+            um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video, columns);
             std::size_t const sampled = divide_round_up(clip.frames ? clip.frames : 1u,
                                                         video.frame_stride ? video.frame_stride : 1u);
             kept = std::size_t {grid.temporal_groups} * grid.patch_rows * grid.patch_columns;
@@ -1501,11 +1497,9 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
         case modality_t::audio_k: {
             f32r1_span_t const window = std::span<f32_t> {window_};
             if (expected_t decoded = um::decode_audio(bytes, shape.audio.sample_rate, window); !decoded) return decoded;
-            std::size_t heard = window_.size(); // the decoder pads a short clip with exact silence
-            while (heard && window_[heard - 1] == 0.0f) --heard;
-            std::size_t const frames = divide_round_up(heard, shape.audio.chunk_samples);
+            std::size_t const frames = um::audio_heard_cells(window, shape.audio.chunk_samples);
             kept = frames ? frames : 1u;
-            spanned = frames == media_cells(modality_t::audio_k, columns) ? frames + 1u : kept;
+            spanned = frames == columns ? frames + 1u : kept;
             break;
         }
         }
@@ -1537,7 +1531,7 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
             for (std::size_t position = begin; position != end; ++position) {
                 u32_t const kept = tokens_[order_[position]];
                 if (!kept) continue;
-                cursor = placed_cursor_(cursor, kept, items.modalities[order_[position]], columns) + kept;
+                cursor = placed_cursor_(cursor, kept, columns) + kept;
             }
             bool const fits = cursor <= capacity && used_segments[candidate] + live <= segments &&
                               (!cliques_per_gpu || used_cliques[candidate] < cliques_per_gpu);
@@ -1551,7 +1545,7 @@ expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report) noex
         for (std::size_t position = begin; position != end; ++position) {
             u32_t const item = order_[position], kept = tokens_[item];
             if (!kept) continue;
-            cursors[device] = placed_cursor_(cursors[device], kept, items.modalities[item], columns);
+            cursors[device] = placed_cursor_(cursors[device], kept, columns);
             u32_t const segment = used_segments[device]++, offset = cursors[device];
             cursors[device] += kept;
             staged.segment_offsets[segment] = offset;

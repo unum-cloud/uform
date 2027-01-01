@@ -182,9 +182,11 @@ struct paired_loader_parquet_config_t {
  *  each item's shape, offset, length and modality. */
 template <typename decode_type_>
 concept a_media_decoder = requires(decode_type_& decode, multimodal_batch_on_gpu_t& loaded, std::size_t row,
-                                   column_view_t tape, u64r1_view_t drawn, nk::tensor_span<u16_t, 2> shapes,
-                                   u32r1_span_t table, modality_span_t modalities) {
-    { decode(loaded, row, row, tape, drawn, shapes, table, table, modalities) } noexcept -> std::same_as<expected_t>;
+                                   column_view_t tape, u64r1_view_t drawn, u32r1_view_t placed,
+                                   nk::tensor_span<u16_t, 2> shapes, u32r1_span_t table, modality_span_t modalities) {
+    {
+        decode(loaded, row, row, tape, drawn, placed, placed, shapes, table, table, modalities)
+    } noexcept -> std::same_as<expected_t>;
 };
 
 /** Row @p row 's elements of a list column with @p groups , or the row itself of a flat one. */
@@ -220,6 +222,17 @@ struct pair_pool_t_ {
     st::basic_vector<u64_t> positive_offsets {}, positive_groups {}, negative_offsets {}, negative_groups {};
     st::basic_vector<i32_t> negative_rows {};
     st::basic_vector<uuid128_t> items {}, sources {};
+
+    /** @b [rows] the cells each row's media may fill, which a media negative names by its row as
+     *  well; empty where the shards store no sizes, and every row takes its modality's cells. */
+    st::basic_vector<u32_t> positive_cells {};
+};
+
+/** The stored sizes of the rows read, on the host: widths, heights and frames, or the seconds of
+ *  recordings. */
+struct pair_sizes_t_ {
+    st::basic_vector<i32_t> counts[3] {};
+    st::basic_vector<f64_t> seconds {};
 };
 
 /** The captions a clique takes: all of them, and how many of the leading ones are true. */
@@ -269,6 +282,9 @@ struct admitted_pairs_t_ {
 
     /** @b [batches] the admitted pairs, and the rows their texts take. */
     st::basic_vector<std::size_t> pairs {}, text_rows {};
+
+    /** @b [batches] the rows the media positives take, ahead of the media negatives' rows. */
+    st::basic_vector<std::size_t> positive_rows {};
 
     /** The free cells of each text row of one batch. */
     st::basic_vector<u32_t> room {};
@@ -396,6 +412,15 @@ struct paired_loader_parquet_t {
     [[nodiscard]] expected_t land_sample_(sz::string_view_t positive, pair_pool_t_& sample,
                                           executor_stream_t& stream) const noexcept;
 
+    /** Queue the landing of the size columns of @p file , which start at column @p first , into
+     *  @p sizes , after refusing one that holds no single number for each of the @p rows . */
+    [[nodiscard]] expected_t land_sizes_(parquet_file_t const& file, std::size_t first, std::size_t rows,
+                                         pair_sizes_t_& sizes, executor_stream_t& stream) const noexcept;
+
+    /** Fill the cells every row of @p pool may take in rows of @p columns from its landed
+     *  @p sizes , or leave them empty where the shards store none. */
+    [[nodiscard]] expected_t size_cells_(pair_sizes_t_ const& sizes, u32_t columns, pair_pool_t_& pool) const noexcept;
+
     /** The cells of batch rows of @p columns that a clique of @p sample takes on average, the ones
      *  no text fits counted in: every row of it makes a clique once, keyed by @p seed , as a fill
      *  does. Zero when none can. */
@@ -473,6 +498,9 @@ struct paired_loader_parquet_t {
 
     /** How every shard names its rows: by its @c item and @c source columns, or by place. */
     row_naming_t row_naming_ = row_naming_t::by_place_k;
+
+    /** The columns every shard stores its rows' sizes in, none where the shards store no sizes. */
+    std::span<sz::string_view_t const> size_columns_ {};
 
     /** The shards' row groups holding a positive and a caption, and each fill's pick of them. */
     row_group_table_t table_ {};

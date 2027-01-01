@@ -22,6 +22,18 @@ patch_grid_t um::image_patch_grid(u32_t columns, image_extent_t native) noexcept
     return patch_grid_t {static_cast<u16_t>(rows), static_cast<u16_t>(fu::max_of<u32_t>(columns / rows, 1u))};
 }
 
+patch_grid_t um::image_native_grid(image_extent_t native, u32_t patch_side, u32_t cells) noexcept {
+    u32_t const side = fu::max_of<u32_t>(patch_side, 1u);
+    u64_t const rows = divide_round_up(u64_t {fu::max_of<u32_t>(native.height, 1u)}, u64_t {side});
+    u64_t const patch_columns = divide_round_up(u64_t {fu::max_of<u32_t>(native.width, 1u)}, u64_t {side});
+    if (rows * patch_columns <= cells)
+        return patch_grid_t {static_cast<u16_t>(rows), static_cast<u16_t>(patch_columns)};
+    // A very wide or tall image would be grown on its short side to keep its aspect.
+    patch_grid_t const fitted = image_patch_grid(cells, native);
+    return patch_grid_t {static_cast<u16_t>(fu::min_of<u64_t>(fitted.rows, rows)),
+                         static_cast<u16_t>(fu::min_of<u64_t>(fitted.columns, patch_columns))};
+}
+
 crop_t um::image_center_crop(image_extent_t source, image_extent_t target) noexcept {
     crop_t crop {};
     if (static_cast<u64_t>(source.width) * target.height > static_cast<u64_t>(target.width) * source.height) {
@@ -88,6 +100,21 @@ video_grid_t um::video_tube_grid(u32_t frames, image_extent_t native, video_batc
                          static_cast<u16_t>(fu::min_of<u32_t>(patch_columns, 0xFFFFu))};
 }
 
+video_grid_t um::video_native_grid(u32_t frames, image_extent_t native, video_batch_shape_t const& shape,
+                                   u32_t cells) noexcept {
+    u32_t const stride = fu::max_of<u32_t>(shape.frame_stride, 1u), depth = fu::max_of<u32_t>(shape.tube_frames, 1u);
+    u32_t const side = fu::max_of<u32_t>(shape.patch_side, 1u);
+    u32_t const sampled_frames = static_cast<u32_t>(divide_round_up(fu::max_of<u32_t>(frames, 1u), stride));
+    u32_t const kept_frames = shape.frames ? fu::min_of<u32_t>(sampled_frames, shape.frames) : sampled_frames;
+    u64_t const temporal_groups = divide_round_up(kept_frames, depth);
+    u64_t const patch_rows = divide_round_up(fu::max_of<u32_t>(native.height, 1u), side);
+    u64_t const patch_columns = divide_round_up(fu::max_of<u32_t>(native.width, 1u), side);
+    // A clip that fits fills cells of exactly its own tubes, which is the grid it already has.
+    if (temporal_groups * patch_rows * patch_columns > cells) return video_tube_grid(frames, native, shape, cells);
+    return video_grid_t {static_cast<u16_t>(temporal_groups), static_cast<u16_t>(patch_rows),
+                         static_cast<u16_t>(patch_columns)};
+}
+
 u32_t um::video_sampled_frame(u32_t index, u32_t sampled, u32_t frames, u32_t frame_stride) noexcept {
     if (frame_stride != 0u) return index * frame_stride;
     if (sampled >= frames) return index;
@@ -102,4 +129,10 @@ bool um::video_frame_sampled(u32_t frame, u32_t sampled, u32_t frames, u32_t fra
         else high = middle;
     }
     return low < sampled && video_sampled_frame(low, sampled, frames, frame_stride) == frame;
+}
+
+u32_t um::audio_heard_cells(f32r1_view_t samples, u32_t chunk_samples) noexcept {
+    std::size_t heard = samples.extent(0); // the decoder pads a short recording with exact silence
+    while (heard && samples[heard - 1] == 0.0f) --heard;
+    return saturating_narrow<u32_t>(divide_round_up(heard, std::size_t {fu::max_of<u32_t>(chunk_samples, 1u)}));
 }

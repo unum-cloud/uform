@@ -65,11 +65,10 @@ struct item_plan_t {
     u16_t shape[3] = {};
 };
 
-/** Cells one item of @p modality may fill, its stride in the batch grid: the whole context for
- *  text, the checkpoint's budget for a clip, else its media cells. */
+/** Cells one item of @p modality may fill, its stride in the batch grid: the checkpoint's budget
+ *  for a clip, else the whole context. */
 inline std::size_t item_cells(modality_t modality, ue::geometry_t const& geometry) noexcept {
-    if (modality == modality_t::video_k) return geometry.video_cells;
-    return modality == modality_t::text_k ? geometry.columns : ue::media_cells(modality, geometry.columns);
+    return modality == modality_t::video_k ? geometry.video_cells : geometry.columns;
 }
 
 inline nk_dtype_t output_dtype(uform_dtype_t dtype) noexcept {
@@ -538,6 +537,12 @@ concept a_packer = requires(packer_type_& packer, ue::geometry_t const& geometry
     { packer.plan_and_stage(index, plan, cells, geometry, index) } -> std::same_as<failure_t>;
 };
 
+/** A packer that knows its items' sizes before it stages them, and so its widest item's cells. */
+template <typename packer_type_>
+concept a_sized_packer = requires(packer_type_ const& packer, ue::geometry_t const& geometry, std::size_t count) {
+    { packer.widest_cells(count, geometry) } -> std::same_as<std::size_t>;
+};
+
 /** The surfaces a call's arguments name, and the dtype they land as. */
 struct requested_t {
     uform_rows_view_t* embeddings = nullptr;
@@ -684,8 +689,10 @@ prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, s
     if (!plans) return {{uform_status_out_of_memory_k, "Failed to allocate the plans"}};
     for (std::size_t item = 0; item != count; ++item) plans[item] = {};
     // Each item stages at its own stride of the grid, so its plan needs no dispatch of its own, and
-    // the outputs a token count sizes take the grid's bound
-    std::size_t const stride = item_cells(packer_type_::modality_k, geometry);
+    // the outputs a token count sizes take the grid's bound. A packer that knows its items' sizes
+    // before it stages them narrows the stride to its widest item.
+    std::size_t stride = item_cells(packer_type_::modality_k, geometry);
+    if constexpr (a_sized_packer<packer_type_>) stride = packer.widest_cells(count, geometry);
     if (wraps_on_multiply(count, stride))
         return {{uform_status_out_of_memory_k, "The batch's grid overflows the address space"}};
     std::size_t const bound = count * stride;

@@ -17,7 +17,8 @@
 #include <cudf/table/table.hpp> // `cudf::table`
 
 /** Write the JSON lines @p rows as the Parquet shard @p path , its @c partner_rows as
- *  @c list<int32> and its @c item as 16 fixed bytes, or return false when cuDF raises. */
+ *  @c list<int32> , its stored sizes as @c int32 and its @c item as 16 fixed bytes, or return false
+ *  when cuDF raises. */
 bool write_parquet_fixture(char const* path, std::string_view rows) noexcept {
     try {
         std::vector<char> const bytes(rows.begin(), rows.end()); // cuDF spans no string view
@@ -26,6 +27,9 @@ bool write_parquet_fixture(char const* path, std::string_view rows) noexcept {
         cudf::io::schema_element const row {cudf::data_type {cudf::type_id::INT32}, {}};
         cudf::io::schema_element const byte {cudf::data_type {cudf::type_id::UINT8}, {}};
         std::map<std::string, cudf::io::schema_element> const types {
+            {"stored_width", row},
+            {"stored_height", row},
+            {"stored_frames", row},
             {"partner_rows", {cudf::data_type {cudf::type_id::LIST}, {{"element", row}}}},
             {"item", {cudf::data_type {cudf::type_id::LIST}, {{"element", byte}}}}};
         cudf::io::table_with_metadata const decoded = cudf::io::read_json(

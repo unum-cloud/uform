@@ -167,13 +167,17 @@ struct nvjpeg_session_t {
  *  @param[in,out] dropped @b [1] the batch's drop count, which every image overflowing @p pixels
  *      adds one to.
  *  @param[in,out] stream The stream the staging, decode, resize, and copies run on.
+ *  @param[in] placed_offsets @b [images] where each image starts in @p pixels , and
+ *  @param[in] placed_cells @b [images] the cells it fills there at its own aspect; both empty for
+ *      images laid in drawn order on the cells of their modality.
  */
 [[nodiscard]] expected_t decode_images(nvjpeg_session_t& jpeg, fu_pool_t pool, column_view_t tape,
                                        u64r1_view_t drawn_rows, std::span<image_batch_shape_t const> representations,
                                        pixel_patches_span_t pixels, image_shape_span_t shapes,
                                        u32r1_span_t segment_offsets, u32r1_span_t segment_lengths,
                                        modality_span_t segment_modality, u32r1_span_t dropped,
-                                       executor_stream_t& stream) noexcept;
+                                       executor_stream_t& stream, u32r1_view_t placed_offsets = {},
+                                       u32r1_view_t placed_cells = {}) noexcept;
 
 /** The Parquet image loader's baked knobs — a different config is a different loader. */
 struct image_loader_parquet_config_t {

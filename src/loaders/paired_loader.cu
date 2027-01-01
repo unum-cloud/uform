@@ -27,9 +27,11 @@
 #include <stringzilla/hash.hpp> // `sz::hash`
 
 #include "uform/loaders/paired_loader.cuh"
+#include "uform/media/planning.hpp" // `image_native_grid`, `video_tube_grid`, a stored size's cells
 
 namespace ue = unum::uform::encoder;
 namespace ul = unum::uform::loaders;
+namespace um = unum::uform::media;
 using namespace ue;
 using namespace unum::uform::utilities;
 using namespace ul;
@@ -180,13 +182,14 @@ static __global__ void pair_segments_kernel_(segment_table_span_t_ positives, se
     return identity;
 }
 
-/** Land the device values of a @c list<int32> column, @p payload , on the host into @p landed . */
-[[nodiscard]] static expected_t land_rows_(b8r1_view_t payload, st::basic_vector<i32_t>& landed,
-                                           executor_stream_t& stream) noexcept {
-    std::size_t const values = payload.extent(0) / sizeof(i32_t);
+/** Land the device values of a number column, @p payload , on the host into @p landed . */
+template <a_trivially_copyable number_type_>
+[[nodiscard]] static expected_t land_numbers_(b8r1_view_t payload, st::basic_vector<number_type_>& landed,
+                                              executor_stream_t& stream) noexcept {
+    std::size_t const values = payload.extent(0) / sizeof(number_type_);
     if (st::failed(landed.resize(st::assume_uninitialized, values)))
-        return expected_t::fail(status_code_t::out_of_memory_k, "row landing failed ({} rows)", values);
-    return copy_device_to_host<b8_t>(payload, std::as_writable_bytes(std::span<i32_t> {landed}), stream);
+        return expected_t::fail(status_code_t::out_of_memory_k, "number landing failed ({} values)", values);
+    return copy_device_to_host<b8_t>(payload, std::as_writable_bytes(std::span<number_type_> {landed}), stream);
 }
 
 /** The elements of a row's @p listed ones that a clique can take from @p column . */
@@ -201,6 +204,9 @@ static __global__ void pair_segments_kernel_(segment_table_span_t_ positives, se
                                              st::basic_vector<u64_t>& offsets, st::basic_vector<u64_t>& groups,
                                              executor_stream_t& stream) noexcept {
     groups.clear();
+    if (file.column(index).offsets.empty())
+        return expected_t::fail(status_code_t::invalid_argument_k, "column {} holds numbers, not texts or media",
+                                index);
     expected_t landed = land_offsets_(file.column(index).offsets, offsets, stream);
     if (landed && !file.groups(index).empty()) landed = land_offsets_(file.groups(index), groups, stream);
     return landed;
@@ -214,6 +220,9 @@ static __global__ void pair_segments_kernel_(segment_table_span_t_ positives, se
     std::size_t tape_entries = 0, tape_bytes = 0;
     for (std::size_t column = 0; column != columns; ++column) {
         column_view_t const texts = file.column(first + column);
+        if (texts.offsets.empty())
+            return expected_t::fail(status_code_t::invalid_argument_k, "caption column {} holds numbers, not texts",
+                                    column);
         tape_entries += texts.offsets.extent(0), tape_bytes += texts.payload.extent(0);
     }
     captions.rows = file.rows();
@@ -255,8 +264,8 @@ static __global__ void pair_segments_kernel_(segment_table_span_t_ positives, se
     return offsets[element + 1] == offsets[element];
 }
 
-/** The text rows of one batch, filled as the mixer will fill its own. */
-struct text_rows_t_ {
+/** The rows one role takes of a batch, filled as the mixer will fill its own. */
+struct role_rows_t_ {
     std::span<u32_t> room {};
     u32_t columns = 0, opened = 0;
 
@@ -359,6 +368,9 @@ expected_t paired_loader_parquet_t::land_sample_(sz::string_view_t positive, pai
     st::basic_vector<sz::string_view_t> names;
     bool named = (!text || !st::failed(names.push_back(sz::string_view_t {positive}))) &&
                  (!negatives || !st::failed(names.push_back(negative_.view())));
+    std::size_t const size_column = names.size();
+    for (sz::string_view_t const column : size_columns_)
+        named = named && !st::failed(names.push_back(sz::string_view_t {column}));
     for (caption_column_t const& column : caption_columns_)
         named = named && !st::failed(names.push_back(column.name.view()));
     if (!named) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the sampled columns");
@@ -371,8 +383,72 @@ expected_t paired_loader_parquet_t::land_sample_(sz::string_view_t positive, pai
     expected_t landed;
     if (text) landed = land_column_(file, 0, sample.positive_offsets, sample.positive_groups, stream);
     if (landed && negatives) landed = land_column_(file, 1, sample.negative_offsets, sample.negative_groups, stream);
+    pair_sizes_t_ sizes;
+    if (landed) landed = land_sizes_(file, size_column, sample.rows, sizes, stream);
     if (landed) landed = land_captions_(file, first_caption_column, caption_columns_.size(), sample.captions, stream);
+    if (landed) landed = size_cells_(sizes, shape_.max_columns_per_row, sample);
     return landed;
+}
+
+expected_t paired_loader_parquet_t::land_sizes_(parquet_file_t const& file, std::size_t first, std::size_t rows,
+                                                pair_sizes_t_& sizes, executor_stream_t& stream) const noexcept {
+    bool const audio = modality_ == modality_t::audio_k;
+    for (std::size_t column = 0; column != size_columns_.size(); ++column) {
+        b8r1_view_t const payload = file.column(first + column).payload;
+        if (payload.extent(0) != rows * (audio ? sizeof(f64_t) : sizeof(i32_t)))
+            return expected_t::fail(status_code_t::invalid_argument_k,
+                                    "the {} column holds {} bytes for {} rows, not one {} a row", size_columns_[column],
+                                    payload.extent(0), rows, audio ? "float64" : "int32");
+        expected_t landed = audio ? land_numbers_(payload, sizes.seconds, stream)
+                                  : land_numbers_(payload, sizes.counts[column], stream);
+        if (!landed) return landed;
+    }
+    return {};
+}
+
+expected_t paired_loader_parquet_t::size_cells_(pair_sizes_t_ const& sizes, u32_t columns,
+                                                pair_pool_t_& pool) const noexcept {
+    pool.positive_cells.clear();
+    if (size_columns_.empty()) return {};
+    if (st::failed(pool.positive_cells.resize(pool.rows)))
+        return expected_t::fail(status_code_t::out_of_memory_k, "No room for the cells of {} rows", pool.rows);
+    // A zero in a size its modality needs is a row not measured, which takes its modality's cells.
+    for (std::size_t row = 0; row != pool.rows; ++row) {
+        u32_t native_cells = 0;
+        if (modality_ == modality_t::audio_k) {
+            f64_t const frames = std::ceil(sizes.seconds[row] * shape_.audio.sample_rate / shape_.audio.chunk_samples);
+            // A recording past a row is cut there; a duration that is no number is not measured.
+            native_cells = frames > 0.0 ? static_cast<u32_t>(fu::min_of(frames, static_cast<f64_t>(columns))) : 0u;
+        }
+        else if (sizes.counts[0][row] > 0 && sizes.counts[1][row] > 0) {
+            um::image_extent_t const native {static_cast<u32_t>(sizes.counts[0][row]),
+                                             static_cast<u32_t>(sizes.counts[1][row])};
+            if (modality_ == modality_t::image_k) {
+                um::patch_grid_t const grid = um::image_native_grid(native, shape_.image.patch_side, columns);
+                native_cells = u32_t {grid.rows} * grid.columns;
+            }
+            else if (sizes.counts[2][row] > 0) {
+                um::video_grid_t const grid = um::video_native_grid(static_cast<u32_t>(sizes.counts[2][row]), native,
+                                                                    shape_.video, columns);
+                native_cells = u32_t {grid.temporal_groups} * grid.patch_rows * grid.patch_columns;
+            }
+        }
+        pool.positive_cells[row] = native_cells ? native_cells : media_cells(modality_, columns);
+    }
+    return {};
+}
+
+/** Of the @ref size_columns_k , a picture has the first two, a clip the first three and a recording
+ *  the last. */
+[[nodiscard]] static std::span<sz::string_view_t const> size_columns_of_(modality_t modality) noexcept {
+    std::span<sz::string_view_t const> const every {size_columns_k};
+    switch (modality) {
+    case modality_t::image_k: return every.first(2);
+    case modality_t::video_k: return every.first(3);
+    case modality_t::audio_k: return every.last(1);
+    case modality_t::text_k: break;
+    }
+    return {};
 }
 
 expected<paired_loader_parquet_t> paired_loader_parquet_t::make(gpu_direct_storage_session_t& session,
@@ -424,11 +500,14 @@ expected<paired_loader_parquet_t> paired_loader_parquet_t::make(gpu_direct_stora
     for (caption_column_t const& column : loader.caption_columns_)
         named = named && !st::failed(names.push_back(column.name.view()));
     named = named && !st::failed(names.push_back(sz::string_view_t {config.negative_target}));
+    std::size_t const first_size_column = names.size();
+    for (sz::string_view_t const column : size_columns_of_(modality))
+        named = named && !st::failed(names.push_back(sz::string_view_t {column}));
     if (!named || st::failed(totals.resize(names.size())))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the column tables");
     if (st::failed(loader.shard_starts_.push_back(0)))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the shard table");
-    std::size_t const negative_column = names.size() - 1;
+    std::size_t const negative_column = first_size_column - 1;
     // Over a network mount every footer waits for an answer, so the pool asks for many at once.
     st::basic_vector<shard_footer_t> footers;
     st::basic_vector<expected_t> footer_statuses;
@@ -487,7 +566,20 @@ expected<paired_loader_parquet_t> paired_loader_parquet_t::make(gpu_direct_stora
         return result_t::fail(status_code_t::invalid_argument_k, "{} holds no row to draw: anchor {}, negative {}",
                               path_or_glob, config.positive_anchor[0].view(),
                               config.negative_target.empty() ? sz::string_view_t {"none"} : config.negative_target);
-    for (std::size_t column = 0; column != names.size(); ++column)
+    // One read takes the same columns of every shard, so all store their rows' sizes or none does.
+    std::size_t holding = 0, complete = 0;
+    for (std::size_t column = first_size_column; column != names.size(); ++column)
+        holding += !totals[column].holder.empty(), complete += totals[column].lacking == 0;
+    if (first_size_column != names.size() && complete == names.size() - first_size_column)
+        loader.size_columns_ = size_columns_of_(modality);
+    if (holding != 0 && loader.size_columns_.empty())
+        for (std::size_t column = first_size_column; column != names.size(); ++column)
+            if (totals[column].lacking != 0)
+                return result_t::fail(status_code_t::invalid_argument_k,
+                                      "{} shards of {} lack the size column {}: " //
+                                      "every shard needs all of its size columns or none",
+                                      totals[column].lacking, path_or_glob, names[column]);
+    for (std::size_t column = 0; column != first_size_column; ++column)
         if (!names[column].empty() && (totals[column].rows == 0 || totals[column].values == 0))
             return result_t::fail(status_code_t::invalid_argument_k, "no drawable shard of {} holds a {}", path_or_glob,
                                   names[column]);
@@ -660,7 +752,7 @@ expected<f64_t> paired_loader_parquet_t::pack_sample_(pair_pool_t_ const& sample
     if (st::failed(room.resize(st::assume_uninitialized, rows * clique_segments())) ||
         st::failed(taken.resize(captions_per_clique_ + negative_anchors_per_clique_)))
         return result_t::fail(status_code_t::out_of_memory_k, "No room for the sampled cliques");
-    text_rows_t_ texts {std::span<u32_t> {room}, static_cast<u32_t>(columns)};
+    role_rows_t_ texts {std::span<u32_t> {room}, static_cast<u32_t>(columns)};
     std::size_t cliques = 0, cells = 0, wide_texts = 0;
     auto const place = [&](std::span<u64_t const> offsets, u64_t element, std::size_t prefix_bytes) noexcept {
         std::size_t const kept = fu::min_of<std::size_t>(prefix_bytes + offsets[element + 1] - offsets[element],
@@ -696,10 +788,14 @@ expected<f64_t> paired_loader_parquet_t::pack_sample_(pair_pool_t_ const& sample
     std::size_t const closed = texts.opened == 0 ? 0 : texts.opened - 1;
     std::size_t const left = std::accumulate(room.begin(), room.begin() + closed, std::size_t {0});
     f64_t const filled = closed == 0 ? 1.0 : 1.0 - static_cast<f64_t>(left) / static_cast<f64_t>(closed * columns);
-    std::size_t const media_cells = media ? ue::media_cells(modality_, static_cast<u32_t>(columns)) : 0;
+    f64_t const media_cells = !media ? 0.0
+                              : sample.positive_cells.empty()
+                                  ? static_cast<f64_t>(ue::media_cells(modality_, static_cast<u32_t>(columns)))
+                                  : std::accumulate(sample.positive_cells.begin(), sample.positive_cells.end(), 0.0) /
+                                        static_cast<f64_t>(sample.positive_cells.size());
     // Two texts over half a row never share one, which a group of a few rows would not tell.
     f64_t const text_cells = fu::max_of(static_cast<f64_t>(cells) / filled, static_cast<f64_t>(wide_texts * columns));
-    return result_t {text_cells / static_cast<f64_t>(cliques) + static_cast<f64_t>(media_cells)};
+    return result_t {text_cells / static_cast<f64_t>(cliques) + media_cells};
 }
 
 /** The extents a media shape has: two for an image, three for a video and none otherwise. */
@@ -772,7 +868,8 @@ expected<pair_columns_on_gpu_t_> paired_loader_parquet_t::read_pool_(pair_reques
     // The captions come last, as a shard may lack some of them.
     bool const stored_uuids = row_naming_ == row_naming_t::by_columns_k;
     std::size_t const uuid_column = negatives ? 2u : 1u;
-    std::size_t const first_caption_column = uuid_column + (stored_uuids ? std::size(uuid_columns_k) : 0u);
+    std::size_t const size_column = uuid_column + (stored_uuids ? std::size(uuid_columns_k) : 0u);
+    std::size_t const first_caption_column = size_column + size_columns_.size();
     std::size_t const caption_columns = caption_columns_.size();
     st::basic_vector<sz::string_view_t> names;
     bool named = !st::failed(names.push_back(positive_.view())) &&
@@ -780,6 +877,8 @@ expected<pair_columns_on_gpu_t_> paired_loader_parquet_t::read_pool_(pair_reques
     if (stored_uuids)
         for (sz::string_view_t const column : uuid_columns_k)
             named = named && !st::failed(names.push_back(sz::string_view_t {column}));
+    for (sz::string_view_t const column : size_columns_)
+        named = named && !st::failed(names.push_back(sz::string_view_t {column}));
     for (caption_column_t const& column : caption_columns_)
         named = named && !st::failed(names.push_back(column.name.view()));
     if (!named) return result_t::fail(status_code_t::out_of_memory_k, "No room for the column names");
@@ -799,7 +898,7 @@ expected<pair_columns_on_gpu_t_> paired_loader_parquet_t::read_pool_(pair_reques
     // Text negatives are strings grouped per row; media negatives are rows grouped by list offsets.
     if (landed && negatives && media) {
         landed = land_offsets_(file.column(1).offsets, pool.negative_groups, stream);
-        if (landed) landed = land_rows_(file.column(1).payload, pool.negative_rows, stream);
+        if (landed) landed = land_numbers_(file.column(1).payload, pool.negative_rows, stream);
     }
     if (landed && negatives && !media)
         landed = land_column_(file, 1, pool.negative_offsets, pool.negative_groups, stream);
@@ -807,7 +906,11 @@ expected<pair_columns_on_gpu_t_> paired_loader_parquet_t::read_pool_(pair_reques
         landed = land_uuids_(file.column(uuid_column), names[uuid_column], pool.rows, pool.items, stream);
     if (landed && stored_uuids)
         landed = land_uuids_(file.column(uuid_column + 1), names[uuid_column + 1], pool.rows, pool.sources, stream);
+    pair_sizes_t_ sizes;
+    if (landed) landed = land_sizes_(file, size_column, pool.rows, sizes, stream);
+    // The captions land last, as their landing waits for every copy queued before it.
     if (landed) landed = land_captions_(file, first_caption_column, caption_columns, pool.captions, stream);
+    if (landed) landed = size_cells_(sizes, static_cast<u32_t>(request.columns), pool);
     if (!landed) return result_t::fail(std::move(landed));
 
     pair_columns_on_gpu_t_ read;
@@ -972,9 +1075,10 @@ expected_t paired_loader_parquet_t::admit_pairs_(pair_request_t_ const& request,
         st::failed(admitted.negative_identities.resize(st::assume_uninitialized, batches * request.negatives)) ||
         st::failed(admitted.starts.resize(batches * 4 * (pairs + 1))) ||
         st::failed(admitted.placements.resize(batches * 2 * request.table_rows())) ||
-        st::failed(admitted.room.resize(st::assume_uninitialized, request.rows + clique_segments())) ||
+        st::failed(admitted.room.resize(st::assume_uninitialized, 3 * (request.rows + clique_segments()))) ||
         st::failed(admitted.pairs.resize(st::assume_uninitialized, batches)) ||
-        st::failed(admitted.text_rows.resize(st::assume_uninitialized, batches)))
+        st::failed(admitted.text_rows.resize(st::assume_uninitialized, batches)) ||
+        st::failed(admitted.positive_rows.resize(st::assume_uninitialized, batches)))
         return expected_t::fail(status_code_t::out_of_memory_k, "caption list allocation failed ({} pairs)",
                                 total_pairs);
     u64r2_view_t const drawn_negatives {drawn.negatives.data(), total_pairs, negative_targets_per_clique_};
@@ -992,10 +1096,20 @@ expected_t paired_loader_parquet_t::admit_pairs_(pair_request_t_ const& request,
     nk::tensor_span<u32_t, 3> const pair_starts {admitted.starts.data(), {batches, std::size_t {4}, pairs + 1}};
     nk::tensor_span<u32_t, 3> const placed {admitted.placements.data(),
                                             {batches, std::size_t {2}, request.table_rows()}};
-    std::size_t const media_per_row = media ? columns / media_cells(modality_, static_cast<u32_t>(columns)) : 0;
+    u32_t const row_cells = static_cast<u32_t>(columns);
+    std::size_t const most_rows = request.rows + clique_segments();
     for (std::size_t batch = 0; batch != batches; ++batch) {
         // Places a text, cut at the row width, as the mixer will place it again.
-        text_rows_t_ texts {std::span<u32_t> {admitted.room}, static_cast<u32_t>(columns)};
+        role_rows_t_ texts {std::span<u32_t> {admitted.room}.first(most_rows), row_cells};
+        // Media positives and negatives fill rows of their own, each item at the size of its own.
+        role_rows_t_ positives {std::span<u32_t> {admitted.room}.subspan(most_rows, most_rows), row_cells};
+        role_rows_t_ negative_media {std::span<u32_t> {admitted.room}.last(most_rows), row_cells};
+        auto const place_media = [&](role_rows_t_& rows, std::size_t table_row, u64_t row) noexcept {
+            u32_t const cells = pool.positive_cells.empty() ? media_cells(modality_, row_cells)
+                                                            : pool.positive_cells[row];
+            placed[batch, 0, table_row] = rows.place(cells);
+            placed[batch, 1, table_row] = cells;
+        };
         auto const place = [&](std::size_t table_row, u64_t element, std::span<u64_t const> offsets,
                                std::size_t prefix_bytes) noexcept {
             u32_t const kept = static_cast<u32_t>(
@@ -1004,6 +1118,7 @@ expected_t paired_loader_parquet_t::admit_pairs_(pair_request_t_ const& request,
             placed[batch, 1, table_row] = kept;
         };
         std::size_t kept = 0, kept_captions = 0, kept_negatives = 0, used_segments = 0, text_rows = 0;
+        std::size_t positive_rows = 0;
         for (; kept != pairs; ++kept) {
             std::size_t const pair = batch * pairs + kept, pair_negatives = drawn.negative_counts[pair];
             caption_counts_t_ const counts = drawn.caption_counts[pair];
@@ -1014,12 +1129,14 @@ expected_t paired_loader_parquet_t::admit_pairs_(pair_request_t_ const& request,
             for (std::size_t index = 0; !media && index != pair_negatives; ++index)
                 place(request.negatives_begin() + kept_negatives + index, drawn_negatives[pair, index],
                       pool.negative_offsets, target_prefix_.size());
-            std::size_t const needed = texts.opened +
-                                       (media ? divide_round_up(kept + 1, media_per_row) +
-                                                    divide_round_up(kept_negatives + pair_negatives, media_per_row)
-                                              : 0u);
+            if (media) place_media(positives, kept, drawn.positives[pair]);
+            for (std::size_t index = 0; media && index != pair_negatives; ++index)
+                place_media(negative_media, request.negatives_begin() + kept_negatives + index,
+                            drawn_negatives[pair, index]);
+            std::size_t const needed = texts.opened + positives.opened + negative_media.opened;
             std::size_t const clique = 1 + counts.all + pair_negatives;
             if (needed > request.rows || used_segments + clique > request.segments) break;
+            positive_rows = positives.opened;
             for (std::size_t caption = 0; caption != counts.all; ++caption) {
                 captions[batch, kept_captions + caption] = drawn_captions[pair, caption];
                 identities[batch, kept_captions + caption] = drawn_identities[pair, caption];
@@ -1039,6 +1156,7 @@ expected_t paired_loader_parquet_t::admit_pairs_(pair_request_t_ const& request,
             return expected_t::fail(status_code_t::unsupported_k, "batch {} of {} rows fits no whole pair", batch,
                                     request.rows);
         admitted.pairs[batch] = kept, admitted.text_rows[batch] = text_rows;
+        admitted.positive_rows[batch] = positive_rows;
     }
     return {};
 }
@@ -1105,11 +1223,10 @@ expected_t paired_loader_parquet_t::pack_batch_(std::size_t batch, pair_request_
     nk::tensor_view<u32_t, 3> const pair_starts {admitted.starts.data(), {batches, std::size_t {4}, pairs + 1}};
     std::size_t const kept = admitted.pairs[batch], text_rows = admitted.text_rows[batch];
     std::size_t const kept_captions = pair_starts[batch, 1, kept], kept_negatives = pair_starts[batch, 3, kept];
-    std::size_t const media_per_row = media ? columns / media_cells(modality_, static_cast<u32_t>(columns)) : 0;
     // Media positives lead, then media negatives, and the texts take the last rows, or without
     // media the first ones.
     std::size_t const media_rows = media ? request.rows - text_rows : 0, texts_end = media_rows + text_rows;
-    std::size_t const positive_rows = media && kept_negatives != 0 ? divide_round_up(kept, media_per_row) : media_rows;
+    std::size_t const positive_rows = media && kept_negatives != 0 ? admitted.positive_rows[batch] : media_rows;
 
     nk::tensor_span<u32_t, 3> const placed {tables.placements.data(), {batches, std::size_t {2}, request.table_rows()}};
     std::size_t const shape_width = media_shape_width_(modality_);
@@ -1139,25 +1256,32 @@ expected_t paired_loader_parquet_t::pack_batch_(std::size_t batch, pair_request_
     b8r1_view_t const anchor_prefix {tables.prefixes.data(), anchor_prefix_.size()};
     b8r1_view_t const target_prefix {tables.prefixes.data() + anchor_prefix_.size(), target_prefix_.size()};
     auto const text_cells = loaded.tokens[nk::range(media_rows, texts_end), nk::slice];
+    nk::tensor_view<u32_t, 3> const admitted_places {admitted.placements.data(),
+                                                     {batches, std::size_t {2}, request.table_rows()}};
     auto const fill_role = [&](segment_table_span_t_ const& table, std::size_t row_begin, std::size_t row_end,
-                               column_view_t tape, u64r1_view_t host_rows,
-                               u64r1_view_t gpu_rows) noexcept -> expected_t {
+                               column_view_t tape, u64r1_view_t host_rows, u64r1_view_t gpu_rows,
+                               std::size_t table_begin) noexcept -> expected_t {
         if (!media)
             return gather_tokens(tape, gpu_rows, target_prefix, table.offsets, table.lengths, text_cells, stream);
-        return decode(loaded, row_begin, row_end, tape, host_rows, table.shapes, table.offsets, table.lengths,
-                      table.modalities);
+        // The decode lays each item where admission placed it, and fills the cells it was given.
+        std::size_t const table_end = table_begin + host_rows.extent(0);
+        return decode(loaded, row_begin, row_end, tape, host_rows,
+                      admitted_places[batch, 0, nk::range(table_begin, table_end), nk::slice],
+                      admitted_places[batch, 1, nk::range(table_begin, table_end), nk::slice], table.shapes,
+                      table.offsets, table.lengths, table.modalities);
     };
     u64r2_view_t const drawn_rows {drawn.positives.data(), batches, pairs};
     u64r2_view_t const drawn_rows_on_gpu {tables.positives.data(), batches, pairs};
     expected_t filled = fill_role(positive_table, 0, positive_rows, positive_tape,
                                   drawn_rows[batch, nk::range(0, kept), nk::slice],
-                                  drawn_rows_on_gpu[batch, nk::range(0, kept), nk::slice]);
+                                  drawn_rows_on_gpu[batch, nk::range(0, kept), nk::slice], 0);
     u64r2_view_t const negative_rows {admitted.negatives.data(), batches, request.negatives};
     u64r2_view_t const negative_rows_on_gpu {tables.negatives.data(), batches, request.negatives};
     if (filled && kept_negatives != 0)
         filled = fill_role(negative_table, positive_rows, media_rows, negative_tape,
                            negative_rows[batch, nk::range(0, kept_negatives), nk::slice],
-                           negative_rows_on_gpu[batch, nk::range(0, kept_negatives), nk::slice]);
+                           negative_rows_on_gpu[batch, nk::range(0, kept_negatives), nk::slice],
+                           request.negatives_begin());
     u64r2_view_t const caption_rows_on_gpu {tables.captions.data(), batches, request.captions};
     if (filled)
         filled = gather_tokens(caption_tape, caption_rows_on_gpu[batch, nk::range(0, kept_captions), nk::slice],
@@ -1230,14 +1354,15 @@ expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvjpeg_s
                                          std::span<multimodal_batch_on_gpu_t> batches) noexcept {
     if (modality_ != modality_t::image_k)
         return expected_t::fail(status_code_t::invalid_argument_k, "the {} column holds no images", positive_.view());
-    return fill_(gpu_stream, key, weights, batches,
-                 [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
-                     u64r1_view_t drawn, segment_shapes_span_t shapes, u32r1_span_t offsets, u32r1_span_t lengths,
-                     modality_span_t modalities) noexcept {
-                     pixel_patches_span_t const pixels = loaded.images[nk::range(row_begin, row_end), nk::slice];
-                     return decode_images(decoder, pool_, tape, drawn, {&shape_.image, 1}, pixels, shapes, offsets,
-                                          lengths, modalities, loaded.dropped.span(), gpu_stream);
-                 });
+    return fill_(
+        gpu_stream, key, weights, batches,
+        [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
+            u64r1_view_t drawn, u32r1_view_t placed_offsets, u32r1_view_t placed_cells, segment_shapes_span_t shapes,
+            u32r1_span_t offsets, u32r1_span_t lengths, modality_span_t modalities) noexcept {
+            pixel_patches_span_t const pixels = loaded.images[nk::range(row_begin, row_end), nk::slice];
+            return decode_images(decoder, pool_, tape, drawn, {&shape_.image, 1}, pixels, shapes, offsets, lengths,
+                                 modalities, loaded.dropped.span(), gpu_stream, placed_offsets, placed_cells);
+        });
 }
 
 expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_session_t& decoder, fill_key_t const& key,
@@ -1245,14 +1370,15 @@ expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, nvdec_se
                                          std::span<multimodal_batch_on_gpu_t> batches) noexcept {
     if (modality_ != modality_t::video_k)
         return expected_t::fail(status_code_t::invalid_argument_k, "the {} column holds no videos", positive_.view());
-    return fill_(gpu_stream, key, weights, batches,
-                 [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
-                     u64r1_view_t drawn, segment_shapes_span_t shapes, u32r1_span_t offsets, u32r1_span_t lengths,
-                     modality_span_t modalities) noexcept {
-                     pixel_tubes_span_t const tubes = loaded.videos[nk::range(row_begin, row_end), nk::slice];
-                     return decode_videos(decoder, pool_, tape, drawn, {&shape_.video, 1}, tubes, shapes, offsets,
-                                          lengths, modalities, gpu_stream);
-                 });
+    return fill_(
+        gpu_stream, key, weights, batches,
+        [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
+            u64r1_view_t drawn, u32r1_view_t placed_offsets, u32r1_view_t placed_cells, segment_shapes_span_t shapes,
+            u32r1_span_t offsets, u32r1_span_t lengths, modality_span_t modalities) noexcept {
+            pixel_tubes_span_t const tubes = loaded.videos[nk::range(row_begin, row_end), nk::slice];
+            return decode_videos(decoder, pool_, tape, drawn, {&shape_.video, 1}, tubes, shapes, offsets, lengths,
+                                 modalities, gpu_stream, placed_offsets, placed_cells);
+        });
 }
 
 expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, fill_key_t const& key,
@@ -1265,10 +1391,10 @@ expected_t paired_loader_parquet_t::fill(executor_stream_t& gpu_stream, fill_key
     return fill_(
         gpu_stream, key, weights, batches,
         [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
-            u64r1_view_t drawn, segment_shapes_span_t, u32r1_span_t offsets, u32r1_span_t lengths,
-            modality_span_t modalities) noexcept {
+            u64r1_view_t drawn, u32r1_view_t placed_offsets, u32r1_view_t placed_cells, segment_shapes_span_t,
+            u32r1_span_t offsets, u32r1_span_t lengths, modality_span_t modalities) noexcept {
             audio_samples_span_t const samples = loaded.audio_samples[nk::range(row_begin, row_end), nk::slice];
             return decode_audios(pool_, tape, drawn, {&shape_.audio, 1}, samples, offsets, lengths, modalities,
-                                 loaded.dropped.span(), gpu_stream);
+                                 loaded.dropped.span(), gpu_stream, placed_offsets, placed_cells);
         });
 }

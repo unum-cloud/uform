@@ -26,9 +26,9 @@
 
 #include <cstddef> // `std::size_t`
 
-#include <limits> // `std::numeric_limits` — every column required
-#include <memory> // `std::unique_ptr` — the pimpl owning the cuDF table
-#include <span>   // `std::span`
+#include <limits>      // `std::numeric_limits` — every column required
+#include <memory>      // `std::unique_ptr` — the pimpl owning the cuDF table
+#include <span>        // `std::span`
 #include <type_traits> // `std::is_nothrow_invocable_v`
 
 #include <stringzilla/strings.hpp> // `sz::strings_view_t`
@@ -124,6 +124,12 @@ struct row_group_footer_t {
      *  members in its sibling tar. */
     byte_range_t columns {}, members {};
 };
+
+/** The columns storing a media row's size, the only ones read as one number a row: the width and
+ *  the height of a picture or a clip and a clip's frames as @c int32 , a recording's seconds as
+ *  @c float64 , a null read as zero. */
+inline constexpr sz::string_view_t size_columns_k[4] = {
+    {"stored_width", 12}, {"stored_height", 13}, {"stored_frames", 13}, {"stored_seconds", 14}};
 
 /** How a shard names its rows. */
 enum class row_naming_t : bool {

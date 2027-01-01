@@ -330,6 +330,17 @@ inline constexpr u32_t still_cells_k = 512u;
     return 0u;
 }
 
+/** Whether every media item placed at its entry of @p offsets on its entry of @p cells holds a cell
+ *  and lies within one of the @p rows rows of @p columns . */
+[[nodiscard]] inline bool placed_in_rows(nk::tensor_view<u32_t, 1> offsets, nk::tensor_view<u32_t, 1> cells, u32_t rows,
+                                         u32_t columns) noexcept {
+    bool within = offsets.extent(0) == cells.extent(0);
+    for (std::size_t item = 0; within && item != cells.extent(0); ++item)
+        within = cells[item] != 0u && cells[item] <= columns && offsets[item] / columns < rows &&
+                 offsets[item] % columns + cells[item] <= columns;
+    return within;
+}
+
 /** The first of the @p rows rows whose free cells, @p room , hold @p columns more, or @p rows , the
  *  next one to open: how the paired loader places a text, and the rule the mixer's clique routing
  *  repeats on the GPU. */

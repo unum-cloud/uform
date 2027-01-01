@@ -752,7 +752,9 @@ static void test_segment_geometry_packs_multiple_per_row() {
 
 /** Every image fills half a span, every clip a whole one, whatever their resolution: a 224² photo
  *  upscales to the near-square half-row grid, a 4:3 one keeps its aspect, a short low-resolution
- *  clip grows its frame, and one of a set frame count scales only its picture. */
+ *  clip grows its frame, and one of a set frame count scales only its picture. A measured item is
+ *  given the cells of its own grid, which it then fills without growing: a 224² photo 14×14, a
+ *  clip its own tubes, and either shrinks only past a row. */
 static void test_media_fill_their_rows() {
     u32_t const columns = 1024u, half_row = media_cells(modality_t::image_k, columns);
     expect_true(half_row == 512u && media_cells(modality_t::audio_k, columns) == 512u &&
@@ -783,6 +785,20 @@ static void test_media_fill_their_rows() {
     expect_true(wide.temporal_groups == 16u && wide_cells <= wide_row && wide_cells * 50u >= wide_row * 45u,
                 "the same clip keeps its tubes and fills ≥90% of {} cells, got {}×{}×{}", wide_row,
                 wide.temporal_groups, wide.patch_rows, wide.patch_columns);
+    um::patch_grid_t const native = um::image_native_grid(um::image_extent_t {224u, 224u}, 16u, 4096u);
+    um::patch_grid_t const refilled = um::image_patch_grid(196u, um::image_extent_t {224u, 224u});
+    um::patch_grid_t const shrunk = um::image_native_grid(um::image_extent_t {1632u, 1224u}, 16u, 4096u);
+    um::patch_grid_t const banner = um::image_native_grid(um::image_extent_t {17600u, 64u}, 16u, 4096u);
+    expect_true(
+        native.rows == 14u && native.columns == 14u && refilled.rows == 14u && refilled.columns == 14u &&
+            shrunk.rows == 55u && shrunk.columns == 74u && banner.rows <= 4u,
+        "a 224² image keeps 14×14 twice, a 1632×1224 one 55×74, a banner grows nowhere: {}×{} {}×{} {}×{} {}×{}",
+        native.rows, native.columns, refilled.rows, refilled.columns, shrunk.rows, shrunk.columns, banner.rows,
+        banner.columns);
+    um::video_grid_t const own = um::video_native_grid(32u, um::image_extent_t {128u, 128u}, video_shape, 4096u);
+    expect_true(own.temporal_groups == 16u && own.patch_rows == 8u && own.patch_columns == 8u,
+                "a measured clip keeps its own 16×8×8 tubes in a wider row, got {}×{}×{}", own.temporal_groups,
+                own.patch_rows, own.patch_columns);
     video_shape.frame_stride = 0u;
     struct source_t {
         u32_t frames, kept;
@@ -1081,7 +1097,8 @@ static case_result_t test_audio_decode(sz::string_view_t label, st::basic_vector
     expect_true(modality[0] == modality_t::audio_k, "[{}] first segment must be audio_k (got {})", label,
                 static_cast<int>(modality[0]));
     u32_t const half_row = media_cells(modality_t::audio_k, columns);
-    expect_true(lengths[0] == half_row, "[{}] one clip fills half the row: length {} must equal {}", label, lengths[0],
+    expect_true(lengths[0] != 0u && lengths[0] <= half_row,
+                "[{}] one clip holds the frames it was heard to fill: length {} must be within {}", label, lengths[0],
                 half_row);
     expect_true(offsets[0] == 0u, "[{}] first segment must start at the row origin (got {})", label, offsets[0]);
     bool finite = true;
@@ -1108,7 +1125,7 @@ static case_result_t test_audio_fault_isolation(cuda_arena_t& arena, executor_st
                                                 st::basic_vector<b8_t> const& clip) {
     if (clip.empty()) return case_result_t::skipped("needs a UFORM_TEST_AUDIO fixture");
     u32_t const columns = 16u, chunk = 400u, max_segments = 4u, sample_rate = 16000u;
-    st::basic_vector<b8_t> garbage; // not a decodable container → silence, but not the whole batch
+    st::basic_vector<b8_t> garbage; // not a decodable container → padding, but not the whole batch
     if (!expect_true(!st::failed(garbage.resize(64u)), "garbage scratch alloc failed")) return {};
     for (std::size_t i = 0; i != garbage.size(); ++i) garbage[i] = b8_t {0x7F};
 
@@ -1140,10 +1157,12 @@ static case_result_t test_audio_fault_isolation(cuda_arena_t& arena, executor_st
     if (!decoded) return {};
 
     modr1_tensor_pinned_t modality = make_zeros<modr1_tensor_pinned_t>({max_segments});
+    u32r1_tensor_pinned_t lengths = make_zeros<u32r1_tensor_pinned_t>({max_segments});
     f32r2_tensor_pinned_t samples = make_zeros<f32r2_tensor_pinned_t>({2u, std::size_t {columns} * chunk});
-    if (!expect_true(modality && samples, "isolation readback alloc failed")) return {};
+    if (!expect_true(modality && lengths && samples, "isolation readback alloc failed")) return {};
     if (!expect_true(
             copy_device_to_host(batch.segment_modality.view(), modality.span(), stream) &&
+                copy_device_to_host(batch.segment_lengths.view(), lengths.span(), stream) &&
                 copy_device_to_host(batch.audio_samples.view().flatten<1>(), samples.span().flatten<1>(), stream),
             "isolation readback copy failed"))
         return {};
@@ -1151,12 +1170,12 @@ static case_result_t test_audio_fault_isolation(cuda_arena_t& arena, executor_st
         !expect_true(synced == CUDA_SUCCESS, "isolation readback sync failed"))
         return {};
 
-    expect_true(modality[0] == modality_t::audio_k && modality[1] == modality_t::audio_k,
-                "both drawn clips must be audio_k segments");
-    bool garbage_silent = true;
-    for (std::size_t i = 0; i != std::size_t {columns} * chunk; ++i)
-        garbage_silent = garbage_silent && samples[1, i] == 0.0f; // row 1 = the corrupt clip
-    expect_true(garbage_silent, "a corrupt clip must fault-isolate to silence, not corrupt its neighbour");
+    expect_true(modality[0] == modality_t::audio_k && lengths[0] != 0u, "the good clip must be an audio_k segment");
+    expect_true(modality[1] == modality_t::text_k && lengths[1] == 0u,
+                "a corrupt clip must take no cells and read as padding, got length {}", lengths[1]);
+    bool finite = true;
+    for (std::size_t i = 0; i != std::size_t {lengths[0]} * chunk; ++i) finite = finite && std::isfinite(samples[0, i]);
+    expect_true(finite, "the good clip's samples must be finite beside a corrupt neighbour");
     return {};
 }
 
@@ -1232,6 +1251,33 @@ static case_result_t test_image_decode(sz::string_view_t label, st::basic_vector
     std::size_t const live_pixels = std::size_t {lengths[1]} * patch * patch; // cells × pixels-per-patch
     for (std::size_t p = 0; p != live_pixels; ++p) max_alpha = fu::max_of<u32_t>(max_alpha, pixels[p, 3]); // alpha lane
     expect_true(max_alpha <= 255u, "[{}] alpha channel must be a valid byte", label); // shape-agnostic
+
+    // Placed on the cells of its own grid, after a gap, the image keeps that grid and that place.
+    auto [probe, probe_status] = um::probe_image(blob);
+    if (!expect_true(probe_status, "[{}] the image should probe", label)) return {};
+    shape.max_columns_per_row = 4096u;
+    auto [wide, make_wide_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
+    if (!expect_true(make_wide_status, "[{}] wide batch make: {}", label, to_string(make_wide_status.status_)))
+        return {};
+    um::patch_grid_t const own = um::image_native_grid(probe.extent, patch, shape.max_columns_per_row);
+    u32_t const own_cells = u32_t {own.rows} * own.columns;
+    u32_t const placed_offsets[] = {0u, shape.max_columns_per_row - own_cells}, placed_cells[] = {1u, own_cells};
+    decoded = decode_images(jpeg, pool.get(), tape.view(), std::span {drawn}, representations, wide.images.span(),
+                            wide.image_shapes.span(), wide.segment_offsets.span(), wide.segment_lengths.span(),
+                            wide.segment_modality.span(), wide.dropped.span(), stream,
+                            u32r1_view_t {placed_offsets, 2u}, u32r1_view_t {placed_cells, 2u});
+    if (!expect_true(static_cast<bool>(decoded), "[{}] a placed decode should succeed: {}", label,
+                     decoded.description_))
+        return {};
+    if (!expect_true(
+            copy_device_to_host(wide.segment_offsets.view(), offsets.span(), stream) &&
+                copy_device_to_host(wide.image_shapes.view().flatten<1>(), shapes.span().flatten<1>(), stream) &&
+                cuStreamSynchronize(native_stream(stream)) == CUDA_SUCCESS,
+            "[{}] placed readback failed", label))
+        return {};
+    expect_true(shapes[1, 0] == own.rows && shapes[1, 1] == own.columns && offsets[1] == placed_offsets[1],
+                "[{}] a placed image keeps its own {}×{} grid at {}, got {}×{} at {}", label, own.rows, own.columns,
+                placed_offsets[1], shapes[1, 0], shapes[1, 1], offsets[1]);
     return {};
 }
 
@@ -2215,6 +2261,62 @@ static void test_paired_fill_drops_cliques_without_positives(cuda_arena_t& arena
     expect_true(drawn, "the corrupt row should still be drawn");
 }
 
+/** A dataset whose every shard stores its pictures' sizes is read with them, a null among them
+ *  included, and one where only some shards do is refused by the column they lack. Two small
+ *  pictures and one of no stored size take fewer cells than pictures of half a row each, so the
+ *  loader with sizes expects more pairs a row. */
+static void test_paired_loader_reads_stored_sizes(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool,
+                                                  nvjpeg_session_t& jpeg) {
+    scratch_directory_t const scratch, mixed;
+    if (!expect_true(!scratch.path.empty() && !mixed.path.empty(), "temporary directory creation failed")) return;
+    char const sized[] = R"({"caption":["small"],"jpg":"not an image","stored_width":64,"stored_height":64}
+{"caption":["wide"],"jpg":"nor is this","stored_width":64,"stored_height":32}
+{"caption":["unmeasured"],"jpg":"nor this","stored_width":null,"stored_height":null}
+)";
+    if (!expect_true(write_parquet_fixture((scratch.path.string() + "/first.parquet").c_str(), sized) &&
+                         write_parquet_fixture((mixed.path.string() + "/first.parquet").c_str(), sized) &&
+                         write_parquet_fixture((mixed.path.string() + "/second.parquet").c_str(),
+                                               "{\"caption\":[\"bare\"],\"jpg\":\"not an image\"}\n"),
+                     "the shards should write"))
+        return;
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    multimodal_batch_shape_t shape {};
+    shape.max_rows_per_gpu = 8u;
+    shape.max_segments_per_gpu = 8u;
+    shape.max_cliques_per_gpu = 4u;
+    shape.max_columns_per_row = 256u;
+    shape.image.patch_side = 16u;
+    shape.image.channels = 4u;
+    sz::string_t caption[1];
+    if (!expect_true(!sz::failed(caption[0].assign("caption")), "the column name should allocate")) return;
+    paired_loader_parquet_config_t config;
+    config.positive_anchor = caption, config.positive_target = sz::string_view_t {"jpg"};
+    auto [mixed_loader, refuse_status] = paired_loader_parquet_t::make(
+        session, (mixed.path.string() + "/*.parquet").c_str(), 42u, pool.get(), config, modality_t::image_k, shape,
+        stream);
+    expect_true(
+        !refuse_status && std::string_view {refuse_status.description_}.find("stored_width") != std::string_view::npos,
+        "shards that only partly store sizes must be refused by the column, got: {}", refuse_status.description_);
+    auto [loader, make_loader_status] = paired_loader_parquet_t::make(
+        session, (scratch.path.string() + "/first.parquet").c_str(), 42u, pool.get(), config, modality_t::image_k,
+        shape, stream);
+    if (!expect_true(make_loader_status, "the paired loader should make: {}", make_loader_status.description_)) return;
+    auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(cuda_arena_allocator_t {arena}, shape);
+    if (!expect_true(make_batch_status, "the batch should make: {}", make_batch_status.description_)) return;
+    expected_t const filled = loader.fill(stream, jpeg, {.seed = 42u}, {}, {&batch, 1});
+    expect_true(filled, "a fill by stored sizes should succeed: {}", filled.description_);
+    auto [bare, make_bare_status] = paired_loader_parquet_t::make(
+        session, (mixed.path.string() + "/second.parquet").c_str(), 42u, pool.get(), config, modality_t::image_k, shape,
+        stream);
+    if (!expect_true(make_bare_status, "the loader without sizes should make: {}", make_bare_status.description_))
+        return;
+    expect_true(loader.pairs_per_row(256u) > bare.pairs_per_row(256u),
+                "stored sizes must reach the estimate: {} pairs a row with them against {} without",
+                loader.pairs_per_row(256u), bare.pairs_per_row(256u));
+}
+
 /** A picture listed as another row's negative is named as the row whose positive it is, so that
  *  row's captions attract it wherever they meet. */
 static void test_paired_fill_names_media_negatives(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool,
@@ -2425,6 +2527,8 @@ int main(int argc, char** argv) {
         run_test_case("test_multimodal_packet_routes", test_multimodal_packet_routes, arena, stream, pool, jpeg,
                       first_env_fixture("UFORM_TEST_AUDIO"), first_env_fixture("UFORM_TEST_IMAGE"));
         run_test_case("test_paired_fill_names_media_negatives", test_paired_fill_names_media_negatives, arena, stream,
+                      pool, jpeg);
+        run_test_case("test_paired_loader_reads_stored_sizes", test_paired_loader_reads_stored_sizes, arena, stream,
                       pool, jpeg);
         run_test_case("test_paired_fill_drops_cliques_without_positives",
                       test_paired_fill_drops_cliques_without_positives, arena, stream, pool, jpeg);
