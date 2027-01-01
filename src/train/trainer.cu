@@ -372,7 +372,8 @@ struct device_budget_t {
     expected_t built = prepare_(probe, mesh, executor, config, devices, numerics, {probe_budgets, devices.size()});
     if (built) built = assemble_(probe, mesh, probe.envelope.free_bytes, training, held_out);
     if (!built) return built;
-    synthetic_source_t source;
+    // Queuing a whole step's tiles grows with the square of its batches.
+    synthetic_source_t source {.max_scored_segments_per_gpu = config.batch.max_segments_per_gpu};
     step_report_t report;
     if (expected_t stepped = probe.step(batch_source_of(source), optimizer_step_t {0}, report); !stepped)
         return stepped;
@@ -1273,7 +1274,7 @@ expected_t synthetic_source_t::relate(trainer_t& trainer, u32_t segments) noexce
             related = replica.relations.upload_self_edges(
                 capacity,
                 {.effective_length = lengths[nk::range(vertex_base, vertex_base + capacity), nk::slice],
-                 .live_end = segments},
+                 .live_end = fu::min_of(segments, max_scored_segments_per_gpu)},
                 {.effective_length = lengths, .live_end = segments}, vertex_base,
                 config.contrastive.ambient_repulsion_weight, stream);
         if (!related) return related;

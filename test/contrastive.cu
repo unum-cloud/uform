@@ -1110,13 +1110,13 @@ static case_result_t test_distributed(contrastive_forces_t computed) {
         return case_result_t::skipped("needs two CUDA devices");
     // The topology spans the whole box, so the domain takes every visible GPU and shares no handle.
     std::size_t const gpus = fu::min_of<std::size_t>(static_cast<std::size_t>(device_count), max_gpus_per_host_k);
-    constexpr u32_t vertices_k = 8, hidden_k = 64;
+    constexpr u32_t vertices_k = 80, hidden_k = 64;
     constexpr std::size_t scalars_k = std::size_t(vertices_k) * hidden_k;
     i32_t devices[max_gpus_per_host_k] = {};
     for (std::size_t rank = 0; rank != gpus; ++rank) devices[rank] = static_cast<i32_t>(rank);
     u32_t prefix_dims[1] = {hidden_k};
 
-    // Global data on the BFloat16 grid: 8 vertices per rank; rank r owns rows [8r, 8r+8).
+    // Global data on the BFloat16 grid: rank r owns rows [80r, 80r+80), two tiles of 64.
     st::basic_vector<f64_t> global_tower, distributed_grad;
     if (!expect_true(!st::failed(global_tower.resize(gpus * scalars_k)) &&
                          !st::failed(distributed_grad.resize(gpus * scalars_k)),

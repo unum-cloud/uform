@@ -1309,7 +1309,20 @@ expected_t contrastive_segments_t::operator()(bf16r2_view_t vertices, nk::tensor
                                               f32r1_span_t loss_out, bf16r2_span_t from_vertices_grad,
                                               executor_stream_t& stream, f32r1_span_t log_inverse_temperature_grad,
                                               f32r1_span_t bias_grad) noexcept {
+    expected_t launched = reset_(vertices, gpu_subgraphs, relations, recipe, loss_out, from_vertices_grad, stream,
+                                 log_inverse_temperature_grad, bias_grad);
+    for (u32_t tile = 0; launched && tile != tiles_(relations); ++tile)
+        launched = differentiate_(tile, vertices, gpu_subgraphs, relations, recipe, stream);
+    if (launched)
+        launched = finalize_(recipe, loss_out, from_vertices_grad, stream, log_inverse_temperature_grad, bias_grad);
+    return launched;
+}
 
+expected_t contrastive_segments_t::reset_(bf16r2_view_t vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
+                                          contrastive_relations_view_t relations, contrastive_recipe_t recipe,
+                                          f32r1_span_t loss_out, bf16r2_span_t from_vertices_grad,
+                                          executor_stream_t& stream, f32r1_span_t log_inverse_temperature_grad,
+                                          f32r1_span_t bias_grad) noexcept {
     if (expected_t checked = check_outputs_(recipe, loss_out, log_inverse_temperature_grad, bias_grad); !checked)
         return checked;
     if (from_vertices_grad.extent(0) != config_.from_vertices_per_gpu || from_vertices_grad.extent(1) != config_.hidden)
@@ -1323,7 +1336,6 @@ expected_t contrastive_segments_t::operator()(bf16r2_view_t vertices, nk::tensor
     for (f32r2_tensor_arena_t* const zeroed : {&from_vertices_grad_f32_, &from_vertices_grad_products_})
         if (launched) launched = zero_async(zeroed->span(), stream);
     if (launched && computes_column_forces_()) launched = zero_async(to_vertices_grad_products_.span(), stream);
-    contrastive_other_rows_t other_rows;
     for (std::size_t subgraph_index = 0; launched && subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index)
         switch (config_.forces) {
         case contrastive_forces_t::rows_and_columns_k:
@@ -1335,29 +1347,40 @@ expected_t contrastive_segments_t::operator()(bf16r2_view_t vertices, nk::tensor
             launched = copy_device_to_device(shared[nk::range(0u, columns()), nk::slice].flatten<1>(),
                                              row_terms_[nk::range(first, first + columns()), nk::slice].flatten<1>(),
                                              stream);
-            other_rows = {relations, row_terms_.view()};
             break;
         }
         }
-    if (!launched) return launched;
+    return launched;
+}
 
-    dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
+expected_t contrastive_segments_t::differentiate_(u32_t tile, bf16r2_view_t vertices,
+                                                  nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
+                                                  contrastive_relations_view_t relations, contrastive_recipe_t recipe,
+                                                  executor_stream_t& stream) noexcept {
     u32_t const live_rows = relations.from_vertices.scored(config_.from_vertices_per_gpu);
-    for (u32_t begin = 0; begin < live_rows; begin += rows_per_tile_()) {
-        u32_t const end = fu::min_of(begin + rows_per_tile_(), live_rows);
-        contrastive_relations_view_t const tile_relations = relations.slice_rows(begin, end);
-        contrastive_recipe_t const tile_recipe = recipe.slice_rows(begin, end);
-        launched = score_(vertices, begin, end, gpu_subgraphs, tile_recipe, stream);
-        if (launched)
-            launched = pair_loss_.differentiate(logits_[nk::all, nk::all, nk::range(0u, end - begin), nk::slice], begin,
-                                                tile_relations, tile_recipe, live_vertices_.view(), other_rows, stream);
-        for (std::size_t subgraph_index = 0; launched && subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index)
-            launched = add_forces_(vertices, begin, end, gpu_subgraphs[subgraph_index], subgraph_index, tile_relations,
-                                   tile_recipe, stream);
-        if (!launched) return launched;
-    }
-    launched = pair_loss_.finalize(recipe, loss_out, stream, log_inverse_temperature_grad, bias_grad);
-    if (!launched) return launched;
+    u32_t const begin = tile * rows_per_tile_(), end = fu::min_of(begin + rows_per_tile_(), live_rows);
+    contrastive_relations_view_t const tile_relations = relations.slice_rows(begin, end);
+    contrastive_recipe_t const tile_recipe = recipe.slice_rows(begin, end);
+    contrastive_other_rows_t other_rows;
+    if (!computes_column_forces_()) other_rows = {relations, row_terms_.view()};
+    expected_t launched = score_(vertices, begin, end, gpu_subgraphs, tile_recipe, stream);
+    if (launched)
+        launched = pair_loss_.differentiate(logits_[nk::all, nk::all, nk::range(0u, end - begin), nk::slice], begin,
+                                            tile_relations, tile_recipe, live_vertices_.view(), other_rows, stream);
+    for (std::size_t subgraph_index = 0; launched && subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index)
+        launched = add_forces_(vertices, begin, end, gpu_subgraphs[subgraph_index], subgraph_index, tile_relations,
+                               tile_recipe, stream);
+    return launched;
+}
+
+expected_t contrastive_segments_t::finalize_(contrastive_recipe_t recipe, f32r1_span_t loss_out,
+                                             bf16r2_span_t from_vertices_grad, executor_stream_t& stream,
+                                             f32r1_span_t log_inverse_temperature_grad,
+                                             f32r1_span_t bias_grad) noexcept {
+    if (expected_t folded = pair_loss_.finalize(recipe, loss_out, stream, log_inverse_temperature_grad, bias_grad);
+        !folded)
+        return folded;
+    dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
 
     // Cast the owned-vertex force to BFloat16 — every vertex is owned by exactly one rank.
     if (from_vertices_grad.is_contiguous())
@@ -1542,10 +1565,12 @@ expected_t distributed_contrastive_segments_t::operator()(std::span<gpu_segments
             return expected_t::fail(status_code_t::unsupported_k, "the recipe selects {} temperature groups of {}",
                                     rank_inputs.recipe.temperature_group_count(), config_.temperature_groups);
     }
-    phase_t const phases[] = {&distributed_contrastive_segments_t::stage_,
-                              &distributed_contrastive_segments_t::differentiate_,
-                              &distributed_contrastive_segments_t::reduce_};
-    return enqueue_phases_(phases, inputs, streams);
+    phase_t const stage[] = {&distributed_contrastive_segments_t::stage_};
+    phase_t const reduce[] = {&distributed_contrastive_segments_t::reduce_};
+    expected_t queued = enqueue_phases_(stage, inputs, streams);
+    if (queued) queued = differentiate_(inputs, streams);
+    if (queued) queued = enqueue_phases_(reduce, inputs, streams);
+    return queued;
 }
 
 expected_t distributed_contrastive_segments_t::evaluate(std::span<gpu_segments_inputs_t const> inputs,
@@ -1594,21 +1619,56 @@ expected_t distributed_contrastive_segments_t::stage_(std::size_t rank, gpu_segm
     return stage_world_tower_(rank, inputs, stream);
 }
 
-expected_t distributed_contrastive_segments_t::differentiate_(std::size_t rank, gpu_segments_inputs_t const& inputs,
-                                                              executor_stream_t& stream) noexcept {
-    // The window's tail holds this rank's log-β, bias and loss summands, which one reduce sums
-    // across the world.
-    f32r1_span_t const tail = window_tail_(domain_->member_offset() + rank);
-    std::size_t const groups = config_.temperature_groups, gradients = 2u * groups;
-    f32r1_span_t const log_inverse_temperature_grad = tail[nk::range(0, groups), nk::slice];
-    f32r1_span_t const bias_grad = tail[nk::range(groups, gradients), nk::slice];
-    f32r1_span_t const window_loss = tail[nk::range(gradients, gradients + 1), nk::slice];
-    expected_t launched = losses_[rank](own_tower_(rank), std::span<gpu_subgraph_t const> {subgraph_tables_[rank]},
-                                        inputs.relations, inputs.recipe, window_loss, from_vertices_grads_[rank],
-                                        stream, log_inverse_temperature_grad, bias_grad);
-    if (launched)
-        launched = copy_device_to_device(window_loss, loss_outs_[nk::range(rank, rank + 1), nk::slice], stream);
-    return launched;
+expected_t distributed_contrastive_segments_t::differentiate_(std::span<gpu_segments_inputs_t const> inputs,
+                                                              cuda_executor_t& streams) noexcept {
+    std::size_t const ranks = inputs.size(), groups = config_.temperature_groups, gradients = 2u * groups;
+    u32_t most_tiles = 0;
+    for (std::size_t rank = 0; rank != ranks; ++rank) {
+        executor_stream_t& stream = streams.stream(rank);
+        if (stream.bind().failed()) return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
+        // The window's tail holds a rank's log-β, bias and loss summands, which one reduce sums
+        // across the whole world.
+        f32r1_span_t const tail = window_tail_(domain_->member_offset() + rank);
+        if (expected_t started = losses_[rank].reset_(
+                own_tower_(rank), std::span<gpu_subgraph_t const> {subgraph_tables_[rank]}, inputs[rank].relations,
+                inputs[rank].recipe, tail[nk::range(gradients, gradients + 1), nk::slice], from_vertices_grads_[rank],
+                stream, tail[nk::range(0, groups), nk::slice], tail[nk::range(groups, gradients), nk::slice]);
+            !started)
+            return started;
+        most_tiles = fu::max_of(most_tiles, losses_[rank].tiles_(inputs[rank].relations));
+    }
+    // Tile by tile in turn: a rank's whole loop fills its stream and holds the host until it
+    // drains, so its peers would start only then, and it would wait for them at the next barrier.
+    for (u32_t tile = 0; tile != most_tiles; ++tile)
+        for (std::size_t rank = 0; rank != ranks; ++rank) {
+            if (tile >= losses_[rank].tiles_(inputs[rank].relations)) continue;
+            executor_stream_t& stream = streams.stream(rank);
+            if (stream.bind().failed())
+                return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
+            if (expected_t scored = losses_[rank].differentiate_(
+                    tile, own_tower_(rank), std::span<gpu_subgraph_t const> {subgraph_tables_[rank]},
+                    inputs[rank].relations, inputs[rank].recipe, stream);
+                !scored)
+                return scored;
+        }
+    for (std::size_t rank = 0; rank != ranks; ++rank) {
+        executor_stream_t& stream = streams.stream(rank);
+        if (stream.bind().failed()) return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
+        f32r1_span_t const tail = window_tail_(domain_->member_offset() + rank);
+        f32r1_span_t const window_loss = tail[nk::range(gradients, gradients + 1), nk::slice];
+        expected_t ended = losses_[rank].finalize_(inputs[rank].recipe, window_loss, from_vertices_grads_[rank], stream,
+                                                   tail[nk::range(0, groups), nk::slice],
+                                                   tail[nk::range(groups, gradients), nk::slice]);
+        if (ended) ended = copy_device_to_device(window_loss, loss_outs_[nk::range(rank, rank + 1), nk::slice], stream);
+        if (!ended) return ended;
+    }
+    // Only now the barriers, so a rank refused above leaves no peer waiting at one alone.
+    for (std::size_t rank = 0; rank != ranks; ++rank) {
+        executor_stream_t& stream = streams.stream(rank);
+        if (stream.bind().failed()) return expected_t::fail(status_code_t::device_k, "context entry failed ({})", rank);
+        if (expected_t met = domain_->barrier(domain_->member_offset() + rank, stream); !met) return met;
+    }
+    return {};
 }
 
 expected_t distributed_contrastive_segments_t::reduce_(std::size_t rank, gpu_segments_inputs_t const&,

@@ -958,14 +958,21 @@ static case_result_t test_late_interaction_resume(world_health_t& health, tier_t
 
 /** Fills a step from batches kept on the host. */
 struct kept_source_t {
+    static constexpr contrastive_forces_t forces_k = contrastive_forces_t::whole_rows_k;
+
+    /** Every GPU's batch of the first data step, then of the next. */
     std::span<multimodal_batch_on_cpu_t const> batches {};
 
     [[nodiscard]] expected<u32_t> fill(trainer_t& trainer, data_step_t data_step, u32_t first_segment,
                                        step_report_t&) noexcept {
-        if (expected_t filled = upload(batches[data_step.ordinal], trainer.replicas[0].batch,
-                                       trainer.streams->stream(0));
-            !filled)
-            return expected<u32_t>::fail(std::move(filled));
+        std::size_t const gpus = trainer.replicas.size();
+        for (std::size_t member = 0; member != gpus; ++member) {
+            executor_stream_t& stream = trainer.streams->stream(member);
+            if (stream.bind().failed()) return expected<u32_t>::fail(status_code_t::device_k, "Context entry failed");
+            std::size_t const kept = data_step.ordinal * gpus + member;
+            if (expected_t filled = upload(batches[kept], trainer.replicas[member].batch, stream); !filled)
+                return expected<u32_t>::fail(std::move(filled));
+        }
         return expected<u32_t> {first_segment + trainer.config.batch.max_segments_per_gpu};
     }
     [[nodiscard]] expected_t relate(trainer_t& trainer, u32_t segments) noexcept {
@@ -973,15 +980,13 @@ struct kept_source_t {
     }
 };
 
-/** Write @p first and then @p second , two batches of one shape, into @p whole , whose rows and
- *  segments are twice theirs. */
-static void join_batches_(multimodal_batch_on_cpu_t const& first, multimodal_batch_on_cpu_t const& second,
-                          multimodal_batch_on_cpu_t& whole) noexcept {
+/** Write @p parts , batches of one shape, one after another into @p whole , whose rows and
+ *  segments are theirs together. */
+static void join_batches_(std::span<multimodal_batch_on_cpu_t const> parts, multimodal_batch_on_cpu_t& whole) noexcept {
     auto join = [&](auto column) noexcept {
-        auto const &head = first.*column, &tail = second.*column;
-        auto& both = whole.*column;
-        std::copy_n(head.data(), head.numel(), both.data());
-        std::copy_n(tail.data(), tail.numel(), both.data() + head.numel());
+        auto joined = (whole.*column).data();
+        for (multimodal_batch_on_cpu_t const& part : parts)
+            joined = std::copy_n((part.*column).data(), (part.*column).numel(), joined);
     };
     join(&multimodal_batch_on_cpu_t::segment_lengths), join(&multimodal_batch_on_cpu_t::segment_modality);
     join(&multimodal_batch_on_cpu_t::segment_clique), join(&multimodal_batch_on_cpu_t::segment_role);
@@ -990,12 +995,13 @@ static void join_batches_(multimodal_batch_on_cpu_t const& first, multimodal_bat
     join(&multimodal_batch_on_cpu_t::image_shapes), join(&multimodal_batch_on_cpu_t::video_shapes);
     join(&multimodal_batch_on_cpu_t::images), join(&multimodal_batch_on_cpu_t::videos);
     join(&multimodal_batch_on_cpu_t::audio_samples);
-    std::size_t const segments = first.segment_lengths.numel();
-    for (std::size_t segment = 0; segment != segments; ++segment)
-        whole.segment_offsets[segment] = first.segment_offsets[segment];
-    for (std::size_t segment = 0; segment <= segments; ++segment)
-        whole.segment_offsets[segments + segment] = second.segment_offsets[segment] +
-                                                    static_cast<u32_t>(first.tokens.numel());
+    std::size_t const segments = parts.front().segment_lengths.numel(), tokens = parts.front().tokens.numel();
+    for (std::size_t part = 0; part != parts.size(); ++part) {
+        std::size_t const first_segment = part * segments;
+        u32_t const first_token = static_cast<u32_t>(part * tokens);
+        for (std::size_t segment = 0; segment <= segments; ++segment)
+            whole.segment_offsets[first_segment + segment] = parts[part].segment_offsets[segment] + first_token;
+    }
 }
 
 /** Download the Float32 vector @p values and drain @p stream . */
@@ -1017,45 +1023,57 @@ static void join_batches_(multimodal_batch_on_cpu_t const& first, multimodal_bat
     return norm > 0.0 ? std::sqrt(distance / norm) : std::sqrt(distance);
 }
 
-/** Two batches a step take the step one batch of all their rows takes: the same loss, temperature
- *  gradients and gradient of every matrix. The second encoding of the first repeats its vertices
- *  bit for bit, though a segment whose media lie in the grid has lost its length. */
-static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t tier) {
+/** A step of @p batches batches on every GPU of @p split_tier takes the step one GPU of
+ *  @p whole_tier takes on one batch of all their rows: the same loss, temperature gradients and
+ *  gradient of every matrix. The second encoding of a kept batch repeats its vertices bit for bit,
+ *  though a segment whose media lie in the grid has lost its length. */
+static case_result_t batches_equal_one_batch_(world_health_t& health, tier_t split_tier, tier_t whole_tier,
+                                              u32_t batches) {
     if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
+    u32_t const gpus = static_cast<u32_t>(split_tier.devices.size()), parts = gpus * batches;
     trainer_config_t config = test_geometry_(test_mixture_t::omni_k, test_run.settings.seed);
     config.objective = objective_t::contrastive_k;
     config.tcr_lambda = 0.1f;
-    config.lipschitz_lambda = 1.0e-3f;
-    config.batches_per_step = 2;
+    // Each GPU penalizes the largest singular value of its own rows, so two GPUs and one differ.
+    config.lipschitz_lambda = gpus == 1u ? 1.0e-3f : 0.0f;
+    config.batches_per_step = batches;
     trainer_config_t whole_config = config;
     whole_config.batches_per_step = 1;
-    whole_config.batch.max_rows_per_gpu *= 2u, whole_config.batch.max_segments_per_gpu *= 2u;
+    whole_config.batch.max_rows_per_gpu *= parts;
+    whole_config.batch.max_segments_per_gpu *= parts;
 
+    // A trainer bakes its forces from the source it is made over.
+    static_assert(a_forces_source<kept_source_t> && kept_source_t::forces_k == contrastive_forces_t::whole_rows_k,
+                  "the proof must take the forces a real run takes");
+    kept_source_t split_source, whole_source;
     trainer_t split, whole;
-    expected_t ready = make_trainer_(split, tier, config, health);
-    if (ready) ready = make_trainer_(whole, tier, whole_config, health);
+    expected_t ready = make_trainer_(split, split_tier, config, health, batch_source_of(split_source));
+    if (ready) ready = make_trainer_(whole, whole_tier, whole_config, health, batch_source_of(whole_source));
     if (!expect_true(ready, "split trainers bring-up: {}", ready.description_)) return {};
     executor_stream_t& split_stream = split.streams->stream(0);
     if (!expect_true(split_stream.bind().succeeded(), "split context entry")) return {};
     base_replica_t& lead = split.replicas[0];
 
-    std::vector<multimodal_batch_on_cpu_t> halves, joined;
-    for (u32_t half = 0; half != 2u; ++half) {
+    std::vector<multimodal_batch_on_cpu_t> kept, joined;
+    for (u32_t part = 0; part != parts; ++part) {
+        // Draining a world of several GPUs leaves the last one's context current.
+        if (!expect_true(split_stream.bind().succeeded(), "split context entry")) return {};
         auto [batch, status] = multimodal_batch_on_cpu_t::make(cuda_pinned_allocator_t {}, config.batch);
-        expected_t drawn = status ? lead.draw(config, 0u, data_step_t {half}, split_stream)
+        expected_t drawn = status ? lead.draw(config, 0u, data_step_t {part}, split_stream)
                                   : expected_t::fail(std::move(status));
         if (drawn) drawn = download(lead.batch, batch, split_stream);
         if (drawn) drawn = split.synchronize();
-        if (!expect_true(drawn, "batch {} draw: {}", half, drawn.description_)) return {};
-        halves.push_back(std::move(batch));
+        if (!expect_true(drawn, "batch {} draw: {}", part, drawn.description_)) return {};
+        kept.push_back(std::move(batch));
     }
-    halves[0].segment_lengths[1] = 0u;
+    kept[0].segment_lengths[1] = 0u;
     auto [both, both_status] = multimodal_batch_on_cpu_t::make(cuda_pinned_allocator_t {}, whole_config.batch);
     if (!expect_true(both_status, "whole batch: {}", both_status.description_)) return {};
-    join_batches_(halves[0], halves[1], both);
+    join_batches_(kept, both);
     joined.push_back(std::move(both));
 
-    kept_source_t split_source {halves}, whole_source {joined};
+    split_source.batches = kept;
+    whole_source.batches = joined;
     step_report_t report;
     expected_t stepped = split.step(batch_source_of(split_source), optimizer_step_t {0u}, report);
     if (stepped) stepped = whole.step(batch_source_of(whole_source), optimizer_step_t {0u}, report);
@@ -1064,7 +1082,17 @@ static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t
     executor_stream_t& whole_stream = whole.streams->stream(0);
     std::vector<f32_t> const split_temperatures = read_floats_(split.contrastive.temperature_grads(0), split_stream);
     std::vector<f32_t> const whole_temperatures = read_floats_(whole.contrastive.temperature_grads(0), whole_stream);
-    std::vector<f32_t> const split_gradients = read_floats_(split.optimizer.accumulated(0), split_stream);
+    // In one multimem domain a step reduces into its own buffer, so a window keeps its GPU's sum.
+    std::vector<f32_t> split_gradients = read_floats_(split.optimizer.accumulated(0), split_stream);
+    for (u32_t member = 1; member != gpus; ++member) {
+        executor_stream_t& stream = split.streams->stream(member);
+        if (!expect_true(stream.bind().succeeded(), "context entry of GPU {}", member)) return {};
+        std::vector<f32_t> const added = read_floats_(split.optimizer.accumulated(member), stream);
+        if (!expect_true(added.size() == split_gradients.size(), "GPU {} holds {} gradients", member, added.size()))
+            return {};
+        for (std::size_t index = 0; index != added.size(); ++index) split_gradients[index] += added[index];
+    }
+    if (!expect_true(split_stream.bind().succeeded(), "split context entry")) return {};
     std::vector<f32_t> const whole_gradients = read_floats_(whole.optimizer.accumulated(0), whole_stream);
     auto const split_telemetry = split.telemetry(optimizer_step_t {0u});
     if (!expect_true(split_telemetry, "split telemetry: {}", split_telemetry.description_)) return {};
@@ -1107,19 +1135,35 @@ static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t
     return {};
 }
 
+/** The cached step against the uncached one: four batches on one GPU, then two batches on each GPU
+ *  of a world of one multimem domain against one GPU. */
+static case_result_t test_batches_equal_one_batch(world_health_t& health, tier_t wide, tier_t cheap) {
+    std::size_t const failed_before = test_run.failed_checks.load();
+    case_result_t const one_gpu = batches_equal_one_batch_(health, cheap, cheap, 4u);
+    bool const failed = test_run.failed_checks.load() != failed_before;
+    bool const one_domain = wide.mesh.topology.shape.multimem_domain_count() == 1u;
+    if (one_gpu.skip_reason != nullptr || failed || wide.devices.size() < 2u || !one_domain) return one_gpu;
+    return batches_equal_one_batch_(health, wide, cheap, 2u);
+}
+
 /** Sixteen batches a step score more tiles than a GPU's stream has room for, so every GPU's barrier
- *  must be enqueued before any GPU's tiles. */
+ *  must be enqueued before any GPU's tiles, and the GPUs' tiles in turn: with one GPU's tiles all
+ *  queued before the next GPU's, it waits at its next barrier for the whole of theirs, long enough
+ *  at these sizes to pass the short limit set here. */
 static case_result_t test_batches_on_every_gpu(world_health_t& health, tier_t tier) {
     if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
     if (tier.devices.size() < 2u) return case_result_t::skipped("needs two CUDA devices");
     trainer_config_t config = test_geometry_(test_mixture_t::tokens_k, test_run.settings.seed);
-    config.batch = multimodal_batch_shape_t {64u, 64u, 64u};
+    config.batch = multimodal_batch_shape_t {64u, 1792u, 64u};
     config.objective = objective_t::contrastive_k;
     config.batches_per_step = 16;
+    f64_t const usual_limit = tier.mesh.timeout_seconds;
+    tier.mesh.timeout_seconds = 3.0;
     trainer_t trainer;
     expected_t stepped = make_trainer_(trainer, tier, config, health);
     if (stepped) stepped = run_steps_(trainer, 0u, 1u);
     if (stepped) stepped = trainer.synchronize();
+    tier.mesh.timeout_seconds = usual_limit;
     expect_true(stepped, "a step of sixteen batches: {}", stepped.description_);
     return {};
 }
@@ -1452,7 +1496,7 @@ int main(int argc, char** argv) {
     run_test_case("test_loss_window", test_loss_window, health, cheap);
     run_test_case("test_graph_capture", test_graph_capture, health, cheap);
     run_test_case("test_late_interaction_resume", test_late_interaction_resume, health, cheap);
-    run_test_case("test_batches_equal_one_batch", test_batches_equal_one_batch, health, cheap);
+    run_test_case("test_batches_equal_one_batch", test_batches_equal_one_batch, health, wide, cheap);
     run_test_case("test_batches_on_every_gpu", test_batches_on_every_gpu, health, wide);
     run_test_case("test_batches_per_step_resume", test_batches_per_step_resume, health, cheap);
     run_test_case("test_choices_replay", test_choices_replay, health, cheap);

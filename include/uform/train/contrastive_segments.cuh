@@ -457,6 +457,34 @@ struct contrastive_segments_t {
                                         executor_stream_t& stream, f32r1_span_t log_inverse_temperature_grad = {},
                                         f32r1_span_t bias_grad = {}) noexcept;
 
+  private:
+    friend struct distributed_contrastive_segments_t;
+
+    /** Start a call as @ref operator() does: validate its views, lay out its tiles and zero what
+     *  they add onto. The @ref tiles_ then follow through @ref differentiate_ , and @ref finalize_
+     *  ends the call, so the tiles of several GPUs can be queued in turn. */
+    [[nodiscard]] expected_t reset_(bf16r2_view_t from_vertices, nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
+                                    contrastive_relations_view_t relations, contrastive_recipe_t recipe,
+                                    f32r1_span_t loss_out, bf16r2_span_t from_vertices_grad, executor_stream_t& stream,
+                                    f32r1_span_t log_inverse_temperature_grad, f32r1_span_t bias_grad) noexcept;
+
+    /** The tiles of the call that @ref reset_ started over @p relations . */
+    [[nodiscard]] u32_t tiles_(contrastive_relations_view_t relations) const noexcept {
+        return divide_round_up(relations.from_vertices.scored(config_.from_vertices_per_gpu), rows_per_tile_());
+    }
+
+    /** Score tile @p tile of the rows against every subgraph, with its loss and its forces. */
+    [[nodiscard]] expected_t differentiate_(u32_t tile, bf16r2_view_t from_vertices,
+                                            nk::tensor_view<gpu_subgraph_t, 1> gpu_subgraphs,
+                                            contrastive_relations_view_t relations, contrastive_recipe_t recipe,
+                                            executor_stream_t& stream) noexcept;
+
+    /** Fold the tiles' summands into the outputs and the force onto @p from_vertices_grad . */
+    [[nodiscard]] expected_t finalize_(contrastive_recipe_t recipe, f32r1_span_t loss_out,
+                                       bf16r2_span_t from_vertices_grad, executor_stream_t& stream,
+                                       f32r1_span_t log_inverse_temperature_grad, f32r1_span_t bias_grad) noexcept;
+
+  public:
     /** Refuse @p relations that @c whole_rows_k cannot weigh, before any GPU waits for another. */
     [[nodiscard]] expected_t check(contrastive_relations_view_t relations) const noexcept;
 
@@ -682,8 +710,8 @@ struct distributed_contrastive_segments_t {
     [[nodiscard]] expected_t operator()(std::span<gpu_segments_inputs_t const> inputs,
                                         cuda_executor_t& streams) noexcept;
 
-    /** Every local GPU's evaluation of the world tower, staged and enqueued as a step's are, but
-     *  without the loss and its forces. */
+    /** Every local GPU's evaluation of the world tower, without the loss and its forces, each
+     *  GPU's tiles queued whole before the next GPU's. */
     [[nodiscard]] expected_t evaluate(std::span<gpu_segments_inputs_t const> inputs, cuda_executor_t& streams) noexcept;
 
     /** Local rank @p rank 's retrieval table of the last evaluation, on its device. */
@@ -728,9 +756,10 @@ struct distributed_contrastive_segments_t {
     [[nodiscard]] expected_t stage_(std::size_t rank, gpu_segments_inputs_t const& inputs,
                                     executor_stream_t& stream) noexcept;
 
-    /** Score the rank's rows against the world, tile by tile, with their loss and its forces. */
-    [[nodiscard]] expected_t differentiate_(std::size_t rank, gpu_segments_inputs_t const& inputs,
-                                            executor_stream_t& stream) noexcept;
+    /** Score every rank's rows against the world with their loss and its forces, the ranks' tiles
+     *  queued in turn, and end each rank at its barrier. */
+    [[nodiscard]] expected_t differentiate_(std::span<gpu_segments_inputs_t const> inputs,
+                                            cuda_executor_t& streams) noexcept;
 
     /** Sum the world's scalars and the column forces on the rank's rows. */
     [[nodiscard]] expected_t reduce_(std::size_t rank, gpu_segments_inputs_t const& inputs,

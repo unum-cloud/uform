@@ -329,6 +329,10 @@ struct synthetic_source_t {
     /** A vertex attracts its own copy alone. */
     static constexpr contrastive_forces_t forces_k = contrastive_forces_t::whole_rows_k;
 
+    /** The most segments of a GPU that a step scores, all by default: the measuring pass scores one
+     *  batch's, as the tiles of a loss share one scratch and their count moves no footprint. */
+    u32_t max_scored_segments_per_gpu = (std::numeric_limits<u32_t>::max)();
+
     [[nodiscard]] expected<u32_t> fill(trainer_t& trainer, data_step_t data_step, u32_t first_segment,
                                        step_report_t& report) noexcept;
     [[nodiscard]] expected_t relate(trainer_t& trainer, u32_t segments) noexcept;
