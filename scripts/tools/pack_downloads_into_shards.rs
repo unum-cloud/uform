@@ -66,12 +66,12 @@ use corpus_tools::datasets::find_set;
 use corpus_tools::datasets::wikipedia::{self, Export, HoldOut};
 use corpus_tools::library::bucket_or_folder_store::{self, FOOTER, Object, Store, read_footer};
 use corpus_tools::library::downloads_and_row_readers::{
-    Dataset, Draw, Film, FilmReader, Films, Folders, Kept, Location, PAIRS_IN_GROUP, Pair, Picture, PictureWorker,
-    ReadPairs, Reader, Role, Set, StoredCase,
+    Dataset, Draw, Film, FilmReader, Films, Folders, Location, Picture, PictureWorker, ReadDraws, Reader, Role, Set,
+    StoredCase, write_drawn_shards,
 };
 use corpus_tools::library::parquet_and_tar_shards::{self, LISTED_COLUMNS};
 use corpus_tools::library::row_keys_and_fingerprints::{self, Uuid, uuid};
-use corpus_tools::library::worker_pools_and_footprint::{self, Footprint, try_fold, try_for_each};
+use corpus_tools::library::worker_pools_and_footprint::{self, Footprint, try_fold};
 use forkunion::{self as fu};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{ArrowWriter, ProjectionMask};
@@ -1927,8 +1927,6 @@ fn list_extents(arguments: &Extents, pool: &mut fu::ThreadPool) -> Result<()> {
     footprint.print()
 }
 
-const PAIRS_IN_SHARD: usize = 250_000;
-
 #[derive(Args)]
 struct Pairs {
     /// The sets to build, each into `<output>/<set>/<release>/train`
@@ -1950,12 +1948,14 @@ struct Pairs {
     parts: Option<u64>,
 }
 
+/// Draws the pairs, or the texts of one column, of a subset read from `download`.
 fn build_drawn(
     arguments: &Pairs,
     set: &Set,
-    columns: [&str; 2],
+    columns: &[&str],
+    subset: &str,
     download: &Path,
-    read: ReadPairs,
+    read: ReadDraws,
     pool: &mut fu::ThreadPool,
 ) -> Result<(usize, usize)> {
     let (mut offered, mut written, mut shards) = (0, 0, 0);
@@ -1967,39 +1967,14 @@ fn build_drawn(
         offered = draws.iter().map(|draw| draw.offered).sum();
         if part == 0 {
             let refused: usize = draws.iter().map(|draw| draw.refused).sum();
-            println!("{}: {refused} of {offered} pairs are too short or hold one text twice", set.name);
+            println!("{} {subset}: {refused} of {offered} rows are too short or hold one text twice", set.name);
         }
         let kept = Draw::finish(draws);
-        write_drawn_pairs(&arguments.output, set.folder, columns, &kept, shards, pool)?;
+        let folder = parquet_and_tar_shards::train_folder(&arguments.output, set.folder, "v4")?;
+        shards += write_drawn_shards(&folder, subset, columns, &kept, None, shards, pool)?;
         written += kept.pairs.len();
-        shards += kept.pairs.len().div_ceil(PAIRS_IN_SHARD);
     }
     Ok((offered, written))
-}
-
-fn write_drawn_pairs(
-    output: &Path,
-    set: &str,
-    [anchor, positive]: [&str; 2],
-    kept: &Kept,
-    first_shard: usize,
-    pool: &mut fu::ThreadPool,
-) -> Result<()> {
-    let folder = parquet_and_tar_shards::train_folder(output, set, "v4")?;
-    let by_shard: Vec<&[Pair]> = kept.pairs.chunks(PAIRS_IN_SHARD).collect();
-    try_for_each(pool, by_shard.len(), |shard| {
-        let pairs = by_shard[shard];
-        let anchors = StringArray::from_iter_values(pairs.iter().map(|pair| kept.anchor(pair)));
-        let positives = StringArray::from_iter_values(pairs.iter().map(|pair| kept.positive(pair)));
-        let columns =
-            [(anchor, Arc::new(anchors) as ArrayRef, true), (positive, Arc::new(positives) as ArrayRef, true)];
-        let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
-        let file = File::create_new(folder.join(format!("all-{:05}.parquet", first_shard + shard)))?;
-        let mut writer = parquet_and_tar_shards::writer(file, batch.schema(), PAIRS_IN_GROUP)?;
-        writer.write(&batch)?;
-        writer.close()?;
-        Ok(())
-    })
 }
 
 fn bytes_under(folder: &Path) -> Result<u64> {
@@ -2019,7 +1994,16 @@ fn pack_pairs(arguments: &Pairs, pool: &mut fu::ThreadPool) -> Result<()> {
         let download = dataset.download_folder(sources);
         let folders = Folders { download: &download, output, scratch: scratch.as_deref() };
         let (read, written) = match found.reader {
-            Reader::Pairs { columns, read } => build_drawn(arguments, found, columns, &download, read, pool),
+            Reader::Pairs { columns, read } => build_drawn(arguments, found, &columns, "all", &download, read, pool),
+            Reader::Texts { subsets, read } => {
+                let mut held = subsets.iter().filter(|(_, folder)| download.join(folder).is_dir()).peekable();
+                ensure!(held.peek().is_some(), "{} holds no subset's folder", download.display());
+                held.try_fold((0, 0), |sums, &(subset, folder)| {
+                    let folder = download.join(folder);
+                    let counts = build_drawn(arguments, found, &["text"], subset, &folder, read, pool)?;
+                    Ok((sums.0 + counts.0, sums.1 + counts.1))
+                })
+            }
             Reader::Shards(write) => write(&folders, pool),
             Reader::Pictures { .. } | Reader::Films(_) => bail!("{set} holds no pairs of texts"),
         }

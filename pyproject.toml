@@ -144,9 +144,9 @@ before-build = ["rd /s /q {project}\\build_python {project}\\.pytest_cache || ec
 # Groups rather than extras, so none of this reaches the published wheel's metadata.
 [dependency-groups]
 lint = ["clang-format==22.*", "cmakelang", "ruff>=0.15.8"]
-# The `scripts/datasets/test_*.py` suites import only the standard library and their sibling modules, and the
-# `test/python` suites the extension, plus NumPy for the README quickstart.
-test = ["numpy>=1.21", "pytest>=8"]
+# The `scripts/datasets/test_*.py` suites import their sibling modules, which read Parquet through PyArrow, and
+# the `test/python` suites the extension, plus NumPy for the README quickstart.
+test = ["numpy>=1.21", "pyarrow>=21.0.0", "pytest>=8"]
 
 [tool.pytest.ini_options]
 # `-p no:randomly` keeps `<PROJECT>_SEED` in charge wherever pytest-randomly happens to be installed.

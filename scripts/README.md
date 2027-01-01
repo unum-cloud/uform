@@ -81,6 +81,8 @@ __Where files land.__
 A hub dataset lands in `<output>/<owner>--<name>`, the folder that `pairs` and `pictures` read as `--sources`, and a file at an address lands in the folder that its dataset's file or `--output` names.
 The revision is resolved to a commit first, and every file is listed and fetched at that commit, which the run prints.
 Globs choose the paths, one after `!` leaves paths out, and `--files N` takes the first N matches in the order of their paths.
+With `--bytes`, as `1500M`, `hub` takes the matching files in an order drawn by the hash of their paths until they hold that many bytes, so the same files come again.
+`fetch_downloads_by_ranges rows --rows N` draws row groups of a hub dataset's Parquet files by the hash of their places until they hold N rows, and writes one column of them.
 
 __How files are checked.__
 Every worker fetches ranges of 64 MiB at once, each written into `<file>.part` where it belongs.
@@ -152,6 +154,7 @@ A name is a UUID of version 8, made from the first 16 bytes of the SHA-256 of a 
 | Recording                   | `file`, the recording's bytes               | The same as `item`           |
 | Question and passage, code  | `text`, the passage or function             | The same as `item`           |
 | Choice question             | `text`, the whole question with its options | `text`, its state            |
+| Choice question, XNLI       | `text`, the whole question with its options | `text`, the English premise  |
 | Sentence pair               | `text`, the English sentence                | The same as `item`           |
 | Translated passage          | `text`, its own text                        | `text`, the original passage |
 
@@ -381,8 +384,10 @@ A clip that `clips` cuts has `stored_width`, `stored_height`, `stored_frames` an
 Frames are the packets of the first video stream, counted, and a recording has only its seconds.
 
 __Pairs.__
-`pack_downloads_into_shards pairs` makes eleven sets: `stackexchange`, `stackoverflow`, `hackernews`, `s2orc`, `c4-200m`, `google-text-norm`, `github-typo`, `msmarco`, `webfaq`, `webfaq-aligned` and `webfaq-negatives`.
+`pack_downloads_into_shards pairs` makes sixteen sets: `stackexchange`, `stackoverflow`, `hackernews`, `s2orc`, `c4-200m`, `google-text-norm`, `github-typo`, `msmarco`, `webfaq`, `webfaq-aligned`, `webfaq-negatives`, `cc-news`, `arxiv-abstracts`, `fineweb`, `fineweb-2` and `pes2o`.
 The three WebFAQ sets are made from its earlier releases, `webfaq/v1` and `webfaq/v2` under `--sources`.
+`cc-news` draws up to 200,000 titles with their articles in each language, and `arxiv-abstracts` takes every title with its abstract.
+`fineweb`, `fineweb-2` and `pes2o` hold documents alone, and a draw of `fineweb-2` is made in each language.
 A set of pairs is a random draw of two million, or of `--limit`.
 Each worker keeps its own first pairs by rank, up to about twice the limit, and the draw keeps the first of them all, so a draw holds up to twice the limit for every worker.
 `--parts` draws every pair, reading the source that many times and keeping another part of the pairs each time.
@@ -414,15 +419,19 @@ Web crawls, encyclopedias and papers carry most of the masked-language pretraini
 | ✔ [peS2o][pes2o]              | MLM        | parquet |      — |
 | ✔ [S2ORC][s2orc]              | MLM, pairs | parquet |      3 |
 | ✔ [arXiv][arxiv]              | pairs      | parquet |      — |
+| ✔ [arXiv Abstracts][arxivabs] | pairs      | parquet |      3 |
+| ✔ [CC-News][ccnews]           | MLM, pairs | parquet |      3 |
 | 🔜 [FineWeb-Edu][fineweb-edu] | MLM        | parquet |      — |
 | 🔜 [RedPajama-V2][redpajama]  | MLM        | parquet |      — |
 
-- FineWeb: English web, 100-billion-token slice
+- FineWeb: English web, 10 million documents drawn from the 10BT sample
 - FineWeb-2: Multilingual web, 42 languages
 - FineWiki: Wikipedia, 325 languages ¹
 - peS2o: AI2 scientific full text
 - S2ORC: Abstracts; abstract → citation pairs
 - arXiv: Article → abstract
+- arXiv Abstracts: 2M papers up to 2021; title → abstract
+- CC-News: 8.8M news articles in 85 languages, title → article; no license stated
 - FineWeb-Edu: Quality-filtered web ²
 - RedPajama-V2: Alternative crawl ²
 
@@ -435,6 +444,8 @@ Web crawls, encyclopedias and papers carry most of the masked-language pretraini
 [pes2o]: https://huggingface.co/datasets/allenai/peS2o
 [s2orc]: https://github.com/allenai/s2orc
 [arxiv]: https://huggingface.co/datasets/ccdv/arxiv-summarization
+[arxivabs]: https://huggingface.co/datasets/gfissore/arxiv-abstracts-2021
+[ccnews]: https://huggingface.co/datasets/CloverSearch/cc-news-mutlilingual
 [fineweb-edu]: https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu
 [redpajama]: https://huggingface.co/datasets/togethercomputer/RedPajama-Data-V2
 
@@ -500,6 +511,37 @@ Query and passage pairs train the contrastive retrieval objectives, some with mi
 [webinstruct]: https://huggingface.co/datasets/TIGER-Lab/WebInstructSub
 [openhermes]: https://huggingface.co/datasets/teknium/OpenHermes-2.5
 [infinity]: https://huggingface.co/datasets/BAAI/Infinity-Instruct
+
+### Choices
+
+Questions with lettered options train the choice head through `text_choices.json`.
+That mixture also asks questions made from seven pair sets: MS MARCO, mMARCO, MIRACL, Mr. TyDi, WebFAQ's negatives, AllNLI and Quora.
+
+| Dataset                             | Role              | Format         | Epochs |
+| ----------------------------------- | ----------------- | -------------- | -----: |
+| ✔ [SearchDecision-Bench][searchjev] | choices           | JSON → parquet |      — |
+| ✔ [XNLI][xnli]                      | choices, triplets | parquet        |      3 |
+| ✔ [PIQA][piqa]                      | choices, triplets | parquet        |      3 |
+| ✔ [ARC][arc]                        | choices           | parquet        |      — |
+| ✔ [CommonsenseQA][commonsenseqa]    | choices           | parquet        |      — |
+
+- SearchDecision-Bench: 407K choices and true-or-false questions, with a probability for every option
+- XNLI: 128K premises, each in 15 languages, with sentences that follow from it, contradict it or do neither ¹ ²
+- PIQA: 16K everyday goals, each with a solution that works and one that does not ²
+- ARC: 3.4K grade-school science questions with three to five answers
+- CommonsenseQA: 9.7K questions about everyday concepts with five answers
+
+> ¹ The pairs leave out the English subset, as AllNLI holds the same sentences.
+> ² The source of XNLI states no license, and that of PIQA gives it as unknown.
+
+`download_searchjev_decisions.py` makes the first set and `download_choice_sets.py` the others.
+`choice_columns.py` makes the questions of the pair sets, as columns for `rewrite_bucket_shards write --new-columns`.
+
+[searchjev]: https://huggingface.co/datasets/SearchJev/search_jev_unified_v2_release_20260928
+[xnli]: https://huggingface.co/datasets/facebook/xnli
+[piqa]: https://huggingface.co/datasets/ybisk/piqa
+[arc]: https://huggingface.co/datasets/allenai/ai2_arc
+[commonsenseqa]: https://huggingface.co/datasets/tau/commonsense_qa
 
 ### Personal Search
 

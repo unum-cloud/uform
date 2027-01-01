@@ -3,7 +3,7 @@
   "datasets": [
     {
       "name": "webfaq",
-      "weight": 0.130028,
+      "weight": 0.1221286,
       "epochs": 1,
       "glob": "data/webfaq/v4/train/*.parquet",
       "positive_anchor": "question",
@@ -14,7 +14,7 @@
     },
     {
       "name": "webfaq-aligned",
-      "weight": 0.0185754,
+      "weight": 0.017447,
       "epochs": 1,
       "glob": "data/webfaq-aligned/v4/train/*.parquet",
       "positive_anchor": "question1",
@@ -25,7 +25,7 @@
     },
     {
       "name": "webfaq-aligned-back",
-      "weight": 0.0185754,
+      "weight": 0.017447,
       "epochs": 1,
       "glob": "data/webfaq-aligned/v4/train/*.parquet",
       "positive_anchor": "question2",
@@ -36,7 +36,7 @@
     },
     {
       "name": "webfaq-negatives",
-      "weight": 0.0031712,
+      "weight": 0.0029787,
       "epochs": 1,
       "glob": "data/webfaq-negatives/v4/train/*.parquet",
       "positive_anchor": "query",
@@ -48,7 +48,7 @@
     },
     {
       "name": "swim-ir",
-      "weight": 0.0812675,
+      "weight": 0.0763305,
       "epochs": 1,
       "glob": "data/swim-ir/v4/train/*.parquet",
       "positive_anchor": "query",
@@ -59,7 +59,7 @@
     },
     {
       "name": "parallel-sent-wikimatrix",
-      "weight": 0.0709475,
+      "weight": 0.0666372,
       "epochs": 1,
       "glob": "data/parallel-sent-wikimatrix/v4/train/*-*.parquet",
       "positive_anchor": "english",
@@ -68,7 +68,7 @@
     },
     {
       "name": "parallel-sent-tatoeba",
-      "weight": 0.045149,
+      "weight": 0.0424062,
       "glob": "data/parallel-sent-tatoeba/v4/train/*-*.parquet",
       "positive_anchor": "english",
       "positive_target": "non_english",
@@ -76,7 +76,7 @@
     },
     {
       "name": "mmarco",
-      "weight": 0.1160964,
+      "weight": 0.1090434,
       "epochs": 1,
       "glob": "data/mmarco/v4/train/*.parquet",
       "positive_anchor": "query",
@@ -88,7 +88,7 @@
     },
     {
       "name": "paws-x",
-      "weight": 0.0139316,
+      "weight": 0.0130852,
       "glob": "data/paws-x/v4/train/*.parquet",
       "positive_anchor": "sentence1",
       "positive_target": "sentence2",
@@ -96,7 +96,7 @@
     },
     {
       "name": "mr-tydi",
-      "weight": 0.0116096,
+      "weight": 0.0109044,
       "glob": "data/mr-tydi/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "positive",
@@ -107,7 +107,7 @@
     },
     {
       "name": "all-nli",
-      "weight": 0.0253534,
+      "weight": 0.0238132,
       "glob": "data/all-nli/v4/train/*.parquet",
       "positive_anchor": "anchor",
       "positive_target": "positive",
@@ -115,7 +115,7 @@
     },
     {
       "name": "quora-duplicates",
-      "weight": 0.0115235,
+      "weight": 0.0108236,
       "glob": "data/quora-duplicates/v4/train/*.parquet",
       "positive_anchor": "anchor",
       "positive_target": "positive",
@@ -123,7 +123,7 @@
     },
     {
       "name": "natural-questions",
-      "weight": 0.0122981,
+      "weight": 0.0115509,
       "glob": "data/natural-questions/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "answer",
@@ -132,7 +132,7 @@
     },
     {
       "name": "gooaq",
-      "weight": 0.0092183,
+      "weight": 0.0086583,
       "epochs": 1,
       "glob": "data/gooaq/v4/train/all-*.parquet",
       "positive_anchor": "question",
@@ -142,7 +142,7 @@
     },
     {
       "name": "hotpotqa",
-      "weight": 0.0069142,
+      "weight": 0.0064942,
       "glob": "data/hotpotqa/v4/train/*.parquet",
       "positive_anchor": "question",
       "positive_target": "positive",
@@ -152,7 +152,7 @@
     },
     {
       "name": "pubmedqa",
-      "weight": 0.0138287,
+      "weight": 0.0129886,
       "glob": "data/pubmedqa/v4/train/*.parquet",
       "positive_anchor": "question",
       "positive_target": "long_answer",
@@ -161,7 +161,7 @@
     },
     {
       "name": "paq",
-      "weight": 0.0092183,
+      "weight": 0.0086583,
       "epochs": 1,
       "glob": "data/paq/v4/train/*.parquet",
       "positive_anchor": "query",
@@ -171,21 +171,21 @@
     },
     {
       "name": "wikianswers-duplicates",
-      "weight": 0.0092183,
+      "weight": 0.0086583,
       "glob": "data/wikianswers-duplicates/v4/train/*.parquet",
       "positive_anchor": "anchor",
       "positive_target": "positive"
     },
     {
       "name": "reddit-title-body",
-      "weight": 0.0069142,
+      "weight": 0.0064942,
       "glob": "data/reddit-title-body/v4/train/*.parquet",
       "positive_anchor": "title",
       "positive_target": "body"
     },
     {
       "name": "cornstack",
-      "weight": 0.0916102,
+      "weight": 0.0916101,
       "glob": "data/cornstack/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "document",
@@ -209,7 +209,7 @@
     },
     {
       "name": "miracl",
-      "weight": 0.0208974,
+      "weight": 0.019628,
       "glob": "data/miracl/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "positive",
@@ -220,7 +220,7 @@
     },
     {
       "name": "wikipedia-sections",
-      "weight": 0.0580482,
+      "weight": 0.0545215,
       "epochs": 1,
       "glob": "data/wikipedia-sections/v4/train/*.parquet",
       "positive_anchor": "query",
@@ -232,7 +232,7 @@
     },
     {
       "name": "wikipedia-aligned",
-      "weight": 0.0348289,
+      "weight": 0.0327129,
       "epochs": 1,
       "glob": "data/wikipedia-aligned/v4/train/*.parquet",
       "positive_anchor": "query",
@@ -242,7 +242,7 @@
     },
     {
       "name": "wikipedia-anchors",
-      "weight": 0.0232193,
+      "weight": 0.0218085,
       "epochs": 1,
       "glob": "data/wikipedia-anchors/v4/train/*.parquet",
       "positive_anchor": "query",
@@ -254,7 +254,7 @@
     },
     {
       "name": "msmarco",
-      "weight": 0.0185754,
+      "weight": 0.017447,
       "glob": "data/msmarco/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "positive",
@@ -264,7 +264,7 @@
     },
     {
       "name": "stackexchange",
-      "weight": 0.0059768,
+      "weight": 0.0056137,
       "glob": "data/stackexchange/v4/train/*.parquet",
       "positive_anchor": "title",
       "positive_target": "body",
@@ -282,7 +282,7 @@
     },
     {
       "name": "hackernews",
-      "weight": 0.0046439,
+      "weight": 0.0043616,
       "glob": "data/hackernews/v4/train/*.parquet",
       "positive_anchor": "title",
       "positive_target": "body",
@@ -291,7 +291,7 @@
     },
     {
       "name": "s2orc",
-      "weight": 0.0092877,
+      "weight": 0.0087234,
       "glob": "data/s2orc/v4/train/*.parquet",
       "positive_anchor": "abstract",
       "positive_target": "citation",
@@ -300,7 +300,7 @@
     },
     {
       "name": "c4-200m",
-      "weight": 0.0046439,
+      "weight": 0.0043616,
       "epochs": 1,
       "glob": "data/c4-200m/v4/train/*.parquet",
       "positive_anchor": "corrupted",
@@ -308,7 +308,7 @@
     },
     {
       "name": "google-text-norm",
-      "weight": 0.0046439,
+      "weight": 0.0043616,
       "epochs": 1,
       "glob": "data/google-text-norm/v4/train/*.parquet",
       "positive_anchor": "written",
@@ -316,10 +316,47 @@
     },
     {
       "name": "github-typo",
-      "weight": 0.0023219,
+      "weight": 0.002181,
       "glob": "data/github-typo/v4/train/*.parquet",
       "positive_anchor": "text",
       "positive_target": "correction"
+    },
+    {
+      "name": "cc-news",
+      "weight": 0.0231481,
+      "glob": "data/cc-news/v4/train/*.parquet",
+      "positive_anchor": "title",
+      "positive_target": "text",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "arxiv-abstracts",
+      "weight": 0.0092593,
+      "glob": "data/arxiv-abstracts/v4/train/*.parquet",
+      "positive_anchor": "title",
+      "positive_target": "abstract",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "xnli",
+      "weight": 0.0139352,
+      "glob": "data/xnli/v4/train/*.parquet",
+      "positive_anchor": "premise",
+      "positive_target": "entailment",
+      "negative_target": "contradiction"
+    },
+    {
+      "name": "piqa",
+      "weight": 0.0023148,
+      "glob": "data/piqa/v4/train/*.parquet",
+      "positive_anchor": "question",
+      "positive_target": "answer",
+      "negative_target": "wrong_answers",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
     }
   ]
 }

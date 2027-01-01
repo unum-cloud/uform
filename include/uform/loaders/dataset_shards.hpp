@@ -113,8 +113,8 @@ struct file_reader_ahead_t {
 struct row_group_footer_t {
     std::size_t rows = 0;
 
-    /** The rows that no null leaf of the required columns leaves incomplete, at least; every row
-     *  when no column is named. */
+    /** The rows that the required leaf with the most nulls leaves complete, as the others are null
+     *  in the same rows; every row when no column is named. */
     std::size_t complete_rows = 0;
 
     /** The uncompressed bytes a read of the group stages, its members of a sibling tar included. */

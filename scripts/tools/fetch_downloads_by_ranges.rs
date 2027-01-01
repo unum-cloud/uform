@@ -22,14 +22,18 @@ use anyhow::{Context, Result, bail, ensure};
 use arrow::array::{Array, ArrayRef, AsArray, Int64Builder, RecordBatch, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema};
+use bytes::{Buf, Bytes};
 use clap::{Args, Parser, Subcommand};
-use corpus_tools::library::downloads_and_row_readers::repository_folder;
+use corpus_tools::library::downloads_and_row_readers::{rank, repository_folder};
 use corpus_tools::library::parquet_and_tar_shards;
 use corpus_tools::library::text_columns_and_folding::{FoldTable, Folded};
-use corpus_tools::library::worker_pools_and_footprint::{self, Footprint};
+use corpus_tools::library::worker_pools_and_footprint::{self, Footprint, try_fold};
 use forkunion as fu;
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::{ArrowWriter, ProjectionMask};
+use parquet::errors::ParquetError;
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::reader::{ChunkReader, Length};
 use stringzilla as sz;
 
 use corpus_tools::datasets::find_dataset;
@@ -71,6 +75,9 @@ enum Verb {
     Hub(Hub),
     /// Fetches the file at a plain address into `<output>`
     Url(Url),
+    /// Draws row groups of the Parquet files of a hub dataset, and writes one column of them into
+    /// `<output>/<owner>--<name>`, each file's under the file's path
+    Rows(Rows),
     /// Compares drawn rows of a shaped copy with their source, and fails above 1% damaged
     Sample(Sample),
 }
@@ -113,6 +120,50 @@ struct Hub {
     /// Takes only the first this many of the matching files, in the order of their paths
     #[arg(long)]
     files: Option<usize>,
+    /// Takes matching files in an order drawn by the hash of their paths, until they hold this many
+    /// bytes, as `1500M`
+    #[arg(long, value_parser = parse_rate, conflicts_with = "files")]
+    bytes: Option<u64>,
+    /// The folder of sources
+    #[arg(long)]
+    output: PathBuf,
+}
+
+impl Hub {
+    fn taken(&self) -> Taken {
+        match (self.files, self.bytes) {
+            (_, Some(bytes)) => Taken::Drawn(bytes),
+            (Some(files), None) => Taken::First(files),
+            (None, None) => Taken::All,
+        }
+    }
+}
+
+/// Which of the matching files of a repository are fetched.
+#[derive(Clone, Copy)]
+enum Taken {
+    All,
+    /// The first this many, in the order of their paths.
+    First(usize),
+    /// Files in an order drawn by the hash of their paths, until they hold this many bytes.
+    Drawn(u64),
+}
+
+#[derive(Args)]
+struct Rows {
+    /// The dataset, as `<owner>/<name>`
+    repository: String,
+    #[arg(long, default_value = "main")]
+    revision: String,
+    /// Globs of the paths to draw from; one after `!` leaves paths out
+    #[arg(long, value_delimiter = ',', default_value = "*.parquet")]
+    patterns: Vec<String>,
+    /// Takes the row groups of all files in an order drawn by the hash of their places, until they
+    /// hold this many rows
+    #[arg(long)]
+    rows: u64,
+    #[arg(long, default_value = "text")]
+    column: String,
     /// The folder of sources
     #[arg(long)]
     output: PathBuf,
@@ -199,6 +250,42 @@ impl Pace {
         // Time left idle is not saved up for a burst.
         self.due = self.due.max(now) + Duration::from_nanos(bytes as u64 * 1_000_000_000 / share);
         std::thread::sleep(self.due - now);
+    }
+}
+
+/// The bytes of a file from `start` on, as one request took them, which the Parquet reader reads at
+/// their places in the file.
+struct Window {
+    start: u64,
+    bytes: Bytes,
+    file_size: u64,
+}
+
+impl Window {
+    fn held(&self, start: u64, end: u64) -> parquet::errors::Result<Bytes> {
+        let held = self.start..=self.start + self.bytes.len() as u64;
+        if start > end || !held.contains(&start) || !held.contains(&end) {
+            return Err(ParquetError::General(format!("bytes {start}..{end} are outside {held:?}")));
+        }
+        Ok(self.bytes.slice((start - self.start) as usize..(end - self.start) as usize))
+    }
+}
+
+impl Length for Window {
+    fn len(&self) -> u64 {
+        self.file_size
+    }
+}
+
+impl ChunkReader for Window {
+    type T = bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(self.held(start, self.start + self.bytes.len() as u64)?.reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.held(start, start + length as u64)
     }
 }
 
@@ -571,13 +658,25 @@ impl Fetcher {
         repository: &str,
         revision: &str,
         patterns: &[impl AsRef<str>],
-        files: Option<usize>,
+        taken: Taken,
         output: &Path,
         footprint: &mut Footprint,
     ) -> Result<Vec<Wanted>> {
         let (commit, mut listed) = self.list_hub(repository, revision, &Patterns::new(patterns)?, footprint)?;
         ensure!(!listed.is_empty(), "no file of {repository} at {revision} matches");
-        listed.truncate(files.unwrap_or(usize::MAX));
+        match taken {
+            Taken::All => {}
+            Taken::First(files) => listed.truncate(files),
+            Taken::Drawn(bytes) => {
+                listed.sort_by_cached_key(|file| rank(&[&file.path]));
+                let mut held = 0;
+                listed.retain(|file| {
+                    let is_taken = held < bytes;
+                    held += file.size;
+                    is_taken
+                });
+            }
+        }
         let bytes: u64 = listed.iter().map(|file| file.size).sum();
         let digested = listed.iter().filter(|file| file.sha256.is_some()).count();
         let count = listed.len();
@@ -597,6 +696,36 @@ impl Fetcher {
             version: file.version,
         });
         Ok(wanted.collect())
+    }
+
+    /// Where the hub redirects a file's address, whose ranges then count against no limit of the
+    /// hub's for as long as the address is good, which is about an hour.
+    fn destination(&self, address: &str) -> Result<String> {
+        parquet_and_tar_shards::retry(Path::new(address), || {
+            let request = self.get(address).config().max_redirects(0).max_redirects_will_error(false).build();
+            let reply = request.header("Range", "bytes=0-0").call()?;
+            let moved = reply.headers().get("location").and_then(|location| location.to_str().ok());
+            Ok(moved.filter(|_| reply.status().is_redirection()).unwrap_or(address).to_string())
+        })
+    }
+
+    /// The bytes `start..end` of a file, asked again after a wait while a reply fails.
+    fn range(&self, address: &str, start: u64, end: u64, worker: &mut FetchWorker) -> Result<Bytes> {
+        let bytes = parquet_and_tar_shards::retry(Path::new(address), || {
+            // The hub's token goes to the hub alone.
+            let request = match address.starts_with(&self.hub) {
+                true => self.get(address),
+                false => self.agent.get(address).header("Accept-Encoding", "identity"),
+            };
+            let mut reply = request.header("Range", format!("bytes={start}-{}", end - 1)).call()?;
+            ensure!(reply.status() == 206, "a reply of status {}", reply.status());
+            let bytes = reply.body_mut().with_config().limit(end - start + 1).read_to_vec()?;
+            ensure!(bytes.len() as u64 == end - start, "a reply of {} bytes for {}", bytes.len(), end - start);
+            Ok(bytes)
+        })?;
+        worker.footprint.read += bytes.len() as u64;
+        worker.pace.wait(bytes.len());
+        Ok(bytes.into())
     }
 
     /// The file at a plain address to fetch into `folder`, of the size and version served.
@@ -1378,7 +1507,8 @@ fn fetch_source(fetcher: &Fetcher, named: &Named, pool: &mut fu::ThreadPool, foo
     for source in dataset.sources {
         let wanted = match *source {
             Source::Hub { repository, revision, patterns } => {
-                fetcher.hub_files(repository, revision, patterns, named.files, &named.output, footprint)?
+                let taken = named.files.map_or(Taken::All, Taken::First);
+                fetcher.hub_files(repository, revision, patterns, taken, &named.output, footprint)?
             }
             Source::Address { address, folder, size, sha256 } => {
                 let sha256 = sha256.map(parse_sha256).transpose()?;
@@ -1419,7 +1549,7 @@ fn fetch_source(fetcher: &Fetcher, named: &Named, pool: &mut fu::ThreadPool, foo
         let verb = match set.reader {
             Reader::Pictures { .. } => "pictures",
             Reader::Films(_) => "clips write",
-            Reader::Pairs { .. } | Reader::Shards(_) => "pairs",
+            Reader::Pairs { .. } | Reader::Texts { .. } | Reader::Shards(_) => "pairs",
         };
         println!("{}: pack with `pack_downloads_into_shards {verb} {}`", dataset.name, set.name);
     }
@@ -1704,6 +1834,110 @@ fn sample(arguments: &Sample, table: &FoldTable, footprint: &mut Footprint, pool
     Ok(())
 }
 
+/// The footer of a Parquet file, read by two ranges from its end.
+fn read_footer_at(
+    fetcher: &Fetcher,
+    address: &str,
+    size: u64,
+    worker: &mut FetchWorker,
+) -> Result<ArrowReaderMetadata> {
+    let tail = fetcher.range(address, size.checked_sub(8).context("no Parquet file")?, size, worker)?;
+    let length = u64::from(u32::from_le_bytes(tail[..4].try_into()?));
+    let start = (size - 8).checked_sub(length).context("a footer longer than its file")?;
+    let footer = fetcher.range(address, start, size - 8, worker)?;
+    let metadata = ParquetMetaDataReader::decode_metadata(&footer)?;
+    Ok(ArrowReaderMetadata::try_new(Arc::new(metadata), Default::default())?)
+}
+
+fn fetch_rows(fetcher: &Fetcher, drawn: &Rows, pool: &mut fu::ThreadPool, footprint: &mut Footprint) -> Result<()> {
+    let patterns = Patterns::new(&drawn.patterns)?;
+    let (commit, listed) = fetcher.list_hub(&drawn.repository, &drawn.revision, &patterns, footprint)?;
+    ensure!(!listed.is_empty(), "no file of {} at {} matches", drawn.repository, drawn.revision);
+    let address = |file: usize| {
+        let path = escape(&listed[file].path, Slashes::Kept);
+        format!("{}/datasets/{}/resolve/{commit}/{path}", fetcher.hub, drawn.repository)
+    };
+    let share = fetcher.rate.map(|rate| (rate / pool.threads_count() as u64).max(1));
+    let worker = || FetchWorker {
+        buffer: Vec::new(),
+        pace: Pace { share, due: Instant::now() },
+        footprint: Footprint::start(),
+        failures: Vec::new(),
+    };
+    let mut workers: Vec<_> = (0..pool.threads_count()).map(|_| (worker(), Vec::new())).collect();
+    try_fold(pool, listed.len(), &mut workers, |(worker, footers), file| {
+        let destination = fetcher.destination(&address(file))?;
+        footers.push((file, read_footer_at(fetcher, &destination, listed[file].size, worker)?));
+        Ok(())
+    })?;
+    let mut footers: Vec<_> = workers.iter_mut().flat_map(|(_, footers)| footers.drain(..)).collect();
+    footers.sort_unstable_by_key(|(file, _)| *file);
+
+    let mut groups = Vec::new();
+    for (file, footer) in &footers {
+        for (group, held) in footer.metadata().row_groups().iter().enumerate() {
+            let place = rank(&[&listed[*file].path, &group.to_string()]);
+            groups.push((place, *file, group, u64::try_from(held.num_rows())?));
+        }
+    }
+    groups.sort_unstable();
+    let mut held = 0;
+    groups.retain(|&(.., rows)| {
+        let is_taken = held < drawn.rows;
+        held += if is_taken { rows } else { 0 };
+        is_taken
+    });
+    let mut chosen = vec![Vec::new(); listed.len()];
+    groups.iter().for_each(|&(_, file, group, _)| chosen[file].push(group));
+    chosen.iter_mut().for_each(|groups| groups.sort_unstable());
+    println!(
+        "{} at {} is commit {commit}: {held} rows in {} row groups of {} files",
+        drawn.repository,
+        drawn.revision,
+        groups.len(),
+        chosen.iter().filter(|groups| !groups.is_empty()).count(),
+    );
+
+    let folder = drawn.output.join(repository_folder(&drawn.repository));
+    try_fold(pool, listed.len(), &mut workers, |(worker, _), file| {
+        let output = folder.join(&listed[file].path);
+        if chosen[file].is_empty() || output.exists() {
+            return Ok(());
+        }
+        let (address, footer) = (fetcher.destination(&address(file))?, &footers[file].1);
+        let schema = footer.parquet_schema();
+        let column = schema.columns().iter().position(|column| column.name() == drawn.column);
+        let column = column.with_context(|| format!("no column {}", drawn.column))?;
+        let mask = ProjectionMask::leaves(schema, [column]);
+        fs::create_dir_all(output.parent().context("a file with no folder")?)?;
+        let part = sibling(&output, "part");
+        let mut writer: Option<ArrowWriter<File>> = None;
+        for &group in &chosen[file] {
+            let (start, length) = footer.metadata().row_group(group).column(column).byte_range();
+            let bytes = fetcher.range(&address, start, start + length, worker)?;
+            let window = Window { start, bytes, file_size: listed[file].size };
+            let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(window, footer.clone())
+                .with_projection(mask.clone())
+                .with_row_groups(vec![group])
+                .build()?;
+            for batch in reader {
+                let batch = batch?;
+                let writer = match &mut writer {
+                    Some(writer) => writer,
+                    none => none.insert(parquet_and_tar_shards::writer(File::create(&part)?, batch.schema(), 1000)?),
+                };
+                writer.write(&batch)?;
+            }
+        }
+        writer.context("the drawn row groups hold no rows")?.close()?;
+        worker.footprint.written += fs::metadata(&part)?.len();
+        fs::rename(&part, &output)?;
+        Ok(())
+    })?;
+    workers.iter().for_each(|(worker, _)| footprint.add(&worker.footprint));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let mut footprint = Footprint::start();
@@ -1716,11 +1950,12 @@ fn main() -> Result<()> {
     let outcome = match &arguments.verb {
         Verb::Source(named) => fetch_source(&fetcher, named, &mut pool, &mut footprint),
         Verb::Hub(hub) => fetcher
-            .hub_files(&hub.repository, &hub.revision, &hub.patterns, hub.files, &hub.output, &mut footprint)
+            .hub_files(&hub.repository, &hub.revision, &hub.patterns, hub.taken(), &hub.output, &mut footprint)
             .and_then(|wanted| fetcher.fetch_all(&wanted, &mut pool, &mut footprint)),
         Verb::Url(url) => fetcher
             .url_file(&url.address, &url.output, url.size, url.sha256)
             .and_then(|wanted| fetcher.fetch_all(std::slice::from_ref(&wanted), &mut pool, &mut footprint)),
+        Verb::Rows(drawn) => fetch_rows(&fetcher, drawn, &mut pool, &mut footprint),
         Verb::Sample(arguments) => sample(arguments, &FoldTable::new(), &mut footprint, &mut pool),
     };
     footprint.print()?;
@@ -2066,13 +2301,80 @@ mod tests {
         let (folder, mut footprint, mut pool) = (tempfile::tempdir().unwrap(), Footprint::start(), pool(2));
         let fetcher = fetcher(&address);
         let wanted = fetcher
-            .hub_files("owner/set", "refs/convert/parquet", &["*.parquet"], None, folder.path(), &mut footprint)
+            .hub_files("owner/set", "refs/convert/parquet", &["*.parquet"], Taken::All, folder.path(), &mut footprint)
             .unwrap();
         fetcher.fetch_all(&wanted, &mut pool, &mut footprint).unwrap();
         let landed = folder.path().join("owner--set/data");
         assert_eq!(fs::read(landed.join("a.parquet")).unwrap(), first);
         assert_eq!(fs::read(landed.join("b.parquet")).unwrap(), second);
         assert!(!folder.path().join("owner--set/README.md").exists());
+        let drawn = fetcher
+            .hub_files(
+                "owner/set",
+                "refs/convert/parquet",
+                &["*.parquet"],
+                Taken::Drawn(1),
+                folder.path(),
+                &mut footprint,
+            )
+            .unwrap();
+        assert_eq!(drawn.len(), 1);
+        let first = ["data/a.parquet", "data/b.parquet"].into_iter().min_by_key(|path| rank(&[path])).unwrap();
+        assert_eq!(drawn[0].path, folder.path().join("owner--set").join(first));
+    }
+
+    #[test]
+    fn rows_are_drawn_a_row_group_at_a_time_by_the_rank_of_its_place() {
+        let texts: Vec<String> = (0..6).map(|at| format!("document number {at}")).collect();
+        let ids = Arc::new(Int64Array::from_iter_values(0..6)) as ArrayRef;
+        let column = Arc::new(StringArray::from_iter_values(&texts)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids), ("text", column)]).unwrap();
+        let mut file = Vec::new();
+        let properties = parquet_and_tar_shards::properties(2).unwrap();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let (address, _) = serve(
+            |_| {
+                vec![
+                    ("/api/datasets/owner/set/revision/main".into(), br#"{"sha":"c0ffee"}"#.to_vec(), String::new()),
+                    (
+                        "/api/datasets/owner/set/tree/c0ffee?recursive=true".into(),
+                        format!(r#"[{{"type":"file","path":"a.parquet","size":{},"oid":"x"}}]"#, file.len())
+                            .into_bytes(),
+                        String::new(),
+                    ),
+                    ("/datasets/owner/set/resolve/c0ffee/a.parquet".into(), file.clone(), String::new()),
+                ]
+            },
+            Behaviour::default(),
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let drawn = Rows {
+            repository: "owner/set".into(),
+            revision: "main".into(),
+            patterns: vec!["*.parquet".into()],
+            rows: 3,
+            column: "text".into(),
+            output: folder.path().into(),
+        };
+        fetch_rows(&fetcher(&address), &drawn, &mut pool(2), &mut Footprint::start()).unwrap();
+
+        let mut groups = [0, 1, 2];
+        groups.sort_by_key(|group: &usize| rank(&["a.parquet", &group.to_string()]));
+        let mut groups = groups[..2].to_vec();
+        groups.sort();
+        let expected: Vec<_> = groups.iter().flat_map(|&group| &texts[2 * group..2 * group + 2]).collect();
+        let written = File::open(folder.path().join("owner--set/a.parquet")).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(written).unwrap().build().unwrap();
+        let mut read = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            assert_eq!(batch.num_columns(), 1);
+            let column = batch.column(0).as_string::<i32>();
+            read.extend(column.iter().map(|text| text.unwrap().to_string()));
+        }
+        assert_eq!(read.iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]

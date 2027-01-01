@@ -2154,6 +2154,27 @@ static void test_footer_places_a_row_group() {
     expect_true(one != 0 && one < both, "one column takes {} bytes and two take {}", one, both);
 }
 
+/** A row null in every required column counts once, so a group of two complete rows in three keeps
+ *  both. */
+static void test_footer_counts_a_null_row_once() {
+    scratch_directory_t const scratch;
+    if (!expect_true(!scratch.path.empty(), "temporary directory creation failed")) return;
+    std::string const path = scratch.path.string() + "/shard.parquet";
+    if (!expect_true(write_parquet_fixture(path.c_str(), "{\"state\":\"q\",\"choices\":\"AB\",\"targets\":\"t\"}\n" //
+                                                         "{\"state\":null,\"choices\":null,\"targets\":null}\n"     //
+                                                         "{\"state\":\"r\",\"choices\":\"AB\",\"targets\":\"u\"}\n"),
+                     "the shard should write"))
+        return;
+    auto [session, make_session_status] = gpu_direct_storage_session_t::make(1);
+    if (!expect_true(make_session_status, "the storage session should make: {}", make_session_status.description_))
+        return;
+    sz::string_view_t const columns[3] = {"state", "choices", "targets"};
+    auto const footer = parquet_file_t::read_footer(session, path.c_str(),
+                                                    std::span<sz::string_view_t const> {columns});
+    expect_true(footer && footer->row_groups.size() == 1 && footer->row_groups[0].complete_rows == 2,
+                "two of three rows are complete: {}", footer.description_);
+}
+
 /** A text pair reads its own column, even over a set whose media lie in tars beside its shards. */
 static void test_text_pairs_pass_over_a_tar_index(cuda_arena_t& arena, executor_stream_t& stream, fu::pool_t& pool) {
     scratch_directory_t const scratch;
@@ -2540,6 +2561,7 @@ int main(int argc, char** argv) {
     // cuDF opens a shard only where a card is visible, though its footer stays on the host.
     run_test_case("test_uuid_columns_are_typed", test_uuid_columns_are_typed);
     run_test_case("test_footer_places_a_row_group", test_footer_places_a_row_group);
+    run_test_case("test_footer_counts_a_null_row_once", test_footer_counts_a_null_row_once);
 
     // Tier D — every UFORM_TEST_AUDIO clip through the audio decode contract.
     for_each_env_input("UFORM_TEST_AUDIO", [&](sz::string_view_t path) {

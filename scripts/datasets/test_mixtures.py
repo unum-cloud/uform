@@ -57,6 +57,10 @@ entry_keys = {
 
 readme_names = {
     "S2ORC": "s2orc",
+    "arXiv Abstracts": "arxiv-abstracts",
+    "CC-News": "cc-news",
+    "XNLI": "xnli",
+    "PIQA": "piqa",
     "MS MARCO": "msmarco",
     "mMARCO": "mmarco",
     "Mr. TyDi": "mr-tydi",

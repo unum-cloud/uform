@@ -5,10 +5,12 @@
 //! Date: December 28, 2026
 
 pub mod aeslc;
+pub mod arxiv_abstracts;
 pub mod audiocaps;
 pub mod audioset;
 pub mod c4_200m;
 pub mod cc12m;
+pub mod cc_news;
 pub mod charades;
 pub mod code_contests;
 pub mod code_search_net;
@@ -35,6 +37,7 @@ pub mod nexar;
 pub mod openfoodfacts;
 pub mod opensurfaces;
 pub mod pe_video;
+pub mod pes2o;
 pub mod poj_104;
 pub mod pop_memoire;
 pub mod post_ocr;
@@ -60,10 +63,12 @@ use crate::library::downloads_and_row_readers::{Dataset, Set};
 /// Every dataset, by its file.
 pub const DATASETS: &[&Dataset] = &[
     &aeslc::DATASET,
+    &arxiv_abstracts::DATASET,
     &audiocaps::DATASET,
     &audioset::DATASET,
     &c4_200m::DATASET,
     &cc12m::DATASET,
+    &cc_news::DATASET,
     &charades::DATASET,
     &code_contests::DATASET,
     &code_search_net::DATASET,
@@ -90,6 +95,7 @@ pub const DATASETS: &[&Dataset] = &[
     &openfoodfacts::DATASET,
     &opensurfaces::DATASET,
     &pe_video::DATASET,
+    &pes2o::DATASET,
     &poj_104::DATASET,
     &pop_memoire::DATASET,
     &post_ocr::DATASET,

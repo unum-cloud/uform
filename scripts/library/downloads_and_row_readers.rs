@@ -6,29 +6,32 @@
 //! Author: Ash Vardanian
 //! Date: December 28, 2026
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, Read as _};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use arrow::array::{AsArray, LargeStringArray, RecordBatch};
+use arrow::array::{ArrayRef, AsArray, LargeStringArray, RecordBatch, StringArray};
 use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use fast_image_resize::{PixelType, Resizer, images};
 use forkunion as fu;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use stringzilla as sz;
 use turbojpeg::{
     Colorspace, Compressor, DecompressHeader, Decompressor, Image, PixelFormat, ScalingFactor, Subsamp, Transform,
 };
 
-use crate::library::parquet_and_tar_shards::write_hex;
+use crate::library::parquet_and_tar_shards::{self, write_hex};
 use crate::library::row_keys_and_fingerprints::{Uuid, sha256_many, uuid};
-use crate::library::worker_pools_and_footprint::try_fold;
+use crate::library::worker_pools_and_footprint::{try_fold, try_for_each};
 
 /// A dataset: where its download comes from, and the sets its rows make.
 pub struct Dataset {
@@ -282,14 +285,20 @@ pub enum Reader {
     /// Offers every pair of texts to the draws, each worker to its own, for two columns.
     Pairs {
         columns: [&'static str; 2],
-        read: ReadPairs,
+        read: ReadDraws,
+    },
+    /// Offers every document to the draws, each worker to its own, for the column `text`, subset by
+    /// subset: each subset is read from its folder of the download, if the download holds it.
+    Texts {
+        subsets: &'static [(&'static str, &'static str)],
+        read: ReadDraws,
     },
     /// Writes shards whose rows have a shape of their own, and returns the rows read and written.
     Shards(WriteShards),
 }
 
 pub type ReadPictures = fn(&Path, &mut [PictureWorker], &mut fu::ThreadPool) -> Result<()>;
-pub type ReadPairs = fn(&Path, &mut [Draw], &mut fu::ThreadPool) -> Result<()>;
+pub type ReadDraws = fn(&Path, &mut [Draw], &mut fu::ThreadPool) -> Result<()>;
 pub type WriteShards = fn(&Folders, &mut fu::ThreadPool) -> Result<(usize, usize)>;
 
 /// How the films of a set are listed and found again among its shards.
@@ -772,6 +781,27 @@ pub fn offer_columns(
     })
 }
 
+/// Every text in the column `text` of the Parquet files in a folder, a row group at a time.
+pub fn offer_text_column(folder: &Path, draws: &mut [Draw], pool: &mut fu::ThreadPool) -> Result<()> {
+    let (mut files, mut groups) = (Vec::new(), Vec::new());
+    for path in glob_paths(folder, "*.parquet")? {
+        let footer = ArrowReaderMetadata::load(&File::open(&path)?, Default::default())
+            .with_context(|| path.display().to_string())?;
+        groups.extend((0..footer.metadata().num_row_groups()).map(|group| (files.len(), group)));
+        files.push((path, footer));
+    }
+    try_fold(pool, groups.len(), draws, |draw, at| {
+        let (file, group) = groups[at];
+        let (path, footer) = &files[file];
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(File::open(path)?, footer.clone());
+        let mask = ProjectionMask::columns(builder.parquet_schema(), ["text"]);
+        for batch in builder.with_projection(mask).with_row_groups(vec![group]).build()? {
+            draw.offer_texts(strings(&batch?, "text")?.iter().flatten());
+        }
+        Ok(())
+    })
+}
+
 /// Calls `visit` with blocks of whole lines, read into one buffer that every block uses again.
 pub fn for_each_block(mut lines: impl BufRead, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
     let mut block = Vec::new();
@@ -783,6 +813,107 @@ pub fn for_each_block(mut lines: impl BufRead, mut visit: impl FnMut(&str) -> Re
             return Ok(());
         }
         visit(str::from_utf8(&block)?)?;
+    }
+}
+
+/// The texts of some fields of each line of a block of JSON, one after another in one buffer that
+/// every block uses again.
+pub struct JsonFields<const FIELDS: usize> {
+    names: [&'static str; FIELDS],
+    texts: String,
+    rows: Vec<[Range<usize>; FIELDS]>,
+}
+
+impl<const FIELDS: usize> JsonFields<FIELDS> {
+    pub fn new(names: [&'static str; FIELDS]) -> Self {
+        Self { names, texts: String::new(), rows: Vec::new() }
+    }
+
+    /// Reads each line of the block as one object, with one parser whose buffer for escaped text
+    /// serves them all.
+    pub fn read(&mut self, block: &str) -> Result<()> {
+        self.texts.clear();
+        self.rows.clear();
+        let mut lines = serde_json::Deserializer::from_str(block);
+        for _ in block.lines().filter(|line| !line.trim().is_empty()) {
+            let row = JsonRow { names: &self.names, texts: &mut self.texts };
+            self.rows.push(row.deserialize(&mut lines)?);
+        }
+        Ok(lines.end()?)
+    }
+
+    /// The fields of each line in the order of their names, empty where a line has none.
+    pub fn rows(&self) -> impl Iterator<Item = [&str; FIELDS]> {
+        self.rows.iter().map(|row| row.each_ref().map(|span| &self.texts[span.clone()]))
+    }
+}
+
+struct JsonRow<'a, const FIELDS: usize> {
+    names: &'a [&'static str; FIELDS],
+    texts: &'a mut String,
+}
+
+impl<'de, const FIELDS: usize> DeserializeSeed<'de> for JsonRow<'_, FIELDS> {
+    type Value = [Range<usize>; FIELDS];
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de, const FIELDS: usize> Visitor<'de> for JsonRow<'_, FIELDS> {
+    type Value = [Range<usize>; FIELDS];
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut row = std::array::from_fn(|_| 0..0);
+        // A key is read into the buffer as a text is, since one with an escape cannot be borrowed.
+        let mut mark = self.texts.len();
+        while map.next_key_seed(JsonText(self.texts))?.is_some() {
+            let field = self.names.iter().position(|&name| name == &self.texts[mark..]);
+            self.texts.truncate(mark);
+            match field {
+                Some(field) => {
+                    let start = self.texts.len();
+                    map.next_value_seed(JsonText(self.texts))?;
+                    row[field] = start..self.texts.len();
+                }
+                None => _ = map.next_value::<IgnoredAny>()?,
+            }
+            mark = self.texts.len();
+        }
+        Ok(row)
+    }
+}
+
+/// A text or `null`, appended to the buffer.
+struct JsonText<'a>(&'a mut String);
+
+impl<'de> DeserializeSeed<'de> for JsonText<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonText<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a text")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        self.0.push_str(text);
+        Ok(())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
     }
 }
 
@@ -806,6 +937,64 @@ pub struct Pair {
 pub struct Kept {
     pub pairs: Vec<Pair>,
     pub texts: String,
+}
+
+/// The most rows and bytes of text in a shard of drawn rows.
+const SHARD_ROWS: usize = 250_000;
+const SHARD_BYTES: u64 = 1 << 30;
+
+/// Where the shards of drawn rows start and end.
+fn shard_ranges(pairs: &[Pair]) -> Vec<Range<usize>> {
+    let (mut ranges, mut start, mut bytes) = (Vec::new(), 0, 0);
+    for (at, pair) in pairs.iter().enumerate() {
+        let size = pair.end - pair.anchor_start;
+        if at - start == SHARD_ROWS || (at > start && bytes + size > SHARD_BYTES) {
+            ranges.push(start..at);
+            (start, bytes) = (at, 0);
+        }
+        bytes += size;
+    }
+    if start < pairs.len() {
+        ranges.push(start..pairs.len());
+    }
+    ranges
+}
+
+/// Writes drawn rows as the shards of a subset in `folder`, numbered from `first`, and returns how
+/// many. Two columns hold the anchors and the positives, and one the positives alone; `keys` adds a
+/// column of what it holds for the rank of each row.
+pub fn write_drawn_shards(
+    folder: &Path,
+    subset: &str,
+    columns: &[&str],
+    kept: &Kept,
+    keys: Option<(&str, &HashMap<u64, String>)>,
+    first: usize,
+    pool: &mut fu::ThreadPool,
+) -> Result<usize> {
+    let ranges = shard_ranges(&kept.pairs);
+    try_for_each(pool, ranges.len(), |shard| {
+        let pairs = &kept.pairs[ranges[shard].clone()];
+        let array = |texts: StringArray| Arc::new(texts) as ArrayRef;
+        let mut named = Vec::with_capacity(3);
+        if let [anchor, _] = columns {
+            let anchors = StringArray::from_iter_values(pairs.iter().map(|pair| kept.anchor(pair)));
+            named.push((*anchor, array(anchors), true));
+        }
+        let positives = StringArray::from_iter_values(pairs.iter().map(|pair| kept.positive(pair)));
+        named.push((*columns.last().context("no column")?, array(positives), true));
+        if let Some((name, keys)) = keys {
+            let keys = StringArray::from_iter_values(pairs.iter().map(|pair| &keys[&pair.rank]));
+            named.push((name, array(keys), true));
+        }
+        let batch = RecordBatch::try_from_iter_with_nullable(named)?;
+        let file = File::create_new(folder.join(format!("{subset}-{:05}.parquet", first + shard)))?;
+        let mut writer = parquet_and_tar_shards::writer(file, batch.schema(), PAIRS_IN_GROUP)?;
+        writer.write(&batch)?;
+        writer.close()?;
+        Ok(())
+    })?;
+    Ok(ranges.len())
 }
 
 /// What one worker keeps of a random draw of distinct pairs, never much more than its first `limit`
@@ -889,7 +1078,6 @@ impl Draw {
     /// Keeps the pairs that may still be drawn, without the ones that are too short or hold one
     /// text twice.
     pub fn offer<Text: AsRef<str>>(&mut self, pairs: impl Iterator<Item = (Text, Text)>) {
-        let kept = &mut self.kept;
         for (anchor, positive) in pairs {
             let (anchor, positive) = (anchor.as_ref().trim(), positive.as_ref().trim());
             self.offered += 1;
@@ -897,14 +1085,40 @@ impl Draw {
                 self.refused += 1;
                 continue;
             }
-            let rank = rank(&[anchor, positive]);
-            if (self.start..self.end).contains(&rank) {
-                let anchor_start = kept.texts.len() as u64;
-                kept.texts.extend([anchor, positive]);
-                let (positive_start, end) = (anchor_start + anchor.len() as u64, kept.texts.len() as u64);
-                kept.pairs.push(Pair { rank, anchor_start, positive_start, end });
-            }
+            self.keep(anchor, positive);
         }
+        self.trim();
+    }
+
+    /// Keeps the texts that may still be drawn, each as a pair with an empty anchor, without the
+    /// ones that are too short; a text offered twice is drawn once.
+    pub fn offer_texts<Text: AsRef<str>>(&mut self, texts: impl Iterator<Item = Text>) {
+        for text in texts {
+            let text = text.as_ref().trim();
+            self.offered += 1;
+            if text.chars().nth(SHORTEST - 1).is_none() {
+                self.refused += 1;
+                continue;
+            }
+            self.keep("", text);
+        }
+        self.trim();
+    }
+
+    /// Keeps the pair if its rank may still be drawn.
+    fn keep(&mut self, anchor: &str, positive: &str) {
+        let (rank, kept) = (rank(&[anchor, positive]), &mut self.kept);
+        if (self.start..self.end).contains(&rank) {
+            let anchor_start = kept.texts.len() as u64;
+            kept.texts.extend([anchor, positive]);
+            let (positive_start, end) = (anchor_start + anchor.len() as u64, kept.texts.len() as u64);
+            kept.pairs.push(Pair { rank, anchor_start, positive_start, end });
+        }
+    }
+
+    /// Keeps the first `limit` pairs by rank once over twice as many are kept.
+    fn trim(&mut self) {
+        let kept = &mut self.kept;
         if kept.pairs.len() / 2 > self.limit {
             kept.keep_first(self.limit);
             kept.compact();
@@ -964,6 +1178,31 @@ mod tests {
         let ranks: Vec<u64> = parts.map(|pair| pair.rank).collect();
         assert_eq!(ranks.len(), 100);
         assert!(ranks.is_sorted());
+    }
+
+    #[test]
+    fn a_field_reads_through_escapes_nulls_blank_lines_and_absence() {
+        let mut papers = JsonFields::new(["title", "text"]);
+        let block =
+            concat!("{\"text\":\"a\\nb\",\"meta\":{\"x\":1},\"title\":null}\n", "\n", "{\"t\\u0069tle\":\"c\"}\n",);
+        papers.read(block).unwrap();
+        assert_eq!(papers.rows().collect::<Vec<_>>(), [["", "a\nb"], ["c", ""]]);
+    }
+
+    #[test]
+    fn a_shard_closes_before_the_row_that_would_pass_its_bytes() {
+        let sizes = [SHARD_BYTES - 1, 1, 1, 2 * SHARD_BYTES, 1];
+        let pairs = sizes.map(|end| Pair { rank: 0, anchor_start: 0, positive_start: 0, end });
+        assert_eq!(shard_ranges(&pairs), [0..2, 2..3, 3..4, 4..5]);
+    }
+
+    #[test]
+    fn a_text_drawn_alone_is_kept_once_unless_it_is_too_short() {
+        let mut draw = Draw::new(10, 0, 1);
+        draw.offer_texts(["a text long enough", " a text long enough\n", "too short"].into_iter());
+        let kept = Draw::finish(vec![draw]);
+        let texts: Vec<_> = kept.pairs.iter().map(|pair| (kept.anchor(pair), kept.positive(pair))).collect();
+        assert_eq!(texts, [("", "a text long enough")]);
     }
 
     #[test]

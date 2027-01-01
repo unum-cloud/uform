@@ -213,30 +213,14 @@ STAGING_ROWS: list[StagingRow] = [
         flag="pre-staged: no download script (FineWiki was provisioned out of band); already on disk.",
     ),
     StagingRow(
-        dataset="fineweb_en",
-        glob_override="data/fineweb-100bt/sample/100BT/*.parquet",  # no fineweb_en entry in any mixture
+        dataset="fineweb",
         modality="text",
         fraction=1.00,
-        estimated_full_gigabytes=21.0,  # FineWeb 100BT English sample.
-        estimated_download_gigabytes=21.0,
+        estimated_full_gigabytes=30.0,  # both 10BT samples, of FineWeb and of FineWeb-Edu, as published shards.
+        estimated_download_gigabytes=30.0,
         fraction_mechanism="pre-staged",
         download_command=None,
-        flag="pre-staged: no download script; already on disk.",
-    ),
-    StagingRow(
-        dataset="pes2o",
-        glob_override="data/peS2o/data/v3/train-*.parquet",  # the mixture reads the published set
-        modality="text",
-        fraction=0.40,
-        estimated_full_gigabytes=250.0,  # measured: 251 parquet shards = 198 GB at fraction 1.0 (near full).
-        estimated_download_gigabytes=32.0,
-        fraction_mechanism="fraction",
-        download_command=_uv(
-            "scripts/datasets/download_pes2o.py", "--out-dir", f"{DATA_ROOT}/peS2o", "--fraction", "0.40"
-        ),
-        flag="download_pes2o.py pulls + repacks (self-parallel) 54 of 136 v3-train zst shards (~32 GB) to parquet.",
-        weight=1.0,
-        cap_flag="--fraction",
+        flag="published set: built by `fetch_downloads_by_ranges source fineweb` and `pack_downloads_into_shards`.",
     ),
     StagingRow(
         dataset="s2orc_abstract",

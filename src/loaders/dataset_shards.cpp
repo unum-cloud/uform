@@ -955,7 +955,9 @@ expected<shard_footer_t> parquet_file_t::read_footer(gpu_direct_storage_session_
                 std::size_t const nulls = chunk_metadata.statistics.null_count
                                               ? static_cast<std::size_t>(*chunk_metadata.statistics.null_count)
                                               : 0;
-                incomplete_rows += count_named(name, chunk_metadata, nulls, alternative_nulls) ? nulls : 0;
+                // Writers null a row's required columns together, so the emptiest counts them.
+                incomplete_rows = fu::max_of(incomplete_rows,
+                                             count_named(name, chunk_metadata, nulls, alternative_nulls) ? nulls : 0);
                 if (chunk_metadata.path_in_schema.size() != 1) continue;
                 if (name == tar_length_column_k)
                     statistics += statistic_(chunk_metadata.statistics.max_value, longest_member);

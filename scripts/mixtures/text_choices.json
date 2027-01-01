@@ -3,8 +3,129 @@
   "datasets": [
     {
       "name": "searchjev-decisions",
-      "weight": 1.0,
+      "weight": 0.0826,
       "glob": "data/searchjev-decisions/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "mmarco",
+      "weight": 0.3044,
+      "glob": "data/mmarco/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "webfaq-negatives",
+      "weight": 0.1333,
+      "glob": "data/webfaq-negatives/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "msmarco",
+      "weight": 0.0816,
+      "glob": "data/msmarco/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "miracl",
+      "weight": 0.0347,
+      "glob": "data/miracl/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "mr-tydi",
+      "weight": 0.0258,
+      "glob": "data/mr-tydi/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "all-nli",
+      "weight": 0.0803,
+      "glob": "data/all-nli/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "quora-duplicates",
+      "weight": 0.0413,
+      "glob": "data/quora-duplicates/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "xnli",
+      "weight": 0.1793,
+      "glob": "data/xnli/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "arc",
+      "weight": 0.0075,
+      "glob": "data/arc/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "commonsense-qa",
+      "weight": 0.0128,
+      "glob": "data/commonsense-qa/v4/train/*.parquet",
+      "choices": {
+        "state": "state",
+        "choices": "choices",
+        "targets": "targets",
+        "group": "group"
+      }
+    },
+    {
+      "name": "piqa",
+      "weight": 0.0164,
+      "glob": "data/piqa/v4/train/*.parquet",
       "choices": {
         "state": "state",
         "choices": "choices",

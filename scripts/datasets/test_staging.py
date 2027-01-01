@@ -105,8 +105,8 @@ def test_derive_cap() -> None:
     _flag, value = acquire_manifest.derive_cap(cc12m, cc12m.estimated_full_gigabytes * 5)
     assert int(value) == cc12m.full_units  # target >= full clamps to all units
 
-    pes2o = next(r for r in acquire_manifest.STAGING_ROWS if r.dataset == "pes2o")
-    flag, value = acquire_manifest.derive_cap(pes2o, pes2o.estimated_full_gigabytes * 0.25)
+    paq = next(r for r in acquire_manifest.STAGING_ROWS if r.dataset == "paq")
+    flag, value = acquire_manifest.derive_cap(paq, paq.estimated_full_gigabytes * 0.25)
     assert flag == "--fraction"
     assert abs(float(value) - 0.25) < 1e-3
 
@@ -124,8 +124,8 @@ def test_resolved_download_command_injection() -> None:
     expected = str(round(min(1.0, targets["cc12m"] / cc12m.estimated_full_gigabytes) * cc12m.full_units))
     assert cmd[cmd.index("--max-shards") + 1] == expected
 
-    pes2o = next(r for r in acquire_manifest.STAGING_ROWS if r.dataset == "pes2o")
-    fraction_cmd = pes2o.resolved_download_command(targets["pes2o"])
+    paq = next(r for r in acquire_manifest.STAGING_ROWS if r.dataset == "paq")
+    fraction_cmd = paq.resolved_download_command(targets["paq"])
     assert "--fraction" in fraction_cmd
     assert 0.0 < float(fraction_cmd[fraction_cmd.index("--fraction") + 1]) <= 1.0
 
