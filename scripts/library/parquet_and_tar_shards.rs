@@ -7,11 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use arrow::array::{ArrayRef, Int64Array};
 use arrow::datatypes::SchemaRef;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -118,6 +120,28 @@ pub fn write_name(header: &mut [u8; TAR_BLOCK], key: &[u8; 32], extension: &[u8]
     write!(&mut typed.as_old_mut().cksum[..], "{sum:06o}\0 ")?;
     header.copy_from_slice(typed.as_bytes());
     Ok(())
+}
+
+/// Writes the `.tar` of a shard, each JPEG under its key, and returns the columns of where each
+/// lies there and how long it is.
+pub fn write_tar<'jpegs>(
+    path: &Path,
+    jpegs: impl Iterator<Item = (&'jpegs [u8; 32], &'jpegs [u8])>,
+) -> Result<[ArrayRef; 2]> {
+    let mut tar = tar::Builder::new(BufWriter::new(File::create_new(path.with_extension("tar"))?));
+    let (mut end, mut offsets, mut lengths) = (0, Vec::new(), Vec::new());
+    for (key, jpeg) in jpegs {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(jpeg.len() as u64);
+        header.set_mode(0o644);
+        write_name(header.as_mut_bytes(), key, b"jpg")?;
+        tar.append(&header, jpeg)?;
+        offsets.push(i64::try_from(end + TAR_BLOCK)?);
+        lengths.push(i64::try_from(jpeg.len())?);
+        end += TAR_BLOCK + jpeg.len().next_multiple_of(TAR_BLOCK);
+    }
+    tar.into_inner()?.flush()?;
+    Ok([Arc::new(Int64Array::from(offsets)), Arc::new(Int64Array::from(lengths))])
 }
 
 #[cfg(test)]

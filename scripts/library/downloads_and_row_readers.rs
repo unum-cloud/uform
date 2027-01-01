@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, Read as _};
 use std::num::NonZeroUsize;
-use std::ops::{Range, RangeInclusive};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -174,23 +174,10 @@ pub enum JpegHeader {
 pub struct JpegFrame {
     pub width: usize,
     pub height: usize,
-    pub components: usize,
     /// `SOF0`, which with one scan is what the loader's GPU path decodes.
     pub is_baseline: bool,
-    pub is_progressive: bool,
     /// Where the first scan's header starts.
     first_scan: usize,
-}
-
-/// A scan whose end has arrived.
-pub struct JpegScan {
-    /// The places of its components among the frame's, one bit each.
-    component_bits: u8,
-    pub coefficients: RangeInclusive<usize>,
-    /// It brings its coefficients for the first time, and refines none.
-    pub is_first_pass: bool,
-    /// Where the next marker starts.
-    pub end: usize,
 }
 
 const START_OF_IMAGE: [u8; 2] = [0xFF, 0xD8];
@@ -215,15 +202,13 @@ impl JpegFrame {
             }
             // The frame headers, but for the tables and the arithmetic conditioning among them.
             let is_frame = matches!(marker, 0xC0..=0xCF) && ![0xC4, 0xC8, 0xCC].contains(&marker);
-            if let (true, Some(&[_, height_high, height_low, width_high, width_low, components, ..])) =
+            if let (true, Some(&[_, height_high, height_low, width_high, width_low, ..])) =
                 (is_frame, head.get(at + 4..end))
             {
                 frame = Some(JpegFrame {
                     width: usize::from(u16::from_be_bytes([width_high, width_low])),
                     height: usize::from(u16::from_be_bytes([height_high, height_low])),
-                    components: usize::from(components).min(4),
                     is_baseline: marker == 0xC0,
-                    is_progressive: matches!(marker, 0xC2 | 0xCA),
                     first_scan: 0,
                 });
             }
@@ -232,16 +217,12 @@ impl JpegFrame {
         JpegHeader::Unfinished
     }
 
-    /// The scans that `head` holds whole, in order.
-    pub fn finished_scans<'head>(&self, head: &'head [u8]) -> impl Iterator<Item = JpegScan> + 'head {
+    /// Where each scan that `head` holds whole ends, in order.
+    fn finished_scans<'head>(&self, head: &'head [u8]) -> impl Iterator<Item = usize> + 'head {
         let mut at = self.first_scan;
         std::iter::from_fn(move || {
-            let header = head.get(at + 4..)?;
-            let count = usize::from(*header.first()?);
-            let &[first, last, approximation] = header.get(1 + 2 * count..4 + 2 * count)?.as_array()?;
-            let ids = header[1..1 + 2 * count].iter().step_by(2);
-            let component_bits = ids.fold(0, |bits, &id| bits | 1 << (usize::from(id).saturating_sub(1) & 3));
-            let data = at + 8 + 2 * count;
+            let components = usize::from(*head.get(at + 4)?);
+            let data = at + 8 + 2 * components;
             // Inside a scan, `FF` is followed by a zero or a restart; anything else is a marker.
             let is_marker = |pair: &[u8]| pair[0] == 0xFF && pair[1] != 0 && !(0xD0..=0xD7).contains(&pair[1]);
             let end = data + head.get(data..)?.windows(2).position(is_marker)?;
@@ -253,8 +234,7 @@ impl JpegFrame {
                 }
                 at = next;
             }
-            let coefficients = usize::from(first)..=usize::from(last).min(63);
-            Some(JpegScan { component_bits, coefficients, is_first_pass: approximation >> 4 == 0, end })
+            Some(end)
         })
     }
 
@@ -262,13 +242,6 @@ impl JpegFrame {
     pub fn is_one_baseline_scan(file: &[u8]) -> bool {
         let JpegHeader::Frame(frame) = Self::read(file) else { return false };
         frame.is_baseline && frame.finished_scans(file).take(2).count() == 1
-    }
-}
-
-impl JpegScan {
-    pub fn components(&self) -> impl Iterator<Item = usize> {
-        let bits = self.component_bits;
-        (0..4).filter(move |place| bits >> place & 1 == 1)
     }
 }
 
@@ -352,8 +325,8 @@ pub struct PictureMetadata {
     pub address: Option<Range<usize>>,
     /// The text the source gives the picture, if it gives one, in the worker's `texts`.
     pub caption: Option<Range<usize>>,
-    /// The SHA-256 the source publishes of the whole file, which names the picture where only a
-    /// head of it was fetched.
+    /// The SHA-256 the source publishes of its file, which names the picture even where it was
+    /// shrunk as it was fetched.
     pub published_sha256: Option<[u8; 32]>,
 }
 
@@ -608,7 +581,8 @@ impl PictureWorker {
     }
 
     /// Offers a picture, unless its width over its height differs by over 2% from what its source
-    /// names: a host answers for a picture it lost with a placeholder of another shape.
+    /// names: a host answers for a picture it lost with a placeholder of another shape. Its
+    /// original size is the one named, since the file may have been shrunk as it was fetched.
     pub fn offer_of_shape(
         &mut self,
         file: &[u8],
@@ -625,7 +599,12 @@ impl PictureWorker {
                 return Ok(());
             }
         }
-        self.offer(file, pixels, metadata)
+        let kept = self.pictures.len();
+        self.offer(file, pixels, metadata)?;
+        if let Some(picture) = self.pictures.get_mut(kept) {
+            picture.original = named;
+        }
+        Ok(())
     }
 }
 

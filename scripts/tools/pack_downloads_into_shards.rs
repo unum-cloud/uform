@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::CString;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write as _};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write as _};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -56,8 +56,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use arrow::array::{
     ArrayBuilder, ArrayRef, AsArray, BinaryBuilder, BooleanBuilder, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
-    Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder, ListBuilder, RecordBatch, StringArray,
-    StringBuilder,
+    Float64Builder, Int32Array, Int32Builder, Int64Builder, ListBuilder, RecordBatch, StringArray, StringBuilder,
+    new_null_array,
 };
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -69,7 +69,7 @@ use corpus_tools::library::downloads_and_row_readers::{
     Dataset, Draw, Film, FilmReader, Films, Folders, Kept, Location, PAIRS_IN_GROUP, Pair, Picture, PictureWorker,
     ReadPairs, Reader, Role, Set, StoredCase,
 };
-use corpus_tools::library::parquet_and_tar_shards::{self, TAR_BLOCK};
+use corpus_tools::library::parquet_and_tar_shards::{self, LISTED_COLUMNS};
 use corpus_tools::library::row_keys_and_fingerprints::{self, Uuid, uuid};
 use corpus_tools::library::worker_pools_and_footprint::{self, Footprint, try_fold, try_for_each};
 use forkunion::{self as fu};
@@ -163,24 +163,6 @@ struct Pictures {
     output: PathBuf,
 }
 
-/// Writes `<path>.tar` and returns where each picture lies in it.
-fn write_tar(path: &Path, pictures: &[Picture]) -> Result<Vec<i64>> {
-    let mut tar = tar::Builder::new(BufWriter::new(File::create_new(path.with_extension("tar"))?));
-    let mut end = 0;
-    let mut offsets = Vec::with_capacity(pictures.len());
-    for picture in pictures {
-        let mut header = tar::Header::new_ustar();
-        header.set_size(picture.jpeg.len() as u64);
-        header.set_mode(0o644);
-        parquet_and_tar_shards::write_name(header.as_mut_bytes(), &picture.key, b"jpg")?;
-        tar.append(&header, picture.jpeg.as_slice())?;
-        offsets.push(i64::try_from(end + TAR_BLOCK)?);
-        end += TAR_BLOCK + picture.jpeg.len().next_multiple_of(TAR_BLOCK);
-    }
-    tar.into_inner()?.flush()?;
-    Ok(offsets)
-}
-
 fn texts<'a>(pictures: &'a [Picture], text: impl Fn(&'a Picture) -> Option<&'a str>) -> ArrayRef {
     Arc::new(StringArray::from_iter(pictures.iter().map(text)))
 }
@@ -205,20 +187,20 @@ fn write_picture_shard(
     pictures: &[Picture],
     classes: &BTreeMap<Option<&str>, BTreeSet<&str>>,
 ) -> Result<u64> {
-    let offsets = write_tar(path, pictures)?;
+    let jpegs = pictures.iter().map(|picture| (&picture.key, picture.jpeg.as_slice()));
+    let [offsets, lengths] = parquet_and_tar_shards::write_tar(path, jpegs)?;
     let sides = |side: fn(&Picture) -> usize| -> Result<ArrayRef> {
         let sides = pictures.iter().map(|picture| i32::try_from(side(picture)));
         Ok(Arc::new(Int32Array::from(sides.collect::<Result<Vec<_>, _>>()?)))
     };
-    let lengths = pictures.iter().map(|picture| i64::try_from(picture.jpeg.len()));
     let is_addressed = pictures.iter().any(|picture| picture.metadata.address.is_some());
     let text = |range: &Option<Range<usize>>| range.as_ref().map(|range| &set_texts[range.clone()]);
     // One list of a shard's columns, and only the arrays that the shard has.
     let mut columns: Vec<(&str, ArrayRef, bool)> = Vec::with_capacity(18);
     columns.extend([
         ("key", digests(pictures, |picture| &picture.key)?, false),
-        ("tar_byte_offset", Arc::new(Int64Array::from(offsets)) as ArrayRef, true),
-        ("tar_byte_length", Arc::new(Int64Array::from(lengths.collect::<Result<Vec<_>, _>>()?)), true),
+        ("tar_byte_offset", offsets, true),
+        ("tar_byte_length", lengths, true),
         ("dataset", texts(pictures, |_| Some(set)), true),
         ("split", texts(pictures, |picture| Some(picture.metadata.split)), true),
         ("domain", texts(pictures, |_| Some(domain)), true),
@@ -516,7 +498,9 @@ fn probe_extent(input: &str) -> Result<StoredExtent> {
         }
     }
     close_stream(kind, width, height, packets);
-    ensure!(extent.seconds.is_finite() && extent.seconds > 0.0, "{input} states no length");
+    if !extent.seconds.is_finite() || extent.seconds <= 0.0 {
+        return Err(Refusal(format!("{input} states no length")).into());
+    }
     Ok(extent)
 }
 
@@ -1105,6 +1089,8 @@ struct ClipWorker {
     input: String,
     /// The current film's clips as `name,start,end` lines, as the segment muxer lists them.
     listing: String,
+    /// The extent of each clip in `listing`.
+    extents: Vec<StoredExtent>,
     /// The texts already in the current clip's list, so that each goes in once.
     chosen: Vec<Range<usize>>,
     subsets: [Subset; 4],
@@ -1135,6 +1121,7 @@ impl ClipWorker {
             folder,
             input: String::new(),
             listing: String::new(),
+            extents: Vec::new(),
             chosen: Vec::new(),
             subsets: [0, 1, 2, 3].map(|shelf| Subset::new(shelf, run.inventory.numbers[shelf] + place)),
             waiting: Vec::new(),
@@ -1260,8 +1247,16 @@ impl ClipWorker {
     ) -> Result<(usize, u8)> {
         let films = &run.inventory.films;
         let listing = std::mem::take(&mut self.listing);
-        let (mut clips, mut open) = (0, 0);
+        let mut extents = std::mem::take(&mut self.extents);
+        extents.clear();
+        // Every clip is probed first, as one that is refused drops its film, whose other clips may
+        // then be in no open shard.
         for line in listing.lines() {
+            let clip = self.file_in_folder(line.split(',').next().unwrap_or_default());
+            extents.push(probe_extent(clip.to_str().context("the clip's path is not UTF-8")?)?);
+        }
+        let (mut clips, mut open) = (0, 0);
+        for (line, extent) in listing.lines().zip(&extents) {
             let mut fields = line.split(',');
             let (Some(name), Some(start), Some(end)) = (fields.next(), fields.next(), fields.next()) else {
                 bail!("the segment muxer listed {line:?}");
@@ -1273,7 +1268,6 @@ impl ClipWorker {
                 continue;
             }
             self.file_in_folder(name);
-            let extent = probe_extent(self.path.to_str().context("the clip's path is not UTF-8")?)?;
             self.buffer.clear();
             File::open(&self.path)?.read_to_end(&mut self.buffer)?;
             self.footprint.read += self.buffer.len() as u64;
@@ -1308,7 +1302,7 @@ impl ClipWorker {
             }
             (clips, open) = (clips + 1, open | 1 << index);
         }
-        self.listing = listing;
+        (self.listing, self.extents) = (listing, extents);
         Ok((clips, open))
     }
 
@@ -1650,27 +1644,37 @@ fn merge(store: &Store, prefix: &str, scratch: &Path, shard_bytes: u64, footprin
     Ok(replaced)
 }
 
-/// Writes the rows of `sources`, in order and with every column as it is, into one shard under
-/// `key`, then deletes the sources.
+/// Writes the rows of `sources`, in order and with every column that any of them has, into one
+/// shard under `key`, then deletes the sources. A column that a source lacks is null in its rows,
+/// and where it may not be null the merge fails.
 fn merge_group(store: &Store, sources: &[&Object], key: &str, scratch: &Path, footprint: &mut Footprint) -> Result<()> {
     fs::create_dir_all(scratch)?;
     let path = scratch.join(key.rsplit('/').next().context("no name")?);
-    let (mut writer, mut rows, mut buffered) = (None::<(ArrowWriter<File>, SchemaRef)>, 0, 0);
+    let mut schemas = Vec::with_capacity(sources.len());
+    for source in sources {
+        let read = |range| store.read(source, std::slice::from_ref(&range), footprint);
+        let (_, footer, _) = read_footer(source, FOOTER, read).with_context(|| source.key.clone())?;
+        let mut schema = footer.schema().as_ref().clone();
+        // The merged shard may have columns that a source's own list of them lacks.
+        schema.metadata.remove(LISTED_COLUMNS);
+        schemas.push(schema);
+    }
+    let schema = Schema::try_merge(schemas).with_context(|| format!("the shards merged into {key}"))?;
+    let schema = Arc::new(schema);
+    let mut writer = parquet_and_tar_shards::writer(File::create_new(&path)?, schema.clone(), usize::MAX)?;
+    let (mut rows, mut buffered) = (0, 0);
     for source in sources {
         let pieces = store.read(source, std::slice::from_ref(&(0..source.size)), footprint)?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(pieces)?;
         rows += reader.metadata().file_metadata().num_rows();
-        let schema = reader.schema().clone();
-        let (writer, held) = match &mut writer {
-            Some(writer) => writer,
-            None => writer.insert((
-                parquet_and_tar_shards::writer(File::create_new(&path)?, schema.clone(), usize::MAX)?,
-                schema.clone(),
-            )),
-        };
-        ensure!(*held == schema, "{} has another schema than {}", source.key, sources[0].key);
         for batch in reader.build()? {
             let batch = batch?;
+            let column = |field: &Arc<Field>| match batch.column_by_name(field.name()) {
+                Some(column) => column.clone(),
+                None => new_null_array(field.data_type(), batch.num_rows()),
+            };
+            let batch = RecordBatch::try_new(schema.clone(), schema.fields().iter().map(column).collect())
+                .with_context(|| source.key.clone())?;
             buffered += batch.get_array_memory_size();
             writer.write(&batch)?;
             if buffered >= ROW_GROUP_BYTES {
@@ -1679,7 +1683,6 @@ fn merge_group(store: &Store, sources: &[&Object], key: &str, scratch: &Path, fo
             }
         }
     }
-    let (writer, _) = writer.context("no shard to merge")?;
     let written = writer.close()?;
     ensure!(
         written.file_metadata().num_rows() == rows,
@@ -1854,14 +1857,18 @@ impl ExtentWorker {
             };
             let files = cast(&files, &DataType::LargeBinary)?;
             for file in files.as_binary::<i64>() {
-                let extent = file.context("a row with no file").and_then(|file| {
+                let mut extent = None;
+                if let Some(file) = file {
                     fs::write(&self.probed, file)?;
-                    probe_extent(self.probed.to_str().context("the scratch is not UTF-8")?)
-                });
+                    match probe_extent(self.probed.to_str().context("the scratch is not UTF-8")?) {
+                        Ok(read) => extent = Some(read),
+                        Err(error) => drop(error.downcast::<Refusal>()?),
+                    }
+                }
+                self.unread += usize::from(extent.is_none());
                 self.shards.append_value(&shard.key);
                 self.rows.append_value(i64::try_from(row)?);
                 self.fingerprints.append_value(&fingerprints[&row].fingerprint);
-                let extent = extent.inspect_err(|_| self.unread += 1).ok();
                 self.widths.append_option(extent.as_ref().and_then(|extent| extent.width));
                 self.heights.append_option(extent.as_ref().and_then(|extent| extent.height));
                 self.frames.append_option(extent.as_ref().and_then(|extent| extent.frames));
@@ -2090,6 +2097,11 @@ mod tests {
         worker.offer(&file[..300], PIXELS, labeled(*label)).unwrap();
         worker.offer(file, PIXELS, labeled(*label)).unwrap();
         assert_eq!((worker.refused, worker.pictures.len()), (1, 1));
+        // A fetch may have shrunk the file, so the size its source names is the original one.
+        worker.offer_of_shape(file, [1600, 1600], PIXELS, labeled(*label)).unwrap();
+        assert_eq!((worker.pictures[1].original, worker.pictures[1].stored), ([1600, 1600], [16, 16]));
+        worker.offer_of_shape(&file[..300], [1600, 1600], PIXELS, labeled(*label)).unwrap();
+        assert_eq!((worker.misshapen, worker.pictures[1].original), (0, [1600, 1600]));
     }
 
     #[test]
@@ -2330,9 +2342,9 @@ mod tests {
         (inventory, home, path)
     }
 
-    /// Packs every film of the inventory with one worker.
-    fn pack_all(inventory: &Inventory, home: &Home, scratch: &Path) {
-        let run = Run {
+    /// A run of one worker over the inventory.
+    fn run_of<'a>(inventory: &'a Inventory, home: &'a Home) -> Run<'a> {
+        Run {
             inventory,
             home,
             depth: Depth::Cut,
@@ -2341,7 +2353,27 @@ mod tests {
             workers: 1,
             volume: CString::new(".").unwrap(),
             keep_free: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_film_with_a_clip_of_no_length_is_refused_before_any_of_its_clips_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (inventory, home, _) = long_film(root.path(), Journal::default());
+        let run = run_of(&inventory, &home);
+        film(&root.path().join("whole.mp4"), 3, "64x48", 1, "yuv420p");
+        // A bare stream of H.264 has frames and states no length.
+        film(&root.path().join("bare.h264"), 3, "64x48", 1, "yuv420p");
+        let mut worker = ClipWorker::new(&run, root.path().into(), 0).unwrap();
+        worker.listing = "whole.mp4,0,3\nbare.h264,3,6\n".into();
+        let error = worker.add_clips(&run, &inventory.films.listed[0], 0, 0, &[0; 32], &[0; 16]).unwrap_err();
+        assert!(error.downcast::<Refusal>().unwrap().0.ends_with("bare.h264 states no length"));
+        assert!(worker.subsets.iter().all(|subset| subset.columns.mp4.is_empty()));
+    }
+
+    /// Packs every film of the inventory with one worker.
+    fn pack_all(inventory: &Inventory, home: &Home, scratch: &Path) {
+        let run = run_of(inventory, home);
         let mut worker = ClipWorker::new(&run, scratch.into(), 0).unwrap();
         (0..inventory.films.count()).for_each(|at| worker.pack(&run, at).unwrap());
         worker.close(&run).unwrap();
@@ -2548,7 +2580,22 @@ mod tests {
             before,
             ["human-00000.parquet", "human-00001.parquet", "human-00002.parquet", "human-00003.parquet"]
         );
-        let batches: Vec<_> = before.iter().map(|name| read(&bucket.join("train").join(name))).collect();
+        // The second shard is from before the clips' extents were stored.
+        let older = bucket.join("train").join(&before[1]);
+        let mut batch = read(&older);
+        for name in ["stored_width", "stored_height", "stored_frames", "stored_seconds", "film_has_sound"] {
+            batch.remove_column(batch.schema().index_of(name).unwrap());
+        }
+        let mut writer =
+            parquet_and_tar_shards::writer(File::create(&older).unwrap(), batch.schema(), usize::MAX).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut batches: Vec<_> = before.iter().map(|name| read(&bucket.join("train").join(name))).collect();
+        let whole = batches[0].schema();
+        let column = |field: &Arc<Field>| {
+            batch.column_by_name(field.name()).cloned().unwrap_or_else(|| new_null_array(field.data_type(), 1))
+        };
+        batches[1] = RecordBatch::try_new(whole.clone(), whole.fields().iter().map(column).collect()).unwrap();
         let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
 
         let store = folder_store(&bucket).store;

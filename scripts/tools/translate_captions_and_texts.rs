@@ -1554,6 +1554,10 @@ struct Completion<'answer> {
 struct CompletionChoice<'answer> {
     #[serde(borrow)]
     message: CompletionMessage<'answer>,
+    /// `stop` for a whole answer. A host that states nothing has not said that it cut the
+    /// answer, so that one counts as whole too.
+    #[serde(borrow, default)]
+    finish_reason: Option<Cow<'answer, str>>,
 }
 
 #[derive(Deserialize)]
@@ -1576,6 +1580,7 @@ enum Failure {
     /// The host refused with this status.
     Status(u16),
     NoAnswer,
+    AnswerCutOff,
     AnswerWithoutText,
     UnknownLanguage,
     JournalNotWritten,
@@ -1678,7 +1683,9 @@ fn prompt_parts<'text>(language: &'text str, caption: &'text str, context: &'tex
 enum Sent {
     /// With a translation, which lies here in the worker's `texts`.
     Answered(Range<usize>),
-    /// The host refused with this status, and bills nothing.
+    /// With a text that the host stopped before its end, and billed.
+    CutOff,
+    /// The host refused with this status, and bills nothing for one from 400 to 499.
     Refused(u16),
     /// No answer came, or none that reads as one; the host may have billed the call.
     Unanswered,
@@ -1732,16 +1739,21 @@ impl Sender {
                                 }
                                 None => self.held += most_of_attempt,
                             }
+                            let choice = completion.choices.first();
+                            let finish_reason = choice.and_then(|choice| choice.finish_reason.as_deref());
+                            if finish_reason.is_some_and(|reason| reason != "stop") {
+                                return Sent::CutOff;
+                            }
                             let start = self.texts.len();
-                            let content =
-                                completion.choices.first().and_then(|choice| choice.message.content.as_deref());
+                            let content = choice.and_then(|choice| choice.message.content.as_deref());
                             join_words_into(content.unwrap_or_default(), &mut self.texts);
                             return Sent::Answered(start..self.texts.len());
                         }
                     },
                 },
             };
-            if matches!(sent, Sent::Unanswered) {
+            // A gateway may fail after the model answered and was billed.
+            if !matches!(sent, Sent::Refused(400..=499)) {
                 self.held += most_of_attempt;
             }
             if attempts == ATTEMPTS || matches!(sent, Sent::Refused(400..=407 | 409..=428 | 430..=499)) {
@@ -1869,6 +1881,7 @@ fn send_table(
                         sender.fail(Failure::JournalNotWritten);
                     }
                 }
+                Sent::CutOff => sender.fail(Failure::AnswerCutOff),
                 Sent::Refused(status) => {
                     sender.is_out_of_funds = status == 402;
                     sender.fail(Failure::Status(status));
@@ -2295,7 +2308,8 @@ mod tests {
 
     /// A host on this machine that reports each prompt and answers the first `answers` of them with
     /// the caption in capitals and the effort it was told, billing 10 tokens read and 20 written.
-    /// It refuses the later ones with the status `refusal`, or hangs up on them without one.
+    /// It cuts off an answer of more letters than the tokens allowed, and refuses the later ones
+    /// with the status `refusal`, or hangs up on them without one.
     fn stub_host(answers: usize, refusal: Option<&'static str>) -> (String, mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -2320,7 +2334,11 @@ mod tests {
                 report.send(prompt).unwrap();
                 let (status, answer) = if call < answers {
                     let usage = serde_json::json!({"prompt_tokens": 10, "completion_tokens": 20});
-                    ("200 OK", serde_json::json!({"choices": [{"message": {"content": caption}}], "usage": usage}))
+                    let most = asked["max_tokens"].as_u64().unwrap() as usize;
+                    let finish_reason = if caption.len() > most { "length" } else { "stop" };
+                    let message = serde_json::json!({"content": &caption[..caption.len().min(most)]});
+                    let choice = serde_json::json!({"message": message, "finish_reason": finish_reason});
+                    ("200 OK", serde_json::json!({"choices": [choice], "usage": usage}))
                 } else {
                     let Some(refusal) = refusal else { continue };
                     (refusal, serde_json::json!({"error": "no funds"}))
@@ -2452,15 +2470,32 @@ mod tests {
     }
 
     #[test]
-    fn attempts_without_an_answer_cannot_pass_the_most_dollars() {
+    fn an_answer_cut_off_is_billed_and_asked_for_again_by_a_rerun() {
         let folder = tempfile::tempdir().unwrap();
-        // An attempt may cost 0.000283 dollars, its prompt's 83 bytes read and 100 tokens written,
-        // so the four attempts of two calls fit, and the third call is never made
-        let calls = NonZeroUsize::new(3).unwrap();
-        let arguments = SendArguments { most_dollars: 0.0024, calls, ..requests_fixture(folder.path(), "") };
-        let (address, prompts) = stub_host(0, None);
+        // A call is admitted at 0.000372 dollars, four attempts of 83 bytes read and 5 tokens
+        // written, and billed 0.00005, so a third is made only if the second, cut off, were free
+        let arguments =
+            SendArguments { most_dollars: 0.00046, most_tokens_written: 5, ..requests_fixture(folder.path(), "") };
+        let (address, prompts) = stub_host(usize::MAX, None);
         assert!(send(&arguments, &address, "").is_err());
-        assert_eq!(prompts.try_iter().count(), 8);
+        assert_eq!((finished_texts(&arguments), prompts.try_iter().count()), (vec![(0, "A DOG".into())], 2));
+        send(&SendArguments { most_dollars: 1.0, most_tokens_written: 100, ..arguments }, &address, "").unwrap();
+        assert_eq!(prompts.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn attempts_without_an_answer_cannot_pass_the_most_dollars() {
+        // A gateway's failure may follow an answer that was billed, as a lost connection may
+        for refusal in [None, Some("502 Bad Gateway")] {
+            let folder = tempfile::tempdir().unwrap();
+            // An attempt may cost 0.000283 dollars, its prompt's 83 bytes read and 100 tokens
+            // written, so the four attempts of two calls fit, and the third call is never made
+            let calls = NonZeroUsize::new(3).unwrap();
+            let arguments = SendArguments { most_dollars: 0.0024, calls, ..requests_fixture(folder.path(), "") };
+            let (address, prompts) = stub_host(0, refusal);
+            assert!(send(&arguments, &address, "").is_err());
+            assert_eq!(prompts.try_iter().count(), 8);
+        }
     }
 
     #[test]

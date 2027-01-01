@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, FixedSizeBinaryArray, Float64Array, Int32Array, Int64Array, ListArray,
-    ListBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
+    Array, ArrayRef, AsArray, BooleanArray, FixedSizeBinaryArray, Float64Array, Int32Array, ListArray, ListBuilder,
+    RecordBatch, StringArray, StringBuilder, StructArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Int32Type, Int64Type};
@@ -42,7 +42,7 @@ use turbojpeg::{Colorspace, DecompressHeader, Decompressor};
 use crate::library::downloads_and_row_readers::{
     Dataset, Folders, Reader, Set, Source, batches, csv_column, file_name, file_stem, glob_paths,
 };
-use crate::library::parquet_and_tar_shards::{self, TAR_BLOCK, write_hex};
+use crate::library::parquet_and_tar_shards::{self, write_hex, write_tar};
 use crate::library::row_keys_and_fingerprints::{sha256_many, uuid};
 use crate::library::text_columns_and_folding::decode_nested_html_entities_into;
 use crate::library::worker_pools_and_footprint::{map_in_order, try_for_each};
@@ -475,24 +475,6 @@ fn read_rows(path: &Path, rows: &[usize]) -> Result<Vec<Vec<u8>>> {
     Ok(pictures)
 }
 
-/// Writes the `.tar` of a shard and returns the columns that place its pictures there.
-fn write_tar(path: &Path, pictures: &[(&[u8; 32], &[u8])]) -> Result<[ArrayRef; 2]> {
-    let mut tar = tar::Builder::new(BufWriter::new(File::create_new(path.with_extension("tar"))?));
-    let (mut end, mut offsets) = (0, Vec::with_capacity(pictures.len()));
-    for (key, jpeg) in pictures {
-        let mut header = tar::Header::new_ustar();
-        header.set_size(jpeg.len() as u64);
-        header.set_mode(0o644);
-        parquet_and_tar_shards::write_name(header.as_mut_bytes(), key, b"jpg")?;
-        tar.append(&header, *jpeg)?;
-        offsets.push(i64::try_from(end + TAR_BLOCK)?);
-        end += TAR_BLOCK + jpeg.len().next_multiple_of(TAR_BLOCK);
-    }
-    tar.into_inner()?.flush()?;
-    let lengths = pictures.iter().map(|(_, jpeg)| i64::try_from(jpeg.len())).collect::<Result<Vec<_>, _>>()?;
-    Ok([Arc::new(Int64Array::from(offsets)), Arc::new(Int64Array::from(lengths))])
-}
-
 fn write_shard(path: &Path, columns: Vec<(&str, ArrayRef, bool)>) -> Result<()> {
     let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
     let mut writer = parquet_and_tar_shards::writer(File::create_new(path)?, batch.schema(), 1_000)?;
@@ -585,8 +567,7 @@ fn write_candidates(folders: &Folders, pool: &mut fu::ThreadPool) -> Result<(usi
     try_for_each(pool, shards.len(), |shard| {
         let path = folder.join(format!("all-{shard:05}.parquet"));
         let rows: Vec<&Photograph> = shards[shard].iter().collect();
-        let jpegs: Vec<_> = rows.iter().map(|photograph| (&photograph.key, photograph.jpeg.as_slice())).collect();
-        let [offsets, lengths] = write_tar(&path, &jpegs)?;
+        let [offsets, lengths] = write_tar(&path, rows.iter().map(|row| (&row.key, row.jpeg.as_slice())))?;
         let [keys, names] = identities(&rows)?;
         write_shard(
             &path,
@@ -772,8 +753,7 @@ fn write_test_shard(
     rows: &[&Photograph],
     in_training_text: &HashSet<[String; 2]>,
 ) -> Result<()> {
-    let jpegs: Vec<_> = rows.iter().map(|row| (&row.key, row.jpeg.as_slice())).collect();
-    let [offsets, lengths] = write_tar(path, &jpegs)?;
+    let [offsets, lengths] = write_tar(path, rows.iter().map(|row| (&row.key, row.jpeg.as_slice())))?;
     let [keys, names] = identities(rows)?;
     let same = |value| strings(rows, move |_| Some(value));
     let is_in_training_text =

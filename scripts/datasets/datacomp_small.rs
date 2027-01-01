@@ -2,9 +2,9 @@
 //! scores from a crawl of 2022 and 2023.
 //!
 //! The hub's `mlfoundations/datacomp_small` ships the index alone: a `uid`, the address, the text,
-//! the width and height of the picture and the SHA-256 of its file. Every address is fetched as far
-//! as 2 megapixels reach; about half of them still answer. A picture of another shape than the
-//! index names is a placeholder of its host and is left out. The text is kept as the picture's
+//! the width and height of the picture and the SHA-256 of its file. Every address is fetched whole
+//! and kept at up to 2 megapixels; about half of them still answer. A picture of another shape than
+//! the index names is a placeholder of its host and is left out. The text is kept as the picture's
 //! English caption, with HTML character references read, though some are in other languages. The
 //! index is licensed CC BY 4.0, and each picture stays under the terms of its own site.
 //!

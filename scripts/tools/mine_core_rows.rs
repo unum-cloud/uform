@@ -273,7 +273,8 @@ fn sample(arguments: &SampleArguments, footprint: &mut Footprint) -> Result<()> 
     // lies.
     let order = |shard: &PathBuf| -> Result<(String, u64)> {
         let dataset = dataset_of(&arguments.root, shard)?.to_string();
-        let key = shard.strip_prefix(&arguments.root)?.as_os_str().as_encoded_bytes();
+        let key = shard.strip_prefix(&arguments.root)?.to_str().context("the shard's path is not UTF-8")?;
+        ensure!(!key.contains("/test/"), "{key} is a test");
         Ok((dataset, sz::hash(key, arguments.seed)))
     };
     let mut ordered = Vec::with_capacity(shards.len());

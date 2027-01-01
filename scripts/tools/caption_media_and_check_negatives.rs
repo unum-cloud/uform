@@ -512,7 +512,7 @@ struct ListedPartners {
 }
 
 /// The listed rows of each shard, in order and once each, with the partner rows that the list
-/// gives them.
+/// gives them. A list that names a shard of a test is refused.
 fn read_listed_rows(path: &Path) -> Result<Vec<(String, BTreeMap<usize, ListedPartners>)>> {
     let mut listed = BTreeMap::<String, BTreeMap<usize, ListedPartners>>::new();
     for batch in ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?.build()? {
@@ -544,6 +544,10 @@ fn read_listed_rows(path: &Path) -> Result<Vec<(String, BTreeMap<usize, ListedPa
                 }));
             }
         }
+    }
+    let partner_shards = listed.values().flat_map(BTreeMap::values).flat_map(|given| &given.shards);
+    if let Some(shard) = listed.keys().chain(partner_shards).find(|shard| shard.contains("/test/")) {
+        bail!("{shard} is a test");
     }
     Ok(listed.into_iter().collect())
 }

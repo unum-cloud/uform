@@ -299,6 +299,7 @@ Each refused line goes to the `.refused.tsv` beside its list, and the run prints
 Its verb `send` posts the requests of one translator to a host, a caption a call, and writes the finished tables.
 The address and the key come from `TRANSLATION_HOST_ADDRESS` and `TRANSLATION_HOST_KEY`.
 No call is made that could pass `--most-dollars`, and a stopped run goes on by the same command without paying for an answer twice.
+`--most-dollars` counts one run alone, so a rerun is given what is left.
 
 | Before                   | After                                    |
 | ------------------------ | ---------------------------------------- |

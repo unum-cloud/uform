@@ -939,7 +939,7 @@ fn seconds_reach(head: &[u8], size: Option<u64>, seconds: f64, probed: &Path) ->
 }
 
 /// The names that the tables of a folder settle, which a rerun does not ask for again, and the
-/// number its first new archive takes.
+/// number its first new archive takes, past every archive and table there.
 struct SettledNames {
     names: HashSet<String>,
     next_archive: usize,
@@ -949,15 +949,18 @@ impl SettledNames {
     fn read(folder: &Path, failed_again: bool) -> Result<Self> {
         fs::create_dir_all(folder)?;
         let mut settled = Self { names: HashSet::new(), next_archive: 0 };
-        let pattern = folder.join("fetched-*.parquet");
-        for table in glob::glob(pattern.to_str().context("the glob is not UTF-8")?)? {
-            let table = table?;
-            let number =
-                table.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.strip_prefix("fetched-"));
-            let number: usize = number.and_then(|number| number.parse().ok()).context("a table with no number")?;
+        let pattern = folder.join("fetched-*.*");
+        for path in glob::glob(pattern.to_str().context("the glob is not UTF-8")?)? {
+            let path = path?;
+            let number = path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.strip_prefix("fetched-"));
+            let number: usize = number.and_then(|number| number.parse().ok()).context("an archive with no number")?;
             settled.next_archive = settled.next_archive.max(number + 1);
+            // A killed run leaves an archive without its table, whose number is taken all the same.
+            if path.extension().is_none_or(|extension| extension != "parquet") {
+                continue;
+            }
             let mut read = 0;
-            read_columns(&table, &["name", "outcome", "tar_byte_offset"], &mut read, |batch| {
+            read_columns(&path, &["name", "outcome", "tar_byte_offset"], &mut read, |batch| {
                 let (names, outcomes) = (text_values(batch, "name")?, text_values(batch, "outcome")?);
                 let offsets = batch.column_by_name("tar_byte_offset").context("a table with no offsets")?;
                 for row in 0..batch.num_rows() {
@@ -1005,7 +1008,7 @@ struct AddressWorker {
     whole: Int64Builder,
     offsets: Int64Builder,
     lengths: Int64Builder,
-    /// The bytes this worker may write before it stops, and has written.
+    /// The bytes this worker may fetch before it stops.
     share: Option<u64>,
     written: u64,
     pace: Pace,
@@ -1057,7 +1060,7 @@ impl AddressWorker {
     }
 
     fn has_its_share(&self) -> bool {
-        self.share.is_some_and(|share| self.written >= share) || self.failure.is_some()
+        self.share.is_some_and(|share| self.read >= share) || self.failure.is_some()
     }
 
     /// Appends the file just read to the archive and its row to the table, or the row alone of a
@@ -1200,7 +1203,12 @@ impl Fetcher {
         footprint: &mut Footprint,
     ) -> Result<()> {
         let settled = SettledNames::read(folder, failed_again)?;
-        let is_open = |file: &&AddressedFile| !settled.names.contains(files.text(&file.name));
+        let mut taken = HashSet::new();
+        // Of a name listed twice, the first address alone is fetched.
+        let is_open = |file: &&AddressedFile| {
+            let name = files.text(&file.name);
+            !settled.names.contains(name) && taken.insert(name)
+        };
         // Each host is a slice of its address in the arena, so the list holds no text of its own.
         let mut open: Vec<(&str, &AddressedFile)> =
             files.listed.iter().filter(is_open).map(|file| (host_name(files.text(&file.address)), file)).collect();
@@ -1263,9 +1271,10 @@ impl Fetcher {
                 });
             }
         });
+        // Every worker writes its last table, whichever of them failed.
+        workers.iter_mut().map(|worker| worker.close(footprint)).fold(Ok(()), Result::and)?;
         let mut counts = [0; 6];
-        for worker in &mut workers {
-            worker.close(footprint)?;
+        for worker in &workers {
             counts.iter_mut().zip(worker.outcome_counts).for_each(|(count, of_worker)| *count += of_worker);
         }
         let left = open.len() - counts.iter().sum::<usize>();
@@ -1847,6 +1856,28 @@ mod tests {
         assert!(fetched.is_whole && worker.head == picture);
         assert!(fetcher.fetch_head(&fetcher.agent, &address, &wanted(picture.len() - 1), &mut worker).is_err());
         assert!(fetcher.fetch_head(&fetcher.agent, &address, &wanted(picture.len()), &mut worker).unwrap().is_whole);
+    }
+
+    #[test]
+    fn a_rerun_numbers_past_an_archive_without_a_table_and_fetches_a_name_once() {
+        let picture = progressive_picture(40, 30);
+        let served = ["/first.jpg", "/second.jpg"].map(|path| (path.to_string(), picture.clone(), String::new()));
+        let (address, _) = serve(|_| served.into(), Behaviour::default());
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("fetched-000000.tar"), b"cut by a kill").unwrap();
+        let mut files = AddressedFiles::default();
+        ["first", "second"].iter().for_each(|path| files.push(&format!("{address}/{path}.jpg"), "one-name"));
+        let wanted = WantedDetail { pixels: 500_000, seconds: f64::INFINITY, bytes: 64 << 20 };
+        let (one, mut footprint) = (NonZeroUsize::MIN, Footprint::start());
+        let fetcher = fetcher(&address);
+        fetcher.fetch_addressed(&files, &wanted, one, folder.path(), None, 1, false, &mut footprint).unwrap();
+        let mut fetched = Vec::new();
+        read_columns(&folder.path().join("fetched-000001.parquet"), &["address"], &mut 0, |batch| {
+            fetched.extend(text_values(batch, "address")?.as_string::<i32>().iter().flatten().map(str::to_string));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fetched, [format!("{address}/first.jpg")]);
     }
 
     #[test]

@@ -233,13 +233,13 @@ impl Place {
 
 /// How long a recording runs, as ffprobe reads it from a file of its bytes, or nothing where it
 /// reads no length above zero.
-fn probe_seconds(file: &[u8], path: &Path) -> Option<f64> {
-    std::fs::write(path, file).ok()?;
+fn probe_seconds(file: &[u8], path: &Path) -> Result<Option<f64>> {
+    std::fs::write(path, file).with_context(|| path.display().to_string())?;
     let mut probe = Command::new("ffprobe");
     probe.args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(path);
-    let read = probe.stdin(Stdio::null()).output().ok()?;
-    let seconds: f64 = std::str::from_utf8(&read.stdout).ok()?.trim().parse().ok()?;
-    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+    let read = probe.stdin(Stdio::null()).output().context("ffprobe does not start")?;
+    let seconds = std::str::from_utf8(&read.stdout).ok().and_then(|seconds| seconds.trim().parse::<f64>().ok());
+    Ok(seconds.filter(|seconds| seconds.is_finite() && *seconds > 0.0))
 }
 
 /// Returns the recordings of the source and the ones written for training.
@@ -274,6 +274,7 @@ fn write(&Folders { download, output, .. }: &Folders, pool: &mut fu::ThreadPool)
 
             let seconds =
                 map_in_order(pool, rows, |row| probe_seconds(files[row], &probes.join(format!("{row}.mp3"))))?;
+            let seconds: Vec<Option<f64>> = seconds.into_iter().collect::<Result<_>>()?;
             let (mut keys, mut items) = (FixedSizeBinaryBuilder::new(32), FixedSizeBinaryBuilder::new(16));
             let (mut titles, mut descriptions, mut licenses) =
                 (StringBuilder::new(), StringBuilder::new(), StringBuilder::new());
