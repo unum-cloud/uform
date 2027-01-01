@@ -6,9 +6,17 @@ little-endian Float32 target probability per letter. A `noul` is a two-option ch
 and false. `score` questions, masked questions and questions with more options than letters are
 left out.
 
-The train split lands as Parquet shards under `train/` for the choices loader; the val and test
-splits land as JSON lines under `heldout/` for `uform_eval --calibrate`, each line carrying its
-question type as `group`: 0 for a choice, 1 for a proposition.
+Each split lands as Parquet shards in the layout of the bucket, with `item` naming a row by its text
+and `source` by its state, which the questions about one state share:
+
+    v4/train/all-00000.parquet     # the train split, for the choices loader
+    v4/test/val-00000.parquet      # the val split, held out
+    v4/test/test-00000.parquet     # the test split, held out
+
+The held-out splits also land as JSON lines under `heldout/` for `uform_eval --calibrate`. `group` is
+the question type: 0 for a choice, 1 for a proposition. The subset is `all`, as most English states
+come with Chinese questions, and the release only guesses each state's language from its script.
+Naming the rows needs `cargo`, CMake and a C++ compiler.
 
 Usage:
     uv run scripts/datasets/download_searchjev_decisions.py [--data-root data]
@@ -29,12 +37,14 @@ Date: October 27, 2026
 import argparse
 import json
 import struct
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from itertools import batched
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as parquet
 from huggingface_hub import snapshot_download
+from sharding import atomic_write, name_rows
 
 #: The release and the revision every conversion reads.
 repo_id = "SearchJev/search_jev_unified_v2_release_20260928"
@@ -45,6 +55,9 @@ option_letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 
 #: The calibration group of each kept question type.
 group_of_type = {"choice": 0, "noul": 1}
+
+#: The state, the choices, the targets, the group and the text of the state alone.
+type ChoiceRow = tuple[str, bytes, list[float], int, str]
 
 #: Rows per Parquet shard and per row group, the unit the choices loader draws.
 rows_per_shard = 65_536
@@ -86,8 +99,8 @@ def _options(question: dict, answer: dict) -> tuple[list[tuple[str, str]], list[
     return options, [target / total for target in targets]
 
 
-def _rows(data_path: Path, index_path: Path) -> Iterator[tuple[str, bytes, list[float], int]]:
-    """Yield `(state, choices, targets, group)` for every kept question of one split."""
+def _rows(data_path: Path, index_path: Path) -> Iterator[ChoiceRow]:
+    """Yield a row for every kept question of one split."""
     with data_path.open(encoding="utf-8") as data_file, index_path.open(encoding="utf-8") as index_file:
         for line, index_line in zip(data_file, index_file, strict=True):
             row, index = json.loads(line), json.loads(index_line)
@@ -107,53 +120,43 @@ def _rows(data_path: Path, index_path: Path) -> Iterator[tuple[str, bytes, list[
                 for letter, (name, description) in zip(letters, options, strict=True):
                     lines.append(f"{letter}) {name}: {description}" if description else f"{letter}) {name}")
                 lines.append("Answer: ")
-                yield "\n".join(lines), letters.encode("ascii"), targets, group
+                yield "\n".join(lines), letters.encode("ascii"), targets, group, state
 
 
-def _write_shards(rows: Iterator[tuple[str, bytes, list[float], int]], directory: Path) -> int:
-    """Write @p rows as Parquet shards of `state`, `choices`, `targets` and `group` into @p directory."""
-    directory.mkdir(parents=True, exist_ok=True)
+def _write_shards(rows: Iterable[ChoiceRow], directory: Path, subset: str) -> int:
+    """Write @p rows as the named Parquet shards `<subset>-00000.parquet`, ... of @p directory."""
+    # Named as a translated passage and its original, which relate as a question and its state.
     schema = pa.schema(
-        [("state", pa.string()), ("choices", pa.binary()), ("targets", pa.binary()), ("group", pa.uint32())]
+        [
+            ("positive", pa.string()),
+            ("choices", pa.binary()),
+            ("targets", pa.binary()),
+            ("group", pa.uint32()),
+            ("source_positive", pa.string()),
+        ]
     )
-    states, offered, probabilities, groups = [], [], [], []
-    shards = written = 0
-
-    def flush() -> None:
-        nonlocal shards
-        table = pa.table([states, offered, probabilities, groups], schema=schema)
-        path = directory / f"searchjev_train_{shards:04d}.parquet"
-        temporary = path.with_suffix(".parquet.tmp")
-        parquet.write_table(table, temporary, compression="zstd", row_group_size=rows_per_group)
-        temporary.rename(path)
-        shards += 1
-        for column in (states, offered, probabilities, groups):
-            column.clear()
-
-    for state, choices, targets, group in rows:
-        states.append(state)
-        offered.append(choices)
-        probabilities.append(struct.pack(f"<{len(targets)}f", *targets))
-        groups.append(group)
-        written += 1
-        if len(states) == rows_per_shard:
-            flush()
-    if states:
-        flush()
+    written = 0
+    for shard, batch in enumerate(batched(rows, rows_per_shard)):
+        states, offered, targets, groups, originals = zip(*batch, strict=True)
+        probabilities = [struct.pack(f"<{len(row)}f", *row) for row in targets]
+        path = directory / f"{subset}-{shard:05d}.parquet"
+        with atomic_write(path) as temporary:
+            parquet.write_table(pa.table([states, offered, probabilities, groups, originals], schema=schema), temporary)
+            name_rows(temporary)
+            named = parquet.read_table(temporary).rename_columns({"positive": "state"})
+            parquet.write_table(named, temporary, compression="zstd", row_group_size=rows_per_group)
+        written += len(batch)
     return written
 
 
-def _write_heldout(rows: Iterator[tuple[str, bytes, list[float], int]], path: Path) -> int:
+def _write_heldout(rows: Iterable[ChoiceRow], path: Path) -> int:
     """Write @p rows as the `{"state", "choices", "targets", "group"}` JSON lines `uform_eval` reads."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    temporary = path.with_suffix(".jsonl.tmp")
-    with temporary.open("w", encoding="utf-8") as file:
-        for state, choices, targets, group in rows:
+    with atomic_write(path) as temporary, temporary.open("w", encoding="utf-8") as file:
+        for state, choices, targets, group, _ in rows:
             line = {"state": state, "choices": choices.decode("ascii"), "targets": targets, "group": group}
             file.write(json.dumps(line, ensure_ascii=False) + "\n")
             written += 1
-    temporary.rename(path)
     return written
 
 
@@ -171,11 +174,12 @@ def main() -> int:
         local_dir=raw,
         allow_patterns=["*.jsonl", "*.json", "*.md"],
     )
-    trained = _write_shards(_rows(raw / "train.jsonl", raw / "train_index.jsonl"), root / "train")
+    trained = _write_shards(_rows(raw / "train.jsonl", raw / "train_index.jsonl"), root / "v4" / "train", "all")
     print(f"searchjev-decisions: {trained} training questions")
     for split in ("val", "test"):
-        rows = _rows(raw / f"{split}.jsonl", raw / f"{split}_index.jsonl")
-        kept = _write_heldout(rows, root / "heldout" / f"{split}.jsonl")
+        rows = list(_rows(raw / f"{split}.jsonl", raw / f"{split}_index.jsonl"))
+        kept = _write_shards(rows, root / "v4" / "test", split)
+        _write_heldout(rows, root / "heldout" / f"{split}.jsonl")
         print(f"searchjev-decisions: {kept} held-out {split} questions")
     return 0
 

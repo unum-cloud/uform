@@ -197,12 +197,13 @@ Every tier ships in 3 variants, each warm-started from the one before:
 - __Reranker:__ ColBERT-style hard MaxSim on the per-byte output, under the ranked sigmoid loss.
 - __Embedder:__ the attention-pooled embedding under Matryoshka SigLIP.
 
-The Base `i18n` mixture spans a superset of the 21 languages UForm 3 shipped, drawn from FineWeb-2's 42-language crawl and FineWiki's 29:
+The Base mixture, `text_masked.json`, spans a superset of the 21 languages UForm 3 shipped, drawn from 42 languages of FineWeb-2 and 324 of Wikipedia:
 
-- __\~69% web text:__ multilingual FineWeb-2, English FineWeb and multilingual FineWiki.
-- __\~18% scientific:__ peS2o full text.
-- __\~9% community Q\&A:__ StackExchange and Hacker News.
-- __\~4% code:__ CodeSearchNet, with StarCoder, CodeContests and ComPile-IR expanding the share.
+- __\~60% web text and news:__ multilingual FineWeb-2, English FineWeb and multilingual CC-News.
+- __\~15% scientific:__ peS2o full text.
+- __\~12% encyclopedic:__ Wikipedia sections.
+- __\~8% community Q\&A:__ StackExchange, Stack Overflow and Hacker News.
+- __\~5% code:__ functions of The Vault.
 
 Reranker and Embedder variants then fine-tune on retrieval and QA pairs, such as MS MARCO, AllNLI, Mr. TyDi, Natural Questions and HotpotQA, which [`scripts/README.md`](https://github.com/unum-cloud/UForm/blob/main/scripts/README.md) catalogs.
 Retrieval benchmarks on COCO, MSR-VTT, Clotho and COCO-SM run in [EmbedEval](https://github.com/ashvardanian/EmbedEval), while `uform_eval` calibrates a checkpoint's choices, as [`tools/README.md`](https://github.com/unum-cloud/UForm/blob/main/tools/README.md#choice-calibration) describes.

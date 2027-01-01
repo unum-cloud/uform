@@ -113,10 +113,10 @@ Each rung below must pass before the next one runs, and every command runs from 
    `srun --nodes=2 --ntasks-per-node=1 --gpus-per-node=8 --exclusive --export=ALL,UFORM_JOB_ID=contrastive-$(date +%s) bash -c 'UFORM_HOST_DOMAIN_INDEX=$SLURM_PROCID exec build_cuda/uform_test_contrastive'`
 5. The Base conformance suite on one node, then across both:
    `sbatch --nodes=1 --export=ALL,UFORM_TEST_BINARY=build_cuda/uform_test_base scripts/slurm/test_base-4-8-16.sbatch`, then the same with `--nodes=2`.
-6. Training on the tiny mixtures, one node of 8 GPUs first, then both nodes:
-   `srun --nodes=1 --ntasks=1 --gpus-per-node=8 --exclusive build_cuda/uform_base --tier tiny --mixture scripts/mixtures/tiny_text_masked.json --objective masked --steps 50`, then
-   `sbatch --export=ALL,UFORM_TIER=tiny,UFORM_MIXTURE=scripts/mixtures/tiny_text_masked.json,UFORM_OBJECTIVE=masked scripts/slurm/base-2-8-16.sbatch` for the masked objective, and
-   `sbatch --export=ALL,UFORM_TIER=tiny,UFORM_MIXTURE=scripts/mixtures/tiny_image_contrastive.json,UFORM_OBJECTIVE=joint scripts/slurm/base-2-8-16.sbatch` for the contrastive pairs.
+6. Training the tiny tier, one node of 8 GPUs first, then both nodes:
+   `srun --nodes=1 --ntasks=1 --gpus-per-node=8 --exclusive build_cuda/uform_base --tier tiny --mixture scripts/mixtures/text_masked.json --objective masked --steps 50`, then
+   `sbatch --export=ALL,UFORM_TIER=tiny,UFORM_MIXTURE=scripts/mixtures/text_masked.json,UFORM_OBJECTIVE=masked scripts/slurm/base-2-8-16.sbatch` for the masked objective, and
+   `sbatch --export=ALL,UFORM_TIER=tiny,UFORM_MIXTURE=scripts/mixtures/omni_contrastive.json,UFORM_OBJECTIVE=joint scripts/slurm/base-2-8-16.sbatch` for the contrastive pairs.
 
 The contrastive line of the training log is the whole world's loss, both nodes' summands added, so the two processes print the same value.
 

@@ -67,10 +67,9 @@ train = [
 ]
 
 # Offline dataset download / pre-processing extras — pulled in only when running the `scripts/datasets/`
-# mining and repack scripts (video first-frame decode, tar -> parquet sweeps, hard-negative mining).
+# download and repack scripts (video frame decode, tar -> parquet sweeps).
 mining = [
   "av>=17.0",
-  "transformers>=5.9.0",
   "pandas>=2.2.0",
   "orjson>=3.11.9",
   "xxhash>=3.7.0",

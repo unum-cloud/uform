@@ -1,6 +1,6 @@
-"""Catalog validator for the six per-mixture training JSONs — stdlib only, no cuDF / pyarrow.
+"""Catalog validator for the training mixture JSONs — stdlib only, no cuDF / pyarrow.
 
-The mixture JSONs (`scripts/mixtures/{text_masked,text_contrastive,image_contrastive,video_contrastive,audio_contrastive,omni_multilingual}.json`)
+The mixture JSONs (`scripts/mixtures/{text_masked,text_contrastive,text_choices,omni_contrastive}.json`)
 are the language-neutral column contract both the Python acquisition and the C++ trainer read. This module
 checks that contract holds without touching any GPU or parquet dependency: it asserts the files parse, that
 every dataset entry carries the fields the loaders need, that a dataset's columns agree across the mixtures
@@ -38,35 +38,22 @@ import mixtures
 #: it in `scripts/mixtures/`.
 pkg_dir = Path(__file__).resolve().parent
 
-#: The six mixtures whose JSONs form the column contract; the file basename is `<name>.json`.
 expected_mixtures = (
     "text_masked",
     "text_contrastive",
-    "image_contrastive",
-    "video_contrastive",
-    "audio_contrastive",
-    "omni_multilingual",
+    "text_choices",
+    "omni_contrastive",
 )
+"""The mixtures whose JSONs form the column contract; the file basename is `<name>.json`."""
 
 column_fields = ("text", "positive_anchor", "negative_anchor", "shared", "positive_target", "negative_target", "media")
 """The dataset-entry keys whose values are actual parquet column names (mirrors `mixtures.column_fields`)."""
 
-#: A mixture dataset name -> its `download_<stem>.py` stem, where the two differ. Every
-#: other name is its own stem. These are the acquisition-script renames (config suffix
-#: dropped, hyphen/underscore normalized).
-download_aliases = {
-    "poj_104": "poj104",
-    "code_contests": "codecontests",
-    "fineweb_2": "fineweb2",
-    "enron_email": "enron",
-    "panda70m_testing": "panda70m_wds",
-    "msrvtt_captions": "msrvtt",
-    "finewiki_i18n": "finewiki",
-    "stackexchange_text": "stackexchange_title_body",
-    "hackernews_text": "hackernews",
-    "code_search_net_text": "code_search_net",
-    "msmarco_triplet50": "msmarco",
+entry_keys = {
+    *("name", "glob", "weight", "epochs", "balance", "query", "choices", "anchor_prefix", "target_prefix"),
+    *("positives_per_caption", "min_epochs", *column_fields),
 }
+"""The keys that `read_entry_` of `src/train/datasets.cu` accepts."""
 
 readme_names = {
     "S2ORC": "s2orc",
@@ -93,6 +80,7 @@ readme_names = {
     "DataComp-small": "datacomp-small",
     "RSICD": "rsicd",
     "DocLayNet": "doclaynet",
+    "Visual Genome": "visual-genome",
     "Fashion-IQ": "fashion-iq",
     "MSR-VTT": "msr-vtt",
     "DiDeMo": "didemo",
@@ -108,8 +96,9 @@ readme_names = {
     "FineVideo": "finevideo",
     "AudioCaps": "audiocaps",
     "Clotho v2": "clotho",
+    "Freesound": "freesound",
 }
-"""The entry of `omni_multilingual` that a corpus of `README.md` is; the README may describe others."""
+"""The entry of `omni_contrastive` that a corpus of `README.md` is; the README may describe others."""
 
 #: Relative tolerance when reporting how far a mixture's weights sum from 1.0
 #: (informational, not asserted).
@@ -132,14 +121,9 @@ def _named(entry: dict, field: str) -> list[str]:
     return [named] if isinstance(named, str) else named
 
 
-def _download_stem(name: str) -> str:
-    """The `download_<stem>.py` stem an acquisition script would carry for a dataset name."""
-    return download_aliases.get(name, name)
-
-
 def _has_downloader(name: str) -> bool:
-    """Whether a thin per-dataset `download_<stem>.py` script exists for this dataset name."""
-    return (pkg_dir / f"download_{_download_stem(name)}.py").exists()
+    """Whether a thin per-dataset `download_<stem>.py` script exists for this dataset name, a `-` being a `_` there."""
+    return (pkg_dir / f"download_{name.replace('-', '_')}.py").exists()
 
 
 def _glob_data_dir(glob: str) -> str | None:
@@ -177,7 +161,7 @@ def _acquired_via_text_pairs(glob: str) -> bool:
 
 
 def test_mixture_files_load() -> None:
-    """All six mixture JSONs parse and carry a `mixture` name and a non-empty `datasets` list."""
+    """Every mixture JSON parses and carries a `mixture` name and a non-empty `datasets` list."""
     for name in expected_mixtures:
         path = _mixture_path(name)
         assert path.exists(), f"missing mixture JSON: {path}"
@@ -190,7 +174,7 @@ def test_mixture_files_load() -> None:
 
 
 def test_dataset_entry_fields() -> None:
-    """Every entry has `name`, `weight` in (0, 1], a non-empty `glob`, >=1 column field, and any `epochs` positive."""
+    """Every entry has a `name`, a `glob`, a `weight` in (0, 1] and the columns of one kind, as `read_entry_` wants."""
     for name in expected_mixtures:
         for entry in _load_mixture(name)["datasets"]:
             label = f"{name}:{entry.get('name')!r}"
@@ -202,8 +186,18 @@ def test_dataset_entry_fields() -> None:
             assert 0.0 < float(weight) <= 1.0, f"{label}: 'weight' {weight} not in (0, 1]"
             assert isinstance(entry.get("glob"), str), f"{label}: missing 'glob'"
             assert entry["glob"], f"{label}: empty 'glob'"
-            has_column = "text" in entry or "positive_anchor" in entry or "positive_target" in entry
-            assert has_column, f"{label}: no column field (need 'text' or 'anchor'/'positive')"
+            assert entry.keys() <= entry_keys, f"{label}: unknown keys {sorted(entry.keys() - entry_keys)}"
+            kinds = [kind for kind in ("text", "positive_anchor", "choices") if entry.get(kind)]
+            assert len(kinds) == 1, f"{label}: needs one of 'text', 'positive_anchor' or 'choices', has {kinds}"
+            if kinds == ["positive_anchor"]:
+                assert entry.get("positive_target"), f"{label}: no 'positive_target'"
+            if kinds == ["choices"]:
+                columns, needed = entry["choices"], {"state", "choices", "targets"}
+                assert isinstance(columns, dict), f"{label}: 'choices' is not an object"
+                assert needed <= columns.keys() <= needed | {"group"}, f"{label}: 'choices' has {sorted(columns)}"
+                assert "balance" not in entry, f"{label}: 'balance' beside 'choices'"
+            assert entry.get("media") in (None, entry.get("positive_target")), f"{label}: 'media' is no positive"
+            assert entry.get("balance") in (None, "square_root"), f"{label}: 'balance' is not 'square_root'"
             captions = _named(entry, "positive_anchor") + _named(entry, "negative_anchor")
             assert set(_named(entry, "shared")) <= set(captions), f"{label}: 'shared' names no caption column"
             epochs = entry.get("epochs", 1)
@@ -213,8 +207,8 @@ def test_dataset_entry_fields() -> None:
 
 
 def test_readme_epochs_match_mixture() -> None:
-    """The `Epochs` column of `README.md` holds the caps of `omni_multilingual`, and a dash for the corpora it lacks."""
-    mixture = _load_mixture("omni_multilingual")
+    """The `Epochs` column of `README.md` holds the caps of `omni_contrastive`, and a dash for the corpora it lacks."""
+    mixture = _load_mixture("omni_contrastive")
     default_epochs = mixture.get("epochs", 3)
     caps = {entry["name"]: entry.get("epochs", default_epochs) for entry in mixture["datasets"]}
     row = re.compile(r"^\| (?:✔|🔜) \[(.+?)\].*\| +([\d.]+|—) \|$", re.MULTILINE)

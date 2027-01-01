@@ -2,17 +2,17 @@
 
 A mixture JSON is the language-neutral recipe both Python acquisition and C++ training read: a weighted
 list of datasets, each carrying its shard `glob` and the parquet column names it exposes (`text` for the
-MLM blends; `positive_anchor` / `positive_target` / `negative_target` / `media` for the paired blends). It describes the data
-only — objective, sequence length, and other trainer knobs live in the training config, not here. A
-mixture file is told apart from a plain catalog `<name>.json` by the presence of a top-level `"mixture"`
-key; everything without it is skipped.
+MLM blends; `positive_anchor` / `positive_target` / `negative_target` / `media` for the paired blends; a `choices`
+object of them for the choice questions). It describes the data only — objective, sequence length, and other
+trainer knobs live in the training config, not here. A mixture file is told apart from a plain catalog
+`<name>.json` by the presence of a top-level `"mixture"` key; everything without it is skipped.
 
 Two views sit on top of the parsed JSONs. The mixture view (`mixtures`, `resolve_mixture`) is what the
 loaders read: `resolve_mixture` yields the exact `(resolved_glob, weight, text_field)` tuple the deleted
 `TextMaskLoader` and the C++ loader consume — that shape is a hard contract, do not widen it. The dataset
 view (`dataset_spec`, `dataset_glob`, `dataset_columns`, `dataset_media_column`) aggregates a dataset
 across every mixture it appears in, asserting the declared column fields agree, and supplies the column
-contract the `acquire` assert and `acquire_manifest` / `mine_hard_negatives` read. Stdlib `json` + `glob`
+contract the `acquire` assert and `acquire_manifest` read. Stdlib `json` + `glob`
 only, so importing it stays cheap enough that those tools read it instead of re-inlining glob strings.
 
 File: scripts/datasets/mixtures.py
@@ -94,9 +94,9 @@ def resolve_mixture(name: str) -> list[tuple[str, float, str | None]]:
     """Map one mixture's datasets to `[(resolved_glob, weight, text_field)]`, the mask/loader tuple shape.
 
     `text_field` is the dataset's MLM `text` column, or its `positive_target` column when the mixture is
-    contrastive; `None` only if a dataset declares neither. This exact three-tuple is a hard contract with
-    `data_unigram_floor.py` and the C++ loader — do not add or reorder fields. Raises where `check_release`
-    refuses a dataset's glob.
+    contrastive; `None` only if a dataset declares neither, as a `choices` entry. This exact three-tuple is a
+    hard contract with `data_unigram_floor.py` and the C++ loader — do not add or reorder fields. Raises where
+    `check_release` refuses a dataset's glob.
     """
     if name not in mixtures():
         raise KeyError(f"unknown mixture {name!r}; known: {sorted(mixtures())}")

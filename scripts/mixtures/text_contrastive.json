@@ -2,111 +2,129 @@
   "mixture": "text_contrastive",
   "datasets": [
     {
-      "name": "parallel_sent_wikimatrix",
-      "weight": 0.11,
-      "glob": "data/parallel-sent-wikimatrix/en-*/train-*.parquet",
-      "positive_anchor": "english",
-      "positive_target": "non_english"
+      "name": "webfaq",
+      "weight": 0.130028,
+      "epochs": 1,
+      "glob": "data/webfaq/v4/train/*.parquet",
+      "positive_anchor": "question",
+      "positive_target": "answer",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
     },
     {
-      "name": "parallel_sent_tatoeba",
-      "weight": 0.07,
-      "glob": "data/parallel-sent-tatoeba/en-*/train-*.parquet",
-      "positive_anchor": "english",
-      "positive_target": "non_english"
+      "name": "webfaq-aligned",
+      "weight": 0.0185754,
+      "epochs": 1,
+      "glob": "data/webfaq-aligned/v4/train/*.parquet",
+      "positive_anchor": "question1",
+      "positive_target": "answer2",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
     },
     {
-      "name": "paws_x",
-      "weight": 0.05,
-      "glob": "data/paws-x/*/train-*.parquet",
-      "positive_anchor": "sentence1",
-      "positive_target": "sentence2"
+      "name": "webfaq-aligned-back",
+      "weight": 0.0185754,
+      "epochs": 1,
+      "glob": "data/webfaq-aligned/v4/train/*.parquet",
+      "positive_anchor": "question2",
+      "positive_target": "answer1",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
     },
     {
-      "name": "google_text_norm",
-      "weight": 0.03,
-      "glob": "data/google-text-norm/en_train.parquet",
-      "positive_anchor": "written",
-      "positive_target": "spoken"
-    },
-    {
-      "name": "c4_200m",
-      "weight": 0.02,
-      "glob": "data/c4_200m/c4_200m-*.parquet",
-      "positive_anchor": "corrupted",
-      "positive_target": "corrected"
-    },
-    {
-      "name": "github_typo",
-      "weight": 0.01,
-      "glob": "data/github-typo-corpus/**/*.parquet",
-      "positive_anchor": "text",
-      "positive_target": "correction"
-    },
-    {
-      "name": "allnli_multipos",
-      "weight": 0.11,
-      "glob": "data/all-nli/pair/train-*.parquet",
-      "positive_anchor": "anchor",
-      "positive_target": "positive"
-    },
-    {
-      "name": "quora_multipos",
-      "weight": 0.05,
-      "glob": "data/quora-duplicates/pair/train-*.parquet",
-      "positive_anchor": "anchor",
-      "positive_target": "positive"
-    },
-    {
-      "name": "msmarco_triplet50",
-      "weight": 0.09,
-      "glob": "data/msmarco/triplet-50/*.parquet",
+      "name": "webfaq-negatives",
+      "weight": 0.0031712,
+      "epochs": 1,
+      "glob": "data/webfaq-negatives/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "positive",
-      "negative_target": "negative",
+      "negative_target": "negatives",
       "anchor_prefix": "query: ",
-      "target_prefix": "passage: "
+      "target_prefix": "passage: ",
+      "balance": "square_root"
     },
     {
-      "name": "mr_tydi_multipos",
-      "weight": 0.05,
-      "glob": "data/mr-tydi/mrtydi-v1.1-*/train.parquet",
+      "name": "swim-ir",
+      "weight": 0.0812675,
+      "epochs": 1,
+      "glob": "data/swim-ir/v4/train/*.parquet",
       "positive_anchor": "query",
-      "positive_target": "positive",
-      "negative_target": "negative",
+      "positive_target": "text",
       "anchor_prefix": "query: ",
-      "target_prefix": "passage: "
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "parallel-sent-wikimatrix",
+      "weight": 0.0709475,
+      "epochs": 1,
+      "glob": "data/parallel-sent-wikimatrix/v4/train/*-*.parquet",
+      "positive_anchor": "english",
+      "positive_target": "non_english",
+      "balance": "square_root"
+    },
+    {
+      "name": "parallel-sent-tatoeba",
+      "weight": 0.045149,
+      "glob": "data/parallel-sent-tatoeba/v4/train/*-*.parquet",
+      "positive_anchor": "english",
+      "positive_target": "non_english",
+      "balance": "square_root"
     },
     {
       "name": "mmarco",
-      "weight": 0.05,
+      "weight": 0.1160964,
+      "epochs": 1,
       "glob": "data/mmarco/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "positive",
       "negative_target": "negative",
       "anchor_prefix": "query: ",
-      "target_prefix": "passage: "
+      "target_prefix": "passage: ",
+      "balance": "square_root"
     },
     {
-      "name": "pubmedqa",
-      "weight": 0.06,
-      "glob": "data/pubmedqa/v4/train/*.parquet",
-      "positive_anchor": "question",
-      "positive_target": "long_answer",
+      "name": "paws-x",
+      "weight": 0.0139316,
+      "glob": "data/paws-x/v4/train/*.parquet",
+      "positive_anchor": "sentence1",
+      "positive_target": "sentence2",
+      "balance": "square_root"
+    },
+    {
+      "name": "mr-tydi",
+      "weight": 0.0116096,
+      "glob": "data/mr-tydi/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "positive",
+      "negative_target": "negative",
       "anchor_prefix": "query: ",
-      "target_prefix": "passage: "
+      "target_prefix": "passage: ",
+      "balance": "square_root"
     },
     {
-      "name": "reddit_title_body",
-      "weight": 0.03,
-      "glob": "data/reddit-title-body/parquet/reddit_*.parquet",
-      "positive_anchor": "title",
-      "positive_target": "body"
+      "name": "all-nli",
+      "weight": 0.0253534,
+      "glob": "data/all-nli/v4/train/*.parquet",
+      "positive_anchor": "anchor",
+      "positive_target": "positive",
+      "negative_target": "negative"
     },
     {
-      "name": "natural_questions",
-      "weight": 0.06,
-      "glob": "data/natural-questions/**/*.parquet",
+      "name": "quora-duplicates",
+      "weight": 0.0115235,
+      "glob": "data/quora-duplicates/v4/train/*.parquet",
+      "positive_anchor": "anchor",
+      "positive_target": "positive",
+      "negative_target": "negative"
+    },
+    {
+      "name": "natural-questions",
+      "weight": 0.0122981,
+      "glob": "data/natural-questions/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "answer",
       "anchor_prefix": "query: ",
@@ -114,7 +132,8 @@
     },
     {
       "name": "gooaq",
-      "weight": 0.04,
+      "weight": 0.0092183,
+      "epochs": 1,
       "glob": "data/gooaq/v4/train/all-*.parquet",
       "positive_anchor": "question",
       "positive_target": "answer",
@@ -123,7 +142,7 @@
     },
     {
       "name": "hotpotqa",
-      "weight": 0.03,
+      "weight": 0.0069142,
       "glob": "data/hotpotqa/v4/train/*.parquet",
       "positive_anchor": "question",
       "positive_target": "positive",
@@ -132,8 +151,18 @@
       "target_prefix": "passage: "
     },
     {
+      "name": "pubmedqa",
+      "weight": 0.0138287,
+      "glob": "data/pubmedqa/v4/train/*.parquet",
+      "positive_anchor": "question",
+      "positive_target": "long_answer",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
       "name": "paq",
-      "weight": 0.04,
+      "weight": 0.0092183,
+      "epochs": 1,
       "glob": "data/paq/v4/train/*.parquet",
       "positive_anchor": "query",
       "positive_target": "answer",
@@ -141,8 +170,128 @@
       "target_prefix": "passage: "
     },
     {
+      "name": "wikianswers-duplicates",
+      "weight": 0.0092183,
+      "glob": "data/wikianswers-duplicates/v4/train/*.parquet",
+      "positive_anchor": "anchor",
+      "positive_target": "positive"
+    },
+    {
+      "name": "reddit-title-body",
+      "weight": 0.0069142,
+      "glob": "data/reddit-title-body/v4/train/*.parquet",
+      "positive_anchor": "title",
+      "positive_target": "body"
+    },
+    {
+      "name": "cornstack",
+      "weight": 0.0916102,
+      "glob": "data/cornstack/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "document",
+      "negative_target": "negatives"
+    },
+    {
+      "name": "the-vault",
+      "weight": 0.0875256,
+      "epochs": 1,
+      "glob": "data/the-vault/v4/train/*.parquet",
+      "positive_anchor": "docstring",
+      "positive_target": "code",
+      "balance": "square_root"
+    },
+    {
+      "name": "xlcost",
+      "weight": 0.0091412,
+      "glob": "data/xlcost/v4/train/*-*.parquet",
+      "positive_anchor": "text",
+      "positive_target": "code"
+    },
+    {
+      "name": "miracl",
+      "weight": 0.0208974,
+      "glob": "data/miracl/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "positive",
+      "negative_target": "negative",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "wikipedia-sections",
+      "weight": 0.0580482,
+      "epochs": 1,
+      "glob": "data/wikipedia-sections/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "passage",
+      "negative_target": "other_sections",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "wikipedia-aligned",
+      "weight": 0.0348289,
+      "epochs": 1,
+      "glob": "data/wikipedia-aligned/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "passage",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "wikipedia-anchors",
+      "weight": 0.0232193,
+      "epochs": 1,
+      "glob": "data/wikipedia-anchors/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "passage",
+      "negative_target": "other_leads",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: ",
+      "balance": "square_root"
+    },
+    {
+      "name": "msmarco",
+      "weight": 0.0185754,
+      "glob": "data/msmarco/v4/train/*.parquet",
+      "positive_anchor": "query",
+      "positive_target": "positive",
+      "negative_target": "negatives",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "stackexchange",
+      "weight": 0.0059768,
+      "glob": "data/stackexchange/v4/train/*.parquet",
+      "positive_anchor": "title",
+      "positive_target": "body",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "stackoverflow",
+      "weight": 0.010797,
+      "glob": "data/stackoverflow/v4/train/*.parquet",
+      "positive_anchor": "question",
+      "positive_target": "answer",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
+      "name": "hackernews",
+      "weight": 0.0046439,
+      "glob": "data/hackernews/v4/train/*.parquet",
+      "positive_anchor": "title",
+      "positive_target": "body",
+      "anchor_prefix": "query: ",
+      "target_prefix": "passage: "
+    },
+    {
       "name": "s2orc",
-      "weight": 0.02,
+      "weight": 0.0092877,
       "glob": "data/s2orc/v4/train/*.parquet",
       "positive_anchor": "abstract",
       "positive_target": "citation",
@@ -150,50 +299,27 @@
       "target_prefix": "passage: "
     },
     {
-      "name": "stackexchange_title_body",
-      "weight": 0.05,
-      "glob": "data/stackexchange-title-body/**/*.parquet",
-      "positive_anchor": "0",
-      "positive_target": "1",
-      "anchor_prefix": "query: ",
-      "target_prefix": "passage: "
+      "name": "c4-200m",
+      "weight": 0.0046439,
+      "epochs": 1,
+      "glob": "data/c4-200m/v4/train/*.parquet",
+      "positive_anchor": "corrupted",
+      "positive_target": "corrected"
     },
     {
-      "name": "webinstruct",
-      "weight": 0.03,
-      "glob": "data/webinstruct/data/train-*.parquet",
-      "positive_anchor": "question",
-      "positive_target": "answer",
-      "anchor_prefix": "query: ",
-      "target_prefix": "passage: "
+      "name": "google-text-norm",
+      "weight": 0.0046439,
+      "epochs": 1,
+      "glob": "data/google-text-norm/v4/train/*.parquet",
+      "positive_anchor": "written",
+      "positive_target": "spoken"
     },
     {
-      "name": "wikianswers",
-      "weight": 0.04,
-      "glob": "data/wikianswers-duplicates/pair/train-*.parquet",
-      "positive_anchor": "anchor",
-      "positive_target": "positive"
-    },
-    {
-      "name": "the_vault",
-      "weight": 0.04,
-      "glob": "data/the-vault/data/train/**/*.parquet",
-      "positive_anchor": "docstring",
-      "positive_target": "code"
-    },
-    {
-      "name": "poj_104",
-      "weight": 0.02,
-      "glob": "data/poj-104/default/train/*.parquet",
-      "positive_anchor": "label",
-      "positive_target": "code"
-    },
-    {
-      "name": "xlcost",
-      "weight": 0.02,
-      "glob": "data/xlcost/v4/train/*-*.parquet",
+      "name": "github-typo",
+      "weight": 0.0023219,
+      "glob": "data/github-typo/v4/train/*.parquet",
       "positive_anchor": "text",
-      "positive_target": "code"
+      "positive_target": "correction"
     }
   ]
 }

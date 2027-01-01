@@ -6,7 +6,7 @@ This page is the modality-organized catalog of what those names point to, includ
 
 A checkbox marks whether the repository already has parsing code for the dataset: ✔ a mixture entry with a working downloader and a modality loader, 🔜 planned but not parseable yet — a wishlist row awaiting a downloader or loader, or a corpus not yet added.
 The format reads `downloaded → stored`; every corpus is converted on download into the same GPU-friendly parquet that cuDF reads zero-copy, so the stored form is always `parquet`.
-`Epochs` is the cap that `omni_multilingual.json` sets on the corpus, the most times a run shows each of its rows on average, and a dash marks a corpus that the mixture does not read.
+`Epochs` is the cap that `omni_contrastive.json` sets on the corpus, the most times a run shows each of its rows on average, and a dash marks a corpus that the mixture does not read.
 A section of two or three corpora is a list, where each entry reads `corpus: role; format; coverage; epochs`.
 
 ## Corpus Staging
@@ -115,6 +115,7 @@ Every shard has the path `<dataset>/<release>/<split>/<subset>-<shard>.{parquet,
 - __Dataset__, as `coco-captions`: one source, with its card beside its releases.
 - __Release__, as `v4`: whole by itself, and its row order never changes.
 - __Split__, one of `train`, `test`, `source` and `annotations`: training reads only `train`.
+  `source` holds what came with the set and the lists of rows changed since, and `annotations` what was computed about its rows, as embeddings.
 - __Subset__, as `en`, `captioned` or `all`: what the balance across a dataset draws by.
 - __Shard__, five digits as `00017`: a `.tar` and a `.parquet` of one name belong together.
 
@@ -127,7 +128,7 @@ A subset is named by what its rows share:
 - `excluded` and `excluded-overlap-<subset>`, only under `test`: rows withheld because a test holds the same item.
 
 While no run reads a release, rows may be withheld from it, columns added, and texts corrected or translated anew.
-Each such change is recorded on the card and under the release's `annotations/`.
+Each such change is recorded on the card and under the release's `source/`.
 
 A glob names one release, as in `data/mmarco/v4/train/*.parquet`, so a new release never joins a mixture by itself.
 A row that matches a test never stays under `train`, because nothing stands between the bucket and a batch.
@@ -142,16 +143,17 @@ Training relates rows by these two columns alone.
 
 A name is a UUID of version 8, made from the first 16 bytes of the SHA-256 of a kind, a zero byte and some bytes:
 
-| Row                          | `item`                                   | `source`                     |
-| ---------------------------- | ---------------------------------------- | ---------------------------- |
-| Picture                      | `file`, the file's hash                  | The same as `item`           |
-| Video clip                   | `clip`, the film's hash and the start    | `file`, the film's hash      |
-| Whole film                   | `clip`, the film's hash and a start of 0 | `file`, the film's hash      |
-| Whole film, named in `film`  | `clip`, the film's hash and a start of 0 | `film`, the text in `film`   |
-| Recording                    | `file`, the recording's bytes            | The same as `item`           |
-| Question and passage, code   | `text`, the passage or function          | The same as `item`           |
-| Sentence pair                | `text`, the English sentence             | The same as `item`           |
-| Translated passage           | `text`, its own text                     | `text`, the original passage |
+| Row                         | `item`                                      | `source`                     |
+| --------------------------- | ------------------------------------------- | ---------------------------- |
+| Picture                     | `file`, the file's hash                     | The same as `item`           |
+| Video clip                  | `clip`, the film's hash and the start       | `file`, the film's hash      |
+| Whole film                  | `clip`, the film's hash and a start of 0    | `file`, the film's hash      |
+| Whole film, named in `film` | `clip`, the film's hash and a start of 0    | `film`, the text in `film`   |
+| Recording                   | `file`, the recording's bytes               | The same as `item`           |
+| Question and passage, code  | `text`, the passage or function             | The same as `item`           |
+| Choice question             | `text`, the whole question with its options | `text`, its state            |
+| Sentence pair               | `text`, the English sentence                | The same as `item`           |
+| Translated passage          | `text`, its own text                        | `text`, the original passage |
 
 A hash is the SHA-256 of the original file, its 32 bytes before any re-encoding.
 A shard whose pictures lie in a `.tar`, or whose clips were cut from a film that `key` names, gets its names when it is packed, and `rewrite_bucket_shards write` refuses one that has none.
@@ -427,8 +429,6 @@ Web crawls, encyclopedias and papers carry most of the masked-language pretraini
 > ¹ FineWiki globs every `<lang>wiki/` subdirectory — 325 languages including 3-letter codes.
 > ² FineWeb-Edu (quality-filtered) and RedPajama-V2 (different crawl and filtering) are wishlist diversifiers that add bias variety without re-downloading the same FineWeb pages.
 
-The `finewiki_en` slice is English-only, and `finewiki_i18n` is the non-English remainder used by the MLM recipe.
-
 [fineweb]: https://huggingface.co/datasets/HuggingFaceFW/fineweb
 [fineweb2]: https://huggingface.co/datasets/HuggingFaceFW/fineweb-2
 [finewiki]: https://huggingface.co/datasets/wikimedia/wikipedia
@@ -691,7 +691,7 @@ Captioned images train the image-text contrastive objective.
 | ✔ [RSICD][rsicd]                | image-text | parquet              |      3 |
 | ✔ [DocLayNet][doclaynet]        | image-text | parquet              |      1 |
 
-- COCO Captions: human captions; 5 per image, 8 hard negatives ¹
+- COCO Captions: human captions; 5 per image ¹
 - Conceptual 12M: 12M web alt-text pairs ²
 - LAION-CC3M: \~3M web image-text pairs ²
 - DataComp-small: 12.8M CLIP-scored pairs ³
@@ -703,7 +703,7 @@ Captioned images train the image-text contrastive objective.
 - RSICD: \~11K remote-sensing / aerial images, 5 captions each ⁴
 - DocLayNet: document pages; weak captions = layout class names ⁴
 
-> ¹ Hard negatives are mined offline by `mine_hard_negatives.py` (eight per row) and the first non-empty caption is the positive.
+> ¹ The first non-empty caption is the positive.
 > ² Repacked from WebDataset tars to parquet by the `webdataset` source kind and read zero-copy through `paired_loader_parquet_t`.
 > ³ URL-only metadata (CLIP scores but no decoded bytes), so each is fetched by `fetch_downloads_by_ranges source <name>` before a loader can read it.
 > ⁴ Single-file pull + repack (image struct + a `captions` list<string>).
@@ -728,7 +728,7 @@ Grounding corpora tie phrases and modifiers to regions or target images.
 
 | Dataset                         | Role        | Format             | Epochs |
 | ------------------------------- | ----------- | ------------------ | -----: |
-| ✔ [Visual Genome][visualgenome] | image-text  | parquet            |      — |
+| ✔ [Visual Genome][visualgenome] | image-text  | parquet            |      1 |
 | ✔ [Flickr30k][flickr30k]        | image-text  | parquet            |      — |
 | ✔ [Fashion-IQ][fashioniq]       | image-text  | parquet            |      1 |
 | 🔜 [FineHARD][finehard]         | region-text | URL/JSON → parquet |      — |
@@ -893,7 +893,7 @@ Captioned clips train the video-text contrastive objective.
 | 🔜 [VideoRefer-700K][videorefer]                                       | region-video-text                    | JSON/video archives → parquet |      — |
 | 🔜 [BOSTVG][bostvg]                                                    | multi-object video grounding         | video ZIP/JSON → parquet      |      — |
 
-- MSR-VTT: 9K clips, \~20 captions each, 8 hard negatives ¹ ⁸
+- MSR-VTT: 9K clips, \~20 captions each ¹ ⁸
 - WebVid-10M: 10M caption → clip pairs ²
 - Panda-70M: captioned clips, testing split staged ²
 - Kinetics-400: 400 action classes as captions ²
@@ -919,7 +919,7 @@ Captioned clips train the video-text contrastive objective.
 - XD-Violence: 3,950 training videos, filename labels as captions and grounding ⁷
 - RWF-2000: 1,600 five-second surveillance clips, fight or non-fight, Motion JPEG transcoded ⁷
 - DiDeMo moments: 8,395 Flickr videos cut into clips captioned by the moments they show, via `download_didemo_clips.py` ⁷
-- PE-Video: 95K motion-centred stock videos, description captions and keyword grounding ⁷
+- PE-Video: \~196K motion-centred stock videos, \~104K of them with captions corrected by people, keyword grounding ⁷
 - LoVR: 467 long videos as 40K captioned scenes ⁷
 - FineVideo: 43K YouTube videos streamed a few Parquet files at a time, timed activity and scene captions, props and content categories as grounding ⁷
 - Something-Something v2: temporal action, 220K clips
@@ -994,12 +994,14 @@ AudioCaps and AudioSet are read through `audio_loader_parquet_t`; VGGSound is on
 | ------------------------ | --------------------- | ----------------------- | -----: |
 | ✔ [AudioCaps][audiocaps] | audio + text          | parquet                 |      3 |
 | ✔ [Clotho v2][clotho]    | audio + text          | WAV → parquet           |      3 |
+| ✔ [Freesound][freesound] | audio + text          | MP3 → parquet           |      3 |
 | ✔ [Auto-ACD][autoacd]    | audio + text          | YouTube fetch → parquet |      — |
 | ✔ [AudioSet][audioset]   | audio + labels        | parquet                 |      — |
 | 🔜 [VGGSound][vggsound]  | video + audio + label | video → parquet         |      — |
 
 - AudioCaps: 50K captioned clips ¹; research
 - Clotho v2: 6,974 clips × 5 human captions ³; research
+- Freesound: 152K clips with their uploaders' descriptions, without the sounds of Clotho; each clip keeps its own license
 - Auto-ACD: 1.9M captioned clips ⁴; research
 - AudioSet: 2M clips ²; CC BY 4.0
 - VGGSound: clean audio-visual; CC BY 4.0
@@ -1016,6 +1018,7 @@ That is because the audio is not redistributable; ~60-80% yield, audited in `fet
 
 [audiocaps]: https://audiocaps.github.io/
 [clotho]: https://zenodo.org/records/4783391
+[freesound]: https://huggingface.co/datasets/benjamin-paine/freesound-laion-640k-commercial-16khz-full
 [autoacd]: https://huggingface.co/datasets/Loie/Auto-ACD
 [audioset]: https://research.google.com/audioset/
 [vggsound]: https://www.robots.ox.ac.uk/~vgg/data/vggsound/

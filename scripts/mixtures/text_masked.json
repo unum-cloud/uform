@@ -2,64 +2,67 @@
   "mixture": "text_masked",
   "datasets": [
     {
-      "name": "fineweb_2",
-      "weight": 0.3,
-      "glob": "data/fineweb-2/data/*/train/*.parquet",
+      "name": "fineweb-2",
+      "weight": 0.35,
+      "epochs": 1.5,
+      "glob": "data/fineweb-2/v4/train/*.parquet",
       "text": "text"
     },
     {
-      "name": "fineweb_en",
-      "weight": 0.26,
-      "glob": "data/fineweb-100bt/sample/100BT/*.parquet",
+      "name": "fineweb",
+      "weight": 0.2,
+      "epochs": 1,
+      "glob": "data/fineweb/v4/train/*.parquet",
       "text": "text"
     },
     {
       "name": "pes2o",
-      "weight": 0.18,
-      "glob": "data/peS2o/data/v3/train-*.parquet",
+      "weight": 0.15,
+      "epochs": 3,
+      "glob": "data/pes2o/v4/train/*.parquet",
       "text": "text"
     },
     {
-      "name": "finewiki_i18n",
-      "weight": 0.09,
-      "glob": "data/finewiki-100bt/data/*wiki/*.parquet",
-      "text": "text"
+      "name": "wikipedia-sections",
+      "weight": 0.12,
+      "epochs": 2,
+      "glob": "data/wikipedia-sections/v4/train/*.parquet",
+      "text": "passage"
     },
     {
-      "name": "stackexchange_text",
+      "name": "cc-news",
       "weight": 0.05,
-      "glob": "data/stackexchange-title-body/*.parquet",
+      "epochs": 2,
+      "glob": "data/cc-news/v4/train/*.parquet",
+      "text": "text"
+    },
+    {
+      "name": "the-vault",
+      "weight": 0.05,
+      "epochs": 1,
+      "glob": "data/the-vault/v4/train/*.parquet",
+      "text": "code"
+    },
+    {
+      "name": "stackexchange",
+      "weight": 0.04,
+      "epochs": 1,
+      "glob": "data/stackexchange/v4/train/*.parquet",
       "text": "body"
     },
     {
-      "name": "hackernews_text",
-      "weight": 0.04,
-      "glob": "data/hackernews/data/train-*.parquet",
-      "text": "text"
+      "name": "stackoverflow",
+      "weight": 0.03,
+      "epochs": 1.5,
+      "glob": "data/stackoverflow/v4/train/*.parquet",
+      "text": "answer"
     },
     {
-      "name": "code_search_net_text",
-      "weight": 0.04,
-      "glob": "data/code_search_net/all/train-*.parquet",
-      "text": "func_code_string"
-    },
-    {
-      "name": "starcoderdata",
-      "weight": 0.04,
-      "glob": "data/starcoderdata/**/train-*.parquet",
-      "text": "content"
-    },
-    {
-      "name": "civil_comments",
-      "weight": 0.02,
-      "glob": "data/civil_comments/data/*.parquet",
-      "text": "text"
-    },
-    {
-      "name": "toxigen",
+      "name": "hackernews",
       "weight": 0.01,
-      "glob": "data/toxigen/data/*.parquet",
-      "text": "text"
+      "epochs": 3,
+      "glob": "data/hackernews/v4/train/*.parquet",
+      "text": "body"
     }
   ]
 }

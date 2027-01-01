@@ -203,6 +203,7 @@ STAGING_ROWS: list[StagingRow] = [
     # $UFORM_DATA_ROOT. The web/wiki/QA corpora already present are kept.
     StagingRow(
         dataset="finewiki_i18n",
+        glob_override="data/finewiki-100bt/data/*wiki/*.parquet",  # no finewiki_i18n entry in any mixture
         modality="text",
         fraction=1.00,
         estimated_full_gigabytes=185.0,  # 325-language FineWiki, fully staged.
@@ -213,6 +214,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="fineweb_en",
+        glob_override="data/fineweb-100bt/sample/100BT/*.parquet",  # no fineweb_en entry in any mixture
         modality="text",
         fraction=1.00,
         estimated_full_gigabytes=21.0,  # FineWeb 100BT English sample.
@@ -223,6 +225,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="pes2o",
+        glob_override="data/peS2o/data/v3/train-*.parquet",  # the mixture reads the published set
         modality="text",
         fraction=0.40,
         estimated_full_gigabytes=250.0,  # measured: 251 parquet shards = 198 GB at fraction 1.0 (near full).
@@ -261,6 +264,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="wikianswers",
+        glob_override="data/wikianswers-duplicates/pair/train-*.parquet",  # no wikianswers entry in any mixture
         modality="text",
         fraction=0.40,
         estimated_full_gigabytes=80.0,
@@ -280,6 +284,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="civil_comments",
+        glob_override="data/civil_comments/data/*.parquet",  # no civil_comments entry in any mixture
         modality="text",
         fraction=0.40,
         estimated_full_gigabytes=0.6,  # ~1.9M comments, text-only parquet.
@@ -296,6 +301,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="toxigen",
+        glob_override="data/toxigen/data/*.parquet",  # no toxigen entry in any mixture
         modality="text",
         fraction=1.00,
         estimated_full_gigabytes=0.05,  # ~260K rows text-only.
@@ -372,6 +378,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="coco_captions",
+        glob_override="data/coco_captions/data/*.parquet",  # no coco_captions entry in any mixture
         modality="image",
         fraction=1.00,
         estimated_full_gigabytes=18.0,  # COCO captions (~120K train + ~5K val images x 5 captions).
@@ -496,6 +503,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="msrvtt_captions",
+        glob_override="data/msr-vtt/v4/train/captioned-*.parquet",  # no msrvtt_captions entry in any mixture
         modality="video",
         fraction=1.00,
         estimated_full_gigabytes=2.0,  # 9K clips repacked to one parquet.
@@ -507,7 +515,7 @@ STAGING_ROWS: list[StagingRow] = [
     ),
     StagingRow(
         dataset="didemo",
-        glob_override="data/didemo/data/didemo-train.parquet",  # no didemo entry in any mixture; train split only
+        glob_override="data/didemo/data/didemo-train.parquet",  # the mixture reads the published set; train split only
         modality="video",
         fraction=1.00,
         estimated_full_gigabytes=48.0,  # test tar ~5 GB + 8-part train tar ~43 GB assembled.
@@ -575,7 +583,7 @@ STAGING_ROWS: list[StagingRow] = [
     StagingRow(
         dataset="clotho",
         modality="audio",
-        glob_override="data/clotho/**/clotho-train-*.parquet",  # no clotho.json in the catalog yet
+        glob_override="data/clotho/**/clotho-train-*.parquet",  # the mixture reads the published set
         fraction=1.00,
         estimated_full_gigabytes=6.0,  # 6,974 clips, WAV inline; ~5 GB train.
         estimated_download_gigabytes=6.0,

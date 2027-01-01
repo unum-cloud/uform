@@ -1,10 +1,10 @@
 {
-  "mixture": "choices_searchjev",
+  "mixture": "text_choices",
   "datasets": [
     {
-      "name": "searchjev_decisions",
+      "name": "searchjev-decisions",
       "weight": 1.0,
-      "glob": "data/searchjev-decisions/train/searchjev_train_*.parquet",
+      "glob": "data/searchjev-decisions/v4/train/*.parquet",
       "choices": {
         "state": "state",
         "choices": "choices",

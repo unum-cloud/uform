@@ -68,7 +68,7 @@ _JSON_BLOCK_BYTES: int = 32 << 20
 _TRIPLET_SCHEMA = pa.schema([("query", pa.string()), ("positive", pa.string()), ("negative", pa.string())])
 """The `(query, positive, negative)` columns of the Mr. TyDi and mMARCO mixture entries."""
 _REDDIT_SCHEMA = pa.schema([("title", pa.string()), ("body", pa.string())])
-"""The `(title, body)` columns of the `reddit_title_body` mixture entry."""
+"""The `(title, body)` columns of the `reddit-title-body` mixture entry."""
 
 #: Tier-4 download set. Each entry: local dir name → (hf_repo_id, tier).
 #: `tier` values: `light` (< 1 GB CC pulls), `multilingual` (retrieval), `heavy` (STS-gold).

@@ -1,8 +1,7 @@
-//! CodeSearchNet: the bodies of functions, for the share of code in masked text training.
+//! CodeSearchNet: the bodies of functions, as code text.
 //!
 //! Every config of the hub's `code-search-net/code_search_net`, as `all/`, `python/` and `java/`,
-//! is Parquet with the column `func_code_string`, so it is read as fetched. The masked text mixture
-//! reads only `all/train-*.parquet`, and the configs of single languages come along.
+//! is Parquet with the column `func_code_string`, so it is read as fetched.
 //!
 //! File: scripts/datasets/code_search_net.rs
 //! Author: Ash Vardanian
