@@ -5,7 +5,7 @@
  *  @brief Device kernels and method bodies of the pooled-code regularizers and the gradient spike
  *      gate declared in @ref pooled_spectrum.cuh .
  */
-#include <cmath> // `std::sqrt`, `std::log`, `std::isfinite`
+#include <cmath> // `std::sqrt`, `std::rint`, `std::log`, `std::isfinite`
 
 #include "uform/train/pooled_spectrum.cuh"
 
@@ -69,18 +69,37 @@ static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
 }
 
 /**
+ *  @brief The coding rate's @c α=D/(N · ε²) into @p alpha , with @c N the live rows, zero for none.
+ *
+ *  A unit row adds one to the trace of the world Gram in @p factor and an all-zero row nothing, so
+ *  @c N is that trace, rounded to undo the BFloat16 rounding of the rows.
+ *
+ *  __grid_size__ @c [1,1,1] ; no dynamic shared memory.
+ */
+static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
+    spectrum_alpha_kernel_(f32r2_view_t factor, f32_t epsilon_squared, f32r1_span_t alpha) {
+    std::size_t const hidden = factor.extent(0);
+    f32_t partial = 0.0f;
+    for (std::size_t channel = threadIdx.x; channel < hidden; channel += blockDim.x)
+        partial += factor[channel, channel];
+    f32_t const live_rows = std::rint(block_reduce_broadcast<kernel_block_size_default_k>(partial));
+    if (threadIdx.x == 0u)
+        alpha[0] = live_rows > 0.0f ? static_cast<f32_t>(hidden) / (live_rows * epsilon_squared) : 0.0f;
+}
+
+/**
  *  @brief Overwrite the lower triangle of @p factor with @c A=I+α · G , reading @c G off the upper
  *      triangle NumKong's symmetric kernel fills.
  *
  *  __grid_size__ grid-stride over the @c [hidden,hidden] cells; no dynamic shared memory.
  */
 static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
-    spectrum_assemble_kernel_(f32r2_span_t factor, f32_t alpha) {
+    spectrum_assemble_kernel_(f32r2_span_t factor, f32r1_view_t alpha) {
     std::size_t const hidden = factor.extent(0), cells = hidden * hidden;
     std::size_t const stride = std::size_t {gridDim.x} * blockDim.x;
     for (std::size_t cell = std::size_t {blockIdx.x} * blockDim.x + threadIdx.x; cell < cells; cell += stride) {
         std::size_t const row = cell / hidden, column = cell % hidden;
-        if (column <= row) factor[row, column] = __fmaf_rn(alpha, factor[column, row], row == column ? 1.0f : 0.0f);
+        if (column <= row) factor[row, column] = __fmaf_rn(alpha[0], factor[column, row], row == column ? 1.0f : 0.0f);
     }
 }
 
@@ -250,8 +269,9 @@ static __global__ void __launch_bounds__(spectrum_power_block_size_k, 1)
  */
 static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
     spectrum_gradient_kernel_(bf16r2_view_t pooled, f32r1_view_t inverse_norms, f32r2_view_t factor,
-                              f32_t coding_rate_scale, f32r1_view_t direction, f32r1_view_t projections,
-                              f32_t lipschitz_scale, f32r2_span_t solves, bf16r2_span_t pooled_grad) {
+                              f32_t coding_rate_weight, f32r1_view_t alpha, f32r1_view_t direction,
+                              f32r1_view_t projections, f32_t lipschitz_scale, f32r2_span_t solves,
+                              bf16r2_span_t pooled_grad) {
     std::size_t const row = std::size_t {blockIdx.x} * spectrum_rows_per_block_k + threadIdx.x / warp_size_k;
     unsigned const lane = threadIdx.x % warp_size_k;
     if (row >= pooled.extent(0)) return;
@@ -278,6 +298,7 @@ static __global__ void __launch_bounds__(kernel_block_size_default_k, 1)
             if (index % warp_size_k == lane) solve[index] = (solve[index] - sum) / factor[index, index];
         }
     }
+    f32_t const coding_rate_scale = coding_rate ? -coding_rate_weight * alpha[0] : 0.0f;
     f32_t const lipschitz_coefficient = lipschitz ? lipschitz_scale * projections[row] : 0.0f;
     auto unit_gradient = [&](std::size_t index) noexcept {
         f32_t const shaped = coding_rate ? coding_rate_scale * solves[row, index] : 0.0f;
@@ -341,12 +362,10 @@ expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
                               "(λ_tcr={} ε²={} λ_lip={} threshold={})",
                               config.coding_rate_weight, config.epsilon_squared, config.lipschitz_weight,
                               config.spike_threshold);
-    if ((coding_rate || lipschitz) &&
-        (hidden == 0 || hidden % warp_size_k != 0 || rows == 0 || config.rows_per_world < rows))
+    if ((coding_rate || lipschitz) && (hidden == 0 || hidden % warp_size_k != 0 || rows == 0))
         return result_t::fail(status_code_t::unsupported_k,
-                              "the regularizers need whole warps of channels and the world's rows to hold the " //
-                              "rank's (hidden={} rows={} world rows={})",
-                              hidden, rows, config.rows_per_world);
+                              "the regularizers need rows and whole warps of channels (hidden={} rows={})", hidden,
+                              rows);
     if (coding_rate && numerics.of<ue::bf16_block_precision_t>().symmetric == nullptr)
         return result_t::fail(status_code_t::unsupported_k, "No symmetric BFloat16 Gram kernel here");
 
@@ -376,6 +395,7 @@ expected<distributed_pooled_spectrum_t> distributed_pooled_spectrum_t::make(
         if (coding_rate)
             allocated = allocated && allocate_uninitialized(state.transposed, {hidden, rows_padded}, bf16_allocator) &&
                         allocate_uninitialized(state.factor, {hidden, hidden}, f32_allocator) &&
+                        allocate_uninitialized(state.alpha, {1}, f32_allocator) &&
                         allocate_uninitialized(state.solves, {rows, hidden}, f32_allocator);
         if (lipschitz)
             allocated = allocated && allocate_uninitialized(state.direction, {hidden}, f32_allocator) &&
@@ -449,8 +469,6 @@ expected_t distributed_pooled_spectrum_t::coding_rate_(std::size_t rank, bf16r2_
     std::size_t const gram_end = window_.offset + gram_scalars_(config_);
     f32r1_span_t const gram = payload[nk::range(window_.offset, gram_end), nk::slice];
     f32r2_span_t const factor = state.factor.span();
-    f32_t const alpha = static_cast<f32_t>(hidden) /
-                        (static_cast<f32_t>(config_.rows_per_world) * config_.epsilon_squared);
     dim3 const block_shape {kernel_block_size_default_k, 1u, 1u};
 
     expected_t staged = launch_kernel(
@@ -465,8 +483,11 @@ expected_t distributed_pooled_spectrum_t::coding_rate_(std::size_t rank, bf16r2_
                                 "pooled Gram");
     if (staged) staged = world_sum_(rank, window_.offset, gram_reduce_, factor.flatten<1>(), stream);
     if (staged)
+        staged = launch_kernel(&spectrum_alpha_kernel_, dim3 {1u, 1u, 1u}, block_shape, stream, f32r2_view_t {factor},
+                               config_.epsilon_squared, state.alpha.span());
+    if (staged)
         staged = launch_kernel(&spectrum_assemble_kernel_, dim3 {grid_size_for(hidden * hidden), 1u, 1u}, block_shape,
-                               stream, factor, alpha);
+                               stream, factor, state.alpha.view());
     for (u32_t block = 0; staged && block != tiles; ++block) {
         u32_t const trailing = static_cast<u32_t>(tiles - block - 1u);
         staged = launch_kernel(&spectrum_cholesky_panel_kernel_, dim3 {trailing + 1u, 1u, 1u},
@@ -511,14 +532,11 @@ expected_t distributed_pooled_spectrum_t::operator()(std::size_t rank, bf16r2_vi
                                dim3 {spectrum_power_block_size_k, 1u, 1u}, stream, pooled, state.inverse_norms.view(),
                                config_.power_iterations, state.direction.span(), state.projections.span(),
                                state.terms.span());
-    f32_t const alpha = coding_rate ? static_cast<f32_t>(hidden) /
-                                          (static_cast<f32_t>(config_.rows_per_world) * config_.epsilon_squared)
-                                    : 0.0f;
     if (staged)
         staged = launch_kernel(&spectrum_gradient_kernel_, row_grid, block_shape, stream, pooled,
-                               state.inverse_norms.view(), state.factor.view(), -config_.coding_rate_weight * alpha,
-                               state.direction.view(), state.projections.view(), 2.0f * config_.lipschitz_weight,
-                               state.solves.span(), pooled_grad);
+                               state.inverse_norms.view(), state.factor.view(), config_.coding_rate_weight,
+                               state.alpha.view(), state.direction.view(), state.projections.view(),
+                               2.0f * config_.lipschitz_weight, state.solves.span(), pooled_grad);
     return staged;
 }
 

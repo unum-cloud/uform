@@ -50,7 +50,7 @@
 #include <cstdio>  // `std::remove`
 #include <cstring> // `std::memcpy`, `std::memcmp`
 
-#include <algorithm> // `std::fill`, `std::copy`
+#include <algorithm> // `std::fill`, `std::copy`, `std::count`
 #include <limits>    // `std::numeric_limits`
 #include <span>      // `std::span`
 
@@ -1747,7 +1747,8 @@ static void normalize_rows_(f64r2_view_t pooled, f64r2_span_t units, std::span<f
         return std::numeric_limits<f64_t>::quiet_NaN();
     f64r2_span_t const unit_rows {units.data(), rows, hidden};
     normalize_rows_(pooled, unit_rows, inverse_norms);
-    f64_t const alpha = f64_t(hidden) / (f64_t(config.rows_per_world) * config.epsilon_squared);
+    f64_t const live_rows = f64_t(rows - std::count(inverse_norms.begin(), inverse_norms.end(), 0.0));
+    f64_t const alpha = f64_t(hidden) / (live_rows * config.epsilon_squared);
     f64_t const rate = coding_rate_replay_(unit_rows, alpha, f64r2_span_t {lower.data(), hidden, hidden});
     f64_t lipschitz = 0.0;
     for (std::size_t row = 0; row != rows; ++row) {
@@ -1768,7 +1769,6 @@ static void test_spectrum_replay(device_t& device) {
     pooled_spectrum_config_t config;
     config.rows_per_gpu = static_cast<u32_t>(rows);
     config.hidden = static_cast<u32_t>(hidden);
-    config.rows_per_world = static_cast<u32_t>(rows);
     config.coding_rate_weight = 1.0f;
     config.epsilon_squared = 0.5f;
     config.lipschitz_weight = 0.5f;
@@ -1804,7 +1804,7 @@ static void test_spectrum_replay(device_t& device) {
     normalize_rows_(pooled_rows, unit_rows, inverse_norms);
     std::copy(units.begin(), units.end(), rounded.begin());
     if (!expect_true(narrow_to_bf16(rounded, rounded_staging), "unit rounding failed")) return;
-    f64_t const alpha = f64_t(hidden) / (f64_t(rows) * config.epsilon_squared);
+    f64_t const alpha = f64_t(hidden) / (f64_t(rows - 1) * config.epsilon_squared); // one row is empty
     f64_t const expected_rate = coding_rate_replay_(f64r2_view_t {rounded.data(), rows, hidden}, alpha, factor);
     std::fill(direction.begin(), direction.end(), 1.0 / std::sqrt(f64_t(hidden)));
     for (u32_t iteration = 0;; ++iteration) {

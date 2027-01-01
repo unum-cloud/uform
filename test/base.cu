@@ -1360,7 +1360,6 @@ static case_result_t test_spectrum_world(world_health_t& health, tier_t wide, ti
         pooled_spectrum_config_t config;
         config.rows_per_gpu = static_cast<u32_t>(rows_per_gpu);
         config.hidden = static_cast<u32_t>(hidden);
-        config.rows_per_world = static_cast<u32_t>(world_rows);
         config.coding_rate_weight = 1.0f;
         auto [streams, spawn_status] = spawn_test_executor(devices);
         if (!spawn_status) return expected_t::fail(std::move(spawn_status));

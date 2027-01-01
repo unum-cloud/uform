@@ -677,7 +677,6 @@ attached_sources_t::~attached_sources_t() noexcept {
     pooled_spectrum_config_t spectrum_config;
     spectrum_config.rows_per_gpu = static_cast<u32_t>(step_segments);
     spectrum_config.hidden = config.hidden;
-    spectrum_config.rows_per_world = static_cast<u32_t>(vertices_per_mesh);
     spectrum_config.coding_rate_weight = config.tcr_lambda;
     spectrum_config.epsilon_squared = config.tcr_epsilon_squared;
     spectrum_config.lipschitz_weight = config.lipschitz_lambda;

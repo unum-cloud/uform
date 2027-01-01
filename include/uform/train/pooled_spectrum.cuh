@@ -6,9 +6,9 @@
  *      rank-local Lipschitz penalty on their top singular value, and the gradient spike gate riding
  *      the same domain window.
  *
- *  With @c Z the rank's @b [n,D] L2-normalized pooled rows, @c N the world's rows and
- *  @c α=D/(N·ε²) , one call adds the gradient of @c −λ_tcr·R+λ_lip·σ² into the pooled-row gradient
- *  the segments loss already wrote:
+ *  With @c Z the rank's @b [n,D] L2-normalized pooled rows, @c N the world's rows that are not all
+ *  zero, read off the trace of @c G , and @c α=D/(N · ε²) , one call adds the gradient of
+ *  @c −λ_tcr · R+λ_lip · σ² into the pooled-row gradient the segments loss already wrote:
  *
  *      Term         Forward                                Gradient on the rank's Z     Scope
  *      Coding rate  R = ½·logdet(I+α·G), G = Σ_ranks ZᵀZ   −λ_tcr·α·Z·(I+α·G)⁻¹         world
@@ -51,9 +51,6 @@ struct pooled_spectrum_config_t {
 
     /** Embedding width, the Gram's side @c D , a multiple of the warp. */
     u32_t hidden = 0;
-
-    /** Pooled rows across the world, the @c N of the coding rate. */
-    u32_t rows_per_world = 0;
 
     /** Coding-rate weight @c λ_tcr and distortion @c ε² ; a zero weight skips the world Gram. */
     f32_t coding_rate_weight = 0.0f, epsilon_squared = 0.5f;
@@ -152,6 +149,9 @@ struct distributed_pooled_spectrum_t {
         /** @b [hidden,hidden] the world Gram, then @c L in its lower triangle and @c Lᵀ in
          *  its upper. */
         f32r2_tensor_arena_t factor {};
+
+        /** @b [1] the last call's @c α , off the trace of the world Gram. */
+        f32r1_tensor_arena_t alpha {};
 
         /** @b [rows,hidden] each row's @c A⁻¹·z , solved in place. */
         f32r2_tensor_arena_t solves {};
