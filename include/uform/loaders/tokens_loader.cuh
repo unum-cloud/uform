@@ -120,12 +120,14 @@ struct tokens_loader_parquet_t {
      *  @param[in] gpu_rank Ensures different GPUs won't take the same rows when sampling
      *      the same dataset.
      *  @param[in] training_step Ensures subsequent steps sample different data.
+     *  @param[in] weights How the fill draws among the subsets of its shards, as planned.
      *  @param[out] batches Output matrices to be populated with token segments, but not
      *      the media modalities.
      */
     [[nodiscard]] expected_t fill(                                                 //
         executor_stream_t& gpu_stream, tokens_base_loader_parquet_config_t config, //
-        u32_t gpu_rank, u32_t training_step, std::span<multimodal_batch_on_gpu_t> batches) noexcept;
+        u32_t gpu_rank, u32_t training_step, subset_weights_t const& weights,
+        std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
     /**
      *  @brief The distinct shard paths this rank draws for @p training_step — the keyed weighted
@@ -140,9 +142,11 @@ struct tokens_loader_parquet_t {
      *      different shard sets.
      *  @param[in] training_step The step the draw is keyed by.
      *  @param[in] target_segments The number of rows the pooled shards must cover.
+     *  @param[in] weights How a fill draws among the subsets of its shards, as planned.
      */
     [[nodiscard]] expected<sz::strings_view_t> drawn_shards(u32_t gpu_rank, u32_t training_step,
-                                                            std::size_t target_segments) noexcept;
+                                                            std::size_t target_segments,
+                                                            subset_weights_t const& weights) noexcept;
 
   private:
 
@@ -156,6 +160,10 @@ struct tokens_loader_parquet_t {
     /** The shards' row groups weighted by their rows, and each fill's pick of them. */
     row_group_table_t table_ {};
     row_group_pick_t pick_ {};
+
+    /** @b [2,reads+1] the rows each read group of the pick gives the fill and holds in the
+     *  reservoir, summed up, reused from fill to fill. */
+    st::basic_vector<u64_t> bases_ {};
 
     /** The device bytes a fill's reservoir can take, from the footers. */
     reservoir_bound_t reservoir_ {};

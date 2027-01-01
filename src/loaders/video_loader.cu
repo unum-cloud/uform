@@ -275,19 +275,6 @@ struct tile_job_t {
     u16_t patch_cols;
 };
 
-/** Least @p index in @c [0,count] with @c prefix[index] > @p value — an in-register upper_bound so
- *  each output element finds its job in <tt>O(log jobs)</tt>. A job dropped after the decode keeps its
- *  prefix span, which the kernel skips by its zero length. */
-[[nodiscard]] static __device__ u32_t upper_bound_prefix_(u64_t const* prefix, u32_t count, u64_t value) noexcept {
-    u32_t low = 0, high = count;
-    while (low < high) {
-        u32_t const mid = low + ((high - low) >> 1u);
-        if (prefix[mid] <= value) low = mid + 1u;
-        else high = mid;
-    }
-    return low;
-}
-
 /**
  *  @brief Scatter every segment's tubes, drawn from its clip's shared decode-group buffer
  *      @b [frames,pr·P,pc·P,C], into the batch tube grid
@@ -312,9 +299,10 @@ static __global__ void tile_tubes_kernel_(pixel_t* tiled, pixel_t const* frames,
          element += stride) {
         // upper_bound returns the first prefix strictly greater than `element`; the owning job is
         // the one before it.
-        u32_t const upper = upper_bound_prefix_(element_prefix, job_count, element);
+        u32_t const upper = static_cast<u32_t>(upper_bound_prefix(u64r1_view_t {element_prefix, job_count}, element));
         u32_t const job = upper == 0u ? 0u : upper - 1u;
         tile_job_t const info = jobs[job];
+        // A job dropped after the decode keeps its prefix span.
         if (info.length == 0u) continue;
         u64_t local = element - element_prefix[job];
         u32_t const channel = static_cast<u32_t>(local % channels);

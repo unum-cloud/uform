@@ -593,6 +593,40 @@ static void test_balanced_draw_weighs_square_roots() {
         ++(pick.shards[0] == 0 ? lao : thai);
     }
     expect_true(thai > lao * 8 && thai < lao * 12, "10 draws of Thai per one of Lao, got {} to {}", thai, lao);
+
+    // A text entry balances its languages too: Lao's share of the roots passes its 100 rows.
+    ut::mixture_entry_t text = entry_of("fineweb-2", 1.0, 1.0, modality_t::text_k);
+    text.subset_draw = subset_draw_t::by_square_root_k;
+    ut::entry_rows_t const rows[1] = {{&table, 10}};
+    auto [sampler, sampler_status] = ut::mixture_sampler_t::make({&text, 1}, rows, {});
+    ut::draw_plan_t draws;
+    if (!expect_true(sampler_status && sampler.plan(draws, 0, 500, 1, 3.0) && draws.subsets.size() == 2,
+                     "a balanced text entry should plan a subset per language"))
+        return;
+    expect_true(
+        std::abs(draws.subsets[0].rate * 500 - 100) < 1e-6 && std::abs(draws.subsets[1].rate * 500 - 4900) < 1e-6,
+        "Lao shows its rows once and Thai takes the rest: {} and {}", draws.subsets[0].rate * 500,
+        draws.subsets[1].rate * 500);
+
+    // The parser takes the key on a text entry and refuses it on a choices one.
+    scratch_directory_t const scratch;
+    std::string const path = scratch.path / "balanced.json";
+    auto const read_entry = [&](char const* entry) {
+        std::FILE* const file = std::fopen(path.c_str(), "w");
+        if (file) {
+            std::fputs(R"({"mixture": "m", "datasets": [{"name": "s", "weight": 1, "glob": "s/*.parquet", )", file);
+            std::fputs(R"("balance": "square_root", )", file);
+            std::fputs(entry, file);
+            std::fputs("}]}", file);
+            std::fclose(file);
+        }
+        return ut::mixture_t::read(path);
+    };
+    auto [mixture, read_status] = read_entry(R"("text": "text")");
+    expect_true(read_status && mixture.datasets[0].subset_draw == subset_draw_t::by_square_root_k,
+                "a text entry should read its balance: {}", read_status.description_);
+    expect_true(!read_entry(R"("choices": {"state": "s", "choices": "c", "targets": "t"})"),
+                "a choices entry should refuse a balance");
 }
 
 /** Languages take the pairs planned for them, whatever the length of their row groups and even from
@@ -2413,7 +2447,7 @@ static case_result_t test_cross_rank_sampling() {
 
     // This rank's shard set for step 0 — 64 segments is a generous pool target that
     // draws several shards.
-    auto const shards = loader.drawn_shards(index, 0u, 64u);
+    auto const shards = loader.drawn_shards(index, 0u, 64u, {});
     if (!expect_true(static_cast<bool>(shards), "drawn_shards should succeed: {}", shards.description_)) return {};
     sz::string_t mine;
     for (sz::string_view_t shard : *shards)

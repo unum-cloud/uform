@@ -6,7 +6,8 @@
       "weight": 0.35,
       "epochs": 1.5,
       "glob": "data/fineweb-2/v4/train/*.parquet",
-      "text": "text"
+      "text": "text",
+      "balance": "square_root"
     },
     {
       "name": "fineweb",
@@ -27,14 +28,16 @@
       "weight": 0.12,
       "epochs": 2,
       "glob": "data/wikipedia-sections/v4/train/*.parquet",
-      "text": "passage"
+      "text": "passage",
+      "balance": "square_root"
     },
     {
       "name": "cc-news",
       "weight": 0.05,
       "epochs": 2,
       "glob": "data/cc-news/v4/train/*.parquet",
-      "text": "text"
+      "text": "text",
+      "balance": "square_root"
     },
     {
       "name": "the-vault",

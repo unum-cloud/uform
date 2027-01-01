@@ -18,22 +18,31 @@ using namespace unum::uform::loaders;
 namespace ul = unum::uform::loaders;
 
 /**
- *  @brief Draw the whole fill's document rows: a keyed permutation of @c [0, pooled_rows) into
+ *  @brief Draw the whole fill's document rows: a keyed permutation of the rows the pick drew into
  *      @p record_indices , without replacement (a Feistel bijection, so distinct draw positions map
- *      to distinct rows).
+ *      to distinct rows), each landing among its read group's rows of the reservoir.
  *
- *  Because the pool is the picked files concatenated, a batch's slice of this permutation is a
- *  scatter of rows across those files.
+ *  @p bases holds @b [2,reads+1] the drawn rows and the reservoir rows before each read group. A
+ *  group that gives all its rows maps a draw to itself, so a draw by rows stays one permutation of
+ *  the pool, a scatter of rows across the picked files.
  *
  *  __grid_size__ grid-stride over @c record_indices ; no dynamic shared memory.
  */
 static __global__ void sample_rows_kernel_(u64r1_span_t record_indices, u64_t seed, data_step_t data_step,
-                                           std::size_t pooled_rows) {
-    std::size_t const total = record_indices.extent(0);
+                                           u64r2_view_t bases) {
+    constexpr splitmix64_hash_t hash {};
+    std::size_t const total = record_indices.extent(0), reads = bases.extent(1) - 1;
     std::size_t const stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     for (std::size_t draw = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; draw < total;
-         draw += stride)
-        record_indices[draw] = epoch_permutation(seed, data_step, draw, pooled_rows);
+         draw += stride) {
+        u64_t const drawn = epoch_permutation(seed, data_step, draw, bases[0, reads]);
+        std::size_t const read = upper_bound_prefix(bases[0, nk::slice], drawn) - 1;
+        u64_t const offset = drawn - bases[0, read], held = bases[1, read + 1] - bases[1, read];
+        // A group that gives a part of its rows gives any of them.
+        record_indices[draw] = bases[1, read] + (bases[0, read + 1] - bases[0, read] == held
+                                                     ? offset
+                                                     : epoch_permutation(hash(seed, read), data_step, offset, held));
+    }
 }
 
 /**
@@ -142,31 +151,36 @@ expected_t ul::pack_tokens(column_view_t texts, u64r1_view_t elements, b8r1_view
 }
 
 /** The format-agnostic pack: draw the whole fill's rows over @p reservoir_column on the GPU (a
- *  keyed permutation of @p pool_rows , without replacement) and pack @b every batch from it. Both
- *  the Parquet and JSONL loaders share this once they hold a decoded reservoir — only how the
- *  reservoir is obtained differs (a footer-known Parquet read vs a JSONL decode + concat). A pure
- *  enqueue on @p gpu_stream . */
-[[nodiscard]] static expected_t pack_reservoir_(column_view_t reservoir_column, std::size_t pool_rows, u64_t row_key,
+ *  keyed permutation of the rows @p bases lists, as @c sample_rows_kernel_ reads them, without
+ *  replacement) and pack @b every batch from it. Both the Parquet and JSONL loaders share this once
+ *  they hold a decoded reservoir — only how the reservoir is obtained differs (a footer-known
+ *  Parquet read vs a JSONL decode + concat). A pure enqueue on @p gpu_stream . */
+[[nodiscard]] static expected_t pack_reservoir_(column_view_t reservoir_column, u64r2_view_t bases, u64_t row_key,
                                                 data_step_t data_step, std::span<multimodal_batch_on_gpu_t> batches,
                                                 executor_stream_t& gpu_stream) noexcept {
     std::size_t const unroll = batches.size();
     std::size_t const documents = batches[0].segment_lengths.extent(0);
     std::size_t const total_segments = unroll * documents;
+    u64r1_view_t const host_bases = bases.flatten<1>();
 
-    // Per-fill device index buffer, drawn on the GPU by the keyed permutation of the whole pool.
+    // Per-fill device index buffer, drawn on the GPU by the keyed permutation of the pool, with the
+    // bases landed past the draws.
     st::basic_vector<u64_t, cuda_device_allocator<u64_t>> record_indices {
         cuda_device_allocator<u64_t> {&gpu_stream.handle}};
-    if (st::failed(record_indices.resize(st::assume_uninitialized, total_segments)))
+    if (st::failed(record_indices.resize(st::assume_uninitialized, total_segments + host_bases.extent(0))))
         return expected_t::fail(status_code_t::out_of_memory_k, "row index allocation failed ({} draws)",
                                 total_segments);
 
     [[maybe_unused]] status_t const gpu_scope = (gpu_stream).bind();
     if (gpu_scope.failed())
         return expected_t::fail(status_code_t::device_k, "Context entry failed for the loader stream");
+    u64r1_span_t const landed_bases {record_indices.data() + total_segments, host_bases.extent(0)};
+    if (expected_t copied = copy_host_to_device<u64_t>(host_bases, landed_bases, gpu_stream); !copied) return copied;
     nk::tensor_span<u64_t, 2> const batch_records {record_indices.data(), unroll, documents};
     if (expected_t drawn = launch_kernel(&sample_rows_kernel_, dim3 {grid_size_for(total_segments), 1u, 1u},
                                          dim3 {kernel_block_size_default_k, 1u, 1u}, gpu_stream,
-                                         batch_records.flatten<1>(), row_key, data_step, pool_rows);
+                                         batch_records.flatten<1>(), row_key, data_step,
+                                         u64r2_view_t {landed_bases.data(), bases.extent(0), bases.extent(1)});
         !drawn)
         return drawn;
 
@@ -207,11 +221,14 @@ expected<tokens_loader_parquet_t> tokens_loader_parquet_t::make(gpu_direct_stora
     }
     if (expected_t reserved = loader.table_.reserve(loader.pick_); !reserved)
         return result_t::fail(std::move(reserved));
+    if (st::failed(loader.bases_.reserve(2 * (loader.table_.groups() + 1))))
+        return result_t::fail(status_code_t::out_of_memory_k, "base table allocation failed ({} groups)",
+                              loader.table_.groups());
     return result_t {std::move(loader)};
 }
 
 expected_t tokens_loader_parquet_t::fill(executor_stream_t& gpu_stream, tokens_base_loader_parquet_config_t config,
-                                         u32_t gpu_rank, u32_t training_step,
+                                         u32_t gpu_rank, u32_t training_step, subset_weights_t const& weights,
                                          std::span<multimodal_batch_on_gpu_t> batches) noexcept {
     if (batches.empty()) return {};
     std::size_t const unroll = batches.size();
@@ -222,31 +239,46 @@ expected_t tokens_loader_parquet_t::fill(executor_stream_t& gpu_stream, tokens_b
     // Draw row groups by the keyed weighted pick shared with `drawn_shards`, then decode only them
     // into one device reservoir; the true pool size is the decoded row count.
     if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, total_segments,
-                                        floor_shards_k, {}, pick_);
+                                        floor_shards_k, weights, pick_);
         !picked)
         return picked;
     constexpr splitmix64_hash_t hash {};
+
+    // The reservoir holds the read groups in the order the pick lists them.
+    std::size_t const reads = pick_.drawn.size();
+    if (st::failed(bases_.resize(st::assume_uninitialized, 2 * (reads + 1))))
+        return expected_t::fail(status_code_t::out_of_memory_k, "No room for {} read groups", reads);
+    u64r2_span_t const bases {bases_.data(), 2, reads + 1};
+    bases[0, 0] = bases[1, 0] = 0;
+    for (std::size_t read = 0; read != reads; ++read) {
+        bases[0, read + 1] = bases[0, read] + pick_.drawn[read].rows;
+        bases[1, read + 1] = bases[1, read] + table_.group_rows(pick_.drawn[read].group);
+    }
 
     auto [reservoir, status] = parquet_file_t::make(*storage_, std::span<sz::string_view_t const> {pick_.paths},
                                                     std::span<sz::string_view_t const> {&config.column, 1},
                                                     pick_.shard_groups(), gpu_stream);
     if (!status) return expected_t::fail(std::move(status));
-    std::size_t const pooled_rows = reservoir.rows();
-    if (pooled_rows < total_segments)
+    if (reservoir.rows() != bases[1, reads])
+        return expected_t::fail(status_code_t::invalid_argument_k, "the read decoded {} rows of {} footer rows",
+                                reservoir.rows(), bases[1, reads]);
+    std::size_t const drawn_rows = bases[0, reads];
+    if (drawn_rows < total_segments)
         return expected_t::fail(status_code_t::unsupported_k,
-                                "{} pooled rows across {} files cover fewer than the {} segments this fill needs",
-                                pooled_rows, pick_.paths.size(), total_segments);
+                                "{} drawn rows across {} files cover fewer than the {} segments this fill needs",
+                                drawn_rows, pick_.paths.size(), total_segments);
 
     // Draw the pool's rows and pack every batch — shared with the JSONL loader.
-    return pack_reservoir_(reservoir.column(0), pooled_rows, hash(seed_, gpu_rank, row_draw_salt_k),
+    return pack_reservoir_(reservoir.column(0), bases, hash(seed_, gpu_rank, row_draw_salt_k),
                            data_step_t {training_step}, batches, gpu_stream);
 }
 
 expected<sz::strings_view_t> tokens_loader_parquet_t::drawn_shards(u32_t gpu_rank, u32_t training_step,
-                                                                   std::size_t target_segments) noexcept {
+                                                                   std::size_t target_segments,
+                                                                   subset_weights_t const& weights) noexcept {
     using result_t = expected<sz::strings_view_t>;
     if (expected_t picked = table_.pick({.seed = seed_, .step = {training_step}, .pool = gpu_rank}, target_segments,
-                                        floor_shards_k, {}, pick_);
+                                        floor_shards_k, weights, pick_);
         !picked)
         return result_t::fail(std::move(picked));
     return result_t {std::span<sz::string_view_t const> {pick_.paths}};
@@ -333,7 +365,8 @@ expected_t tokens_loader_jsonl_t::fill(executor_stream_t& gpu_stream, tokens_bas
     // Merge the decoded shards into one reservoir field, then the shared pack.
     auto [reservoir, status] = jsonl_file_t::concat(parts, gpu_stream);
     if (!status) return expected_t::fail(std::move(status));
-    return pack_reservoir_(reservoir.column(), reservoir.rows(), hash(seed_, gpu_rank, row_draw_salt_k),
+    u64_t const whole[4] = {0, reservoir.rows(), 0, reservoir.rows()};
+    return pack_reservoir_(reservoir.column(), u64r2_view_t {whole, 2, 2}, hash(seed_, gpu_rank, row_draw_salt_k),
                            data_step_t {training_step}, batches, gpu_stream);
 }
 
@@ -400,6 +433,7 @@ expected_t tokens_loader_csv_t::fill(executor_stream_t& gpu_stream, tokens_base_
     // Merge the decoded shards into one reservoir column, then the shared pack.
     auto [reservoir, status] = csv_file_t::concat(parts, gpu_stream);
     if (!status) return expected_t::fail(std::move(status));
-    return pack_reservoir_(reservoir.column(), reservoir.rows(), hash(seed_, gpu_rank, row_draw_salt_k),
+    u64_t const whole[4] = {0, reservoir.rows(), 0, reservoir.rows()};
+    return pack_reservoir_(reservoir.column(), u64r2_view_t {whole, 2, 2}, hash(seed_, gpu_rank, row_draw_salt_k),
                            data_step_t {training_step}, batches, gpu_stream);
 }

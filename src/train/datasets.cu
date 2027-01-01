@@ -154,7 +154,7 @@ using namespace unum::uform::train;
         else if (name == "balance") {
             if (!yyjson_equals_str(value, "square_root"))
                 return expected_t::fail(status_code_t::invalid_argument_k, "\"balance\" is not \"square_root\"");
-            paired.subset_draw = subset_draw_t::by_square_root_k;
+            entry.subset_draw = subset_draw_t::by_square_root_k;
         }
         // Read by the acquisition and mining scripts, not by the loaders.
         else if (name != "positives_per_caption" && name != "min_epochs")
@@ -169,10 +169,12 @@ using namespace unum::uform::train;
     if (!paired.positive_anchor.empty() && paired.positive_target.empty())
         return expected_t::fail(status_code_t::invalid_argument_k, "{} pairs its anchor with no \"positive_target\"",
                                 entry.name.view());
-    if (paired.positive_anchor.empty() &&
-        (!paired.negative_anchor.empty() || !paired.shared.empty() || paired.subset_draw != subset_draw_t::by_rows_k))
+    if (paired.positive_anchor.empty() && (!paired.negative_anchor.empty() || !paired.shared.empty()))
         return expected_t::fail(status_code_t::invalid_argument_k,
-                                "{} names \"negative_anchor\", \"shared\" or \"balance\" without a \"positive_anchor\"",
+                                "{} names \"negative_anchor\" or \"shared\" without a \"positive_anchor\"",
+                                entry.name.view());
+    if (!choices.state.empty() && entry.subset_draw != subset_draw_t::by_rows_k)
+        return expected_t::fail(status_code_t::invalid_argument_k, "{} names \"balance\" beside \"choices\"",
                                 entry.name.view());
     if (!media.empty()) {
         if (media != paired.positive_target)
@@ -316,14 +318,13 @@ expected<mixture_sampler_t> mixture_sampler_t::make(std::span<mixture_entry_t co
         entry_rows_t counted = rows[entry];
         counted.batch_pairs = fu::max_of<std::size_t>(counted.batch_pairs, 1u);
         if (counted.table && counted.table->rows() == 0) counted.table = nullptr;
-        if (dataset.epochs != 0.0 && !counted.table)
+        if ((dataset.epochs != 0.0 || dataset.subset_draw != subset_draw_t::by_rows_k) && !counted.table)
             return result_t::fail(status_code_t::invalid_argument_k,
-                                  "{} caps its epochs, but only Parquet footers count rows", dataset.name.view());
+                                  "{} caps its epochs or balances its subsets, but only Parquet footers count rows",
+                                  dataset.name.view());
         subset_weights_t weights;
         if (counted.table) {
-            auto const* const paired = std::get_if<paired_columns_t>(&dataset.columns);
-            subset_draw_t const draw = paired ? paired->subset_draw : subset_draw_t::by_rows_k;
-            auto [made, status] = subset_weights_t::make(*counted.table, draw);
+            auto [made, status] = subset_weights_t::make(*counted.table, dataset.subset_draw);
             if (!status) return result_t::fail(std::move(status));
             weights = std::move(made);
         }
@@ -883,7 +884,6 @@ expected_t dataset_source_t::append_fill_(u64_t seed, data_step_t drawn_at, u32_
             return expected_t::fail(status_code_t::out_of_memory_k, "No room for the batch entries");
     }
     std::sort(entries.begin(), entries.end());
-    subset_weights_t const by_rows; // how texts and choices draw
     for (std::size_t begin = 0, end = 0; begin != entries.size(); begin = end) {
         while (end != entries.size() && entries[end] == entries[begin]) ++end;
         std::size_t const entry = entries[begin];
@@ -894,7 +894,7 @@ expected_t dataset_source_t::append_fill_(u64_t seed, data_step_t drawn_at, u32_
                               .step = drawn_at,
                               .pool = gpu_index};
         if (expected_t picked = table->pick(key, (end - begin) * sampler_.batch_pairs(entry), floor_shards_k,
-                                            paired ? sampler_.subset_weights(entry) : by_rows, ahead_pick_);
+                                            sampler_.subset_weights(entry), ahead_pick_);
             !picked)
             return picked;
         // Text pairs over a set of tars never open one.
@@ -962,7 +962,8 @@ expected_t dataset_source_t::fill_columns_(text_columns_t const& columns, traine
     loader_t& loader = opened_.loaders[entry];
     switch (columns.format) {
     case shard_format_t::parquet_k:
-        return std::get<tokens_loader_parquet_t>(loader).fill(stream, {text}, gpu_index, drawn_at.ordinal, batches);
+        return std::get<tokens_loader_parquet_t>(loader).fill(stream, {text}, gpu_index, drawn_at.ordinal,
+                                                              sampler_.subset_weights(entry), batches);
     case shard_format_t::jsonl_k:
         return std::get<tokens_loader_jsonl_t>(loader).fill(stream, {text}, gpu_index, drawn_at.ordinal, batches);
     case shard_format_t::csv_k:

@@ -73,7 +73,7 @@
 #include "uform/encoder/multimodal_batch.cuh"       // `multimodal_batch_on_gpu_t`
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`
 #include "uform/utilities/ram_device.hpp"           // `fu_pool_t` — the root-owned CPU demux / decode-drive pool
-#include "uform/utilities/types.hpp"                // `expected`, `status_t`, `data_step_t`, `epoch_permutation`
+#include "uform/utilities/types.hpp"                // `expected`, `epoch_permutation`, `upper_bound_prefix`
 #include "uform/loaders/dataset_shards.hpp"         // `parquet_file_t`, `expand_glob`, `column_view_t`
 #include "uform/loaders/direct_storage.hpp"         // `gpu_direct_storage_session_t`
 #include "uform/media/video.hpp"                    // `pixel_tubes_span_t`

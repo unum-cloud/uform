@@ -27,10 +27,10 @@
  *  capped entry over the whole run. Pairs route as cliques, so one mixture never mixes them with
  *  plain text, whose segments route alone.
  *
- *  A paired entry of several languages may set @c balance to @c square_root : a fill then draws a
- *  subset of its shards, @c lao for @c lao-00000.parquet , by the square root of the subset's rows,
- *  and a row group of that subset by rows. Its @c epochs then cap each subset, and what a capped
- *  one leaves goes to the entry's other subsets.
+ *  A text or paired entry of several languages over Parquet shards may set @c balance to
+ *  @c square_root : a fill then draws a subset of its shards, @c lao for @c lao-00000.parquet , by
+ *  the square root of the subset's rows, and a row group of that subset by rows. Its @c epochs then
+ *  cap each subset, and what a capped one leaves goes to the entry's other subsets.
  *
  *  A choices entry names its columns in a @c choices object: the text @c state an answer
  *  follows, the legal @c choices bytes, their @c targets probabilities, and the @c group of each
@@ -92,7 +92,7 @@ struct choices_columns_t {
     sz::string_t state {}, choices {}, targets {}, group {};
 };
 
-/** A pair's columns, the bytes its texts start with, and how its subsets are drawn. */
+/** A pair's columns and the bytes its texts start with. */
 struct paired_columns_t {
 
     /** The caption columns and the wrong-caption ones, a name ending in @c [k] to take element @c k
@@ -109,10 +109,6 @@ struct paired_columns_t {
      *  @c "positive_target" or @c "both" queries and the clique's other roles are documents; none
      *  without the key. */
     loaders::role_sides_t sides {};
-
-    /** How a fill draws among the subsets of the shards, from the @c balance key. By the square
-     *  root, the cap holds for each subset on its own. */
-    loaders::subset_draw_t subset_draw = loaders::subset_draw_t::by_rows_k;
 };
 
 /** One dataset of a mixture, as its JSON entry names it. */
@@ -131,6 +127,10 @@ struct mixture_entry_t {
     /** The most showings of each row over the planned steps, on average; zero, the key absent, for
      *  the mixture's own @c epochs . */
     f64_t epochs = 0.0;
+
+    /** How a fill draws among the subsets of the shards, from the @c balance key of a text or
+     *  paired entry. By the square root, the cap holds for each subset on its own. */
+    loaders::subset_draw_t subset_draw = loaders::subset_draw_t::by_rows_k;
 
     /** The columns of the entry's kind. */
     std::variant<text_columns_t, choices_columns_t, paired_columns_t> columns {};
@@ -207,7 +207,7 @@ struct mixture_sampler_t {
      *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k An entry of shards without row counts names
-     *    @c epochs .
+     *    @c epochs or @c balance .
      */
     [[nodiscard]] static expected<mixture_sampler_t> make(std::span<mixture_entry_t const> entries,
                                                           std::span<entry_rows_t const> rows,

@@ -298,6 +298,14 @@ struct row_group_table_t {
     /** Complete rows across every drawable group, the draw's position range. */
     [[nodiscard]] std::size_t rows() const noexcept { return group_prefix_.empty() ? 0 : group_prefix_.back(); }
 
+    /** How many row groups are drawable. */
+    [[nodiscard]] std::size_t groups() const noexcept { return drawable_groups_.size(); }
+
+    /** Complete rows of drawable group @p group . */
+    [[nodiscard]] std::size_t group_rows(u32_t group) const noexcept {
+        return group_prefix_[group + 1] - group_prefix_[group];
+    }
+
   private:
     friend struct subset_weights_t;
 

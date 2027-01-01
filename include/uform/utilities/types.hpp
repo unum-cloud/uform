@@ -418,6 +418,18 @@ struct splitmix64_hash_t {
     return value;
 }
 
+/** The least index of @p prefix , or its extent, whose running total exceeds @p value : where a
+ *  draw position lands in a table of running totals, on the host and in kernels alike. */
+[[nodiscard]] constexpr std::size_t upper_bound_prefix(u64r1_view_t prefix, u64_t value) noexcept {
+    std::size_t low = 0, high = prefix.extent(0);
+    while (low < high) {
+        std::size_t const middle = low + ((high - low) >> 1u);
+        if (prefix[middle] <= value) low = middle + 1u;
+        else high = middle;
+    }
+    return low;
+}
+
 /**
  *  @brief Code of any fallible operation. Every enumerator takes its spelling and value from
  *      @c uform_status_t , so crossing the C ABI is a cast.
