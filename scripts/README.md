@@ -195,7 +195,7 @@ The first build needs CMake, a C++ compiler and `cargo`.
 
 `fetch_downloads_by_ranges` downloads the sources and checks them, as [Source Fetching](#source-fetching) describes.
 
-`rewrite_bucket_shards` changes shards where they are, through two verbs.
+`rewrite_bucket_shards` changes shards where they are, through two verbs, and lists copies through a third.
 `rewrite_bucket_shards write` adds the columns `item` and `source` to finished shards and leaves their other bytes as they are.
 `rewrite_bucket_shards plan` reads the lists and names the rows as `write` does, prints what `write` would change, and writes nothing to the store.
 `--threads` sets how many shards it handles at once, by default one for each core it may use.
@@ -218,6 +218,22 @@ A translation and its English passage are in different shards, so a run that lea
 The state folder keeps the names that changed, in `renamed.tsv`; use the same folder to continue a run, or to run again once a language is added.
 It refuses a listed row that has changed since the list was made.
 It also refuses to cut a shard whose rows list others by their position, in `partner_rows` or `negative_indices`, since a cut would shift them.
+
+`rewrite_bucket_shards list-copies` makes the lists that leave one row for each `item` across the releases it is given, and writes nothing to the store.
+The first row of an item stays, in the order of the releases given, then of the shards and of the rows, so give smaller sets first.
+What people wrote of a copy, its captions and labels, joins the row that stays, except a text that differs only in case or outer spaces.
+What a model wrote moves only to a row that has none, and a wrong caption or label only while no text of the row says the same.
+A copy is listed in `copies.tsv` only once the row that stays holds all this, so write the lists under `columns`, list again, and then cut.
+Each of the two writes needs its own state folder, since a shard that one pass wrote is finished for a later one in the same folder.
+A shard with nothing but copies goes into `emptied.tsv` instead, as no cut can empty a shard.
+Rows that others list by their position, and those under `test`, take no part.
+
+```sh
+cargo run --release --bin rewrite_bucket_shards -- list-copies --input corpus --output corpus --lists copies vrsbench/v4 dota/v4
+find copies/columns -name '*.parquet' | xargs cargo run --release --bin rewrite_bucket_shards -- write --input corpus --output corpus --state state-texts --existing replace --new-columns
+cargo run --release --bin rewrite_bucket_shards -- list-copies --input corpus --output corpus --lists copies-again vrsbench/v4 dota/v4
+cargo run --release --bin rewrite_bucket_shards -- write --input corpus --output corpus --state state-cuts --copies copies-again/copies.tsv
+```
 
 `rekey_bucket_shards_by_sha256` names every member of a shard by the SHA-256 of its stored bytes, and changes nothing else.
 It renames only the 512-byte headers of a `.tar`, proves the new archive with another parser, and writes the Parquet file again with `key` as 32 bytes and its other chunks copied byte for byte.

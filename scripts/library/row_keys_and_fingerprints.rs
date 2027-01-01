@@ -26,8 +26,9 @@
 //! Date: December 27, 2026
 
 use std::collections::HashMap;
-use std::fmt::{self, Write};
+use std::fmt::{self, Display, Write};
 use std::fs::File;
+use std::io::{self, BufWriter, Stdout};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -595,6 +596,65 @@ impl Keys {
     }
 }
 
+/// Tab-separated lines with a field for each column, on the screen, in a file or in a buffer of one
+/// worker. Each line reaches the output in one write, so lines of several tables never mix.
+pub struct Table<Output, const COLUMNS: usize> {
+    output: Output,
+    line: String,
+}
+
+impl<const COLUMNS: usize> Table<Stdout, COLUMNS> {
+    pub fn print(columns: [&str; COLUMNS]) -> Result<Self> {
+        Self::headed(io::stdout(), columns)
+    }
+}
+
+impl<const COLUMNS: usize> Table<BufWriter<File>, COLUMNS> {
+    pub fn create(path: &Path, columns: [&str; COLUMNS]) -> Result<Self> {
+        let file = File::create(path).with_context(|| path.display().to_string())?;
+        Self::headed(BufWriter::new(file), columns)
+    }
+}
+
+impl<Output: io::Write, const COLUMNS: usize> Table<Output, COLUMNS> {
+    pub fn headed(output: Output, columns: [&str; COLUMNS]) -> Result<Self> {
+        let mut table = Self::headless(output);
+        table.row(columns.each_ref().map(|column| column as _))?;
+        Ok(table)
+    }
+
+    pub fn headless(output: Output) -> Self {
+        Self { output, line: String::new() }
+    }
+
+    /// Quotes a field only where a tab, a quote or a line break needs it.
+    pub fn row(&mut self, fields: [&dyn Display; COLUMNS]) -> Result<()> {
+        self.line.clear();
+        for (at, field) in fields.into_iter().enumerate() {
+            self.line.push_str(if at == 0 { "" } else { "\t" });
+            let start = self.line.len();
+            write!(self.line, "{field}")?;
+            if self.line[start..].contains(['\t', '"', '\n', '\r']) {
+                let quoted = self.line[start..].replace('"', "\"\"");
+                self.line.truncate(start);
+                self.line.extend(["\"", &quoted, "\""]);
+            }
+        }
+        self.line.push('\n');
+        Ok(self.output.write_all(self.line.as_bytes())?)
+    }
+
+    pub fn output(&mut self) -> &mut Output {
+        &mut self.output
+    }
+
+    /// Writes what is buffered, which a drop would do without telling of an error.
+    pub fn finish(mut self) -> Result<Output> {
+        self.output.flush()?;
+        Ok(self.output)
+    }
+}
+
 /// Quoted as the lists made before are: only where a tab, a quote or a line break needs it.
 pub fn write_line(fields: &[&str], out: &mut String) {
     for (at, field) in fields.iter().enumerate() {
@@ -633,6 +693,18 @@ mod tests {
         let mut names = Names::default();
         RowKind::of(&batch.schema(), None).unwrap().name(&batch, &mut names).unwrap();
         (names.items[0], names.sources[0])
+    }
+
+    #[test]
+    fn a_table_quotes_only_what_a_reader_would_split() {
+        let mut table = Table::headed(Vec::new(), ["shard", "text"]).unwrap();
+        table.row([&"a/all-00000", &"plain, as it is"]).unwrap();
+        table.row([&7, &"says \"no\"\tand\nleaves"]).unwrap();
+        let lines = table.finish().unwrap();
+        let expected = "shard\ttext\na/all-00000\tplain, as it is\n7\t\"says \"\"no\"\"\tand\nleaves\"\n";
+        assert_eq!(std::str::from_utf8(&lines).unwrap(), expected);
+        let mut reader = csv::ReaderBuilder::new().delimiter(b'\t').from_reader(&lines[..]);
+        assert_eq!(&reader.records().nth(1).unwrap().unwrap()[1], "says \"no\"\tand\nleaves");
     }
 
     #[test]
