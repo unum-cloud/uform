@@ -250,7 +250,8 @@ multimodal_batch_shape_t ut::batch_capacity(multimodal_batch_shape_t shape, std:
     if (expected_t copied = copy_host_to_device(staging.view(), matrix.weights.flatten<1>(), stream); !copied)
         return copied;
     // The staging tensor dies with this call — the enqueued copy must land first.
-    cuStreamSynchronize(native_stream(stream));
+    if (CUresult drained = cuStreamSynchronize(native_stream(stream)); drained != CUDA_SUCCESS)
+        return cuda_failure(drained, "weight upload drain failed (matrix={})", weight_index);
     return {};
 }
 

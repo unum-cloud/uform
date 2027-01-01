@@ -1341,17 +1341,17 @@ expected_t ul::decode_videos(nvdec_session_t& nvdec, fu_pool_t pool, column_view
                                 total_bytes);
     std::size_t cursor = 0;
     offsets[0] = 0;
-    for (std::size_t index = 0; index != clips; ++index) {
+    expected_t hopped;
+    for (std::size_t index = 0; hopped && index != clips; ++index) {
         auto const blob = tape[drawn_rows[index]];
-        if (expected_t hopped = copy_device_to_host(b8r1_view_t {blob},
-                                                    bytes_span_t {encoded}.subspan(cursor, blob.size()), stream);
-            !hopped)
-            return hopped;
+        hopped = copy_device_to_host(b8r1_view_t {blob}, bytes_span_t {encoded}.subspan(cursor, blob.size()), stream);
         cursor += blob.size();
         offsets[index + 1] = static_cast<u64_t>(cursor);
     }
-    if (cuStreamSynchronize(native_stream(stream)) != CUDA_SUCCESS)
-        return expected_t::fail(status_code_t::device_k, "Clip byte staging synchronization failed");
+    // The queued copies write into `encoded`, so a failed one waits for the rest too.
+    if (CUresult drained = cuStreamSynchronize(native_stream(stream)); hopped && drained != CUDA_SUCCESS)
+        hopped = cuda_failure(drained, "Clip byte staging synchronization failed");
+    if (!hopped) return hopped;
 
     column_view_t const pinned {bytes_view_t {encoded}, std::span<u64_t const> {offsets}};
     return nvdec.decode_into(pool, pinned, representations, videos, video_shapes, segment_offsets, segment_lengths,

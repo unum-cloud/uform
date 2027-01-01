@@ -1763,6 +1763,12 @@ static case_result_t test_pool_parity() {
         return nk::succeeded(wide_status) && nk::succeeded(bits_status) && nk::succeeded(nk::cast(wide, bits)) &&
                nk::succeeded(nk::cast(bits, wide));
     };
+    // A copy on the legacy stream may land after a kernel of this one has started.
+    auto const upload = [&stream](auto* target, auto const& host) noexcept {
+        std::span const values {host};
+        return bool(copy_host_to_device<b8_t>(
+            std::as_bytes(values), bytes_span_t {reinterpret_cast<b8_t*>(target), values.size_bytes()}, stream));
+    };
     std::size_t const fused_columns[] = {ffn_k * 2, hidden_k, qkv_columns_k};
     std::size_t const interleaved_groups[] = {ffn_k * 2, 0, transformer_head_dim_k};
     std::vector<f64_t> rows(fused_tokens_k * hidden_k), scales(fused_tokens_k, 1.0), fused_weights[3], interleaved;
@@ -1775,14 +1781,9 @@ static case_result_t test_pool_parity() {
     nk_e4m3_t* const device_rows = arena.allocate_object<nk_e4m3_t>(rows.size());
     f32_t* const device_scales = arena.allocate_object<f32_t>(fused_tokens_k);
     f32_t* const device_descale = arena.allocate_object<f32_t>(1);
-    std::vector<f32_t> host_scales(scales.begin(), scales.end());
-    host_scales.push_back(static_cast<f32_t>(descale));
-    bool fused_uploaded = narrow_e4m3(rows, narrow) &&
-                          cuMemcpyHtoD(device_address(device_rows), narrow.data(), narrow.size()) == CUDA_SUCCESS &&
-                          cuMemcpyHtoD(device_address(device_scales), host_scales.data(),
-                                       fused_tokens_k * sizeof(f32_t)) == CUDA_SUCCESS &&
-                          cuMemcpyHtoD(device_address(device_descale), host_scales.data() + fused_tokens_k,
-                                       sizeof(f32_t)) == CUDA_SUCCESS;
+    std::vector<f32_t> const host_scales(scales.begin(), scales.end()), host_descale {static_cast<f32_t>(descale)};
+    bool fused_uploaded = narrow_e4m3(rows, narrow) && upload(device_rows, narrow) &&
+                          upload(device_scales, host_scales) && upload(device_descale, host_descale);
     // The gate/up rows interleave across halves and the QKV rows per head, as the twin packs them.
     b8r1_tensor_arena_t fused_packs[3];
     nk_e4m3_t* const device_weights = arena.allocate_object<nk_e4m3_t>(ffn_k * 2 * hidden_k);
@@ -1804,8 +1805,7 @@ static case_result_t test_pool_parity() {
                         hidden_k * sizeof(f64_t));
         }
         nk_workspace_t pack {};
-        fused_uploaded = fused_uploaded && narrow_e4m3(interleaved, narrow) &&
-                         cuMemcpyHtoD(device_address(device_weights), narrow.data(), narrow.size()) == CUDA_SUCCESS &&
+        fused_uploaded = fused_uploaded && narrow_e4m3(interleaved, narrow) && upload(device_weights, narrow) &&
                          e4m3_kernels.pack_size(columns, hidden_k, &pack) == nk_success_k &&
                          allocate_uninitialized(fused_packs[product],
                                                 {static_cast<std::size_t>(pack.device.fastest_bytes)},
@@ -1824,10 +1824,7 @@ static case_result_t test_pool_parity() {
     bf16_t* const device_residual = arena.allocate_object<bf16_t>(residual.size());
     i16_t* const device_coordinates = arena.allocate_object<i16_t>(coordinates.size());
     fused_uploaded = fused_uploaded && narrow_to_bf16(residual, residual_staging) &&
-                     cuMemcpyHtoD(device_address(device_residual), residual_staging.data(),
-                                  residual_staging.size() * sizeof(bf16_t)) == CUDA_SUCCESS &&
-                     cuMemcpyHtoD(device_address(device_coordinates), coordinates.data(),
-                                  coordinates.size() * sizeof(i16_t)) == CUDA_SUCCESS;
+                     upload(device_residual, residual_staging) && upload(device_coordinates, coordinates);
     if (!expect_true(fused_uploaded, "fused E4M3 operands upload failed")) return {};
 
     nk_bf16_t* const device_silu_up = arena.allocate_object<nk_bf16_t>(fused_tokens_k * ffn_k);
@@ -1963,10 +1960,7 @@ static case_result_t test_pool_parity() {
     special_cells[6, 1] = infinity, special_cells[6, 2] = -infinity;
     f32_t* const device_wide_scales = arena.allocate_object<f32_t>(wide_scales.size());
     bool const wide_uploaded = narrow_to_bf16(special_residual, residual_staging) &&
-                               cuMemcpyHtoD(device_address(device_residual), residual_staging.data(),
-                                            residual_staging.size() * sizeof(bf16_t)) == CUDA_SUCCESS &&
-                               cuMemcpyHtoD(device_address(device_wide_scales), wide_scales.data(),
-                                            wide_scales.size() * sizeof(f32_t)) == CUDA_SUCCESS;
+                               upload(device_residual, residual_staging) && upload(device_wide_scales, wide_scales);
     if (!expect_true(wide_uploaded, "wide-scale operands upload failed")) return {};
     fused = numkong_result(
         e4m3_kernels.residual_product(

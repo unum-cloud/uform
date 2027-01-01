@@ -1073,7 +1073,8 @@ expected_t trainer_t::reseed() noexcept {
         if (staged) staged = replica.temperatures.seed(streams->stream(member));
         if (staged && config.late_interacts()) staged = replica.token_temperatures.seed(streams->stream(member));
         if (!staged) return staged;
-        cuStreamSynchronize(native_stream(streams->stream(member)));
+        if (CUresult drained = cuStreamSynchronize(native_stream(streams->stream(member))); drained != CUDA_SUCCESS)
+            return cuda_failure(drained, "temperature seeding drain failed (member={})", member);
     }
     return {};
 }
